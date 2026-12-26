@@ -193,3 +193,133 @@ test "Dual Wielding ignores disabled right clicks and lets a blunted dagger sque
         })
     }
 }
+
+test "Dual Wielding retains live effects and boosts only the base of a falling strike" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let ev = offhand_zombie(sim)
+    marrow.sim_add_named_tag(sim, marrow.TAG_KIND_ENTITY_TYPE, "minecraft:sensitive_to_smite", [full_hash("minecraft:zombie")])
+    marrow.sim_set_player_fall_distance(sim, 1u32, 0.5f32)
+    marrow.sim_set_player_effects(sim, 1u32, [
+        marrow.ActiveEffect { effect_hash: full_hash("minecraft:strength"), duration_ticks: 20i32, amplifier: 1u32 },
+        marrow.ActiveEffect { effect_hash: full_hash("minecraft:weakness"), duration_ticks: 20i32, amplifier: 0u32 },
+        marrow.ActiveEffect { effect_hash: full_hash("minecraft:haste"), duration_ticks: 20i32, amplifier: 1u32 },
+        marrow.ActiveEffect { effect_hash: full_hash("minecraft:mining_fatigue"), duration_ticks: 20i32, amplifier: 0u32 },
+    ])
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        on_init()
+        on_world_load()
+        defer reset_live_state()
+        let cat = TcCatalog.build()
+        let .Some(v) = marrow.WorldRead.player_vitals(1u32) else { assert false; return }
+        v.flags = 0u32
+        v.vy = -0.4f64
+        marrow.sim_set_player_vitals(sim, 1u32, .Some(v))
+        let _ = mining_equip(cat, "cleaver", 0i32)
+        let main = marrow.WorldRead.player_slot_get(1u32, 0u16)
+        let .Some(ti) = cat.tool_by_hash.lookup(tc_hash("dagger")) else { assert false; return }
+        let td = ToolData.default_for(cat, ti)
+        assert tool_add_mod(mut td, cat.m_smite, 1u8)
+        armor_trait_slot(cat, ti, td, HK_OFFHAND_SLOT)
+        let raw = marrow.WorldRead.player_slot_get(1u32, HK_OFFHAND_SLOT)
+        ev.item_hash = raw.key.bits
+        ev.item_meta_id = raw.aux_val.to_u32()
+        ev.item_count = 1i32
+        assert try_offhand_use(sim, ev)
+        assert marrow.WorldRead.player_slot_get(1u32, 0u16) == main
+        let stats = compute_tool_stats(cat, ti, td)
+        let base = 3.0f32 + stats.atk_x100.to_f32() / 100.0f32
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut host: marrow.SimState| {
+            assert host.automation.damage_ex_calls.len() == 1u64
+            assert std.f32.abs(host.automation.damage_ex_calls[0u64].amount - (base * 1.5f32 + 7.0f32)) < 0.001f32
+        })
+        let .Some(lease) = hk_claim() else { assert false; return }
+        defer marrow.state_release<std.Box<TcLiveState>>(move lease)
+        let sl = std.Box.view_of_mut<TcLiveState>(mut lease.value)
+        let ticks = std.f32.ceil(2000.0f32 / (stats.aspd_x100.to_f32() * 1.08f32)).to_u64()
+        assert sl[0u64].offhand_ready.lookup(1u32) == .Some(sl[0u64].server_tick + ticks)
+    }
+}
+
+test "Dual Wielding applies worn rank payments and checks every fall exclusion" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let ev = offhand_zombie(sim)
+    marrow.sim_set_player_fall_distance(sim, ev.player_id, 1.0f32)
+    provide { marrow.SimHost(sim) } {
+        let state = TcLiveState.new_boxed()
+        let v = std.Box.view_of_mut<TcLiveState>(mut state)
+        let cat = TcCatalog.build()
+        let .Some(chest) = cat.tool_by_hash.lookup(tc_hash("travelers_chestplate")) else { assert false; return }
+        let half = pay_armor_rank(cat, chest, ToolData.default_for(cat, chest), "tconstruct:ichor_slime_crystal", 36i32)
+        assert half.ok
+        let td = half.tool_data
+        assert tool_add_mod(mut td, cat.m_dragonfall, 1u8)
+        assert tool_add_mod(mut td, cat.m_cobalamin, 1u8)
+        assert tool_add_mod(mut td, cat.m_crystalstrike, 1u8)
+        assert tool_add_mod(mut td, find_mod_or_none(cat.mod_by_hash, "godspeed"), 1u8)
+        armor_trait_slot(cat, chest, td, 38u16)
+        refresh_player_traits(mut v[0u64], 1u32, [false; 4])
+        let .Some(actor) = marrow.WorldRead.player_vitals(1u32) else { assert false; return }
+        actor.flags = 0u32
+        let .Some(ti) = cat.tool_by_hash.lookup(tc_hash("dagger")) else { assert false; return }
+        let stats = compute_tool_stats(cat, ti, ToolData.default_for(cat, ti))
+        let hit = offhand_strike(v[0u64], 1u32, actor, stats, false)
+        let natural = 1.0f32 + stats.atk_x100.to_f32() / 100.0f32
+        assert std.f32.abs(hit.base - natural * 1.05f32) < 0.001f32
+        assert std.f32.abs(hit.speed - stats.aspd_x100.to_f32() * 1.05f32 * 1.05f32 * 1.025f32) < 0.001f32
+        assert std.f32.abs(hit.critical_bonus - hit.base * 0.6f32) < 0.001f32
+        for flag in [marrow.PLAYER_FLAG_SPRINTING, marrow.PLAYER_FLAG_IN_WATER, marrow.PLAYER_FLAG_ON_CLIMBABLE, marrow.PLAYER_FLAG_ON_GROUND] {
+            actor.flags = flag
+            assert offhand_strike(v[0u64], 1u32, actor, stats, false).critical_bonus == 0.0f32
+        }
+        actor.flags = 0u32
+        actor.vehicle = ev.target_id
+        assert offhand_strike(v[0u64], 1u32, actor, stats, true).critical_bonus == 0.0f32
+        actor.vehicle = ai.ENTITY_NULL
+        let blind = marrow.ActiveEffect { effect_hash: full_hash("minecraft:blindness"), duration_ticks: 20i32, amplifier: 0u32 }
+        marrow.sim_set_player_effects(sim, 1u32, [blind])
+        assert offhand_strike(v[0u64], 1u32, actor, stats, false).critical_bonus == 0.0f32
+        blind.duration_ticks = 0i32
+        marrow.sim_set_player_effects(sim, 1u32, [blind])
+        assert marrow.WorldWrite.set_player_slot(1u32, 38u16, marrow.stack_handle_empty())
+        refresh_player_traits(mut v[0u64], 1u32, [false; 4])
+        let clear = offhand_strike(v[0u64], 1u32, actor, stats, false)
+        assert clear.base == natural && clear.critical_bonus == natural * 0.5f32 && clear.speed == stats.aspd_x100.to_f32()
+    }
+}
+
+test "Unarmed offhand sprint adds one knockback impulse and keeps its own five tick recovery" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let ev = offhand_zombie(sim)
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        on_init()
+        on_world_load()
+        defer reset_live_state()
+        let cat = TcCatalog.build()
+        let .Some(actor) = marrow.WorldRead.player_vitals(1u32) else { assert false; return }
+        actor.flags = marrow.PLAYER_FLAG_SPRINTING
+        actor.vz = 0.5f64
+        marrow.sim_set_player_vitals(sim, 1u32, .Some(actor))
+        marrow.sim_set_player_effects(sim, 1u32,
+            [marrow.ActiveEffect { effect_hash: full_hash("minecraft:haste"), duration_ticks: 200i32, amplifier: 3u32 }])
+        let .Some(ti) = cat.tool_by_hash.lookup(tc_hash("travelers_chestplate")) else { assert false; return }
+        let td = ToolData.default_for(cat, ti)
+        assert tool_add_mod(mut td, find_mod_or_none(cat.mod_by_hash, "ambidextrous"), 1u8)
+        armor_trait_slot(cat, ti, td, 38u16)
+        assert try_offhand_use(sim, ev) && !try_offhand_use(sim, ev)
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut host: marrow.SimState| {
+            assert host.ei.knockbacks.len() == 1u64 && host.ei.knockbacks[0u64].0 == ev.target_id.bits
+            assert std.f32.abs(host.ei.knockbacks[0u64].1 - 0.5f32) < 0.001f32
+            let p = host.players[0u64]
+            assert p.move_flags == marrow.MOVE_ADD_IMPULSE && p.thrust_y == 0.0f32 && p.thrust_z == -0.2f32
+        })
+        let .Some(lease) = hk_claim() else { assert false; return }
+        defer marrow.state_release<std.Box<TcLiveState>>(move lease)
+        let sl = std.Box.view_of_mut<TcLiveState>(mut lease.value)
+        assert sl[0u64].offhand_ready.lookup(1u32) == .Some(sl[0u64].server_tick + 5u64)
+    }
+}
