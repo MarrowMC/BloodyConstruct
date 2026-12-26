@@ -1,0 +1,101 @@
+namespace tinkersconstruct
+
+// Only an explicit temperature override can displace the authored recipe.
+// Some provider fluids also have an older workshop formulation.
+priv fn melting_profile(cat: TcCatalog, fields: Vec<str>, item: u64) -> MeltingRecipe {
+    let recipe = melting_fields(fields, item)
+    if cat.find_mat_fluid(recipe.fluid_hash, IDX_NONE_U16) is .Some(metal)
+        && cat.bindings.sources.contains("${cat.material_key(metal.output_mat)}#temperature") {
+        recipe.temp_c = metal.temp_c
+    }
+    recipe
+}
+
+priv fn publish_melt(mut cat: TcCatalog, recipe: MeltingRecipe, id: str, source: str) {
+    let item = recipe.item_hash
+    if cat.bindings.excluded.contains(item) || cat.mat_item_by_hash.contains(item)
+        || cat.part_by_hash.contains(item) || cat.tool_by_hash.contains(item) { return }
+    if !cat.fluid_by_hash.contains(recipe.fluid_hash)
+        || (recipe.bp_fluid != 0u64 && !cat.fluid_by_hash.contains(recipe.bp_fluid)) { return }
+    if cat.melting_by_item.lookup(item) is .Some(index) {
+        // The optional rock prices can replace only an ore of the same
+        // material. Dedicated Nether gold recipes keep their copper return.
+        let old = cat.melting[index.to_u64()]
+        if !cat.metallurgy.modern_ore_yields || old.rate == 0u8 || recipe.rate != old.rate
+            || old.fluid_hash != recipe.fluid_hash || id == "minecraft:nether_gold_ore"
+            || id == "minecraft:gilded_blackstone" { return }
+        cat.melting[index.to_u64()] = recipe
+    } else { index_melting(mut cat, recipe) }
+    cat.item_id_by_hash.insert(item, id.clone())
+    cat.bindings.origins.insert(item, source.clone())
+}
+
+priv struct MeltClaim {
+    recipe: MeltingRecipe
+    source: str
+    conflict: bool
+}
+
+priv struct MeltClaims {
+    candidates: Vec<MeltClaim>
+    by_item: Map<u64, u64>
+    sparse: Set<u64>
+    dense: Set<u64>
+    excluded: Set<u64>
+}
+
+priv fn melt_tags(tag: str) -> Vec<str> {
+    let tags = Vec.new<str>()
+    if tag.starts_with("forge:") {
+        let suffix = tag[6u64..tag.len()]
+        tags.push("c:${suffix}")
+    }
+    tags.push(tag.clone())
+    tags
+}
+
+// Gather aliases before publishing. An item with two incompatible prices
+// remains unbound, independent of registry iteration or namespace order.
+priv fn claim_melt_group(mut claims: MeltClaims, items: Map<u64, str>, tag: str, group: MeltGroup) -> Result<bool, str> needs { marrow.Data } {
+    let members = [0u64; 512]
+    let found = false
+    for name in melt_tags(tag) {
+        let size = match item_tag_override(name, mut members) {
+            .Err(reason) => return .Err(reason.clone()),
+            .Ok(.None) => continue,
+            .Ok(.Some(count)) => count,
+        }
+        found = true
+        for item in members[0u64..size] {
+            if !items.contains(item) { continue }
+            let .Some(choice) = deposit_recipe(claims, group, item) else { continue }
+            let recipe = choice
+            recipe.item_hash = item
+            if claims.by_item.lookup(item) is .Some(index) {
+                if claims.candidates[index].recipe != recipe { claims.candidates[index].conflict = true }
+            } else {
+                claims.by_item.insert(item, claims.candidates.len())
+                claims.candidates.push(MeltClaim { recipe, source: name.clone(), conflict: false })
+            }
+        }
+    }
+    .Ok(found)
+}
+
+priv fn bind_melting_tags(mut cat: TcCatalog, items: Map<u64, str>) -> Option<str> needs { marrow.Data, marrow.Core } {
+    let claims = MeltClaims {
+        candidates: Vec.new<MeltClaim>(), by_item: Map.new<u64, u64>(),
+        sparse: Set.new<u64>(), dense: Set.new<u64>(), excluded: Set.new<u64>(),
+    }
+    if bind_tagged_ores(mut cat, items, mut claims) is .Some(err) { return .Some(err.clone()) }
+    if bind_recycling(mut cat, items, mut claims) is .Some(err) { return .Some(err.clone()) }
+    for claim in claims.candidates {
+        let .Some(id) = items.get_cloned(claim.recipe.item_hash) else { continue }
+        if claim.conflict {
+            cat.bindings.warnings.push("Conflicting melting tags for ${id}")
+            continue
+        }
+        publish_melt(mut cat, claim.recipe, id, claim.source)
+    }
+    .None
+}

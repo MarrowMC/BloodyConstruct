@@ -1,0 +1,143 @@
+namespace tinkersconstruct
+
+priv fn modern_ore_policy(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>) {
+    marrow.sim_push_data_resource(sim, marrow.DATA_DOMAIN_SERVER, "pack:bloodyconstruct/metallurgy/yields.json",
+        "{\"type\":\"policy\",\"modern_ore_yields\":true}")
+}
+
+test "Ore melting keeps historical hard rock and gravel prices by default and resolves natural gem ore" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    provide { marrow.SimHost(sim) } {
+        let .Ok(cat) = load_material_catalog() else { assert false; return }
+        assert !cat.metallurgy.modern_ore_yields
+        for name in ["minecraft:iron_ore", "minecraft:deepslate_iron_ore", "tconstruct:iron_gravel_ore",
+            "minecraft:copper_ore", "tconstruct:aluminum_ore", "tconstruct:cobalt_ore"] {
+            let .Some(r) = cat.find_melting(full_hash(name)) else { assert false; return }
+            assert r.amount == MB_INGOT && r.rate == 1u8
+        }
+        for name in ["minecraft:diamond_ore", "minecraft:deepslate_diamond_ore"] {
+            let .Some(r) = cat.find_melting(full_hash(name)) else { assert false; return }
+            assert r.fluid_hash == tc_hash("molten_diamond") && r.amount == 100i64 && r.rate == 2u8
+            assert r.bp_fluid == tc_hash("molten_debris") && r.bp_amount == 90i64 && r.bp_rate == 1u8
+            assert r.temp_c == 1450i32 && r.time == 197i32
+        }
+        let .Some(quartz) = cat.find_melting(full_hash("minecraft:nether_quartz_ore")) else { assert false; return }
+        assert quartz.temp_c == 637i32 && quartz.time == 137i32 && quartz.bp_fluid == tc_hash("molten_iron")
+        let .Some(emerald) = cat.find_melting(full_hash("minecraft:emerald_ore")) else { assert false; return }
+        assert emerald.temp_c == 934i32 && emerald.time == 161i32 && emerald.bp_rate == 2u8
+    }
+}
+
+test "Ore melting reads every source selector once and preserves raw and geore prices" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    modern_ore_policy(sim)
+    let ids = Vec.new<str>()
+    let expected = Vec.new<MeltingRecipe>()
+    let sparse = Vec.new<u64>()
+    let dense = Vec.new<u64>()
+    for row in ore_rows(true) {
+        let fields = row.split("|")
+        let members = Vec.new<u64>()
+        for start in [0u64, 10u64, 13u64] {
+            let item = "field:deposit_${ids.len()}"
+            let key = full_hash(item)
+            let recipe = melting_fields(fields, key)
+            if start > 0u64 {
+                if fields.len() <= start || fields[start] == "0" { continue }
+                recipe.amount = parse_i32_or(fields[start], 0i32).to_i64()
+                recipe.time = parse_i32_or(fields[start + 1u64], 0i32)
+                recipe.bp_amount = parse_i32_or(fields[start + 2u64], 0i32).to_i64()
+                if start == 10u64 { sparse.push(key) } else { dense.push(key) }
+            }
+            ids.push(move item)
+            members.push(key)
+            expected.push(recipe)
+        }
+        marrow.sim_add_named_tag(sim, marrow.TAG_KIND_ITEM, fields[0u64], members.view_of())
+    }
+    assert ids.len() == 72u64 && sparse.len() == 9u64 && dense.len() == 10u64
+    marrow.sim_set_registry_ids(sim, full_hash("minecraft:item"), ids.view_of())
+    marrow.sim_add_named_tag(sim, marrow.TAG_KIND_ITEM, "c:ore_rates/sparse", sparse.view_of())
+    marrow.sim_add_named_tag(sim, marrow.TAG_KIND_ITEM, "forge:ore_rates/dense", dense.view_of())
+    provide { marrow.SimHost(sim) } {
+        let .Ok(cat) = load_material_catalog() else { assert false; return }
+        assert cat.metallurgy.modern_ore_yields
+        for row in expected.view_of() {
+            let .Some(actual) = cat.find_melting(row.item_hash) else { assert false; return }
+            assert row == actual
+            assert actual.wear_unit == 0u8 && actual.bp_wear_unit == 0u8
+            assert !cat.mat_item_by_hash.contains(row.item_hash)
+        }
+    }
+}
+
+test "Ore melting selects singular sparse and dense deposits while preserving specialized gold recipes" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    modern_ore_policy(sim)
+    let iron = full_hash("minecraft:iron_ore")
+    let rich = tc_hash("iron_gravel_ore")
+    let poor = full_hash("minecraft:deepslate_iron_ore")
+    let excluded = full_hash("arc:unpriced")
+    let ambiguous = full_hash("arc:ambiguous")
+    let nether = full_hash("minecraft:nether_gold_ore")
+    let gilded = full_hash("minecraft:gilded_blackstone")
+    marrow.sim_set_registry_ids(sim, full_hash("minecraft:item"), ["minecraft:iron_ore", "tconstruct:iron_gravel_ore",
+        "minecraft:deepslate_iron_ore", "arc:unpriced", "arc:ambiguous", "minecraft:nether_gold_ore", "minecraft:gilded_blackstone"])
+    marrow.sim_add_named_tag(sim, marrow.TAG_KIND_ITEM, "c:ores/iron", [iron, rich, poor, excluded, ambiguous])
+    marrow.sim_add_named_tag(sim, marrow.TAG_KIND_ITEM, "c:ores/gold", [nether, gilded])
+    marrow.sim_add_named_tag(sim, marrow.TAG_KIND_ITEM, "c:ore_rates/sparse", [poor, ambiguous])
+    marrow.sim_add_named_tag(sim, marrow.TAG_KIND_ITEM, "c:ore_rates/dense", [rich, ambiguous])
+    marrow.sim_add_named_tag(sim, marrow.TAG_KIND_ITEM, "tconstruct:non_singular_ore_rates", [poor, rich, excluded])
+    provide { marrow.SimHost(sim) } {
+        let .Ok(cat) = load_material_catalog() else { assert false; return }
+        for row in [(iron, 180i64, 150i32), (poor, 90i64, 90i32), (rich, 540i64, 271i32)] {
+            let .Some(r) = cat.find_melting(row.0) else { assert false; return }
+            assert r.amount == row.1 && r.bp_amount == row.1 && r.time == row.2
+            assert r.fluid_hash == tc_hash("molten_iron") && r.bp_fluid == tc_hash("molten_steel")
+        }
+        assert cat.find_melting(ambiguous).is_none() && cat.find_melting(excluded).is_none()
+        for item in [nether, gilded] {
+            let .Some(r) = cat.find_melting(item) else { assert false; return }
+            assert r.bp_fluid == tc_hash("molten_copper") && r.bp_amount == 90i64
+        }
+        let .Some(cobalt) = cat.find_melting(tc_hash("cobalt_ore")) else { assert false; return }
+        assert cobalt.amount == 180i64 && cobalt.time == 162i32
+        assert cobalt.bp_amount == 50i64 && cobalt.bp_rate == 2u8 && cobalt.bp_fluid == tc_hash("molten_diamond")
+    }
+}
+
+test "Ore melting honors pack costs exclusions and ingots in either tag and resource order" {
+    for reverse in [false, true] {
+        let sim = marrow.sim_new()
+        defer marrow.sim_close(move sim)
+        let bar = full_hash("arc:bar")
+        let rock = full_hash("arc:rock")
+        let hidden = full_hash("arc:hidden")
+        let clash = full_hash("arc:clash")
+        marrow.sim_set_registry_ids(sim, full_hash("minecraft:item"), ["arc:bar", "arc:rock", "arc:hidden", "arc:clash"])
+        for first in [false, true] {
+            if first == reverse {
+                modern_ore_policy(sim)
+                marrow.sim_push_data_resource(sim, marrow.DATA_DOMAIN_SERVER, "arc:bloodyconstruct/materials/iron.json",
+                    "{\"id\":\"tconstruct:iron\",\"ingots\":[\"arc:bar\"],\"exclude\":[\"arc:hidden\"],\"temperature\":977}")
+            } else {
+                marrow.sim_add_named_tag(sim, marrow.TAG_KIND_ITEM, "c:ores/iron", [bar, rock, hidden, clash])
+                marrow.sim_add_named_tag(sim, marrow.TAG_KIND_ITEM, "forge:ores/iron", [rock])
+                marrow.sim_add_named_tag(sim, marrow.TAG_KIND_ITEM, "forge:raw_materials/gold", [clash])
+                marrow.sim_add_named_tag(sim, marrow.TAG_KIND_ITEM, "c:ore_rates/dense", [bar, rock])
+            }
+        }
+        provide { marrow.SimHost(sim) } {
+            let .Ok(cat) = load_material_catalog() else { assert false; return }
+            let .Some(ingot) = cat.find_melting(bar) else { assert false; return }
+            assert ingot.amount == MB_INGOT && ingot.rate == 0u8 && ingot.temp_c == 977i32
+            let .Some(ore) = cat.find_melting(rock) else { assert false; return }
+            assert ore.amount == 540i64 && ore.temp_c == 977i32 && ore.time == 271i32
+            assert cat.find_melting(hidden).is_none() && cat.find_melting(clash).is_none()
+            assert cat.bindings.origins.get_cloned(rock) == .Some("c:ores/iron".clone())
+        }
+    }
+}
