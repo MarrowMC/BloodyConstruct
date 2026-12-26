@@ -1,0 +1,110 @@
+namespace tinkersconstruct
+
+test "Station damage spends only enough of one ingredient to break a tool through its shields" {
+    let cat = TcCatalog.build()
+    let cfg = TcConfig.defaults()
+    let .Some(ti) = cat.tool_by_hash.lookup(tc_hash("pickaxe")) else { assert false; return }
+    let td = ToolData.default_for(cat, ti)
+    let max = compute_tool_stats(cat, ti, td).max_dur
+    assert max > 40i32
+    td.damage = max - 37i32
+    td.overslime = 8i32
+    td.xp = 17u32
+    let slots = [TcStack.empty(); 6]
+    let empty = [IDX_NONE_U16; 6]
+    slots[0u64] = TcStack.new(tc_hash("pickaxe"), 0u32, 1u16, 1i32)
+    let vial = TcStack.new(tc_hash("magma_bottle"), 0u32, 16u16, 1i32)
+    slots[1u64] = vial
+    slots[3u64] = vial.with_count(5i32)
+    let result = quote_station(cat, cfg, false, slots, td, empty, empty, "  Ember  ", StationChoice.automatic())
+    assert result.ok && result.tool_data.broken && result.tool_data.damage == max
+    assert result.consume == [1i32, 1i32, 0i32, 1i32, 0i32, 0i32]
+    assert result.tool_data.xp == td.xp && result.tool_data.overslime == td.overslime
+    assert result.tool_data.custom_name == "Ember" && td.damage == max - 37i32
+    assert !quote_station(cat, cfg, false, slots, result.tool_data, empty, empty, "", StationChoice.automatic()).ok
+    slots[1u64] = TcStack.new(tc_hash("venom_bottle"), 0u32, 16u16, 1i32)
+    assert !quote_station(cat, cfg, false, slots, td, empty, empty, "", StationChoice.automatic()).ok
+    slots[1u64] = TcStack.empty()
+    slots[3u64] = TcStack.empty()
+    slots[5u64] = vial
+    let partial = quote_station(cat, cfg, true, slots, td, empty, empty, "", StationChoice.automatic())
+    assert partial.ok && !partial.tool_data.broken && partial.tool_data.damage == max - 17i32
+    assert !quote_station(cat, cfg, false, slots, td, empty, empty, "", StationChoice.automatic()).ok
+}
+
+test "Station damage reloads six rates and pack overrides with the catalog" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let first = "tools:bloodyconstruct/station_damage/magma.json"
+    let second = "pack:bloodyconstruct/station_damage/cheap.json"
+    let other = "pack:bloodyconstruct/station_damage/heat.json"
+    marrow.sim_push_data_resource(sim, marrow.DATA_DOMAIN_SERVER, first,
+        "{\"layer\":\"addon\",\"id\":\"tconstruct:magma_bottle\",\"damage\":42}")
+    marrow.sim_push_data_resource(sim, marrow.DATA_DOMAIN_SERVER, second,
+        "{\"id\":\"tconstruct:magma_bottle\",\"damage\":0}")
+    marrow.sim_push_data_resource(sim, marrow.DATA_DOMAIN_SERVER, other,
+        "{\"id\":\"tconstruct:earth_slime_crystal\",\"damage\":19,\"container\":\"minecraft:glass_bottle\"}")
+    provide { marrow.SimHost(sim) } {
+        let defaults = TcCatalog.build()
+        let rows = [
+            ("minecraft:lava_bucket", 500i32), ("tconstruct:blazing_blood_bucket", 2500i32),
+            ("tconstruct:magma_bucket", 100i32), ("tconstruct:magma_bottle", 20i32),
+            ("tconstruct:venom_bucket", 1000i32), ("tconstruct:venom_bottle", 200i32),
+        ]
+        let i = 0u64
+        while i < rows.len() {
+            let (id, damage) = rows[i]
+            let .Some(entry) = defaults.bindings.corrosives.lookup(full_hash(id)) else { assert false; return }
+            assert entry.damage == damage
+            assert entry.container.item_hash == full_hash(if id.ends_with("_bucket") { "minecraft:bucket" } else { "minecraft:glass_bottle" })
+            i += 1u64
+        }
+        let .Ok(cat) = load_material_catalog() else { assert false; return }
+        let .Some(rate) = cat.bindings.corrosives.lookup(tc_hash("magma_bottle")) else { assert false; return }
+        assert rate.damage == 0i32
+        assert cat.rule_source("tconstruct:magma_bottle", "station_damage").contains(second)
+        let .Some(extra) = cat.bindings.corrosives.lookup(tc_hash("earth_slime_crystal")) else { assert false; return }
+        assert extra.damage == 19i32 && extra.container.item_hash == full_hash("minecraft:glass_bottle")
+        marrow.sim_push_data_resource(sim, marrow.DATA_DOMAIN_SERVER, second,
+            "{\"id\":\"tconstruct:magma_bottle\",\"damage\":10000001}")
+        let .Err(reason) = load_material_catalog() else { assert false; return }
+        assert reason.contains(second) && reason.contains("damage outside")
+    }
+}
+
+test "Station damage leaves empty containers in spent slots and returns the rest once" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let _ = marrow.sim_add_player(sim, 1u32, 0i32, marrow.Vec3d { x: 0.5, y: 64.0, z: 0.5 })
+    provide { marrow.SimHost(sim) } {
+        let state = TcLiveState.new_boxed()
+        let s = std.Box.view_of_mut<TcLiveState>(mut state)
+        let at = BlockCoord.new(0i32, 0i32, 64i32, 0i32)
+        let n = s[0u64].world.put(TcNode.new(at, tc_hash("tinker_station"), .TinkerStation, 2u8, 0i64, false, false))
+        let h = tc_hash("pickaxe")
+        let .Some(ti) = s[0u64].cat.tool_by_hash.lookup(h) else { assert false; return }
+        let td = ToolData.default_for(s[0u64].cat, ti)
+        let max = compute_tool_stats(s[0u64].cat, ti, td).max_dur
+        td.damage = max - 37i32
+        td.xp = 17u32
+        let mid = intern_tool_meta(s[0u64].cat, ti, td)
+        assert admit_component(mut s[0u64].world, mid)
+        let bottle = TcStack.new(tc_hash("magma_bottle"), 0u32, 16u16, 1i32)
+        s[0u64].world.nodes[n].items[0u64] = TcStack.new(h, mid, 1u16, 1i32)
+        s[0u64].world.nodes[n].items[1u64] = bottle
+        s[0u64].world.nodes[n].items[2u64] = bottle.with_count(3i32)
+        open_node_screen(mut s[0u64], 1u32, at)
+        assert s[0u64].screen.station_preview.item_hash == h
+        let collect = TcC2s.Click { session_id: s[0u64].screen.session_id, zone: ZONE_RESULT, slot: s[0u64].screen.quote.id, action: CLICK_LEFT, arg: 0u8 }
+        handle_c2s(mut s[0u64], 1u32, collect)
+        handle_c2s(mut s[0u64], 1u32, collect)
+        let tool = read_tool_meta(s[0u64].cat, ti, s[0u64].screen.carried.meta_id)
+        assert tool.damage == max && tool.broken && tool.xp == 17u32
+        let empty = TcStack.new(full_hash("minecraft:glass_bottle"), 0u32, 64u16, 1i32)
+        assert s[0u64].world.nodes[n].items[0u64].is_empty()
+        assert s[0u64].world.nodes[n].items[1u64] == empty
+        assert s[0u64].world.nodes[n].items[2u64] == bottle.with_count(2i32)
+        assert marrow.WorldRead.player_slot_get(1u32, 0u16) == stack_to_sh(empty)
+        assert s[0u64].world.pending_drops.is_empty()
+    }
+}
