@@ -1,0 +1,94 @@
+namespace tinkersconstruct
+
+@derive(Copy)
+priv struct CakeSlice {
+    effect: u64
+    food: i32
+    saturation: f32
+    ticks: i32
+}
+
+// FoodData adds twice the product of nutrition and saturation modifier.
+@budget(max_heap_allocs: 0)
+priv fn cake_slice(block: u64) -> Option<CakeSlice> {
+    let effect = if block == tc_hash("earth_cake") { tc_hash("bouncy") }
+        else if block == tc_hash("sky_cake") { tc_hash("double_jump") }
+        else if block == tc_hash("ichor_cake") { tc_hash("antigravity") }
+        else if block == tc_hash("ender_cake") { tc_hash("returning") }
+        else if block == tc_hash("blood_cake") { full_hash("minecraft:regeneration") }
+        else if block == tc_hash("magma_cake") { full_hash("minecraft:fire_resistance") }
+        else { return .None }
+    let blood = block == tc_hash("blood_cake")
+    let food = if blood || block == tc_hash("magma_cake") { 2i32 } else { 1i32 }
+    let saturation = if food == 2i32 || block == tc_hash("ender_cake") { 0.8f32 }
+        else if block == tc_hash("sky_cake") { 0.4f32 } else { 0.6f32 }
+    .Some(CakeSlice { effect, food, saturation, ticks: if blood { 150i32 } else { 600i32 } })
+}
+
+priv fn cake_duration(pid: u32, slice: CakeSlice) -> Option<i32> needs { marrow.WorldRead } {
+    let active = [marrow.entity_effect_empty(); 64]
+    let n = marrow.WorldRead.entity_effects(marrow.player_entity(pid), mut active).to_u64()
+    for effect in active[0u64..n] {
+        if effect.effect_hash != slice.effect || effect.duration_ticks == 0i32 { continue }
+        if effect.duration_ticks < 0i32 { return .None }
+        if slice.effect == tc_hash("returning") {
+            if effect.amplifier != 0i32 || effect.duration_ticks > 2147483647i32 - slice.ticks { return .None }
+            return .Some(effect.duration_ticks + slice.ticks)
+        }
+        if effect.duration_ticks >= 100i32 { return .None }
+        return .Some(slice.ticks)
+    }
+    if n == active.len() { .None } else { .Some(slice.ticks) }
+}
+
+priv fn next_cake_state(sid: u32) -> Option<u32> needs { marrow.WorldRead } {
+    let value = [0u8; 1]
+    if marrow.WorldRead.block_state_prop(sid, "bites", mut value) != 1i32 { return .None }
+    if value[0u64] < 48u8 || value[0u64] > 54u8 { return .None }
+    let taken = value[0u64] - 48u8
+    if taken == 6u8 { return .Some(0u32) }
+    let next = ["1", "2", "3", "4", "5", "6"]
+    let after = marrow.WorldRead.block_state_with(sid, "bites", next[taken.to_u64()])?
+    if after == 0u32 || after == marrow.BLOCK_UNLOADED || after == sid { return .None }
+    .Some(after)
+}
+
+// Payment runs in reverse order on refusal. The effect comes last so a
+// rejected food update cannot grant a status or move a return point.
+priv fn eat_cake(mut st: TcLiveState, ev: marrow.EventContext, pos: BlockCoord, sid: u32,
+    slot: u16, held: TcStack, slice: CakeSlice) -> bool needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite } {
+    let pid = ev.player_id
+    if sid == 0u32 || (ev.block_state_id != 0u32 && ev.block_state_id != sid)
+        || !block_hand_access(st, ev, slot, held, pos) { return false }
+    let writes = accepted_effects(st, pid)
+    if writes.cake { return false }
+    let i = 0u64
+    while i < st.suppress_pos.len() {
+        if st.suppress_pos[i] == pos { return false }
+        i += 1u64
+    }
+    let .Some(v) = marrow.WorldRead.player_vitals(pid) else { return false }
+    if (v.game_mode == marrow.GAME_MODE_CREATIVE) != ((ev.flags & HK_CREATIVE) != 0u32) { return false }
+    let .Some(ticks) = cake_duration(pid, slice) else { return false }
+    let .Some(after) = next_cake_state(sid) else { return false }
+    let edit = FieldEdit { pos, before: sid, after, seed: 0u64 }
+    if !set_field(edit, false) { return false }
+    let fed = marrow.player_add_food(pid, slice.food, slice.saturation)
+    let accepted = fed && (if slice.effect == tc_hash("returning") { return_cake(pid, ticks) }
+        else { marrow.WorldWrite.player_effect(pid.to_u64(), slice.effect, ticks, 0u8, false, true) })
+    if !accepted {
+        if fed && !marrow.WorldWrite.player_set_food(pid, v.food.to_i32(), v.saturation, 0.0f32, marrow.FOOD_MASK_FOOD | marrow.FOOD_MASK_SATURATION) {
+            marrow.Core.log(marrow.LogLevel.Error, "Could not restore food after a refused cake effect for player ${pid}")
+            return false
+        }
+        if !set_field(edit, true) { marrow.Core.log(marrow.LogLevel.Error, "Could not restore cake at ${pos.x},${pos.y},${pos.z}") }
+        return false
+    }
+    // Block and effect mirrors can both trail a successful write.
+    st.suppress_pos.push(pos)
+    writes.cake = true
+    st.effect_writes.insert(pid, writes)
+    invalidate_vessels(mut st.world, pos)
+    play_snd(pos, "minecraft:entity.generic.eat", 0.8f32, 1.0f32)
+    true
+}
