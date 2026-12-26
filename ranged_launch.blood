@@ -27,6 +27,7 @@ pub struct LaunchProfile {
     pub draw_ticks: u16
     pub minimum: u16
     pub speed: f32
+    pub preload_bolts: bool
 }
 
 priv const MAX_DRAW_BASE: u16 = 50u16
@@ -42,7 +43,7 @@ pub fn LaunchProfile.for_family(family: str) -> LaunchProfile {
         // belongs to the ability that releases the projectile.
         _ => (0u16, 3.0f32 * SHORTBOW_VELOCITY),
     }
-    LaunchProfile { draw_ticks, minimum: 0u16, speed }
+    LaunchProfile { draw_ticks, minimum: 0u16, speed, preload_bolts: false }
 }
 
 pub fn LaunchProfile.set(mut profile: LaunchProfile, field: str, n: u64) -> bool {
@@ -122,9 +123,8 @@ priv fn draw_duration(mut st: TcLiveState, use_state: marrow.PlayerUseState) -> 
     ticks.to_f32()
 }
 
-// A drawn crossbow stores tension, never an extra copy of a projectile.
-// Reborn selects and pays for its bolt on firing. Transferring or editing a
-// loaded weapon cannot erase a reserved stack.
+// Reborn draws store only tension. A GTNH draw also carries an independent
+// payment for its bolt. Both types clear together after a successful shot.
 // One is the original drawn byte. Each harvested block adds one point
 // above it, so relaxing or firing cannot leave charge on a slack string.
 priv fn crossbow_tension(meta: u32) -> u8 needs { marrow.WorldRead } {
@@ -143,7 +143,10 @@ priv fn set_tension(meta: u32, tension: u8) -> u32 needs { marrow.WorldWrite } {
     if tension > WAR_CHARGE_MAX + 1u8 { return META_INVALID }
     let p = component.ComponentPatch.new()
     if tension > 0u8 { component.ComponentPatch.set_key(mut p, DRAWN_CROSSBOW, [tension]) }
-    else { component.ComponentPatch.remove_key(mut p, DRAWN_CROSSBOW) }
+    else {
+        component.ComponentPatch.remove_key(mut p, DRAWN_CROSSBOW)
+        component.ComponentPatch.remove_key(mut p, LOADED_BOLT)
+    }
     let encoded = component.encode_patch(p)
     if encoded.is_empty() { return META_INVALID }
     let updated = marrow.WorldWrite.component_merge(meta, encoded.view_of())
@@ -179,6 +182,7 @@ priv fn native_crossbow_loaded(meta: u32) -> bool needs { marrow.WorldRead } {
 priv enum AmmoSupply {
     Bound { bundle: AmmoBundle }
     Glass { shots: i32 }
+    Loaded { paid: bool }
     Crystal
     Fluid
 }
@@ -195,6 +199,7 @@ priv struct RangedAmmo {
 @budget(max_heap_allocs: 0)
 priv fn external_ammo(ammo: RangedAmmo) -> bool {
     !ammo.quiver && !(ammo.supply is .Some(.Crystal)) && !(ammo.supply is .Some(.Fluid))
+        && !(ammo.supply is .Some(.Loaded { .. }))
 }
 
 priv enum AmmoChoice {
@@ -403,20 +408,24 @@ priv fn launch_spec(
     .Some((spec, effects))
 }
 
-// Prepare every component before reserving anything. Refusal of the shot
-// restores the weapon and returns the original ammunition through the normal
-// inventory refund path, including the saved-drop fallback.
-priv fn commit_shot(
-    mut st: TcLiveState, pid: u32, slot: u16, bow: TcStack, updated: u32,
-    ammo: RangedAmmo, spec: marrow.ProjectileSpawnSpec, creative: bool, seed: u64,
-) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
-    if updated == META_INVALID || (updated == 0u32 && bow.meta_id != 0u32) || !current_hand(st, pid, slot, bow) { return false }
-    let rng = seed
-    let shot = spec
-    let refund = 1i32
-    let after = ammo.stack.with_count(ammo.stack.count - 1i32)
-    let external = external_ammo(ammo)
-    if external && !creative && ammo.supply is .Some(supply) {
+@derive(Copy)
+priv struct ShotPayment {
+    after: TcStack
+    refund: TcStack
+    recoverable: bool
+}
+
+// Preloading and immediate firing quote the same single debit. The
+// refundable quantity excludes partial points retained by the carrier.
+priv fn shot_payment(st: TcLiveState, pid: u32, ammo: RangedAmmo, projectile: TcStack,
+    creative: bool, mut rng: u64) -> Option<ShotPayment> needs { marrow.WorldRead, marrow.WorldWrite } {
+    let after = if creative { ammo.stack } else { ammo.stack.with_count(ammo.stack.count - 1i32) }
+    let refund = if creative { 0i32 } else { 1i32 }
+    let recoverable = !creative
+    if ammo.supply is .Some(.Loaded { paid }) {
+        recoverable = paid
+        refund = if paid { 1i32 } else { 0i32 }
+    } else if external_ammo(ammo) && !creative && ammo.supply is .Some(supply) {
         let (mid, count, whole) = match supply {
             .Bound { bundle } => {
                 let extra = if st.cfg.ammo_wear == .Reborn { insatiable_wear(st, pid, bundle.ti, bundle.td) } else { 0i32 }
@@ -427,31 +436,53 @@ priv fn commit_shot(
                 (next, spent, std.num.min(spent, cost / AMMO_WEAR))
             },
             .Glass { shots } => (replace_shot_bar(ammo.stack.meta_id, shots - 1i32, GLASS_ARROWS), 1i32, 1i32),
-            .Crystal | .Fluid => return false,
+            .Loaded { .. } | .Crystal | .Fluid => return .None,
         }
-        if mid == 0u32 || mid == META_INVALID || (count > 0i32 && mid == ammo.stack.meta_id) { return false }
+        if mid == 0u32 || mid == META_INVALID || (count > 0i32 && mid == ammo.stack.meta_id) { return .None }
         refund = whole
-        if count == 0i32 { shot.pickup_mode = marrow.PROJ_PICKUP_DISALLOWED }
+        recoverable = count > 0i32
         after = TcStack.new(ammo.stack.item_hash, mid, 1u16, 1i32)
     }
+    .Some(ShotPayment { after, refund: projectile.with_count(refund), recoverable })
+}
+
+priv fn reserve_launcher(mut st: TcLiveState, pid: u32, slot: u16, bow: TcStack, updated: u32,
+    ammo: RangedAmmo, payment: ShotPayment) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    if updated == META_INVALID || (updated == 0u32 && bow.meta_id != 0u32) || !current_hand(st, pid, slot, bow) { return false }
     // A saved shot still checks the selected supply. A fractional debit
     // writes the new balance even when it costs no whole projectile.
-    let unchanged = creative || after == ammo.stack
-    let paid = TcStack.new(shot.item_hash, shot.meta_id, st.cat.max_stack_of(shot.item_hash), refund)
-    if ammo.quiver {
-        if !creative && (updated == bow.meta_id || st.world.pending_drops.len() >= TC_SAVE_MAX_DROPS.to_u64()) { return false }
-    } else if external && !reserve_stack_change(mut st, pid, ammo.slot, ammo.stack, after, unchanged) { return false }
-    let changed = updated != bow.meta_id
-    if changed && !try_write_slot(mut st, pid, slot, TcStack.new(bow.item_hash, updated, 1u16, 1i32)) {
-        if external { refund_stack_change(mut st, pid, ammo.slot, ammo.stack, paid, unchanged) }
+    let unchanged = payment.after == ammo.stack
+    let external = external_ammo(ammo)
+    if ammo.quiver || ammo.supply is .Some(.Loaded { .. }) {
+        if !payment.refund.is_empty() && (updated == bow.meta_id || st.world.pending_drops.len() >= TC_SAVE_MAX_DROPS.to_u64()) { return false }
+    } else if external && !reserve_stack_change(mut st, pid, ammo.slot, ammo.stack, payment.after, unchanged) { return false }
+    if updated != bow.meta_id && !try_write_slot(mut st, pid, slot, TcStack.new(bow.item_hash, updated, 1u16, 1i32)) {
+        if external { refund_stack_change(mut st, pid, ammo.slot, ammo.stack, payment.refund, unchanged) }
         return false
     }
+    true
+}
+
+// Refusal of the shot restores the weapon and returns the ammunition
+// through the normal inventory refund path, including the saved drop.
+priv fn commit_shot(
+    mut st: TcLiveState, pid: u32, slot: u16, bow: TcStack, updated: u32,
+    ammo: RangedAmmo, spec: marrow.ProjectileSpawnSpec, creative: bool, seed: u64,
+) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    let rng = seed
+    let shot = spec
+    let projectile = TcStack.new(shot.item_hash, shot.meta_id, st.cat.max_stack_of(shot.item_hash), 1i32)
+    let .Some(payment) = shot_payment(st, pid, ammo, projectile, creative, mut rng) else { return false }
+    if !creative && !payment.recoverable { shot.pickup_mode = marrow.PROJ_PICKUP_DISALLOWED }
+    if !reserve_launcher(mut st, pid, slot, bow, updated, ammo, payment) { return false }
     if marrow.WorldWrite.spawn_projectile_ex(shot) == 0u64 {
-        if changed && !try_write_slot(mut st, pid, slot, bow) {
-            if ammo.quiver && !creative { drop_at_player_q(mut st, pid, paid) }
+        if updated != bow.meta_id && !try_write_slot(mut st, pid, slot, bow) {
+            if (ammo.quiver || ammo.supply is .Some(.Loaded { .. })) && !payment.refund.is_empty() {
+                drop_at_player_q(mut st, pid, payment.refund)
+            }
             msg_player(pid, "Shot failed. Check your launcher.", true)
         }
-        if external { refund_stack_change(mut st, pid, ammo.slot, ammo.stack, paid, unchanged) }
+        if external_ammo(ammo) { refund_stack_change(mut st, pid, ammo.slot, ammo.stack, payment.refund, payment.after == ammo.stack) }
         return false
     }
     st.world.rng = rng
@@ -520,13 +551,14 @@ priv fn bow_action(mut st: TcLiveState, ev: marrow.EventContext, ti: u16, draw: 
     let .Some(vital) = marrow.WorldRead.player_vitals(pid) else { marrow.Core.cancel_event(); return }
     if vital.health <= 0.0f32 || vital.game_mode == marrow.GAME_MODE_SPECTATOR
         || (vital.flags & marrow.PLAYER_FLAG_DEAD) != 0u32 { marrow.Core.cancel_event(); return }
-    // A drawn weapon owns no ammo. Relaxing it works with an empty
-    // inventory or a specialty projectile selected for the next use.
+    let profile = st.cat.tools[ti.to_u64()].launch
+    if profile.preload_bolts && !release && !drawn && reloading(mut st, pid, slot, bow, (ev.flags & HK_SNEAK) != 0u32) {
+        marrow.Core.cancel_event()
+        return
+    }
     if drawn && (ev.flags & HK_SNEAK) != 0u32 {
         marrow.Core.cancel_event()
-        if commit_tool_edit(mut st, pid, slot, bow, set_drawn(bow.meta_id, false)) {
-            msg_player(pid, "Crossbow relaxed.", true)
-        }
+        relax_crossbow(mut st, pid, slot, bow)
         return
     }
     let sinistral = cross && ev.hand == 0u8
@@ -548,6 +580,14 @@ priv fn bow_action(mut st: TcLiveState, ev: marrow.EventContext, ti: u16, draw: 
         return
     }
     if external_ammo(ammo) && !current_hand(st, pid, ammo.slot, ammo.stack) { marrow.Core.cancel_event(); return }
+    if profile.preload_bolts && !drawn && ammo.entity == tc_hash("bolt") {
+        marrow.Core.cancel_event()
+        if !release && !st.save_blocked {
+            let stats = draw_stats(st.cat, ti, td, pid)
+            queue_reload(mut st, pid, slot, bow, profile.ticks(stats.draw_x100))
+        }
+        return
+    }
     if !release && !drawn {
         if ammo.entity == tc_hash("thrown_tool") {
             marrow.Core.cancel_event()
@@ -567,7 +607,6 @@ priv fn bow_action(mut st: TcLiveState, ev: marrow.EventContext, ti: u16, draw: 
     }
     let creative = vital.game_mode == marrow.GAME_MODE_CREATIVE || (ev.flags & HK_CREATIVE) != 0u32
     let stats = draw_stats(st.cat, ti, td, pid)
-    let profile = st.cat.tools[ti.to_u64()].launch
     let required = profile.ticks(stats.draw_x100)
     if release && cross {
         if elapsed < required { return }
@@ -601,12 +640,14 @@ priv fn shoot_bow(mut st: TcLiveState, pid: u32, slot: u16, initial: TcStack, ti
     let .Some((spec, effects)) = launch else { return }
     let porting_bow = tool_mod_level(st.cat, ti, td, st.cat.m_enderporting) > 0u8
     let plan = quote_volley(st, pid, slot, ti, td, ammo, creative)
+    let loaded = ammo.supply is .Some(.Loaded { .. })
     let crystal = ammo.supply is .Some(.Crystal)
     let spit = ammo.supply is .Some(.Fluid)
     let variant = if crystal { crystal_variant(st.cat, td) } else { 0u8 }
     let rules = st.cfg.progression.for_item(st.cat, ti, td)
     let index = 0u64
     while index < plan.count && !td.broken {
+        if index > 0u64 && creative && loaded { ammo.supply = .Some(.Loaded { paid: false }) }
         if index > 0u64 && !creative && !next_projectile(st, pid, plan.sources[index], mut ammo) { break }
         let port = index == 0u64 && !spit && (porting_bow || effects.enderporting)
         let next = bow.meta_id
@@ -678,6 +719,10 @@ priv fn shoot_bow(mut st: TcLiveState, pid: u32, slot: u16, initial: TcStack, ti
         index += 1u64
     }
     if index == 0u64 { return }
+    let profile = st.cat.tools[ti.to_u64()].launch
+    if loaded && profile.preload_bolts && !td.broken {
+        queue_reload(mut st, pid, slot, bow, profile.ticks(stats.draw_x100))
+    }
     if ball {
         finish_fireball(mut st, pid, spec, stats)
         return

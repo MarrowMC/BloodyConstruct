@@ -26,15 +26,25 @@ priv fn first_potion(pid: u32) -> Option<(u16, TcStack)> needs { marrow.WorldRea
     .None
 }
 
-priv fn load_potion(mut st: TcLiveState, pid: u32, slot: u16, held: TcStack, creative: bool) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
-    let .Some((source, ammo)) = first_potion(pid) else { return false }
+// The original potion format stores the item hash followed by its canonical
+// patch. A preloaded bolt also records whether it can be returned.
+priv fn launcher_payload(ammo: TcStack, recovery: Option<bool>) -> Option<Vec<u8>> needs { marrow.WorldRead } {
+    let offset = if recovery.is_some() { 9u64 } else { 8u64 }
     let probe: [u8; 0] = []
-    let n = marrow.WorldRead.component_export(ammo.meta_id, mut probe)
-    if n < 12i64 || n > TC_SAVE_MAX_META_BYTES.to_i64() - 8i64 { return false }
-    let charge = Vec.filled<u8>(n.to_u64() + 8u64, 0u8)
+    let plain = recovery.is_some() && ammo.meta_id == 0u32
+    let n = if plain { 0i64 } else { marrow.WorldRead.component_export(ammo.meta_id, mut probe) }
+    if (!plain && n < 12i64) || n > TC_SAVE_MAX_META_BYTES.to_i64() - offset.to_i64() { return .None }
+    let charge = Vec.filled<u8>(n.to_u64() + offset, 0u8)
     let payload = charge.view_of_mut()
     wire.put_u64_le(mut payload, 0u64, ammo.item_hash)
-    if marrow.WorldRead.component_export(ammo.meta_id, mut payload[8u64..(n.to_u64() + 8u64)]) != n { return false }
+    if recovery is .Some(paid) { payload[8u64] = if paid { 1u8 } else { 0u8 } }
+    if !plain && marrow.WorldRead.component_export(ammo.meta_id, mut payload[offset..(n.to_u64() + offset)]) != n { return .None }
+    .Some(move charge)
+}
+
+priv fn load_potion(mut st: TcLiveState, pid: u32, slot: u16, held: TcStack, creative: bool) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    let .Some((source, ammo)) = first_potion(pid) else { return false }
+    let .Some(charge) = launcher_payload(ammo, .None) else { return false }
     let patch = component.ComponentPatch.new()
     component.ComponentPatch.set_key(mut patch, LOADED_POTION, charge.view_of())
     let data = component.encode_patch(patch)
@@ -49,15 +59,25 @@ priv fn load_potion(mut st: TcLiveState, pid: u32, slot: u16, held: TcStack, cre
     true
 }
 
-priv fn read_charge(mid: u32, size: i64) -> Option<TcStack> needs { marrow.WorldRead, marrow.WorldWrite } {
-    if size < 20i64 || size > TC_SAVE_MAX_META_BYTES.to_i64() { return .None }
+priv fn launcher_charge(mid: u32, key: str, size: i64) -> Option<(u64, u32, bool)> needs { marrow.WorldRead, marrow.WorldWrite } {
+    let bolt = key == LOADED_BOLT
+    let offset = if bolt { 9u64 } else { 8u64 }
+    if size < offset.to_i64() || size > TC_SAVE_MAX_META_BYTES.to_i64() { return .None }
     let buf = Vec.filled<u8>(size.to_u64(), 0u8)
-    let key = component.component_key_hash(LOADED_POTION)
-    if marrow.WorldRead.component_read(mid, key, mut buf.view_of_mut()) != size { return .None }
+    if marrow.WorldRead.component_read(mid, component.component_key_hash(key), mut buf.view_of_mut()) != size { return .None }
     let hash = wire.get_u64_le(buf.view_of(), 0u64)
-    if potion_projectile(hash) == 0u64 { return .None }
-    let meta = marrow.WorldWrite.component_merge(0u32, buf.view_of()[8u64..size.to_u64()])
+    if (bolt && buf[8u64] > 1u8) || (!bolt && potion_projectile(hash) == 0u64) { return .None }
+    let paid = bolt && buf[8u64] == 1u8
+    if bolt && size.to_u64() == offset { return .Some((hash, 0u32, paid)) }
+    let raw = buf.view_of()[offset..size.to_u64()]
+    if !component.is_valid_canonical_patch(raw) { return .None }
+    let meta = marrow.WorldWrite.component_merge(0u32, raw)
     if meta == META_INVALID { return .None }
+    .Some((hash, meta, paid))
+}
+
+priv fn read_charge(mid: u32, size: i64) -> Option<TcStack> needs { marrow.WorldRead, marrow.WorldWrite } {
+    let (hash, meta, _) = launcher_charge(mid, LOADED_POTION, size)?
     .Some(TcStack.new(hash, meta, 1u16, 1i32))
 }
 

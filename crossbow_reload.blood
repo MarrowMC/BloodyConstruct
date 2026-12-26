@@ -1,0 +1,139 @@
+namespace tinkersconstruct
+
+priv const LOADED_BOLT: str = "tconstruct:loaded_bolt"
+
+// Before the deadline the player owns only a timer. After it the weapon
+// owns a single projectile, even when traded or stored across a restart.
+@derive(Copy)
+priv struct BoltReload {
+    slot: u16
+    bow: TcStack
+    ready: u64
+}
+
+priv fn bolt_charge_size(meta: u32) -> i64 needs { marrow.WorldRead } {
+    if meta == 0u32 { return -1i64 }
+    let probe: [u8; 0] = []
+    marrow.WorldRead.component_read(meta, component.component_key_hash(LOADED_BOLT), mut probe)
+}
+
+priv fn bolt_record(cat: TcCatalog, ti: u16, meta: u32) -> Option<ToolData> needs { marrow.WorldRead } {
+    if ti.to_u64() >= cat.tools.len() || cat.tools[ti.to_u64()].behavior != "bolt"
+        || bolt_charge_size(meta) != -1i64 || !empty_projectile_storage(meta) { return .None }
+    let td = read_tool_meta(cat, ti, meta)
+    if td.unreadable || td.broken || tool_has_missing_ids(td) { return .None }
+    .Some(move td)
+}
+
+priv fn loaded_bolt(cat: TcCatalog, mid: u32, size: i64) -> Option<RangedAmmo> needs { marrow.WorldRead, marrow.WorldWrite } {
+    if !crossbow_drawn(mid) || native_crossbow_loaded(mid) { return .None }
+    let (hash, meta, paid) = launcher_charge(mid, LOADED_BOLT, size)?
+    let ti = cat.tool_by_hash.lookup(hash)?
+    let td = bolt_record(cat, ti, meta)?
+    // A host may keep generated native item components separate from
+    // the exported patch. Recreate them with the normal equipment writer
+    // so the loose bolt and an identical carrier projection still match.
+    let restored = if meta == 0u32 { 0u32 } else { intern_tool_meta(cat, ti, td) }
+    if restored == META_INVALID || (restored == 0u32 && meta != 0u32) { return .None }
+    .Some(RangedAmmo {
+        quiver: false, slot: HK_OFFHAND_SLOT + 1u16, stack: TcStack.new(hash, restored, cat.max_stack_of(hash), 1i32),
+        entity: tc_hash("bolt"), tool: ti, supply: .Some(.Loaded { paid }),
+    })
+}
+
+priv fn queue_reload(mut st: TcLiveState, pid: u32, slot: u16, bow: TcStack, duration: u32) {
+    if st.save_blocked { return }
+    track_player(mut st, pid)
+    let .Some(i) = online_index(st, pid) else { return }
+    st.players[i].reload = .Some(BoltReload { slot, bow, ready: st.server_tick + duration.to_u64() })
+}
+
+priv fn reloading(mut st: TcLiveState, pid: u32, slot: u16, bow: TcStack, cancel: bool) -> bool needs { marrow.WorldWrite } {
+    let .Some(i) = online_index(st, pid) else { return false }
+    let .Some(load) = st.players[i].reload else { return false }
+    let current = load.slot == slot && load.bow == bow
+    if cancel || !current { st.players[i].reload = .None }
+    if cancel && current { msg_player(pid, "Reload canceled.", true) }
+    current
+}
+
+// Project the same shot the normal launch path would use, before charging
+// its source. Only a complete payment earns a returnable projectile.
+priv fn load_bolt(mut st: TcLiveState, pid: u32, slot: u16, bow: TcStack, ti: u16, td: ToolData,
+    ammo: RangedAmmo, creative: bool) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    if ammo.entity != tc_hash("bolt") || ammo.supply is .Some(.Loaded { .. }) { return false }
+    let bolt = if ammo.supply is .Some(.Bound { bundle }) {
+        let .Some((loose, _)) = bundle_shot(st.cat, bundle) else { return false }
+        if bundle_hash(loose.item_hash) != ammo.stack.item_hash { return false }
+        loose
+    } else { ammo.stack.with_count(1i32) }
+    if bolt_record(st.cat, ammo.tool, bolt.meta_id).is_none() || st.cat.tools[ammo.tool.to_u64()].item_hash != bolt.item_hash { return false }
+    let rng = st.world.rng
+    let .Some(payment) = shot_payment(st, pid, ammo, bolt, creative, mut rng) else { return false }
+    let .Some(payload) = launcher_payload(bolt, .Some(!payment.refund.is_empty())) else { return false }
+    let patch = component.ComponentPatch.new()
+    component.ComponentPatch.set_key(mut patch, DRAWN_CROSSBOW, [1u8])
+    component.ComponentPatch.set_key(mut patch, LOADED_BOLT, payload.view_of())
+    let data = component.encode_patch(patch)
+    if data.is_empty() { return false }
+    let base = if bow.meta_id == 0u32 { intern_tool_meta(st.cat, ti, td) } else { bow.meta_id }
+    if base == 0u32 || base == META_INVALID { return false }
+    let next = marrow.WorldWrite.component_merge(base, data.view_of())
+    if ammo.quiver && !creative { next = debit_quiver(bow.meta_id, next, ammo, gear_storage(st.cat, ti, td)) }
+    if next == 0u32 || next == META_INVALID || !crossbow_drawn(next) || bolt_charge_size(next) != payload.len().to_i64() { return false }
+    let probe: [u8; 0] = []
+    let size = marrow.WorldRead.component_export(next, mut probe)
+    if size < 12i64 || size > TC_SAVE_MAX_META_BYTES.to_i64() { return false }
+    if !reserve_launcher(mut st, pid, slot, bow, next, ammo, payment) { return false }
+    st.world.rng = rng
+    true
+}
+
+priv fn tick_reload(mut st: TcLiveState, player: u64, load: BoltReload) needs { marrow.WorldRead, marrow.WorldWrite, marrow.Data } {
+    let pid = st.players[player].pid
+    let bow = load.bow
+    if (load.slot != HK_OFFHAND_SLOT && marrow.WorldRead.player_selected_slot(pid.to_u64()) != load.slot.to_u32())
+        || marrow.WorldRead.player_slot_get(pid, load.slot) != stack_to_sh(bow) || !current_hand(st, pid, load.slot, bow) {
+        st.players[player].reload = .None
+        return
+    }
+    if st.server_tick < load.ready { return }
+    st.players[player].reload = .None
+    let .Some(vital) = sling_ready(pid, bow.item_hash) else { return }
+    let .Some(ti) = st.cat.tool_by_hash.lookup(bow.item_hash) else { return }
+    if !st.cat.tools[ti.to_u64()].launch.preload_bolts || crossbow_drawn(bow.meta_id)
+        || native_crossbow_loaded(bow.meta_id) || bolt_charge_size(bow.meta_id) != -1i64 { return }
+    let td = read_tool_meta(st.cat, ti, bow.meta_id)
+    if td.unreadable || td.broken || tool_has_missing_ids(td) { return }
+    let .Ready { ammo } = bow_ammo(st.cat, pid, load.slot, ti, td) else { return }
+    if !load_bolt(mut st, pid, load.slot, bow, ti, td, ammo, vital.game_mode == marrow.GAME_MODE_CREATIVE) { return }
+    if marrow.WorldRead.player_pose(pid) is .Some((pos, _, _)) {
+        marrow.WorldWrite.play_sound(full_hash("minecraft:item.crossbow.loading_end"), 0u64,
+            marrow.WorldRead.player_dim(pid), pos, 0.8f32, 1.0f32, 0u16)
+    }
+    msg_player(pid, "Bolt loaded. Sneak and use to unload.", true)
+}
+
+// Release the weapon first. A refused carrier credit can then fall back
+// to the same inventory or saved drop as an ordinary ammunition refund.
+priv fn relax_crossbow(mut st: TcLiveState, pid: u32, slot: u16, bow: TcStack) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let size = bolt_charge_size(bow.meta_id)
+    let refund = TcStack.empty()
+    if size != -1i64 {
+        let .Some(ammo) = loaded_bolt(st.cat, bow.meta_id, size) else { return }
+        if ammo.supply is .Some(.Loaded { paid }) && paid {
+            if st.save_blocked || st.world.pending_drops.len() >= TC_SAVE_MAX_DROPS.to_u64() { return }
+            refund = ammo.stack
+        }
+    }
+    let next = set_drawn(bow.meta_id, false)
+    if next == 0u32 || next == META_INVALID || crossbow_drawn(next) || bolt_charge_size(next) != -1i64
+        || !commit_tool_edit(mut st, pid, slot, bow, next) { return }
+    if !refund.is_empty() {
+        let quote = refill_quote(st, pid, refund, bundle_hash(refund.item_hash))
+        if !(quote is .Some(r) && commit_tool_edit(mut st, pid, r.slot, r.held, r.mid)) {
+            give_or_drop(mut st, pid, refund)
+        }
+    }
+    msg_player(pid, "Crossbow relaxed.", true)
+}
