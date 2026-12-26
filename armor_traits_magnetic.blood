@@ -1,7 +1,7 @@
 namespace tinkersconstruct
 
-// A status effect and worn armor share the same bounded drop query. The
-// host remains responsible for movement, collision, ownership and pickup.
+// Magnetic and Repulsive share one bounded query. Movement, collision,
+// ownership and pickup stay with the host.
 priv const MAGNET_LIMIT: u8 = 5u8
 priv const MAGNET_DROPS: u64 = 100u64
 
@@ -12,35 +12,38 @@ priv fn magnetize_tool(cat: TcCatalog, ti: u16, td: ToolData, pid: u32) needs { 
     }
 }
 
-priv fn pull_drops(dim: i32, origin: marrow.Vec3d, rank: u8) needs { marrow.WorldRead, marrow.WorldWrite } {
+priv fn magnetic_motion(dim: i32, origin: marrow.Vec3d, rank: u8, repel: bool) needs { marrow.WorldRead, marrow.WorldWrite } {
     if rank == 0u8 || !std.f64.is_finite(origin.x) || !std.f64.is_finite(origin.y) || !std.f64.is_finite(origin.z) { return }
     let level = std.num.min(MAGNET_LIMIT, rank).to_f64()
-    let reach = 2.0f64 + level
+    let reach = (if repel { 1.0f64 } else { 2.0f64 }) + level
+    let speed = (if repel { -0.1f64 } else { 0.05f64 }) * level
+    let limit = if repel { 10u64 } else { MAGNET_DROPS }
     let low = marrow.Vec3d { x: origin.x - reach, y: origin.y - reach, z: origin.z - reach }
     let high = marrow.Vec3d { x: origin.x + reach, y: origin.y + reach, z: origin.z + reach }
     let entities = [ai.ENTITY_NULL; 128]
     let count = std.num.min(entities.len(), marrow.WorldRead.entity_query_box(dim, low, high, mut entities).to_u64())
     let i = 0u64
-    let pulled = 0u64
+    let moved = 0u64
     let item = full_hash("minecraft:item")
-    while i < count && pulled < MAGNET_DROPS {
+    while i < count && moved < limit {
         let id = entities[i]
         i += 1u64
-        let .Some(drop) = marrow.WorldRead.entity_get(id) else { continue }
-        if drop.type_hash != item || drop.dim != dim || (drop.flags & marrow.ENTITY_FLAG_DEAD) != 0u32 { continue }
-        let x = origin.x - drop.pos.x
-        let y = origin.y - drop.pos.y
-        let z = origin.z - drop.pos.z
+        let .Some(body) = marrow.WorldRead.entity_get(id) else { continue }
+        if body.dim != dim || (body.flags & (marrow.ENTITY_FLAG_DEAD | marrow.ENTITY_FLAG_SPECTATOR)) != 0u32 { continue }
+        if repel {
+            if (body.flags & (marrow.ENTITY_FLAG_LIVING | marrow.ENTITY_FLAG_PLAYER)) == 0u32 || body.health <= 0.0f32 { continue }
+        } else if body.type_hash != item { continue }
+        let x = origin.x - body.pos.x
+        let y = origin.y - body.pos.y
+        let z = origin.z - body.pos.z
         let d2 = x * x + y * y + z * z
         if !std.f64.is_finite(d2) || d2 < 0.25f64 { continue }
         let .Some(details) = marrow.WorldRead.entity_details(id) else { continue }
-        if (details.flags & (marrow.ED_FLAG_PICKUP_DELAY | marrow.ED_FLAG_HAS_OWNER)) != 0u32 { continue }
+        if !repel && (details.flags & (marrow.ED_FLAG_PICKUP_DELAY | marrow.ED_FLAG_HAS_OWNER)) != 0u32 { continue }
         let up = if (details.flags & marrow.ED_FLAG_NO_GRAVITY) == 0u32 { 0.04f64 } else { 0.0f64 }
-        let scale = 0.05f64 * level / std.f64.sqrt(d2)
-        if marrow.WorldWrite.entity_set_velocity(id, (drop.vel.x + x * scale).to_f32(),
-            (drop.vel.y + y * scale + up).to_f32(), (drop.vel.z + z * scale).to_f32()) {
-            pulled += 1u64
-        }
+        let scale = speed / std.f64.sqrt(d2)
+        let delta = marrow.Vec3d { x: x * scale, y: y * scale + up, z: z * scale }
+        if push_entity(id, body, delta) { moved += 1u64 }
     }
 }
 
@@ -48,12 +51,25 @@ priv fn pull_drops(dim: i32, origin: marrow.Vec3d, rank: u8) needs { marrow.Worl
 // item_hash and the zero-based amplifier in flags. Expiry belongs to Marrow.
 pub fn on_effect_tick() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite } {
     let ev = marrow.Core.event_context()
-    if ev.item_hash != tc_hash("magnetic") || ev.block_hash == 0u64 { return }
-    let .Some(target) = marrow.WorldRead.entity_get(ai.EntityId { bits: ev.block_hash }) else { return }
+    let repel = ev.item_hash == tc_hash("repulsive")
+    let bleed = ev.item_hash == tc_hash("bleeding")
+    if ev.block_hash == 0u64 || (!repel && !bleed && ev.item_hash != tc_hash("magnetic")) { return }
+    let id = ai.EntityId { bits: ev.block_hash }
+    let .Some(target) = marrow.WorldRead.entity_get(id) else { return }
     if target.dim != ev.dim || (target.flags & (marrow.ENTITY_FLAG_DEAD | marrow.ENTITY_FLAG_SPECTATOR)) != 0u32
         || (target.flags & (marrow.ENTITY_FLAG_LIVING | marrow.ENTITY_FLAG_PLAYER)) == 0u32 { return }
+    if bleed {
+        // The host supplies the cadence. Bleeding always deals one point,
+        // irrespective of the displayed effect amplifier.
+        if target.health > 0.0f32 && marrow.WorldWrite.apply_damage_ex(id, tc_hash("bleeding"), 1.0f32, ai.ENTITY_NULL, 0u32, 0u8) {
+            let pos = marrow.Vec3d { x: target.pos.x, y: (target.bb_min.y + target.bb_max.y) * 0.5f64, z: target.pos.z }
+            let _ = marrow.WorldWrite.spawn_particle(ev.dim, full_hash("minecraft:damage_indicator"), pos,
+                marrow.Vec3d { x: 0.1f64, y: 0.0f64, z: 0.1f64 }, 0.2f32, 1u32, 0u64, 0u32)
+        }
+        return
+    }
     let level = std.num.min(MAGNET_LIMIT.to_u32() - 1u32, ev.flags).to_u8() + 1u8
-    pull_drops(target.dim, target.pos, level)
+    magnetic_motion(target.dim, target.pos, level, repel)
 }
 
 priv fn tick_worn_magnets(st: TcLiveState) needs { marrow.WorldRead, marrow.WorldWrite } {
@@ -65,6 +81,6 @@ priv fn tick_worn_magnets(st: TcLiveState) needs { marrow.WorldRead, marrow.Worl
         if traits.magnetic == 0u8 { continue }
         let .Some(vit) = marrow.WorldRead.player_vitals(pid) else { continue }
         if vit.game_mode == marrow.GAME_MODE_SPECTATOR || vit.health <= 0.0f32 { continue }
-        pull_drops(marrow.WorldRead.player_dim(pid), marrow.WorldRead.player_pos(pid), traits.magnetic)
+        magnetic_motion(marrow.WorldRead.player_dim(pid), marrow.WorldRead.player_pos(pid), traits.magnetic, false)
     }
 }
