@@ -8,11 +8,17 @@ priv const WT_TOGGLE: u8 = 2u8
 priv const WT_SORT: u8 = 3u8
 priv const WT_HIDE: u8 = 4u8
 priv const WT_SHOW: u8 = 5u8
+priv const WT_CONVERT: u8 = 6u8
 
 @derive(Copy, Eq)
 priv struct WorktableOffer {
     pub mode: u8
     pub remainder: u64
+}
+
+@budget(max_heap_allocs: 0)
+priv fn slotless_extraction(cat: TcCatalog, mi: u16) -> bool {
+    mi != cat.m_luck && !is_tool_belt(cat, mi) && cat.modifiers[mi.to_u64()].id != "feather_fall"
 }
 
 @budget(max_heap_allocs: 0)
@@ -25,8 +31,7 @@ priv fn extraction_base(cat: TcCatalog, me: ModEntry, slot: u8, item: u64) -> bo
     if slot == SLOT_UPGRADE { return item == tc_hash("sky_slime_crystal") }
     if slot == SLOT_ABILITY { return item == tc_hash("ichor_slime_crystal") }
     if slot == SLOT_DEFENSE { return item == tc_hash("earth_slime_crystal") }
-    slot == SLOT_NONE && me.mod_idx != cat.m_luck && id != "tool_belt" && id != "feather_fall"
-        && item == full_hash("minecraft:amethyst_shard")
+    slot == SLOT_NONE && slotless_extraction(cat, me.mod_idx) && item == full_hash("minecraft:amethyst_shard")
 }
 
 @budget(max_heap_allocs: 0)
@@ -94,20 +99,41 @@ priv fn move_modifier(mut td: ToolData, row: u8, up: bool) {
     td.mods[target.to_u64()] = entry
 }
 
-// Stage the edited tool and every possible return before consuming anything.
-// A failed player inventory write can then fall back to a persisted drop.
+// Reserve room for every possible failed delivery before consuming inputs.
+// The center either keeps the edited gear or releases the converted item.
+priv fn settle_worktable(mut st: TcLiveState, ni: u64, pid: u32, center: TcStack, spend: [u8; 2], returns: [TcStack])
+    -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    if st.world.pending_drops.len() + returns.len() > TC_SAVE_MAX_DROPS.to_u64() { return false }
+    if !admit_component(mut st.world, center.meta_id) { return false }
+    for output in returns {
+        if output.is_empty() || !admit_component(mut st.world, output.meta_id) { return false }
+    }
+    st.world.nodes[ni].items[0u64] = center
+    for i in [1u64, 2u64] {
+        let n = spend[i - 1u64].to_i32()
+        if n > 0i32 {
+            let input = st.world.nodes[ni].items[i]
+            st.world.nodes[ni].items[i] = input.with_count(input.count - n)
+        }
+    }
+    for output in returns { give_or_drop(mut st, pid, output) }
+    st.world.nodes[ni].state_dirty = true
+    st.world.revision += 1u64
+    true
+}
+
 priv fn worktable_apply(mut st: TcLiveState, ni: u64, pid: u32, mode: u8, row: u8)
     -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
     if st.world.nodes[ni].items.len() != 3u64 { return false }
     let .Some(tool) = live_stack(st.world.components, st.world.nodes[ni].items[0u64]) else { return false }
+    if mode == WT_CONVERT { return convert_enchantment(mut st, ni, pid, tool, row) }
     let .Some(ti) = st.cat.tool_by_hash.lookup(tool.item_hash) else { return false }
     let td = read_tool_meta(st.cat, ti, tool.meta_id)
     let .Some(offer) = worktable_offer(st.cat, ti, td, row, st.world.nodes[ni].items.view_of()) else { return false }
     if offer.mode != mode { return false }
     let me = td.mods[row.to_u64()]
-    let crystal = 0u32
-    let returns = if mode == WT_EXTRACT { 2u64 } else if offer.remainder != 0u64 { 1u64 } else { 0u64 }
-    if st.world.pending_drops.len() + returns > TC_SAVE_MAX_DROPS.to_u64() { return false }
+    let outputs = [TcStack.empty(); 2]
+    let n = 0u64
     if mode == WT_SORT {
         move_modifier(mut td, row, st.world.nodes[ni].items[1u64].is_empty())
     } else if mode == WT_HIDE || mode == WT_SHOW {
@@ -122,23 +148,23 @@ priv fn worktable_apply(mut st: TcLiveState, ni: u64, pid: u32, mode: u8, row: u
         if !detach_modifier(st.cat, ti, mut td, me.mod_idx, false) { return false }
         refund_slot(mut td, receipt.slot_kind, receipt.slot_cost)
         if mode == WT_EXTRACT {
-            crystal = intern_crystal_meta(st.cat, me.mod_idx)
-            if crystal == 0u32 || crystal == META_INVALID || !admit_component(mut st.world, crystal) { return false }
+            let crystal = intern_crystal_meta(st.cat, me.mod_idx)
+            if crystal == 0u32 || crystal == META_INVALID { return false }
+            outputs[0u64] = TcStack.new(tc_hash("modifier_crystal"), crystal, 64u16, 1i32)
+            n += 1u64
         }
     }
     let mid = intern_tool_meta(st.cat, ti, td)
-    if mid == 0u32 || mid == META_INVALID || !admit_component(mut st.world, mid) { return false }
-    st.world.nodes[ni].items[0u64].meta_id = mid
+    if mid == 0u32 || mid == META_INVALID { return false }
+    tool.meta_id = mid
+    let spend = [0u8; 2]
     if offer.remainder != 0u64 {
         for i in [1u64, 2u64] {
-            let input = st.world.nodes[ni].items[i]
-            if !input.is_empty() { st.world.nodes[ni].items[i] = input.with_count(input.count - 1i32) }
+            if !st.world.nodes[ni].items[i].is_empty() { spend[i - 1u64] = 1u8 }
         }
-        if crystal != 0u32 { give_or_drop(mut st, pid, TcStack.new(tc_hash("modifier_crystal"), crystal, 64u16, 1i32)) }
         let limit = if offer.remainder == full_hash("minecraft:bucket") { 16u16 } else { 64u16 }
-        give_or_drop(mut st, pid, TcStack.new(offer.remainder, 0u32, limit, 1i32))
+        outputs[n] = TcStack.new(offer.remainder, 0u32, limit, 1i32)
+        n += 1u64
     }
-    st.world.nodes[ni].state_dirty = true
-    st.world.revision += 1u64
-    true
+    settle_worktable(mut st, ni, pid, tool, spend, outputs[0u64..n])
 }

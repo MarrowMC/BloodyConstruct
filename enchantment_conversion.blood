@@ -1,0 +1,239 @@
+namespace tinkersconstruct
+
+/// Native item tags replace these fallbacks at catalog load.
+pub struct ConversionIngredients {
+    pub lapis: Set<u64>
+    pub diamond: Set<u64>
+    pub gold: Set<u64>
+}
+
+priv fn conversion_ingredients() -> ConversionIngredients {
+    let items = ConversionIngredients { lapis: Set.new<u64>(), diamond: Set.new<u64>(), gold: Set.new<u64>() }
+    let _ = items.lapis.insert(full_hash("minecraft:lapis_lazuli"))
+    let _ = items.diamond.insert(full_hash("minecraft:diamond"))
+    let _ = items.gold.insert(full_hash("minecraft:gold_ingot"))
+    items
+}
+
+/// Each row names one source enchantment. Both costs are zero until the
+/// physical inputs cover the complete operation.
+@derive(Copy, Eq)
+pub struct ConversionOffer {
+    pub index: u8
+    pub modifier: u16
+    pub level: u8
+    pub slot: u8
+    pub keep: bool
+    pub spend: [u8; 2]
+}
+
+// Only explicit equivalents are eligible. In particular, vanilla Piercing
+// and Impaling correspond to two different modifier families.
+priv fn enchantment_modifier(cat: TcCatalog, id: str) -> Option<u16> {
+    let name = match id {
+        "minecraft:bane_of_arthropods" => "bane_of_sssss",
+        "minecraft:efficiency" => "haste",
+        "minecraft:feather_falling" => "feather_fall",
+        "minecraft:fire_aspect" | "minecraft:flame" | "twilightforest:fire_react" => "fiery",
+        "minecraft:fortune" | "minecraft:looting" | "minecraft:luck_of_the_sea" | "ensorcellation:hunter" => "luck",
+        "minecraft:impaling" => "antiaquatic",
+        "minecraft:infinity" => "crystalshot",
+        "minecraft:loyalty" => "returning",
+        "minecraft:piercing" => "impaling",
+        "minecraft:riptide" => "drill_attack",
+        "minecraft:silk_touch" => "silky",
+        "minecraft:soul_speed" => "soulspeed",
+        "minecraft:sweeping" | "minecraft:sweeping_edge" => "sweeping_edge",
+        "minecraft:unbreaking" => "reinforced",
+        "minecraft:aqua_affinity" | "minecraft:blast_protection" | "minecraft:channeling"
+        | "minecraft:depth_strider" | "minecraft:fire_protection" | "minecraft:frost_walker"
+        | "minecraft:knockback" | "minecraft:lure" | "minecraft:multishot" | "minecraft:power"
+        | "minecraft:projectile_protection" | "minecraft:protection" | "minecraft:punch"
+        | "minecraft:quick_charge" | "minecraft:respiration" | "minecraft:sharpness"
+        | "minecraft:smite" | "minecraft:swift_sneak" | "minecraft:thorns" => id[10u64..id.len()],
+        // Optional members of the shipped modifier_like families. The
+        // server still has to resolve each enchantment on this exact stack.
+        "cyclic:auto_smelt" | "ensorcellation:smelting" => "autosmelt",
+        "cyclic:launch" | "walljump:doublejump" => "double_jump",
+        "cyclic:excavate" | "ensorcellation:excavating" | "ensorcellation:furrowing" => "expanded",
+        "cyclic:experience_boost" | "ensorcellation:exp_boost" => "experienced",
+        "twilightforest:chill_aura" => "freezing",
+        "ensorcellation:damage_illager" => "killager",
+        "cyclic:steady" => "knockback_resistance",
+        "ensorcellation:magic_protection" => "magic_protection",
+        "cyclic:magnet" => "magnetic",
+        "cyclic:multishot" | "ensorcellation:volley" => "multishot",
+        "cyclic:life_leech" | "ensorcellation:leech" => "necrotic",
+        "cyclic:reach" | "ensorcellation:reach" => "reach",
+        "parry:rebound" => "reflecting",
+        "ensorcellation:vitality" => "revitalizing",
+        "cyclic:beheading" | "ensorcellation:vorpal" => "severing",
+        "ensorcellation:soulbound" | "enderzoology:soulbound" => "soulbound",
+        "cyclic:step" => "step_up",
+        "ensorcellation:tilling" => "tilling",
+        "ensorcellation:trueshot" => "trueshot",
+        _ => return .None,
+    }
+    cat.mod_by_hash.lookup(full_hash(name))
+}
+
+// Require a real application recipe as well as a salvage rule. Multi-slot
+// recipes use the first paid rank, including Returning and Feather Fall.
+priv fn conversion_slot(cat: TcCatalog, mi: u16, amethyst: bool) -> Option<u8> {
+    let receipt = cat.find_salvage(mi)?
+    let slot = receipt.slot_kind
+    if slot > SLOT_DEFENSE { return .None }
+    if slot == SLOT_UPGRADE && (mi == cat.m_leaping || mi == cat.m_reflecting || mi == cat.m_returning) { return .None }
+    if slot == SLOT_NONE && !slotless_extraction(cat, mi) { return .None }
+    let active = false
+    for r in cat.mod_recipes.view_of() {
+        if r.mod_idx != mi || r.tool_mask == 0u8 || r.max_lvl == 0u8 { continue }
+        // Soulbound also has a genuinely slotless ammunition recipe. The
+        // flattened levels on Returning and Reflecting always cost a slot.
+        if amethyst && r.slot_kind == SLOT_NONE && mi == cat.m_soulbound { return .Some(SLOT_NONE) }
+        active = true
+    }
+    if active { return .Some(slot) }
+    for r in cat.inc_mod_recipes.view_of() {
+        if r.mod_idx == mi && r.tool_mask != 0u8 && r.max_lvl > 0u8 { return .Some(slot) }
+    }
+    .None
+}
+
+priv fn read_enchantments(item: TcStack) -> Option<(component.ComponentPatch, Vec<component.EnchantmentEntry>)>
+    needs { marrow.WorldRead } {
+    if item.count != 1i32 || item.meta_id == 0u32 || item.meta_id == META_INVALID { return .None }
+    let raw = export_component(item.meta_id, 0u64, 0u64)?
+    let patch = component.decode_patch(raw.view_of())?
+    let book = item.item_hash == full_hash("minecraft:enchanted_book")
+    let key = if book { component.KEY_STORED_ENCHANTMENTS } else { component.KEY_ENCHANTMENTS }
+    let other = if book { component.KEY_ENCHANTMENTS } else { component.KEY_STORED_ENCHANTMENTS }
+    // Never turn generated modifier effects or a loaded inventory into
+    // crystals, even if an unrelated component claims the item is a book.
+    for e in patch.entries.view_of() {
+        if e.key_id.starts_with("tconstruct:") || (!e.removed && (e.key_id == other || e.key_id == "minecraft:container"
+            || e.key_id == "minecraft:bundle_contents" || e.key_id == "minecraft:charged_projectiles")) { return .None }
+    }
+    let payload = patch.get_payload(key)?
+    if payload.len() < 4u64 || wire.get_u32_le(payload, 0u64).to_u64() > MAX_TOOL_MODS { return .None }
+    let entries = component.decode_enchantments_payload(payload)?
+    if entries.is_empty() { return .None }
+    let seen = Set.new<u64>()
+    for e in entries.view_of() {
+        let .Named(id) = e.id else { return .None }
+        if e.level <= 0i32 || e.level > 255i32 || !seen.insert(full_hash(id)) { return .None }
+    }
+    .Some((move patch, move entries))
+}
+
+priv fn conversion_price(cat: TcCatalog, items: [TcStack], slot: u8, level: u8, keep: bool) -> [u8; 2] {
+    let unpaid = [0u8; 2]
+    let crystal = if keep { tc_hash("ender_slime_crystal") } else if slot == SLOT_UPGRADE { tc_hash("sky_slime_crystal") }
+        else if slot == SLOT_DEFENSE { tc_hash("earth_slime_crystal") } else if slot == SLOT_ABILITY { tc_hash("ichor_slime_crystal") }
+        else { full_hash("minecraft:amethyst_shard") }
+    let a = if items[1u64].item_hash == crystal { 1u64 } else { 2u64 }
+    let b = 3u64 - a
+    if items[a].item_hash != crystal || items[a].count < level.to_i32() || level > 64u8 { return unpaid }
+    let h = items[b].item_hash
+    let cost = if keep && h == full_hash("minecraft:dragon_breath") { 5i32 }
+        else if keep { return unpaid }
+        else if slot == SLOT_UPGRADE && cat.conversion.lapis.contains(h) { 3i32 * level.to_i32() }
+        else if slot == SLOT_DEFENSE && cat.conversion.gold.contains(h) { level.to_i32() }
+        else if slot == SLOT_ABILITY && cat.conversion.diamond.contains(h) { level.to_i32() }
+        else if slot == SLOT_NONE && items[b].is_empty() { 0i32 }
+        else { return unpaid }
+    if items[b].count < cost { return unpaid }
+    if a == 1u64 { [level, cost.to_u8()] } else { [cost.to_u8(), level] }
+}
+
+priv fn conversion_options(cat: TcCatalog, item: TcStack, entries: [component.EnchantmentEntry], items: [TcStack])
+    -> Vec<ConversionOffer> needs { marrow.WorldRead } {
+    let rows = Vec.new<ConversionOffer>()
+    if items.len() != 3u64 || cat.tool_by_hash.contains(item.item_hash) { return rows }
+    let keep = false
+    let amethyst = false
+    for slot in [1u64, 2u64] {
+        let input = items[slot]
+        if input.item_hash == 0u64 && input.count == 0i32 { continue }
+        if input.is_empty() || input.count > cat.max_stack_of(input.item_hash).to_i32()
+            || input.count > input.max_stack.to_i32() || input.meta_id == META_INVALID { return rows }
+        if input.item_hash == tc_hash("ender_slime_crystal") { keep = true }
+        if input.item_hash == full_hash("minecraft:amethyst_shard") { amethyst = true }
+    }
+    let book = item.item_hash == full_hash("minecraft:enchanted_book")
+    let seen = Set.new<u32>()
+    let i = 0u64
+    while i < entries.len() {
+        let index = i
+        i += 1u64
+        let .Named(id) = entries[index].id else { continue }
+        let .Some(mi) = enchantment_modifier(cat, id) else { continue }
+        let .Some(slot) = conversion_slot(cat, mi, amethyst && !keep) else { continue }
+        let .Some(check) = marrow.WorldRead.enchantment_check(item.item_hash, item.meta_id, full_hash(id)) else { continue }
+        if (!book && !check.can_enchant) || check.current_level.to_i32() != entries[index].level
+            || check.current_level > check.max_level { continue }
+        let level = if keep { 1u8 } else { check.current_level }
+        if !seen.insert((mi.to_u32() << 8u32) | level.to_u32()) { continue }
+        rows.push(ConversionOffer { index: index.to_u8(), modifier: mi, level, slot, keep,
+            spend: conversion_price(cat, items, slot, level, keep) })
+    }
+    rows
+}
+
+priv fn conversion_preview(st: TcLiveState, ni: u64) -> Vec<ConversionOffer> needs { marrow.WorldRead, marrow.WorldWrite } {
+    let items = st.world.nodes[ni].items.view_of()
+    if items.len() != 3u64 || items[0u64].is_empty() || st.cat.tool_by_hash.contains(items[0u64].item_hash) {
+        return Vec.new<ConversionOffer>()
+    }
+    let .Some(tool) = live_stack(st.world.components, items[0u64]) else { return Vec.new<ConversionOffer>() }
+    let .Some((_, entries)) = read_enchantments(tool) else { return Vec.new<ConversionOffer>() }
+    conversion_options(st.cat, tool, entries.view_of(), items)
+}
+
+// Rebuild the complete patch rather than layering a second enchantment
+// component over the original. Preserve custom names and foreign data.
+priv fn unenchanted_item(item: TcStack, mut patch: component.ComponentPatch, entries: [component.EnchantmentEntry], selected: u8)
+    -> Option<TcStack> needs { marrow.WorldWrite } {
+    let book = item.item_hash == full_hash("minecraft:enchanted_book")
+    let key = if book { component.KEY_STORED_ENCHANTMENTS } else { component.KEY_ENCHANTMENTS }
+    let left = Vec.new<component.EnchantmentEntry>()
+    let i = 0u64
+    while i < entries.len() {
+        let .Named(name) = entries[i].id else { return .None }
+        let level = entries[i].level - (if i == selected.to_u64() { 1i32 } else { 0i32 })
+        if level > 0i32 { left.push(component.EnchantmentEntry { id: .Named(name.clone()), level }) }
+        i += 1u64
+    }
+    if book && left.is_empty() {
+        if !patch.clear_key(key) { return .None }
+    } else {
+        let data = component.encode_enchantments_payload(left.view_of())
+        if data.is_empty() { return .None }
+        patch.set_key(key, data.view_of())
+    }
+    let mid = 0u32
+    if !patch.is_empty() {
+        let raw = component.encode_patch_checked(patch)?
+        mid = marrow.WorldWrite.component_merge(0u32, raw.view_of())
+        if mid == META_INVALID || mid == 0u32 || mid == item.meta_id { return .None }
+    }
+    if book && left.is_empty() { return .Some(TcStack.new(full_hash("minecraft:book"), mid, 64u16, 1i32)) }
+    .Some(TcStack.new(item.item_hash, mid, 1u16, 1i32))
+}
+
+priv fn convert_enchantment(mut st: TcLiveState, ni: u64, pid: u32, item: TcStack, row: u8)
+    -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    let i = row.to_u64()
+    if !st.cfg.enchantment_converting || i >= st.screen.conversions.len() { return false }
+    let .Some((patch, entries)) = read_enchantments(item) else { return false }
+    let rows = conversion_options(st.cat, item, entries.view_of(), st.world.nodes[ni].items.view_of())
+    if i >= rows.len() || rows[i] != st.screen.conversions[i] || rows[i].spend == [0u8; 2] { return false }
+    let offer = rows[i]
+    let mid = intern_crystal_meta(st.cat, offer.modifier)
+    if mid == META_INVALID || mid == 0u32 { return false }
+    let crystal = TcStack.new(tc_hash("modifier_crystal"), mid, 64u16, offer.level.to_i32())
+    if !offer.keep { return settle_worktable(mut st, ni, pid, TcStack.empty(), offer.spend, [crystal]) }
+    let .Some(next) = unenchanted_item(item, mut patch, entries.view_of(), offer.index) else { return false }
+    let bottles = TcStack.new(full_hash("minecraft:glass_bottle"), 0u32, 64u16, 5i32)
+    settle_worktable(mut st, ni, pid, TcStack.empty(), offer.spend, [crystal, next, bottles])
+}

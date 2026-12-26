@@ -4,6 +4,7 @@ namespace tinkersconstruct
 // Cursor, result, price and permissions always come from the sender's session.
 priv const S2C_WORKSHOP: u8 = 4u8
 priv const VIEW_CHANNEL: u32 = 0x5443_5631u32
+priv const CONVERSION_ROW_BYTES: u64 = 13u64
 
 pub struct WorkshopLink {
     pub view: TcWorld
@@ -111,7 +112,10 @@ priv fn workshop_frame(st: TcLiveState, ni: u64, ticket: u32) -> Vec<u8> needs {
     let body = encode_world_save(view, metas)
     let msg = st.screen.station_msg.len()
     let need = st.world.nodes[ni].melt_need.len()
-    let size = 87u64 + msg + need * 4u64 + body.len()
+    let rows = st.screen.conversions.view_of()
+    if rows.len() > MAX_TOOL_MODS || (rows.len() > 0u64 && view.nodes[0u64].kind != .ModifierWorktable) { return Vec.new<u8>() }
+    let extra = if rows.len() == 0u64 { 0u64 } else { 1u64 + rows.len() * CONVERSION_ROW_BYTES }
+    let size = 87u64 + msg + need * 4u64 + extra + body.len()
     if msg > 1024u64 || need > MAX_SMELTERY_SLOTS.to_u64() || body.is_empty() || size > marrow.BULK_MAX_S2C_BYTES.to_u64() { return Vec.new<u8>() }
     let b = std.bytes.Bytes.with_capacity(size)
     b.push_byte(S2C_WORKSHOP)
@@ -123,7 +127,8 @@ priv fn workshop_frame(st: TcLiveState, ni: u64, ticket: u32) -> Vec<u8> needs {
     let mark = st.screen.stamp.proposed ?? MakerMark.flat(0u64)
     let side = st.screen.has_side_chest && side_chest_index(view, st.screen.side_chest_pos).is_some()
     b.push_byte((if side { 1u8 } else { 0u8 }) | (if st.screen.has_preview_stats { 2u8 } else { 0u8 })
-        | (if st.screen.stamp.proposed.is_some() { 4u8 } else { 0u8 }) | (if mark.raised { 8u8 } else { 0u8 }))
+        | (if st.screen.stamp.proposed.is_some() { 4u8 } else { 0u8 }) | (if mark.raised { 8u8 } else { 0u8 })
+        | (if rows.len() > 0u64 { 16u8 } else { 0u8 }))
     b.push_byte(st.world.nodes[ni].mb_error)
     b.push_byte(st.world.nodes[ni].shape.quality)
     b.push_u32_le(st.world.nodes[ni].shape.volume)
@@ -136,6 +141,20 @@ priv fn workshop_frame(st: TcLiveState, ni: u64, ticket: u32) -> Vec<u8> needs {
     b.push_bytes(st.screen.station_msg)
     let i = 0u64
     while i < need { put_i32(mut b, st.world.nodes[ni].melt_need[i]); i += 1u64 }
+    // Only the server can verify the registry entry and the recipe. Send
+    // the visible choices by stable modifier ID, never by catalog ordinal.
+    if rows.len() > 0u64 {
+        b.push_byte(rows.len().to_u8())
+        for row in rows {
+            if row.modifier.to_u64() >= st.cat.modifiers.len() { return Vec.new<u8>() }
+            b.push_u64_le(st.cat.modifiers[row.modifier.to_u64()].id_hash)
+            b.push_byte(row.index)
+            b.push_byte(row.level)
+            b.push_byte(row.slot | (if row.keep { 128u8 } else { 0u8 }))
+            b.push_byte(row.spend[0u64])
+            b.push_byte(row.spend[1u64])
+        }
+    }
     b.push_bytes(body.view_of())
     std.bytes.Bytes.into_vec(move b)
 }
@@ -151,17 +170,35 @@ priv fn apply_workshop_frame(mut st: TcLiveState, raw: [u8]) -> bool needs { mar
     let msg = wire.get_u16_le(raw, 83u64).to_u64()
     let needs_len = wire.get_u16_le(raw, 85u64).to_u64()
     let start = 87u64 + msg + 4u64 * needs_len
-    if sid == 0u32 || pid == 0u32 || flags > 15u8 || msg > 1024u64 || start >= raw.len()
+    if sid == 0u32 || pid == 0u32 || flags > 31u8 || msg > 1024u64 || start >= raw.len()
         || needs_len > MAX_SMELTERY_SLOTS.to_u64() { return false }
     let .Some(carried) = get_view_stack(raw, 47u64) else { return false }
     let .Some(preview) = get_view_stack(raw, 65u64) else { return false }
     let text = try { std.text.from_utf8_slice(raw[87u64..(87u64 + msg)])? } catch { std.Malformed { .. } => return false }
+    let choices = Vec.new<ConversionOffer>()
+    if (flags & 16u8) != 0u8 {
+        let count = raw[start].to_u64()
+        start += 1u64
+        if count == 0u64 || count > MAX_TOOL_MODS || start + count * CONVERSION_ROW_BYTES >= raw.len() { return false }
+        while choices.len() < count {
+            let .Some(modifier) = st.cat.mod_by_hash.lookup(wire.get_u64_le(raw, start)) else { return false }
+            let index = raw[start + 8u64]
+            let level = raw[start + 9u64]
+            let slot = raw[start + 10u64] & 127u8
+            let keep = raw[start + 10u64] >= 128u8
+            if index.to_u64() >= MAX_TOOL_MODS || level == 0u8 || slot > SLOT_DEFENSE || (keep && level != 1u8) { return false }
+            choices.push(ConversionOffer { index, modifier, level, slot, keep,
+                spend: [raw[start + 11u64], raw[start + 12u64]] })
+            start += CONVERSION_ROW_BYTES
+        }
+    }
     let .Some(dec) = decode_nodes(raw[start..raw.len()], 17u32) else { return false }
     if dec.world.nodes.is_empty() || !dec.world.pending_drops.is_empty() || !dec.world.book_given.is_empty()
         || dec.world.nodes[0u64].melt_need.len() != needs_len { return false }
     let pos = dec.world.nodes[0u64].pos
     let side = get_coord(raw, 31u64)
     let k = dec.world.nodes[0u64].kind
+    if !choices.is_empty() && k != .ModifierWorktable { return false }
     if (flags & 1u8) != 0u8 && (k != .CraftingStation || side_chest_index(dec.world, side).is_none()) { return false }
     dec.world.nodes[0u64].mb_error = raw[17u64]
     dec.world.nodes[0u64].shape.quality = raw[18u64]
@@ -187,6 +224,7 @@ priv fn apply_workshop_frame(mut st: TcLiveState, raw: [u8]) -> bool needs { mar
     st.screen.session_id = sid
     st.screen.pos = pos
     st.screen.quote.id = wire.get_u16_le(raw, 13u64)
+    st.screen.conversions = move choices
     st.screen.swap_target = raw[15u64]
     st.screen.carried = carried
     st.screen.has_side_chest = (flags & 1u8) != 0u8
