@@ -1,11 +1,24 @@
 namespace tinkersconstruct
 
-// The host exposes a heightmap and a teleport operation, but no random
-// landing solver. Check a loaded floor and two permitted body cells before
-// spending armor wear or moving an entity.
-priv fn ender_landing(pid: u32, dim: i32, pos: marrow.Vec3d, diameter: i32, mut rng: u64)
+// A size-two slime is 1.04 blocks wide. Center it on the intersection of
+// four columns and apply the same headroom and support checks to all four.
+priv fn ender_room(pid: u32, cell: BlockCoord, span: i32) -> bool needs { marrow.WorldRead } {
+    let i = 0i32
+    while i < span * span {
+        let p = cell.offset(i % span, 0i32, i / span)
+        if i > 0i32 && !mining_loaded(p) { return false }
+        if warp_space(pid, p) != .Some(true) || warp_space(pid, p.step(1u8)) != .Some(true) { return false }
+        let below = marrow.WorldRead.get_block(p.dim, p.x, p.y - 1i32, p.z)
+        let facts = [marrow.block_facts_empty()]
+        if marrow.WorldRead.block_facts([below], mut facts) != 1u32 || (facts[0u64].flags & marrow.BLOCK_FULL_CUBE) == 0u32 { return false }
+        i += 1i32
+    }
+    true
+}
+
+priv fn ender_landing(pid: u32, dim: i32, pos: marrow.Vec3d, diameter: i32, span: i32, mut rng: u64)
     -> Option<marrow.Vec3d> needs { marrow.WorldRead } {
-    if !marrow.entity_nav_pos_valid(pos) || diameter < 1i32 { return .None }
+    if !marrow.entity_nav_pos_valid(pos) || diameter < 1i32 || span < 1i32 || span > 2i32 { return .None }
     let border = marrow.WorldRead.world_border(dim)?
     let ox = floor_f64_i32(pos.x)
     let oy = floor_f64_i32(pos.y)
@@ -17,16 +30,14 @@ priv fn ender_landing(pid: u32, dim: i32, pos: marrow.Vec3d, diameter: i32, mut 
         let z = oz + (rng_next(mut rng) % diameter.to_u64()).to_i32() - diameter / 2i32
         let y = oy + (rng_next(mut rng) % diameter.to_u64()).to_i32() - 8i32
         let cell = BlockCoord.new(dim, x, y, z)
-        if !mining_loaded(cell) || x.to_f64() < border.min_x || x.to_f64() + 1.0 > border.max_x
-            || z.to_f64() < border.min_z || z.to_f64() + 1.0 > border.max_z { continue }
+        if !mining_loaded(cell) || x.to_f64() < border.min_x || (x + span).to_f64() > border.max_x
+            || z.to_f64() < border.min_z || (z + span).to_f64() > border.max_z { continue }
         let floor = marrow.WorldRead.heightmap_y(dim, marrow.HEIGHTMAP_MOTION_BLOCKING, x, z) ?? y
         if floor > y || floor < oy - 8i32 || (x == ox && z == oz && floor == oy) { continue }
         cell.y = floor
-        if warp_space(pid, cell) != .Some(true) || warp_space(pid, cell.step(1u8)) != .Some(true) { continue }
-        let below = marrow.WorldRead.get_block(dim, x, floor - 1i32, z)
-        let facts = [marrow.block_facts_empty()]
-        if marrow.WorldRead.block_facts([below], mut facts) != 1u32 || (facts[0u64].flags & marrow.BLOCK_FULL_CUBE) == 0u32 { continue }
-        return .Some(marrow.Vec3d { x: x.to_f64() + 0.5, y: floor.to_f64(), z: z.to_f64() + 0.5 })
+        if !ender_room(pid, cell, span) { continue }
+        let half = span.to_f64() * 0.5
+        return .Some(marrow.Vec3d { x: x.to_f64() + half, y: floor.to_f64(), z: z.to_f64() + half })
     }
     .None
 }
@@ -40,25 +51,34 @@ priv fn ender_sounds(dim: i32, pos: marrow.Vec3d, to: marrow.Vec3d) needs { marr
 // A forced teleport cannot assume a player or pet consents to the move.
 // Self-teleportation uses the player API and the same bounded landing rules.
 priv fn movable_target(pid: u32, target: ai.EntityId) -> Option<marrow.EntityInfo> needs { marrow.WorldRead } {
-    let .Some(e) = marrow.WorldRead.entity_get(target) else { return .None }
+    let e = marrow.WorldRead.entity_get(target)?
+    if can_move_mob(pid, target, e, 1i32) { .Some(e) } else { .None }
+}
+
+priv fn can_move_mob(pid: u32, target: ai.EntityId, e: marrow.EntityInfo, span: i32) -> bool needs { marrow.WorldRead } {
     let excluded = marrow.ENTITY_FLAG_PLAYER | marrow.ENTITY_FLAG_DEAD | marrow.ENTITY_FLAG_TAMED | marrow.ENTITY_FLAG_SPECTATOR
     if (e.flags & (marrow.ENTITY_FLAG_LIVING | excluded)) != marrow.ENTITY_FLAG_LIVING
-        || e.dim != marrow.WorldRead.player_dim(pid) || e.bb_max.x - e.bb_min.x > 1.0f64 || e.bb_max.z - e.bb_min.z > 1.0f64
-        || e.bb_max.y - e.bb_min.y > 2.0f64 { return .None }
+        || e.dim != marrow.WorldRead.player_dim(pid) || e.bb_max.x - e.bb_min.x > span.to_f64() || e.bb_max.z - e.bb_min.z > span.to_f64()
+        || e.bb_max.y - e.bb_min.y > 2.0f64 { return false }
     let effects = [marrow.entity_effect_empty(); 64]
     let n = marrow.WorldRead.entity_effects(target, mut effects).to_u64()
-    if n >= effects.len() { return .None }
+    if n >= effects.len() { return false }
     for effect in effects[0u64..n] {
-        if effect.effect_hash == tc_hash("enderference") && effect.duration_ticks != 0i32 { return .None }
+        if effect.effect_hash == tc_hash("enderference") && effect.duration_ticks != 0i32 { return false }
     }
-    .Some(e)
+    true
 }
 
 priv fn enderclearance(pid: u32, target: ai.EntityId, level: u16, mut rng: u64)
     needs { marrow.WorldRead, marrow.WorldWrite } {
     if level == 0u16 { return }
     let .Some(e) = movable_target(pid, target) else { return }
-    let .Some(to) = ender_landing(pid, e.dim, e.pos, 8i32 + 8i32 * level.to_i32(), mut rng) else { return }
+    move_ender_mob(pid, target, e, 8i32 + 8i32 * level.to_i32(), 1i32, mut rng)
+}
+
+priv fn move_ender_mob(pid: u32, target: ai.EntityId, e: marrow.EntityInfo, diameter: i32, span: i32, mut rng: u64)
+    needs { marrow.WorldRead, marrow.WorldWrite } {
+    let .Some(to) = ender_landing(pid, e.dim, e.pos, diameter, span, mut rng) else { return }
     if marrow.WorldWrite.entity_teleport(target, e.dim, to, e.yaw, e.pitch, 0u32).bits != 0u64 {
         ender_sounds(e.dim, e.pos, to)
     }
@@ -103,7 +123,7 @@ priv fn dodge_hit(mut st: TcLiveState, ci: marrow.CombatEventInfo, damage: f32, 
     if chance <= 0.0f32 || ender_locked(st, pid) || rng_fraction(mut st.world.rng) >= chance { return false }
     let .Some((pos, yaw, pitch)) = marrow.WorldRead.player_pose(pid) else { return false }
     let dim = marrow.WorldRead.player_dim(pid)
-    let .Some(to) = ender_landing(pid, dim, pos, 16i32, mut st.world.rng) else { return false }
+    let .Some(to) = ender_landing(pid, dim, pos, 16i32, 1i32, mut st.world.rng) else { return false }
     let rng = st.world.rng
     let wear = std.num.min(damage, 2147483520.0f32).to_i32()
     let (changed, broken) = damage_tool(st.cat, ti, mut td, wear, mut rng)
