@@ -1,0 +1,147 @@
+namespace tinkersconstruct
+
+// A pack controls the item and its value. Eligibility, rank limits,
+// crystal rules and debits stay with the modifier's ordinary recipe.
+pub struct PaymentForm {
+    pub id: str
+    pub tag: bool
+    pub units: u16
+}
+
+pub struct PaymentForms {
+    pub replace: bool
+    pub forms: Vec<PaymentForm>
+}
+
+priv fn read_payment_forms(value: std.json.DocNode) -> Option<PaymentForms> {
+    if !value.is_object() { return .None }
+    let replace = false
+    if value.get("replace") is .Some(flag) {
+        replace = flag.as_bool()?
+        if value.len() != 2u64 { return .None }
+    } else if value.len() != 1u64 { return .None }
+    let rows = value.get("forms")?
+    if !rows.is_array() || rows.len() == 0u64 || rows.len() > 64u64 { return .None }
+    let forms = Vec.with_capacity<PaymentForm>(rows.len())
+    let loose = false
+    let i = 0u64
+    while i < rows.len() {
+        let node = rows.at(i)?
+        if !node.is_object() { return .None }
+        let tag = node.get("tag").is_some()
+        let id = rule_string(node, if tag { "tag" } else { "item" })
+        if !content.is_strict_resource_id(id) { return .None }
+        let units = 1u64
+        if node.get("units") is .Some(amount) {
+            units = amount.as_u64()?
+            if units == 0u64 || units > 65535u64 || node.len() != 2u64 { return .None }
+        } else if node.len() != 1u64 { return .None }
+        if units == 1u64 { loose = true }
+        forms.push(PaymentForm { id: move id, tag, units: units.to_u16() })
+        i += 1u64
+    }
+    // An older rank can have any positive balance after a price change.
+    if replace && !loose { return .None }
+    .Some(PaymentForms { replace, forms: move forms })
+}
+
+priv fn payment_tag(mut groups: Map<u64, Set<u64>>, id: str, key: u64) -> Option<str> needs { marrow.Data } {
+    if groups.contains(key) { return .None }
+    let buf = Vec.filled<u64>(4096u64, 0u64)
+    let n = match item_tag_override(id, mut buf.view_of_mut()) {
+        .Err(err) => return .Some(err.clone()),
+        .Ok(.None) => return .Some("unknown payment tag #${id}"),
+        .Ok(.Some(count)) => count,
+    }
+    let members = Set.new<u64>()
+    for h in buf[0u64..n] { if h != 0u64 { let _ = members.insert(h) } }
+    groups.insert(key, move members)
+    .None
+}
+
+priv fn same_equipment(cat: TcCatalog, a: ModifierTarget, b: ModifierTarget) -> bool {
+    if a == b { return true }
+    for tool in cat.tools.view_of() {
+        if design_matches(a, tool.groups) && design_matches(b, tool.groups) { return true }
+    }
+    false
+}
+
+// Reject competing uses only where the same design could buy both.
+// Shared inputs such as redstone on leggings and picks remain valid.
+priv fn check_payment_item(cat: TcCatalog, item: u64, r: IncModRecipe) -> Option<str> {
+    if lapis_units(cat, item) != 0u16 && same_equipment(cat, r.target, cat.luck_target) {
+        return .Some("item already pays for Luck")
+    }
+    if cat.payments_by_item.get_view(item) is .Some(candidates) {
+        for idx in candidates.view_of() {
+            let other = cat.inc_mod_recipes[idx.to_u64()]
+            if !same_equipment(cat, r.target, other.target) { continue }
+            if r.mod_idx != other.mod_idx || r.amt_per != other.amt_per || r.leftover != other.leftover {
+                return .Some("item already pays for ${cat.modifiers[other.mod_idx.to_u64()].name}")
+            }
+        }
+    }
+    let stack = TcStack.new(item, 0u32, 64u16, 64i32)
+    for fixed in cat.mod_recipes.view_of() {
+        if fixed.input_count == 1u8 && fixed.max_lvl >= fixed.min_lvl
+            && accepts_modifier_input(cat, fixed.inputs[0u64], stack, true)
+            && same_equipment(cat, r.target, fixed.target) {
+            return .Some("item already buys ${cat.modifiers[fixed.mod_idx.to_u64()].name}")
+        }
+    }
+    .None
+}
+
+priv fn bind_payment_forms(mut cat: TcCatalog, items: Map<u64, str>) -> Option<str> needs { marrow.Data } {
+    if cat.bindings.payments.is_empty() {
+        index_payments(mut cat)
+        return .None
+    }
+    let recipes = Vec.new<IncModRecipe>()
+    let added = Vec.new<u16>()
+    for r in cat.inc_mod_recipes.view_of() {
+        let .Some(plan) = cat.bindings.payments.get_view(r.mod_idx) else { recipes.push(r); continue }
+        if !plan.replace { recipes.push(r) }
+        // One loose row per equipment target, even for compressed inputs.
+        if r.amt_per != 1u16 { continue }
+        let seen = Set.new<u64>()
+        for form in plan.forms.view_of() {
+            let key = full_hash(form.id)
+            let alt = r
+            alt.tag = if form.tag { key } else { 0u64 }
+            alt.ing_hash = if form.tag { 0u64 } else { key }
+            alt.amt_per = form.units
+            alt.leftover = 0u64
+            added.push(recipes.len().to_u16())
+            if form.tag {
+                if payment_tag(mut cat.modifier_groups, form.id, key) is .Some(err) { return .Some(err) }
+                let .Some(group) = cat.modifier_groups.get_view(key) else { return .Some("missing payment tag #${form.id}") }
+                if group.is_empty() { return .Some("empty payment tag #${form.id}") }
+                for item in group.items_view() {
+                    if !seen.insert(item) { return .Some("duplicate payment in #${form.id}") }
+                }
+            } else {
+                if !items.contains(key) && !cat.item_max_stack.contains(key) { return .Some("unknown payment item ${form.id}") }
+                if !seen.insert(key) { return .Some("duplicate payment ${form.id}") }
+            }
+            recipes.push(alt)
+        }
+    }
+    cat.inc_mod_recipes = move recipes
+    index_payments(mut cat)
+    for index in added.view_of() {
+        let r = cat.inc_mod_recipes[index.to_u64()]
+        let name = cat.modifiers[r.mod_idx.to_u64()].name
+        if r.tag != 0u64 && cat.modifier_groups.get_view(r.tag) is .Some(members) {
+            for item in members.items_view() {
+                if check_payment_item(cat, item, r) is .Some(err) {
+                    return .Some("${name} payment conflict. ${err}")
+                }
+            }
+        } else if check_payment_item(cat, r.ing_hash, r) is .Some(err) {
+            return .Some("${name} payment conflict. ${err}")
+        }
+    }
+    .None
+}
