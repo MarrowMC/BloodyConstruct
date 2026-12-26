@@ -1,0 +1,195 @@
+namespace tinkersconstruct
+
+// Only the links made by this item belong to the carrier. Entity IDs and
+// in-flight mount requests never survive a change of player session.
+@derive(Copy)
+priv struct Piggyback {
+    riders: [ai.EntityId; 3]
+    count: u8
+    penalty: u8
+    pending: Option<PackPickup>
+}
+
+@derive(Copy)
+priv struct PackPickup {
+    tick: u64
+    dim: i32
+    parent: ai.EntityId
+    rider: ai.EntityId
+    kind: u64
+    slot: u16
+    hand: TcStack
+    chest: TcStack
+}
+
+priv fn pack_parent(pack: Piggyback, pid: u32, index: u8) -> ai.EntityId {
+    if index == 0u8 { marrow.player_entity(pid) } else { pack.riders[index.to_u64() - 1u64] }
+}
+
+// A branching mount can belong to another provider. Do not add or remove
+// a rider unless we own the sole link at this level.
+priv fn pack_seat(parent: ai.EntityId, expected: ai.EntityId) -> bool needs { marrow.WorldRead } {
+    let seats = [ai.ENTITY_NULL; 2]
+    let n = marrow.WorldRead.entity_passengers(parent, mut seats)
+    if expected.bits == 0u64 { n == 0u32 } else { n == 1u32 && seats[0u64].bits == expected.bits }
+}
+
+priv fn pack_hand(st: TcLiveState, pid: u32, slot: u16, held: TcStack) -> bool needs { marrow.WorldRead } {
+    (slot == HK_OFFHAND_SLOT || marrow.WorldRead.player_selected_slot(pid.to_u64()) == slot.to_u32())
+        && current_hand(st, pid, slot, held) && marrow.WorldRead.player_slot_get(pid, slot) == stack_to_sh(held)
+}
+
+// Return slot 38 when no item needs to leave the chest. A first equip
+// needs a free inventory cell even if using the last pack in the hand.
+priv fn pack_room(st: TcLiveState, pid: u32, chest: TcStack, held: TcStack, needed: u8) -> Option<u16>
+    needs { marrow.WorldRead } {
+    if !current_hand(st, pid, 38u16, chest) || marrow.WorldRead.player_slot_get(pid, 38u16) != stack_to_sh(chest) { return .None }
+    if chest.item_hash == held.item_hash {
+        if chest.count > 16i32 || (chest.count < needed.to_i32() && chest.meta_id != held.meta_id) { return .None }
+        return .Some(38u16)
+    }
+    if needed > 1u8 { return .None }
+    if !chest.is_empty() {
+        let enchants = [marrow.item_enchantment_empty(); 64]
+        let count = marrow.WorldRead.player_item_enchantments(pid, 38u16, mut enchants)
+        for e in enchants[0u64..count.to_u64()] {
+            if e.hash == full_hash("minecraft:binding_curse") && e.level > 0u32 { return .None }
+        }
+    }
+    let slot = 0u16
+    while slot < 36u16 {
+        if marrow.stack_handle_is_empty(marrow.WorldRead.player_slot_get(pid, slot)) && current_hand(st, pid, slot, TcStack.empty()) {
+            return .Some(if chest.is_empty() { 38u16 } else { slot })
+        }
+        slot += 1u16
+    }
+    .None
+}
+
+priv fn pickup_rider(mut st: TcLiveState, ev: marrow.EntityInteractEvent) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    let pid = ev.player_id
+    if st.save_blocked || ev.kind != marrow.ENTITY_INTERACT_EV_INTERACT_ON || ev.item_meta_id == META_INVALID
+        || ev.item_count < 1i32 || ev.item_count > 16i32 || ev.target_id.bits == marrow.player_entity(pid).bits { return false }
+    let .Some(slot) = interaction_slot(ev) else { return false }
+    let hand = TcStack.new(ev.item_hash, ev.item_meta_id, 16u16, ev.item_count)
+    if !pack_hand(st, pid, slot, hand) || sling_ready(pid, ev.item_hash).is_none() { return false }
+    track_player(mut st, pid)
+    let .Some(i) = online_index(st, pid) else { return false }
+    let pack = st.players[i].pack ?? Piggyback { riders: [ai.ENTITY_NULL; 3], count: 0u8, penalty: 0u8, pending: .None }
+    if pack.pending.is_some() || pack.count >= 3u8 { return true }
+    let .Some(target) = marrow.WorldRead.entity_get(ev.target_id) else { return false }
+    if target.type_hash != ev.target_type_hash || st.cat.piggyback_excluded.contains(target.type_hash)
+        || !can_reach_living(ev, true) || !pack_seat(ev.target_id, ai.ENTITY_NULL) { return false }
+    let .Some(details) = marrow.WorldRead.entity_details(ev.target_id) else { return false }
+    if (details.flags & (marrow.ED_FLAG_IS_PASSENGER | marrow.ED_FLAG_LIVING)) != marrow.ED_FLAG_LIVING { return false }
+    let chest = sh_to_stack(st.cat, marrow.WorldRead.player_slot_get(pid, 38u16))
+    if pack_room(st, pid, chest, hand, pack.count + 1u8).is_none() { return false }
+    let parent = marrow.player_entity(pid)
+    let j = 0u8
+    while j < pack.count {
+        let rider = pack.riders[j.to_u64()]
+        if rider.bits == ev.target_id.bits || !pack_seat(parent, rider) { return false }
+        if (target.flags & marrow.ENTITY_FLAG_PLAYER) != 0u32 {
+            let .Some(existing) = marrow.WorldRead.entity_get(rider) else { return false }
+            if (existing.flags & marrow.ENTITY_FLAG_PLAYER) != 0u32 { return false }
+        }
+        parent = rider
+        j += 1u8
+    }
+    if !pack_seat(parent, ai.ENTITY_NULL) || !marrow.WorldWrite.entity_mount(ev.target_id, parent, 0u32) { return false }
+    pack.pending = .Some(PackPickup { tick: st.server_tick, dim: ev.dim, parent, rider: ev.target_id,
+        kind: target.type_hash, slot, hand, chest })
+    st.players[i].pack = .Some(pack)
+    true
+}
+
+priv fn equip_pack(mut st: TcLiveState, pid: u32, grab: PackPickup, needed: u8) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    if st.save_blocked || marrow.WorldRead.player_dim(pid) != grab.dim || st.cat.piggyback_excluded.contains(grab.kind)
+        || !pack_hand(st, pid, grab.slot, grab.hand) { return false }
+    let .Some(v) = sling_ready(pid, grab.hand.item_hash) else { return false }
+    let .Some(free) = pack_room(st, pid, grab.chest, grab.hand, needed) else { return false }
+    let worn = if grab.chest.item_hash == grab.hand.item_hash { grab.chest.count } else { 0i32 }
+    if worn >= needed.to_i32() { return true }
+    if worn + 1i32 != needed.to_i32() || st.world.pending_drops.len() >= TC_SAVE_MAX_DROPS.to_u64() { return false }
+    let creative = v.game_mode == marrow.GAME_MODE_CREATIVE
+    if !reserve_items(mut st, pid, grab.slot, grab.hand, 1i32, creative) { return false }
+    if !try_write_slot(mut st, pid, 38u16, grab.hand.with_count(worn + 1i32)) {
+        refund_items(mut st, pid, grab.slot, grab.hand, 1i32, creative)
+        return false
+    }
+    if free != 38u16 && !try_write_slot(mut st, pid, free, grab.chest) {
+        if try_write_slot(mut st, pid, 38u16, grab.chest) {
+            refund_items(mut st, pid, grab.slot, grab.hand, 1i32, creative)
+            return false
+        }
+        drop_at_player_q(mut st, pid, grab.chest)
+    }
+    true
+}
+
+priv fn release_pack_riders(mut pack: Piggyback, pid: u32, retain: u8) needs { marrow.WorldRead, marrow.WorldWrite } {
+    while pack.count > retain {
+        pack.count -= 1u8
+        let rider = pack.riders[pack.count.to_u64()]
+        if pack_seat(pack_parent(pack, pid, pack.count), rider) { let _ = marrow.WorldWrite.entity_dismount(rider) }
+        pack.riders[pack.count.to_u64()] = ai.ENTITY_NULL
+    }
+}
+
+priv fn pack_penalty(mut pack: Piggyback, pid: u32) needs { marrow.WorldWrite } {
+    if pack.count != pack.penalty {
+        if pack.penalty > pack.count { let _ = marrow.WorldWrite.player_effect(pid.to_u64(), tc_hash("carry"), 0i32, 0u8, true, false) }
+        if publish_armor_bonus(marrow.player_entity(pid), true, full_hash("minecraft:movement_speed"),
+            "tconstruct:carry", -0.05f64 * pack.count.to_f64(), marrow.ATTR_OP_ADD_MULTIPLIED_TOTAL) { pack.penalty = pack.count }
+    }
+    if pack.count > 0u8 {
+        let _ = marrow.WorldWrite.player_effect(pid.to_u64(), tc_hash("carry"), 2i32, pack.count - 1u8, true, false)
+    }
+}
+
+// The live runtime links the passenger in its mirror while the server
+// command is still queued. Require a later tick and a synchronous rider
+// inspection before charging the player or granting the pig advancement.
+priv fn tick_piggyback(mut st: TcLiveState, i: u64, current: Piggyback) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let pack = current
+    let pid = st.players[i].pid
+    let held = marrow.WorldRead.player_slot_get(pid, 38u16)
+    let capacity = if held.key.bits == tc_hash("piggy_backpack") { std.num.clamp(held.amount, 0i64, 3i64).to_u8() } else { 0u8 }
+    let live = 0u8
+    while live < pack.count && live < capacity && pack_seat(pack_parent(pack, pid, live), pack.riders[live.to_u64()]) {
+        live += 1u8
+    }
+    if pack.pending is .Some(grab) && st.server_tick > grab.tick {
+        let linked = pack_seat(grab.parent, grab.rider)
+        if linked && marrow.WorldRead.entity_details(grab.rider) is .Some(d)
+            && (d.flags & marrow.ED_FLAG_IS_PASSENGER) != 0u32 {
+            pack.pending = .None
+            if live == pack.count && grab.parent.bits == pack_parent(pack, pid, live).bits && pack_seat(grab.rider, ai.ENTITY_NULL)
+                && d.type_hash == grab.kind && (d.flags & marrow.ED_FLAG_LIVING) != 0u32
+                && d.health > 0.0f32 && equip_pack(mut st, pid, grab, pack.count + 1u8) {
+                pack.riders[pack.count.to_u64()] = grab.rider
+                pack.count += 1u8
+                live += 1u8
+                if grab.kind == full_hash("minecraft:pig") { let _ = fire_criterion(pid, "used_backpack", grab.hand, "piggy_backpack") }
+            } else { let _ = marrow.WorldWrite.entity_dismount(grab.rider) }
+        } else if st.server_tick - grab.tick >= 3u64 || live != pack.count {
+            pack.pending = .None
+            if linked { let _ = marrow.WorldWrite.entity_dismount(grab.rider) }
+        }
+    }
+    release_pack_riders(mut pack, pid, live)
+    pack_penalty(mut pack, pid)
+    st.players[i].pack = if pack.count == 0u8 && pack.pending.is_none() { .None } else { .Some(pack) }
+}
+
+priv fn finish_piggyback(mut st: TcLiveState, pid: u32) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let .Some(i) = online_index(st, pid) else { return }
+    let .Some(current) = st.players[i].pack else { return }
+    let pack = current
+    if pack.pending is .Some(grab) && pack_seat(grab.parent, grab.rider) {
+        let _ = marrow.WorldWrite.entity_dismount(grab.rider)
+    }
+    release_pack_riders(mut pack, pid, 0u8)
+    pack_penalty(mut pack, pid)
+    st.players[i].pack = .None
+}
