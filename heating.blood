@@ -1,0 +1,326 @@
+namespace tinkersconstruct
+
+// A host fuel lookup belongs to the item, including any custom components.
+// The machine loop can then quote and pay without calling the host.
+@derive(Copy, Eq)
+pub struct HeaterCharge {
+    source: TcStack
+    duration: i32
+    remainder: TcStack
+}
+
+priv fn heater_charge(cat: TcCatalog, dim: i32, input: TcStack) -> Option<HeaterCharge> needs { marrow.WorldRead } {
+    if input.is_empty() || input.meta_id == META_INVALID { return .None }
+    let source = input.with_count(1i32)
+    let ticks = 0i32
+    let remainder = TcStack.empty()
+    if marrow.WorldRead.item_fuel_info(dim, source.item_hash, source.meta_id) is .Some(fuel) {
+        if fuel.remainder_meta_id == META_INVALID { return .None }
+        ticks = fuel.burn_ticks
+        if fuel.remainder_hash != 0u64 {
+            remainder = TcStack.new(fuel.remainder_hash, fuel.remainder_meta_id, cat.max_stack_of(fuel.remainder_hash), 1i32)
+        }
+    } else {
+        ticks = solid_fuel_ticks(source.item_hash)
+        if source.item_hash == full_hash("minecraft:lava_bucket") {
+            remainder = TcStack.new(full_hash("minecraft:bucket"), 0u32, 16u16, 1i32)
+        }
+    }
+    if ticks < 4i32 { return .None }
+    .Some(HeaterCharge { source, duration: ticks / 4i32, remainder })
+}
+
+priv fn prepare_heater(mut w: TcWorld, cat: TcCatalog, i: u64) needs { marrow.WorldRead } {
+    let input = w.nodes[i].items[0u64]
+    if w.nodes[i].heater_charge is .Some(old) && old.source.same_kind(input) { return }
+    w.nodes[i].heater_charge = .None
+    let .Some(charge) = heater_charge(cat, w.nodes[i].pos.dim, input) else { return }
+    if !admit_component(mut w, charge.remainder.meta_id) { return }
+    w.nodes[i].heater_charge = .Some(charge)
+}
+
+@derive(Copy, Eq)
+priv struct FuelOffer {
+    source: u64
+    burn: FuelRecipe
+}
+
+@budget(max_heap_allocs: 0)
+priv fn fuel_at(w: TcWorld, cat: TcCatalog, src: BlockCoord, grade: u8) -> Option<FuelOffer> {
+    let .Some(si) = w.find(src) else { return .None }
+    if w.nodes[si].kind == .Heater {
+        // Existing saves may still have an ignited item in the heater.
+        let duration = if w.nodes[si].fuel_ticks > 0i32 {
+            1i32 + (w.nodes[si].fuel_ticks - 1i32) / 4i32
+        } else {
+            let .Some(charge) = w.nodes[si].heater_charge else { return .None }
+            let input = w.nodes[si].items[0u64]
+            if !input.same_kind(charge.source) || (input.count != 1i32 && !charge.remainder.is_empty()) { return .None }
+            charge.duration
+        }
+        let i = 0u64
+        while i < cat.fuels.len() {
+            if cat.fuels[i].fluid_hash == 0u64 {
+                let burn = cat.fuels[i]
+                burn.duration = duration
+                return .Some(FuelOffer { source: si, burn })
+            }
+            i += 1u64
+        }
+        return .None
+    }
+    if w.nodes[si].kind != .Tank || !w.nodes[si].is_fuel_tank { return .None }
+    let fuel = w.nodes[si].tank.bottom()
+    let .Some(recipe) = cat.find_fuel(fuel.fluid_hash) else { return .None }
+    if fuel.amount < recipe.amount { return .None }
+    .Some(FuelOffer { source: si, burn: cat.metallurgy.adjust_fuel(grade, recipe) })
+}
+
+// The controller, experimental alloy quote and gauge share fuel priority.
+@budget(max_heap_allocs: 0)
+priv fn available_fuel_source(w: TcWorld, cat: TcCatalog, ni: u64) -> Option<FuelOffer> {
+    let kind = w.nodes[ni].kind
+    if kind == .Melter || kind == .Alloyer { return fuel_at(w, cat, w.nodes[ni].pos.step(0u8), 0u8) }
+    let count = std.num.min(w.nodes[ni].fuel_tank_count.to_u64(), 16u64)
+    let i = 0u64
+    while i < count {
+        if fuel_at(w, cat, w.nodes[ni].fuel_tanks[i], w.nodes[ni].shape.quality) is .Some(offer) { return .Some(offer) }
+        i += 1u64
+    }
+    .None
+}
+
+@budget(max_heap_allocs: 0)
+priv fn start_burn(mut w: TcWorld, ni: u64, offer: FuelOffer) -> bool {
+    let si = offer.source
+    let burn = offer.burn
+    if burn.fluid_hash == 0u64 {
+        if w.nodes[si].fuel_ticks > 0i32 {
+            w.nodes[si].fuel_ticks = 0i32
+        } else {
+            let .Some(charge) = w.nodes[si].heater_charge else { return false }
+            let input = w.nodes[si].items[0u64]
+            w.nodes[si].items[0u64] = if input.count == 1i32 { charge.remainder } else { input.with_count(input.count - 1i32) }
+        }
+        w.nodes[si].active = true
+    } else {
+        if w.nodes[si].tank.drain(burn.fluid_hash, burn.amount, false).amount != burn.amount { return false }
+    }
+    w.nodes[si].state_dirty = true
+    w.nodes[ni].fuel_ticks = burn.duration
+    w.nodes[ni].fuel_total = burn.duration
+    w.nodes[ni].fuel_temp = burn.temp_c
+    w.nodes[ni].fuel_rate = burn.rate
+    w.nodes[ni].fuel_fluid = burn.fluid_hash
+    w.revision += 1u64
+    true
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ensure_node_fuel(mut w: TcWorld, cat: TcCatalog, ni: u64) -> bool {
+    if w.nodes[ni].fuel_ticks > 0i32 { return true }
+    let .Some(offer) = available_fuel_source(w, cat, ni) else { return false }
+    start_burn(mut w, ni, offer)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn melt_time(mr: MeltingRecipe) -> i32 {
+    std.num.max(10i32, mr.time * 10i32)
+}
+
+// Reserve the primary and any byproduct on a copy of the same tank. A
+// finished item stays paid when there is no room for the second output.
+@budget(max_heap_allocs: 0)
+priv fn finish_melting(mut n: TcNode, cat: TcCatalog, cfg: TcConfig, slot: u64, mr: MeltingRecipe) -> bool {
+    let nuggets = if n.kind == .Melter { cfg.melter_nuggets } else if n.kind == .Smeltery { cfg.smeltery_nuggets } else { cfg.foundry_nuggets }
+    let shards = if n.kind == .Melter { cfg.melter_shards } else if n.kind == .Smeltery { cfg.smeltery_shards } else { cfg.foundry_shards }
+    let amount = cat.metallurgy.primary_amount(n.shape.quality, mr, nuggets, shards)
+    let after = n.tank
+    if amount <= 0i64 || after.fill(mr.fluid_hash, amount, false) != amount { return false }
+    if n.kind == .Foundry && mr.bp_fluid != 0u64 && mr.bp_amount > 0i64 {
+        let byproduct = apply_ore_rate(mr.bp_amount, mr.bp_rate, cfg.foundry_bp_nuggets, cfg.foundry_bp_shards)
+        if byproduct > 0i64 && after.fill(mr.bp_fluid, byproduct, false) != byproduct { return false }
+    }
+    n.tank = after
+    let input = n.items[slot]
+    n.items[slot] = input.with_count(input.count - 1i32)
+    n.melt_prog[slot] = 0i32
+    n.melt_need[slot] = 0i32
+    n.state_dirty = true
+    true
+}
+
+@budget(max_heap_allocs: 0)
+priv fn heat_slots(mut n: TcNode, cat: TcCatalog, cfg: TcConfig, formed: bool) -> bool {
+    let changed = false
+    let i = 0u64
+    while i < n.items.len() && i < n.melt_prog.len() && i < n.melt_need.len() {
+        let slot = i
+        i += 1u64
+        let .Some(mr) = melt_recipe(n, cat, slot) else {
+            n.melt_prog[slot] = 0i32
+            n.melt_need[slot] = 0i32
+            continue
+        }
+        let required = melt_time(mr)
+        let current = n.melt_prog[slot]
+        if current >= required {
+            if formed && finish_melting(mut n, cat, cfg, slot, mr) { changed = true }
+            continue
+        }
+        if n.fuel_ticks <= 0i32 {
+            if current > 0i32 {
+                n.melt_prog[slot] = std.num.max(0i32, current - 5i32)
+                changed = true
+            }
+            if n.melt_need[slot] != -1i32 { n.melt_need[slot] = required }
+        } else if formed {
+            if n.fuel_temp < mr.temp_c { n.melt_need[slot] = -1i32; continue }
+            n.melt_need[slot] = required
+            n.melt_prog[slot] = current + std.num.min(required - current, n.fuel_rate)
+            if n.melt_prog[slot] == required { let _ = finish_melting(mut n, cat, cfg, slot, mr) }
+            changed = true
+        }
+    }
+    changed
+}
+
+// MixerAlloyTank exposes just the active layer of a tank above or beside the
+// Alloyer. Its lower face belongs exclusively to the fuel source.
+@budget(max_heap_allocs: 0)
+priv fn mixer_feed(n: TcNode) -> bool {
+    n.kind == .Melter || n.kind == .Alloyer || (n.kind == .Tank && (n.is_fuel_tank
+        || n.block_hash == tc_hash("seared_ingot_tank") || n.block_hash == tc_hash("seared_ingot_gauge")
+        || n.block_hash == tc_hash("scorched_ingot_tank") || n.block_hash == tc_hash("scorched_ingot_gauge")))
+}
+
+@budget(max_heap_allocs: 0)
+priv fn mixer_batch(w: TcWorld, cat: TcCatalog, ni: u64, temperature: i32) -> Option<(u64, [u64; 4])> {
+    let pos = w.nodes[ni].pos
+    let tanks = [0u64; 5]
+    let count = 0u64
+    let face = 1u8
+    while face <= 5u8 {
+        if w.find(pos.step(face)) is .Some(i) && mixer_feed(w.nodes[i]) && w.nodes[i].tank.count > 0u8 {
+            tanks[count] = i
+            count += 1u64
+        }
+        face += 1u8
+    }
+    if count < 2u64 { return .None }
+    let index = 0u64
+    while index < cat.alloys.len() {
+        let ai = index
+        index += 1u64
+        let r = cat.alloys[ai]
+        if r.temp_c > temperature || r.input_count.to_u64() > count { continue }
+        let output = w.nodes[ni].tank
+        if output.fill(r.out_fluid, r.out_amount, true) != r.out_amount { continue }
+        let sources = [0u64; 4]
+        let used = 0u8
+        let j = 0u64
+        while j < r.input_count.to_u64() {
+            let need = r.inputs[j]
+            let side = 0u64
+            while side < count {
+                let bit = 1u8 << side.to_u8()
+                let layer = w.nodes[tanks[side]].tank.bottom()
+                if (used & bit) == 0u8 && layer.fluid_hash == need.fluid_hash && layer.amount >= need.amount {
+                    sources[j] = tanks[side]
+                    used |= bit
+                    break
+                }
+                side += 1u64
+            }
+            if side == count { break }
+            j += 1u64
+        }
+        if j == r.input_count.to_u64() { return .Some((ai, sources)) }
+    }
+    .None
+}
+
+@budget(max_heap_allocs: 0)
+priv fn mix_alloy(mut w: TcWorld, cat: TcCatalog, ni: u64) {
+    let temp = w.nodes[ni].fuel_temp
+    let .Some((index, sources)) = mixer_batch(w, cat, ni, temp) else { return }
+    let recipe = cat.alloys[index]
+    let j = 0u64
+    while j < recipe.input_count.to_u64() {
+        let input = recipe.inputs[j]
+        let _ = w.nodes[sources[j]].tank.drain(input.fluid_hash, input.amount, false)
+        w.nodes[sources[j]].state_dirty = true
+        j += 1u64
+    }
+    let _ = w.nodes[ni].tank.fill(recipe.out_fluid, recipe.out_amount, false)
+    w.nodes[ni].state_dirty = true
+    w.revision += 1u64
+}
+
+@budget(max_heap_allocs: 0)
+priv fn needs_burn(mut w: TcWorld, cat: TcCatalog, ni: u64, temp: i32) -> bool {
+    let kind = w.nodes[ni].kind
+    if kind == .Alloyer { return temp > 0i32 && mixer_batch(w, cat, ni, temp).is_some() }
+    let slot = 0u64
+    while slot < w.nodes[ni].items.len() && slot < w.nodes[ni].melt_prog.len() && slot < w.nodes[ni].melt_need.len() {
+        if !w.nodes[ni].items[slot].is_empty() && melt_recipe(w.nodes[ni], cat, slot) is .Some(mr) {
+            let required = melt_time(mr)
+            if w.nodes[ni].melt_prog[slot] < required {
+                if temp >= mr.temp_c && temp > 0i32 { return true }
+                w.nodes[ni].melt_need[slot] = if temp > 0i32 { -1i32 } else { required }
+            }
+        }
+        slot += 1u64
+    }
+    kind == .Smeltery && temp > 0i32 && next_reaction(cat, w.nodes[ni].tank, temp).is_some()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn pulse_heat(mut w: TcWorld, cat: TcCatalog, cfg: TcConfig, ni: u64, tick: u64) {
+    let phase = tick % 4u64
+    let kind = w.nodes[ni].kind
+    let small = kind == .Melter || kind == .Alloyer
+    if small {
+        let below = w.nodes[ni].pos.step(0u8)
+        let supported = if w.find(below) is .Some(i) {
+            w.nodes[i].kind == .Heater || (w.nodes[i].kind == .Tank && w.nodes[i].is_fuel_tank)
+        } else { false }
+        if w.nodes[ni].in_structure != supported {
+            w.nodes[ni].in_structure = supported
+            w.nodes[ni].state_dirty = true
+        }
+    }
+    let formed = w.nodes[ni].in_structure && w.nodes[ni].tank.total_mb() <= w.nodes[ni].tank.capacity
+    if phase == 0u64 && formed && w.nodes[ni].fuel_ticks <= 0i32 {
+        let offer = available_fuel_source(w, cat, ni)
+        let temp = if offer is .Some(found) { found.burn.temp_c } else { 0i32 }
+        if needs_burn(mut w, cat, ni, temp) && offer is .Some(charge) { let _ = start_burn(mut w, ni, charge) }
+    }
+    let fueled = w.nodes[ni].fuel_ticks > 0i32
+    let heat_phase = if small { 2u64 } else { 1u64 }
+    if kind != .Alloyer && phase == heat_phase && (formed || !fueled) {
+        if heat_slots(mut w.nodes[ni], cat, cfg, formed) { w.revision += 1u64 }
+    }
+    if formed && fueled && phase == 2u64 {
+        if kind == .Alloyer { mix_alloy(mut w, cat, ni) }
+        else if kind == .Smeltery && w.nodes[ni].tank.count >= 2u8 {
+            if next_reaction(cat, w.nodes[ni].tank, w.nodes[ni].fuel_temp) is .Some(recipe)
+                && react(w.nodes[ni].tank, recipe) is .Some(after) {
+                w.nodes[ni].tank = after
+                w.nodes[ni].state_dirty = true
+                w.revision += 1u64
+            }
+        }
+    }
+    let fuel_phase = if small { 2u64 } else { 3u64 }
+    if fueled && phase == fuel_phase {
+        let spent = w.nodes[ni].shape.fuel_cost
+        w.nodes[ni].fuel_ticks = std.num.max(0i32, w.nodes[ni].fuel_ticks - spent)
+        w.revision += 1u64
+    }
+    let active = formed && w.nodes[ni].fuel_ticks > 0i32
+    if w.nodes[ni].active != active {
+        w.nodes[ni].active = active
+        w.nodes[ni].state_dirty = true
+    }
+}

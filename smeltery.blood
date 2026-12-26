@@ -405,7 +405,9 @@ pub struct TcNode {
     pub part_inputs: Vec<(u32, u16)>
     /// Fluid tank (1 layer for tank/melter/alloyer/casting/channel, 32 for smeltery/foundry).
     pub tank: MultiTank
-    /// Remaining active fuel ticks (melter, heater, alloyer, smeltery, foundry).
+    /// Component-sensitive heater quote, rebuilt on first use and catalog reload.
+    pub heater_charge: Option<HeaterCharge>
+    /// Remaining fuel units, consumed by the machine on its burn phase.
     pub fuel_ticks: i32
     /// Total duration of current fuel cycle.
     pub fuel_total: i32
@@ -501,7 +503,7 @@ pub fn TcNode.new(pos: BlockCoord, block_hash: u64, kind: NodeKind, facing: u8, 
         in_structure: false, active: false, state_dirty: true,
         items, melt_prog: mp, melt_need: mn, part_inputs: Vec.new<(u32, u16)>(),
         tank: MultiTank.new(cap, max_layers),
-        fuel_ticks: 0i32, fuel_total: 0i32, fuel_temp: 0i32, fuel_rate: 0i32, fuel_fluid: 0u64,
+        heater_charge: .None, fuel_ticks: 0i32, fuel_total: 0i32, fuel_temp: 0i32, fuel_rate: 0i32, fuel_fluid: 0u64,
         mb_min: zero, mb_max: zero, shape: VesselShape.empty(vessel_controller(kind)),
         fuel_tanks: [zero; 16], fuel_tank_count: 0u8,
         master: zero, has_master: false,
@@ -543,7 +545,7 @@ pub fn node_accepts_item(cat: TcCatalog, kind: NodeKind, slot: u64, item_hash: u
     match kind {
         .PartChest => cat.part_by_hash.contains(item_hash) || item_hash == tc_hash("pattern"),
         .CastChest => cat.cast_items.contains(item_hash),
-        .Heater => solid_fuel_ticks(item_hash) > 0i32,
+        .Heater => slot == 0u64,
         .Skillet | .DryingRack | .MaterialBlock | .ProxyTank => false,
         .CastingTable | .CastingBasin => slot == 0u64,
         .Duct => cat.fluid_by_bucket.contains(item_hash) || item_hash == tc_hash("copper_can"),
@@ -889,7 +891,9 @@ pub fn prepare_melting_inputs(mut w: TcWorld, cat: TcCatalog) -> u64 needs { mar
     let i: u64 = 0u64
     while i < w.nodes.len() {
         let kind: NodeKind = w.nodes[i].kind
-        if kind == .Melter || kind == .Smeltery || kind == .Foundry {
+        if kind == .Heater && !w.nodes[i].items.is_empty() {
+            prepare_heater(mut w, cat, i)
+        } else if melting_inventory(kind) {
             let s: u64 = 0u64
             while s < w.nodes[i].items.len() {
                 let it: TcStack = w.nodes[i].items[s]
@@ -916,6 +920,7 @@ pub fn prepare_melting_inputs(mut w: TcWorld, cat: TcCatalog) -> u64 needs { mar
 @budget(max_heap_allocs: 0)
 priv fn melt_recipe(n: TcNode, cat: TcCatalog, slot: u64) -> Option<MeltingRecipe> {
     let it: TcStack = n.items[slot]
+    if it.is_empty() { return .None }
     let .Some((part, cost)) = material_form(cat, it.item_hash) else { return cat.find_melting(it.item_hash) }
     if slot >= n.part_inputs.len() || it.meta_id == 0u32 || it.meta_id != n.part_inputs[slot].0 { return .None }
     let mat: u16 = n.part_inputs[slot].1
@@ -1020,117 +1025,6 @@ pub fn world_fluid_drain(mut w: TcWorld, pos: BlockCoord, want_fluid: u64, max_a
     got
 }
 
-/// Ensures `w.nodes[ni]` has active fuel for a melting/alloying step by drawing from `tank_pos` (or a `Heater`).
-@budget(max_heap_allocs: 0)
-priv fn try_consume_fuel_from(mut w: TcWorld, cat: TcCatalog, ni: u64, src_pos: BlockCoord) -> bool {
-    let .Some(si) = w.find(src_pos) else { return false }
-    let sk: NodeKind = w.nodes[si].kind
-    if sk == .Heater {
-        if w.nodes[si].fuel_ticks > 0i32 {
-            w.nodes[ni].fuel_ticks = 20i32
-            w.nodes[ni].fuel_total = 20i32
-            w.nodes[ni].fuel_temp = 800i32
-            w.nodes[ni].fuel_rate = 8i32
-            w.nodes[ni].fuel_fluid = 0u64
-            return true
-        }
-        if !w.nodes[si].items.is_empty() && !w.nodes[si].items[0u64].is_empty() {
-            let s: TcStack = w.nodes[si].items[0u64]
-            let bt: i32 = solid_fuel_ticks(s.item_hash)
-            if bt > 0i32 {
-                if s.item_hash == full_hash("minecraft:lava_bucket") {
-                    w.nodes[si].items[0u64] = TcStack.new(full_hash("minecraft:bucket"), 0u32, 16u16, 1i32)
-                } else {
-                    w.nodes[si].items[0u64] = s.with_count(s.count - 1i32)
-                }
-                w.nodes[si].fuel_ticks = bt
-                w.nodes[si].fuel_total = bt
-                w.nodes[si].fuel_temp = 800i32
-                w.nodes[si].fuel_rate = 8i32
-                w.nodes[si].active = true
-                w.nodes[si].state_dirty = true
-                w.nodes[ni].fuel_ticks = 20i32
-                w.nodes[ni].fuel_total = 20i32
-                w.nodes[ni].fuel_temp = 800i32
-                w.nodes[ni].fuel_rate = 8i32
-                w.nodes[ni].fuel_fluid = 0u64
-                w.revision += 1u64
-                return true
-            }
-        }
-        return false
-    }
-    if sk == .Tank && w.nodes[si].is_fuel_tank {
-        let bot: FluidStack = w.nodes[si].tank.bottom()
-        if !bot.is_empty() {
-            if cat.find_fuel(bot.fluid_hash) is .Some(fr) {
-                if bot.amount >= fr.amount {
-                    let _ = w.nodes[si].tank.drain(bot.fluid_hash, fr.amount, false)
-                    w.nodes[si].state_dirty = true
-                    let boosted: FuelRecipe = cat.metallurgy.adjust_fuel(w.nodes[ni].shape.quality, fr)
-                    w.nodes[ni].fuel_ticks = boosted.duration
-                    w.nodes[ni].fuel_total = boosted.duration
-                    w.nodes[ni].fuel_temp = boosted.temp_c
-                    w.nodes[ni].fuel_rate = boosted.rate
-                    w.nodes[ni].fuel_fluid = fr.fluid_hash
-                    w.revision += 1u64
-                    return true
-                }
-            }
-        }
-    }
-    false
-}
-
-/// Returns the best available fuel `(temp_c, rate, fluid_hash)` from `src_pos` without consuming.
-@budget(max_heap_allocs: 0)
-pub fn peek_fuel_at(w: TcWorld, cat: TcCatalog, src_pos: BlockCoord) -> (i32, i32, u64) {
-    let .Some(si) = w.find(src_pos) else { return (0i32, 0i32, 0u64) }
-    if w.nodes[si].kind == .Heater {
-        if w.nodes[si].fuel_ticks > 0i32 || (!w.nodes[si].items.is_empty() && solid_fuel_ticks(w.nodes[si].items[0u64].item_hash) > 0i32) {
-            return (800i32, 8i32, 0u64)
-        }
-        return (0i32, 0i32, 0u64)
-    }
-    if w.nodes[si].kind == .Tank && w.nodes[si].is_fuel_tank {
-        let bot: FluidStack = w.nodes[si].tank.bottom()
-        if !bot.is_empty() {
-            if cat.find_fuel(bot.fluid_hash) is .Some(fr) {
-                if bot.amount >= fr.amount { return (fr.temp_c, fr.rate, fr.fluid_hash) }
-            }
-        }
-    }
-    (0i32, 0i32, 0u64)
-}
-
-// Probe and commit in the same source order. A cold controller can offer
-// heat without consuming it for a denied hit or an unsuitable recipe.
-@budget(max_heap_allocs: 0)
-priv fn available_fuel_source(w: TcWorld, cat: TcCatalog, ni: u64) -> Option<(BlockCoord, i32)> {
-    let k = w.nodes[ni].kind
-    if k == .Melter || k == .Alloyer {
-        let below = w.nodes[ni].pos.offset(0i32, -1i32, 0i32)
-        let (temp, _, _) = peek_fuel_at(w, cat, below)
-        return if temp > 0i32 { .Some((below, temp)) } else { .None }
-    }
-    let count = std.num.min(w.nodes[ni].fuel_tank_count.to_u64(), 16u64)
-    let i = 0u64
-    while i < count {
-        let pos = w.nodes[ni].fuel_tanks[i]
-        let (temp, _, _) = peek_fuel_at(w, cat, pos)
-        if temp > 0i32 { return .Some((pos, temp)) }
-        i += 1u64
-    }
-    .None
-}
-
-@budget(max_heap_allocs: 0)
-priv fn ensure_node_fuel(mut w: TcWorld, cat: TcCatalog, ni: u64) -> bool {
-    if w.nodes[ni].fuel_ticks > 0i32 { return true }
-    let .Some((pos, _)) = available_fuel_source(w, cat, ni) else { return false }
-    try_consume_fuel_from(mut w, cat, ni, pos)
-}
-
 /// Summary of events produced by one `tick_smeltery_world` step (fixed-size, zero-alloc!).
 @derive(Copy, Eq)
 pub struct TickEvents {
@@ -1153,179 +1047,14 @@ pub fn tick_smeltery_world(mut w: TcWorld, cat: TcCatalog, cfg: TcConfig, tick: 
     let ni: u64 = 0u64
     while ni < n {
         let k: NodeKind = w.nodes[ni].kind
-        if k == .Heater {
-            if w.nodes[ni].fuel_ticks > 0i32 {
-                w.nodes[ni].fuel_ticks -= 1i32
-                if !w.nodes[ni].active { w.nodes[ni].active = true; w.nodes[ni].state_dirty = true }
-                if w.nodes[ni].fuel_ticks == 0i32 {
-                    w.nodes[ni].active = false
-                    w.nodes[ni].state_dirty = true
-                }
-            } else if w.nodes[ni].active {
-                w.nodes[ni].active = false
-                w.nodes[ni].state_dirty = true
-            }
-        } else if k == .Melter || k == .Smeltery || k == .Foundry {
-            // Melter is in_structure iff a Heater or fuel tank sits directly below
-            if k == .Melter {
-                let below: BlockCoord = w.nodes[ni].pos.offset(0i32, -1i32, 0i32)
-                let ok_b: bool = match w.find(below) {
-                    .Some(bi) => w.nodes[bi].kind == .Heater || (w.nodes[bi].kind == .Tank && w.nodes[bi].is_fuel_tank),
-                    .None => false,
-                }
-                if w.nodes[ni].in_structure != ok_b {
-                    w.nodes[ni].in_structure = ok_b
-                    w.nodes[ni].state_dirty = true
-                }
-            }
-            if w.nodes[ni].in_structure && w.nodes[ni].tank.total_mb() <= w.nodes[ni].tank.capacity {
-                let has_work: bool = false
-                let slen: u64 = w.nodes[ni].items.len()
-                let s: u64 = 0u64
-                while s < slen {
-                    if !w.nodes[ni].items[s].is_empty() {
-                        if melt_recipe(w.nodes[ni], cat, s) is .Some(_) {
-                            has_work = true; break
-                        }
-                    }
-                    s += 1u64
-                }
-                let alloy_tick = k == .Smeltery && tick % 4u64 == 0u64
-                let has_alloy = alloy_tick && !has_work && w.nodes[ni].tank.count >= 2u8
-                    && next_reaction(cat, w.nodes[ni].tank, 100000i32).is_some()
-                let fueled: bool = if has_work || has_alloy { ensure_node_fuel(mut w, cat, ni) } else { w.nodes[ni].fuel_ticks > 0i32 }
-                let temp: i32 = if fueled { w.nodes[ni].fuel_temp } else { 0i32 }
-                let rate: i32 = if fueled { w.nodes[ni].fuel_rate } else { 0i32 }
-                let did_heat: bool = false
-
-                let nug: i32 = if k == .Melter { cfg.melter_nuggets } else if k == .Smeltery { cfg.smeltery_nuggets } else { cfg.foundry_nuggets }
-                let shd: i32 = if k == .Melter { cfg.melter_shards } else if k == .Smeltery { cfg.smeltery_shards } else { cfg.foundry_shards }
-
-                s = 0u64
-                while s < slen && s < w.nodes[ni].melt_prog.len() && s < w.nodes[ni].melt_need.len() {
-                    let it: TcStack = w.nodes[ni].items[s]
-                    if it.is_empty() {
-                        w.nodes[ni].melt_prog[s] = 0i32
-                        w.nodes[ni].melt_need[s] = 0i32
-                    } else if melt_recipe(w.nodes[ni], cat, s) is .Some(mr) {
-                        let need: i32 = std.num.max(10i32, mr.time * 10i32)
-                        if !fueled || temp < mr.temp_c {
-                            w.nodes[ni].melt_need[s] = if fueled { -1i32 } else { need }
-                        } else {
-                            w.nodes[ni].melt_need[s] = need
-                            let out_amt: i64 = cat.metallurgy.primary_amount(w.nodes[ni].shape.quality, mr, nug, shd)
-                            let bp_amt: i64 = if k == .Foundry && mr.bp_fluid != 0u64 && mr.bp_amount > 0i64 {
-                                apply_ore_rate(mr.bp_amount, mr.bp_rate, cfg.foundry_bp_nuggets, cfg.foundry_bp_shards)
-                            } else { 0i64 }
-                            let cur_p: i32 = w.nodes[ni].melt_prog[s]
-                            if cur_p + rate >= need {
-                                // A free layer can hold one new fluid. Reserve the primary
-                                // and its byproduct on the same tank before consuming input.
-                                let output: MultiTank = w.nodes[ni].tank
-                                if out_amt > 0i64 && output.fill(mr.fluid_hash, out_amt, false) == out_amt
-                                    && (bp_amt == 0i64 || output.fill(mr.bp_fluid, bp_amt, false) == bp_amt) {
-                                    w.nodes[ni].tank = output
-                                    w.nodes[ni].items[s] = it.with_count(it.count - 1i32)
-                                    w.nodes[ni].melt_prog[s] = 0i32
-                                    w.nodes[ni].melt_need[s] = 0i32
-                                    w.nodes[ni].state_dirty = true
-                                    w.revision += 1u64
-                                    did_heat = true
-                                } else {
-                                    w.nodes[ni].melt_prog[s] = need
-                                }
-                            } else {
-                                w.nodes[ni].melt_prog[s] = cur_p + rate
-                                did_heat = true
-                            }
-                        }
-                    } else {
-                        w.nodes[ni].melt_prog[s] = 0i32
-                        w.nodes[ni].melt_need[s] = 0i32
-                    }
-                    s += 1u64
-                }
-
-                if alloy_tick && fueled && w.nodes[ni].tank.count >= 2u8 {
-                    if next_reaction(cat, w.nodes[ni].tank, temp) is .Some(recipe) {
-                        if react(w.nodes[ni].tank, recipe) is .Some(after) {
-                            w.nodes[ni].tank = after
-                            w.nodes[ni].state_dirty = true
-                            w.revision += 1u64
-                            did_heat = true
-                        }
-                    }
-                }
-
-                if w.nodes[ni].fuel_ticks > 0i32 {
-                    if k == .Melter {
-                        if did_heat || has_work { w.nodes[ni].fuel_ticks -= 1i32 }
-                    } else if tick % 4u64 == 3u64 {
-                        let spent = w.nodes[ni].shape.fuel_cost
-                        w.nodes[ni].fuel_ticks = std.num.max(0i32, w.nodes[ni].fuel_ticks - spent)
-                        w.revision += 1u64
-                    }
-                }
-                let want_act: bool = fueled && (did_heat || w.nodes[ni].fuel_ticks > 0i32)
-                if w.nodes[ni].active != want_act {
-                    w.nodes[ni].active = want_act
-                    w.nodes[ni].state_dirty = true
-                }
-            } else if w.nodes[ni].active {
-                w.nodes[ni].active = false
-                w.nodes[ni].state_dirty = true
-            }
-        } else if k == .Alloyer {
-            let pos: BlockCoord = w.nodes[ni].pos
-            let below: BlockCoord = pos.offset(0i32, -1i32, 0i32)
-            let ok_b: bool = match w.find(below) {
-                .Some(bi) => w.nodes[bi].kind == .Heater || (w.nodes[bi].kind == .Tank && w.nodes[bi].is_fuel_tank),
-                .None => false,
-            }
-            if w.nodes[ni].in_structure != ok_b { w.nodes[ni].in_structure = ok_b; w.nodes[ni].state_dirty = true }
-            if ok_b && (tick % 4u64 == 0u64) {
-                let did: bool = false
-                let ai: u64 = 0u64
-                while ai < cat.alloys.len() {
-                    let ar: AlloyRecipe = cat.alloys[ai]
-                    if w.nodes[ni].tank.fill(ar.out_fluid, ar.out_amount, true) == ar.out_amount {
-                        // Find each input fluid in the 4 horizontally adjacent tanks
-                        let src_dirs: [u8; 4] = [0u8; 4]
-                        let ok_a: bool = true
-                        let j: u64 = 0u64
-                        while j < ar.input_count.to_u64() {
-                            let need_f: u64 = ar.inputs[j].fluid_hash
-                            let need_a: i64 = ar.inputs[j].amount
-                            let found_d: u8 = 0u8
-                            let d: u8 = 2u8
-                            while d <= 5u8 {
-                                let sim: FluidStack = world_fluid_drain(mut w, pos.step(d), need_f, need_a, true)
-                                if sim.amount >= need_a { found_d = d; break }
-                                d += 1u8
-                            }
-                            if found_d == 0u8 { ok_a = false; break }
-                            src_dirs[j] = found_d
-                            j += 1u64
-                        }
-                        if ok_a && ensure_node_fuel(mut w, cat, ni) && w.nodes[ni].fuel_temp >= ar.temp_c {
-                            j = 0u64
-                            while j < ar.input_count.to_u64() {
-                                let _ = world_fluid_drain(mut w, pos.step(src_dirs[j]), ar.inputs[j].fluid_hash, ar.inputs[j].amount, false)
-                                j += 1u64
-                            }
-                            let _ = w.nodes[ni].tank.fill(ar.out_fluid, ar.out_amount, false)
-                            w.nodes[ni].fuel_ticks = std.num.max(0i32, w.nodes[ni].fuel_ticks - 4i32)
-                            w.nodes[ni].state_dirty = true
-                            w.revision += 1u64
-                            did = true
-                            break
-                        }
-                    }
-                    ai += 1u64
-                }
-                let want_act: bool = did || w.nodes[ni].fuel_ticks > 0i32
-                if w.nodes[ni].active != want_act { w.nodes[ni].active = want_act; w.nodes[ni].state_dirty = true }
-            }
+        if k == .Heater && w.nodes[ni].active {
+            let above = w.nodes[ni].pos.step(1u8)
+            let burning = if w.find(above) is .Some(owner) {
+                (w.nodes[owner].kind == .Melter || w.nodes[owner].kind == .Alloyer) && w.nodes[owner].fuel_ticks > 0i32
+            } else { false }
+            if !burning { w.nodes[ni].active = false; w.nodes[ni].state_dirty = true }
+        } else if melting_inventory(k) || k == .Alloyer {
+            pulse_heat(mut w, cat, cfg, ni, tick)
         } else if k == .Faucet {
             if w.nodes[ni].pouring {
                 let pos: BlockCoord = w.nodes[ni].pos
@@ -1580,6 +1309,7 @@ pub fn rebind_metallurgy(mut w: TcWorld, cat: TcCatalog) needs { marrow.WorldRea
             }
         }
         w.nodes[i].part_inputs.clear()
+        w.nodes[i].heater_charge = .None
         if (kind == .CastingTable || kind == .CastingBasin) && !w.nodes[i].items.is_empty() {
             prepare_cast_input(mut w.nodes[i], cat)
         }
