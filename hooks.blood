@@ -239,6 +239,7 @@ pub fn load_tc_config() -> TcConfig needs { marrow.Save } {
     d.render_aoe_outline = cfg_bool("tinkersconstruct.render_aoe_outline", d.render_aoe_outline)
     d.still_inspect = cfg_bool("tinkersconstruct.still_inspect", d.still_inspect)
     d.render_world_items = cfg_bool("tinkersconstruct.render_world_items", d.render_world_items)
+    d.gen_oreberries = cfg_bool("tinkersconstruct.gen_oreberries", d.gen_oreberries)
     d.gen_cobalt_ore = cfg_bool("tinkersconstruct.gen_cobalt_ore", d.gen_cobalt_ore)
     d.gen_slime_geodes = cfg_bool("tinkersconstruct.gen_slime_geodes", d.gen_slime_geodes)
     d.gen_slime_islands = cfg_bool("tinkersconstruct.gen_slime_islands", d.gen_slime_islands)
@@ -377,17 +378,16 @@ priv fn read_player_inv(st: TcLiveState, pid: u32) -> [TcStack; 36] needs { marr
     let i: u64 = 0u64
     while i < 36u64 {
         let live: TcStack = sh_to_stack(st.cat, marrow.WorldRead.player_slot_get(pid, i.to_u16()))
-        // Guard against stale host-mirror echoes for 4 ticks
-        let use_s: TcStack = live
-        let p: u64 = 0u64
-        while p < st.pending_inv.len() {
-            if st.pending_inv[p].pid == pid && st.pending_inv[p].slot == i.to_u8() && st.server_tick <= st.pending_inv[p].expire {
-                use_s = st.pending_inv[p].stack
-                break
-            }
-            p += 1u64
+        inv[i] = live
+        i += 1u64
+    }
+    // Each slot has at most one pending write. Overlay the player's writes in one pass.
+    i = 0u64
+    while i < st.pending_inv.len() {
+        let row = st.pending_inv[i]
+        if row.pid == pid && row.slot < 36u8 && st.server_tick <= row.expire {
+            inv[row.slot.to_u64()] = row.stack
         }
-        inv[i] = use_s
         i += 1u64
     }
     inv
@@ -397,7 +397,7 @@ priv fn try_write_slot(mut st: TcLiveState, pid: u32, slot: u16, s: TcStack) -> 
     if pid == 0u32 { return false }
     if !s.is_empty() && s.meta_id == META_INVALID { return false }
     if !marrow.WorldWrite.set_player_slot(pid, slot, stack_to_sh(s)) { return false }
-    if slot < 36u16 {
+    if slot < 36u16 || slot == HK_OFFHAND_SLOT {
         let exp: u64 = st.server_tick + 4u64
         let i: u64 = 0u64
         while i < st.pending_inv.len() {
@@ -412,6 +412,33 @@ priv fn try_write_slot(mut st: TcLiveState, pid: u32, slot: u16, s: TcStack) -> 
         }
     }
     true
+}
+
+// Block a second use of the old stack while Marrow applies an accepted write.
+priv fn current_hand(st: TcLiveState, pid: u32, slot: u16, held: TcStack) -> bool {
+    let i = 0u64
+    while i < st.pending_inv.len() {
+        let row = st.pending_inv[i]
+        if row.pid == pid && row.slot.to_u16() == slot && st.server_tick <= row.expire {
+            return row.stack == held
+        }
+        i += 1u64
+    }
+    true
+}
+
+// Keep one saved drop available until the host accepts or refuses the action.
+priv fn reserve_items(mut st: TcLiveState, pid: u32, slot: u16, held: TcStack, count: i32, creative: bool) -> bool needs { marrow.WorldWrite } {
+    if count <= 0i32 || count > held.count || !current_hand(st, pid, slot, held) { return false }
+    if creative { return true }
+    if st.world.pending_drops.len() >= TC_SAVE_MAX_DROPS.to_u64() { return false }
+    try_write_slot(mut st, pid, slot, held.with_count(held.count - count))
+}
+
+priv fn refund_items(mut st: TcLiveState, pid: u32, slot: u16, held: TcStack, count: i32, creative: bool) needs { marrow.WorldRead, marrow.WorldWrite } {
+    if !creative && !try_write_slot(mut st, pid, slot, held) {
+        drop_at_player_q(mut st, pid, held.with_count(count))
+    }
 }
 
 // Commands operate on an existing stack. A failed component write must not
@@ -2178,11 +2205,15 @@ pub fn on_block_interact() needs { marrow.Core, marrow.WorldRead, marrow.WorldWr
             }
         }
     }
+    if held.is_empty() && harvest_oreberry(mut sl[0u64], ev, pos, sel, bh, sid) {
+        marrow.Core.cancel_event()
+    }
 }
 
 /// Dispatch plain item use after resolving the server-held stack.
 pub fn on_item_action() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Data, marrow.Net } {
     let ev: marrow.EventContext = marrow.Core.event_context()
+    if miniature_heal(ev.item_hash) != 0u8 { eat_miniature(ev); return }
     if ev.item_hash == tc_hash("potion_launcher") { launcher_action(ev); return }
     if (ev.flags & (marrow.EV_FLAG_ITEM_USE_TICK | marrow.EV_FLAG_ITEM_RELEASE_USE | marrow.EV_FLAG_ITEM_FINISH_USE)) != 0u32 {
         weapon_use_event(ev)
@@ -2197,6 +2228,7 @@ pub fn on_item_action() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite
     let sel: u16 = if ev.hand == 1u8 { HK_OFFHAND_SLOT } else { marrow.WorldRead.player_selected_slot(pid.to_u64()).to_u16() }
     let held: TcStack = sh_to_stack(sl[0u64].cat, marrow.WorldRead.player_slot_get(pid, sel))
     let ih: u64 = if !held.is_empty() { held.item_hash } else { ev.item_hash }
+    if use_essence_berry(mut sl[0u64], ev, sel, held) { marrow.Core.cancel_event(); return }
 
     if !held.is_empty() && (ev.item_hash == 0u64 || ev.item_hash == held.item_hash)
         && try_weapon_dash(mut sl[0u64], pid, held) {
@@ -2237,9 +2269,9 @@ pub fn on_item_action() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite
                 let dim: i32 = marrow.WorldRead.player_dim(pid)
                 let spd: f32 = if ih == tc_hash("flint_shuriken") || ih == tc_hash("quartz_shuriken") { 1.8f32 } else { 1.3f32 }
                 let origin = marrow.Vec3d { x: pp.x, y: pp.y + 1.5f64, z: pp.z }
-                if !reserve_throw(mut sl[0u64], pid, sel, held, creative) { return }
+                if !reserve_items(mut sl[0u64], pid, sel, held, 1i32, creative) { return }
                 if !marrow.WorldWrite.spawn_projectile(did, pid, dim, origin, yaw, pitch, spd, 1.0f32) {
-                    refund_throw(mut sl[0u64], pid, sel, held, creative)
+                    refund_items(mut sl[0u64], pid, sel, held, 1i32, creative)
                     return
                 }
                 let snd: str = if spd > 1.5f32 { "tconstruct:throw.shuriken" } else { "tconstruct:throw.throwball" }
@@ -2265,6 +2297,7 @@ pub fn on_block_event() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite
 
 priv fn hk_on_block_event(mut st: TcLiveState, bev: marrow.BlockHookEvent) needs { marrow.WorldRead, marrow.WorldWrite, marrow.Data } {
     let pos: BlockCoord = BlockCoord.new(bev.dim, bev.x, bev.y, bev.z)
+    if oreberry_event(mut st, bev, pos) { return }
 
     if bev.kind == marrow.BEV_ENTITY_INSIDE || bev.kind == marrow.BEV_STEP_ON {
         if (bev.flags & marrow.BEV_FLAG_LIVING) == 0u32 || bev.entity_id == 0u64 { return }
@@ -2505,6 +2538,7 @@ pub fn on_living_death() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrit
 pub fn on_loot_modify() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite } {
     let .Some(info) = marrow.WorldWrite.loot_info() else { return }
     if info.block_hash == 0u64 {
+        add_accessory_loot(info)
         if info.table_hash != 0u64 {
             let .Some(lease) = hk_claim() else { return }
             defer marrow.state_release<std.Box<TcLiveState>>(move lease)
@@ -3704,7 +3738,10 @@ pub fn on_living_damaged(ev: marrow.LivingDamagedEvent) needs { marrow.Core, mar
         if !arm.is_empty() && (sl[0u64].cat.tool_by_hash.lookup(arm.item_hash) is .Some(ati)) {
             let atd: ToolData = read_tool_meta(sl[0u64].cat, ati, arm.meta_id)
             if !atd.broken && !atd.unreadable && !tool_has_missing_ids(atd) {
-                if earn_use(mut atd, sl[0u64].cfg.progression, 1u32) {
+                let rng = sl[0u64].world.rng
+                let changed = wear_equipped_armor(sl[0u64].cat, sl[0u64].cfg, ati, mut atd, as_i, ev, mut rng)
+                sl[0u64].world.rng = rng
+                if changed {
                     let mid = intern_tool_meta(sl[0u64].cat, ati, atd)
                     if mid != 0u32 && mid != META_INVALID {
                         let _ = try_write_slot(mut sl[0u64], vid, as_i, TcStack.new(arm.item_hash, mid, 1u16, 1i32))

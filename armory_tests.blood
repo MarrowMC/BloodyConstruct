@@ -155,11 +155,118 @@ test "Armory pack roles independently control trim and polish" {
         let .Some(kit) = cat.part_by_hash.lookup(tc_hash("polishing_kit")) else { assert false; return }
         assert cat.accepts_part(iron, trim) && !cat.accepts_part(iron, kit)
         assert cat.accepts_part(cobalt, kit) && !cat.accepts_part(cobalt, trim)
-        assert trim_bonus(cat.materials[iron.to_u64()].trim_durability_x100, 2u8) == 36i64
+        assert armor_slot_durability(cat.materials[iron.to_u64()].trim_durability_x100, 2u8) == 36i64
         assert cat.materials[cobalt.to_u64()].plating[3u64].tough_x100 == 175i32
         marrow.sim_push_data_resource(sim, marrow.DATA_DOMAIN_SERVER, "atelier:bloodyconstruct/materials/bad.json",
             "{\"id\":\"tconstruct:wood\",\"trim_durability_x100\":-1}")
         let .Err(reason) = load_material_catalog() else { assert false; return }
         assert reason.contains("trim_durability_x100")
     }
+}
+
+test "Armory wooden set starts with the GTNH protection and durability in every slot" {
+    let raw = build_content_defs()
+    let cat = TcCatalog.build()
+    let names = ["wood_helmet", "wood_chestplate", "wood_leggings", "wood_boots"]
+    let defense = [1i32, 2i32, 2i32, 1i32]
+    let life = [22i32, 32i32, 30i32, 26i32]
+    let .Some(wood) = cat.material_index("wood") else { assert false; return }
+    let i = 0u64
+    while i < names.len() {
+        let hash = tc_hash(names[i])
+        let .Some(def) = content.find_item(raw.view_of(), hash) else { assert false; return }
+        let .Some(ti) = cat.tool_by_hash.lookup(hash) else { assert false; return }
+        let td = ToolData.default_for(cat, ti)
+        assert td.mat_count == 1u8 && td.mats[0u64] == wood
+        assert def.armor_pts == defense[i].to_f32() && def.armor_slot == (i + 1u64).to_u8()
+        let stats = compute_tool_stats(cat, ti, td)
+        assert stats.max_dur == life[i] && stats.armor_x100 == 100i32 * defense[i]
+        assert tool_display_name(cat, ti, td).starts_with("Wooden ")
+        assert station_part(cat, ti.to_u64(), 2u64).is_none()
+        assert build_tool_armor_layers(cat, ti, td).len() == 1u64
+        let layers = build_tool_item_layers(cat, ti, td, false)
+        assert layers[0u64].sprite.starts_with("tconstruct:item/tool/armor/wood/")
+        td.damage = life[i]
+        td.broken = true
+        let broken = build_tool_item_layers(cat, ti, td, false)
+        assert broken[0u64].sprite.ends_with("_broken")
+        assert !build_tool_snbt(cat, ti, td, stats).contains("minecraft:armor\"")
+        let slots = [TcStack.empty(); 6]
+        slots[0u64] = TcStack.new(hash, 1u32, 1u16, 1i32)
+        slots[1u64] = TcStack.new(full_hash("minecraft:oak_planks"), 0u32, 64u16, 1i32)
+        let empty = [IDX_NONE_U16; 6]
+        let fixed = eval_tinker_station(cat, TcConfig.defaults(), false, slots, td, empty, empty, "")
+        assert fixed.ok && !fixed.tool_data.broken && fixed.tool_data.damage < life[i]
+        i += 1u64
+    }
+}
+
+priv fn armor_hit() -> marrow.LivingDamagedEvent {
+    marrow.LivingDamagedEvent {
+        flags: 0u32, dim: 0i32, victim: ai.EntityId { bits: 1u64 }, attacker: ai.EntityId.null(),
+        direct_entity: ai.EntityId.null(), damage_type_hash: full_hash("minecraft:mob_attack"),
+        weapon_hash: 0u64, damage: 8.0f32, post_mitigation: 8.0f32, health_before: 20.0f32,
+    }
+}
+
+test "Armory resolves armor wear and XP once per hit and preserves broken equipment" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let _ = marrow.sim_add_player(sim, 1u32, 0i32, marrow.Vec3d { x: 0.5, y: 64.0, z: 0.5 })
+    let vit = marrow.player_vitals_empty()
+    vit.health = 20.0f32
+    vit.game_mode = marrow.GAME_MODE_SURVIVAL
+    marrow.sim_set_player_vitals(sim, 1u32, .Some(vit))
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        on_init()
+        defer reset_live_state()
+        let cat = TcCatalog.build()
+        let h = tc_hash("wood_helmet")
+        let .Some(ti) = cat.tool_by_hash.lookup(h) else { assert false; return }
+        assert marrow.WorldWrite.set_player_slot(1u32, 39u16, stack_to_sh(TcStack.new(h, 0u32, 1u16, 1i32)))
+        let hit = armor_hit()
+        hit.flags = marrow.COMBAT_FLAG_BYPASSES_ARMOR
+        on_living_damaged(hit)
+        hit.flags = 0u32
+        hit.damage_type_hash = full_hash("minecraft:thorns")
+        on_living_damaged(hit)
+        assert marrow.WorldRead.player_slot_get(1u32, 39u16).aux_val == 0u64
+        hit.damage_type_hash = full_hash("minecraft:mob_attack")
+        on_living_damaged(hit)
+        let after = read_tool_meta(cat, ti, marrow.WorldRead.player_slot_get(1u32, 39u16).aux_val.to_u32())
+        assert after.damage == 2i32 && after.xp == 1u32 && !after.broken
+        after.damage = 21i32
+        let meta = intern_tool_meta(cat, ti, after)
+        assert marrow.WorldWrite.set_player_slot(1u32, 39u16, stack_to_sh(TcStack.new(h, meta, 1u16, 1i32)))
+        on_living_damaged(hit)
+        let worn = marrow.WorldRead.player_slot_get(1u32, 39u16)
+        assert worn.key.bits == h && worn.amount == 1i64
+        let broken = read_tool_meta(cat, ti, worn.aux_val.to_u32())
+        assert broken.damage == 22i32 && broken.broken && broken.xp == 2u32
+        on_living_damaged(hit)
+        assert marrow.WorldRead.player_slot_get(1u32, 39u16).aux_val == worn.aux_val
+    }
+}
+
+test "Armory respects slot, shielding, disabled XP and unbreakable modifiers" {
+    let cat = TcCatalog.build()
+    let .Some(ti) = cat.tool_by_hash.lookup(tc_hash("plate_chestplate")) else { assert false; return }
+    let td = ToolData.default_for(cat, ti)
+    let rng = 257u64
+    let cfg = TcConfig.defaults()
+    let hit = armor_hit()
+    assert !wear_equipped_armor(cat, cfg, ti, mut td, 39u16, hit, mut rng)
+    hit.damage = std.f32.NAN
+    assert !wear_equipped_armor(cat, cfg, ti, mut td, 38u16, hit, mut rng)
+    hit.damage = 0.5f32
+    td.overslime = 1i32
+    cfg.progression.base_xp = 0u32
+    assert wear_equipped_armor(cat, cfg, ti, mut td, 38u16, hit, mut rng)
+    assert td.damage == 0i32 && td.overslime == 0i32 && td.xp == 0u32
+    assert tool_add_mod(mut td, cat.m_unbreakable, 1u8)
+    assert !wear_equipped_armor(cat, cfg, ti, mut td, 38u16, hit, mut rng)
+    cfg.progression.base_xp = 100u32
+    assert wear_equipped_armor(cat, cfg, ti, mut td, 38u16, hit, mut rng)
+    assert td.damage == 0i32 && td.xp == 1u32
 }

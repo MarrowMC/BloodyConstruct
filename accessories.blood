@@ -1,0 +1,105 @@
+namespace tinkersconstruct
+
+// Canisters are reversible, zero-slot modifications. They travel with the
+// armor, so equipping a different chestplate also changes the health bonus.
+priv const CANISTER_LIMIT: u8 = 10u8
+
+priv fn accessory_rows(mut out: Vec<str>, table: ContentRows) {
+    if table == .Items { out.push("empty_heart_canister|0|0|10|0|0|0|0|0|0|||Empty Heart Canister") }
+    let colors = ["red", "yellow", "green"]
+    let labels = ["Red", "Yellow", "Green"]
+    let tints = ["E34141", "FFCE35", "58C960"]
+    let i = 0u64
+    while i < 3u64 {
+        let id = "${colors[i]}_heart_canister"
+        let name = "${labels[i]} Heart Canister"
+        match table {
+            .Items => {
+                out.push("${colors[i]}_heart|0|0|10|0|0|0|0|0|0|||Miniature ${labels[i]} Heart")
+                out.push("${id}|0|0|10|0|0|0|0|0|0|||${name}")
+            },
+            .Modifiers => out.push("${id}|${tints[i]}|0|0||0,0,0|0|${name}|Adds one heart per canister while worn on the chest."),
+            .ModRecipes => out.push("${id}|0|0|1|${CANISTER_LIMIT}|8|tconstruct:${id}:1"),
+            .Salvage => out.push("${id}|0|0"),
+            _ => {},
+        }
+        i += 1u64
+    }
+}
+
+// Both modifier crystals and fresh ingredients must fit the same armor slot.
+// Other modifiers continue to use their regular category masks.
+@budget(max_heap_allocs: 0)
+priv fn accessory_slot(id: str) -> u8 {
+    match id {
+        "red_heart_canister" | "yellow_heart_canister" | "green_heart_canister" => 2u8,
+        _ => 0u8,
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn accessory_fits(cat: TcCatalog, ti: u16, mi: u16) -> bool {
+    let slot = accessory_slot(cat.modifiers[mi.to_u64()].id)
+    slot == 0u8 || slot == cat.tools[ti.to_u64()].armor_slot
+}
+
+@budget(max_heap_allocs: 0)
+priv fn canister_health(cat: TcCatalog, ti: u16, td: ToolData) -> u32 {
+    if td.broken || cat.tools[ti.to_u64()].armor_slot != 2u8 { return 0u32 }
+    let total = 0u32
+    let colors = ["red_heart_canister", "yellow_heart_canister", "green_heart_canister"]
+    let i = 0u64
+    while i < 3u64 {
+        if cat.mod_by_hash.lookup(full_hash(colors[i])) is .Some(mi) {
+            total += std.num.min(CANISTER_LIMIT, tool_mod_level(cat, ti, td, mi)).to_u32() * 2u32
+        }
+        i += 1u64
+    }
+    total
+}
+
+@budget(max_heap_allocs: 0)
+priv fn miniature_heal(item: u64) -> u8 {
+    if item == tc_hash("red_heart") { return 20u8 }
+    if item == tc_hash("yellow_heart") { return 40u8 }
+    if item == tc_hash("green_heart") { return 60u8 }
+    0u8
+}
+
+/// Only the last server use tick can consume a heart. Read the actual hand
+/// again in case an inventory edit replaced the item while it was being eaten.
+priv fn eat_miniature(ev: marrow.EventContext) needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite } {
+    if (ev.flags & marrow.EV_FLAG_ITEM_SUBEVENT_MASK) != marrow.EV_FLAG_ITEM_USE_TICK || ev.block_state_id != 1u32 { return }
+    let pid = ev.player_id
+    let heal = miniature_heal(ev.item_hash)
+    if pid == 0u32 || ev.hand > 1u8 || heal == 0u8 || ev.meta_id == META_INVALID { return }
+    let .Some(v) = marrow.WorldRead.player_vitals(pid) else { return }
+    if v.health <= 0.0f32 || v.health >= v.max_health || v.game_mode == marrow.GAME_MODE_SPECTATOR { return }
+    let slot = if ev.hand == 1u8 { HK_OFFHAND_SLOT } else { marrow.WorldRead.player_selected_slot(pid.to_u64()).to_u16() }
+    let stack = marrow.WorldRead.player_slot_get(pid, slot)
+    if stack.key.bits != ev.item_hash || stack.aux_val != ev.meta_id.to_u64() || stack.amount <= 0i64 || stack.amount > 10i64 { return }
+    let held = TcStack.new(stack.key.bits, ev.meta_id, 10u16, stack.amount.to_i32())
+    let creative = v.game_mode == marrow.GAME_MODE_CREATIVE
+    let .Some(lease) = hk_claim() else { return }
+    defer marrow.state_release<std.Box<TcLiveState>>(move lease)
+    let sl = std.Box.view_of_mut<TcLiveState>(mut lease.value)
+    if !reserve_items(mut sl[0u64], pid, slot, held, 1i32, creative) { return }
+    if !marrow.WorldWrite.player_heal(pid, heal.to_f32()) {
+        refund_items(mut sl[0u64], pid, slot, held, 1i32, creative)
+        return
+    }
+    play_snd(BlockCoord.new(ev.dim, ev.x, ev.y, ev.z), "minecraft:entity.player.burp", 0.5f32, 1.0f32)
+    marrow.Core.cancel_event()
+}
+
+/// Append a table to the original death roll. Minecraft evaluates its source
+/// tags, chance, killer and Looting conditions against the original context.
+priv fn add_accessory_loot(info: marrow.LootContextInfo) needs { marrow.WorldRead, marrow.WorldWrite } {
+    if info.block_hash != 0u64 || info.table_hash == 0u64 || info.entity_type_hash == 0u64
+        || info.entity_type_hash == full_hash("minecraft:player") || (info.flags & marrow.LOOT_FLAG_HAS_ENTITY) == 0u32 { return }
+    let .Some(actors) = marrow.WorldWrite.loot_actors() else { return }
+    let .Some(target) = marrow.WorldRead.entity_details(actors.this_entity) else { return }
+    if (target.flags & marrow.ED_FLAG_LIVING) != 0u32 && target.health <= 0.0f32 {
+        let _ = marrow.loot_add_table(tc_hash("gameplay/heart_canisters"))
+    }
+}
