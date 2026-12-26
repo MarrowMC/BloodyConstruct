@@ -1,0 +1,118 @@
+namespace tinkersconstruct
+
+priv const TIP_CAST: u8 = 7u8
+priv const TIP_BOTTLE: i64 = 250i64
+
+// The host applies instant effects at full strength only. A Tipped dose
+// requires a fractional potency, so decline unsupported brews before payment.
+priv fn tip_supported(id: u64) -> bool needs { marrow.WorldRead } {
+    if id == 0u64 { return false }
+    let page = [marrow.potion_info_empty(); 64]
+    let offset = 0u32
+    while offset < 65536u32 {
+        let n = marrow.WorldRead.potion_list(offset, mut page)
+        for potion in page[0u64..n.to_u64()] {
+            if potion.id_hash == id {
+                return potion.effect_count > 0u16 && potion.effect_count <= 64u16
+                    && (potion.flags & marrow.POTION_FLAG_INSTANT) == 0u32
+            }
+        }
+        if n < 64u32 { break }
+        offset += n
+    }
+    false
+}
+
+priv fn tip_volume(cat: TcCatalog, input: TcStack) -> i64 needs { marrow.WorldRead } {
+    if input.meta_id == 0u32 || input.count <= 0i32 || input.count > input.max_stack.to_i32() { return 0i64 }
+    let .Some(ti) = cat.tool_by_hash.lookup(input.item_hash) else { return 0i64 }
+    // The native FishingHook does not expose its rod and victim together.
+    // Do not take a brew for a projectile we cannot deliver it through.
+    if (cat.tools[ti.to_u64()].flags & 64u32) == 0u32 { return 0i64 }
+    let td = read_tool_meta(cat, ti, input.meta_id)
+    if td.unreadable || tool_has_missing_ids(td) || tipped_level(cat, ti, td) == 0u8 { return 0i64 }
+    SPILL_UNIT * input.count.to_i64()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn tip_job(input: TcStack, id: u64, amount: i64) -> CastJob {
+    CastJob {
+        kind: TIP_CAST, consume_cast: true, switch_slots: false,
+        fluid_hash: if id == 0u64 { full_hash("minecraft:water") } else { tc_hash("potion") },
+        target_mb: amount, result_hash: input.item_hash, result_count: input.count,
+        result_key: id, base_key: 0u64, quality: 0u8, cool_ticks: 0i32, cool_total: 20i32,
+    }
+}
+
+// A normal tank holds a fluid type and volume. Only a bottle supplies the
+// actual registry key of a brew. Keep that key on the paid cooling job.
+priv fn pour_tip(mut st: TcLiveState, ni: u64, ev: marrow.EventContext, slot: u16, held: TcStack, input: TcStack)
+    -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    let pos = st.world.nodes[ni].pos
+    if st.save_blocked || !fluid_hand_matches(st, ev, slot, held, pos) || held.count != 1i32
+        || st.world.nodes[ni].cast.kind != 0u8 || tip_volume(st.cat, input) != TIP_BOTTLE { return false }
+    let brew = potion_identity(held)
+    let id = if brew == full_hash("minecraft:water") { 0u64 } else { brew }
+    let .Some(current) = tip_identity(input.meta_id) else { return false }
+    if brew == 0u64 || id == current || (id != 0u64 && !tip_supported(id)) { return false }
+    let job = tip_job(input, id, TIP_BOTTLE)
+    if !st.cat.fluid_by_hash.contains(job.fluid_hash) { return false }
+    let empty = TcStack.new(full_hash("minecraft:glass_bottle"), 0u32, 64u16, 1i32)
+    if (ev.flags & HK_CREATIVE) == 0u32 && !try_write_slot(mut st, ev.player_id, slot, empty) { return false }
+    begin_cast(mut st.world.nodes[ni], job)
+    let _ = st.world.nodes[ni].tank.fill(job.fluid_hash, TIP_BOTTLE, false)
+    play_snd(pos, "minecraft:item.bottle.empty", 0.8f32, 1.0f32)
+    true
+}
+
+priv fn with_tip(mid: u32, id: u64) -> u32 needs { marrow.WorldWrite } {
+    if mid == 0u32 || mid == META_INVALID { return 0u32 }
+    let p = component.ComponentPatch.new()
+    if id == 0u64 { component.ComponentPatch.remove_key(mut p, TIPPED_KEY) }
+    else {
+        let raw = [0u8; 8]
+        wire.put_u64_le(mut raw, 0u64, id)
+        component.ComponentPatch.set_key(mut p, TIPPED_KEY, raw)
+    }
+    let patch = component.encode_patch(p)
+    if patch.is_empty() { return 0u32 }
+    let updated = marrow.WorldWrite.component_merge(mid, patch.view_of())
+    if updated == META_INVALID || updated == mid { 0u32 } else { updated }
+}
+
+priv fn finish_tip(n: TcNode, cat: TcCatalog) -> u32 needs { marrow.WorldRead, marrow.WorldWrite } {
+    let input = n.items[0u64]
+    let job = n.cast
+    if job.kind != TIP_CAST || n.kind != .CastingTable || input.item_hash != job.result_hash
+        || input.count != job.result_count || tip_volume(cat, input) != job.target_mb { return 0u32 }
+    let .Some(current) = tip_identity(input.meta_id) else { return 0u32 }
+    if current == job.result_key || (job.result_key != 0u64 && !tip_supported(job.result_key)) { return 0u32 }
+    with_tip(input.meta_id, job.result_key)
+}
+
+// A vanilla tipped arrow supplies the whole assembly. It yields one
+// modular arrow and never the batch size of a fresh set of parts.
+priv fn quote_tipped_arrow(cat: TcCatalog, slot: u64, id: u64, rename: str) -> StationEval {
+    if id == 0u64 { return se_fail("This brew cannot be transferred") }
+    let .Some(ti) = cat.tool_by_hash.lookup(tc_hash("arrow")) else { return se_fail("Missing arrow design") }
+    if cat.tools[ti.to_u64()].part_count != 3u8 { return se_fail("Incompatible arrow design") }
+    let parts = ["flint", "wood", "feather"]
+    let mats = [IDX_NONE_U16; 5]
+    let i = 0u64
+    while i < parts.len() {
+        let .Some(mi) = cat.material_index(parts[i]) else { return se_fail("Missing arrow material") }
+        if !cat.accepts_part(mi, cat.tools[ti.to_u64()].parts[i]) { return se_fail("Incompatible arrow material") }
+        mats[i] = mi
+        i += 1u64
+    }
+    let td = ToolData.from_mats(mats, 3u8)
+    if tipped_level(cat, ti, td) == 0u8 { return se_fail("The flint point cannot hold a potion") }
+    td.custom_name = rename.trim().clone()
+    let consume = [0i32; 6]
+    consume[slot] = 1i32
+    StationEval {
+        ok: true, tool_idx: ti, tool_data: td, out_count: 1i32, output: .Tipped { id }, consume,
+        swap_return_part: IDX_NONE_U16, swap_return_mat: IDX_NONE_U16, swap_return_quality: 0u8,
+        message: "Convert tipped arrow".clone(),
+    }
+}

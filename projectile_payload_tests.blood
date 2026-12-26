@@ -1,0 +1,226 @@
+namespace tinkersconstruct
+
+priv fn test_tip(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, item: u64, id: str, mid: u32, instant: bool) -> TcStack {
+    let info = marrow.potion_info_empty()
+    info.flags = marrow.POTION_FLAG_HAS_EFFECTS
+    if instant { info.flags |= marrow.POTION_FLAG_INSTANT }
+    info.effect_count = 1u16
+    marrow.sim_add_potion(sim, id, info)
+    let details = marrow.sim_item_details_new(1u32, 0u32, 0u32, full_hash(id), 0u32, "Brew", "", [], [], "", "", [])
+    marrow.sim_set_item_details_for(sim, item, mid, move details)
+    TcStack.new(item, mid, 1u16, 1i32)
+}
+
+test "Projectile payload transforms one tipped arrow and resolves the fired brew after a confirmed hit" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    let pos = marrow.Vec3d { x: 8.5, y: 64.0, z: 7.0 }
+    let cow = marrow.sim_add_entity(sim, "minecraft:cow", 0i32, pos, 0.5f32, 1.5f32, 25.0f32)
+    let tipped = full_hash("minecraft:tipped_arrow")
+    let source = test_tip(sim, tipped, "minecraft:long_poison", 777u32, false)
+    let unsupported = test_tip(sim, tipped, "minecraft:harming", 778u32, true)
+    let brew = full_hash("minecraft:long_poison")
+    provide { marrow.SimHost(sim) } {
+        let state = TcLiveState.new_boxed()
+        let v = std.Box.view_of_mut<TcLiveState>(mut state)
+        let at = BlockCoord.new(0i32, 8i32, 64i32, 8i32)
+        let ni = v[0u64].world.put(TcNode.new(at, tc_hash("tinker_station"), .TinkerStation, 2u8, 0i64, false, false))
+        v[0u64].world.nodes[ni].items[1u64] = unsupported
+        assert !eval_station_live(v[0u64], ni).ok
+        v[0u64].world.nodes[ni].items[1u64] = source
+        let quote = eval_station_live(v[0u64], ni)
+        assert quote.ok && quote.output == StationOutput.Tipped { id: brew }
+        assert quote.consume == [0i32, 1i32, 0i32, 0i32, 0i32, 0i32] && quote.out_count == 1i32
+        let out = station_product(v[0u64].cat, quote)
+        assert out.item_hash == tc_hash("arrow") && tip_identity(out.meta_id) == .Some(brew)
+        assert !dry_projectile(v[0u64].cat, out.meta_id)
+        assert tip_duration(800i32, 1u8) == 100i32 && tip_duration(800i32, 2u8) == 200i32
+        assert tip_duration(800i32, 3u8) == 400i32 && tip_duration(800i32, 4u8) == 800i32
+        assert tip_duration(2i32, 1u8) == 1i32 && tip_duration(-1i32, 3u8) == -1i32
+        let meta = base_brew(brew)
+        assert meta != 0u32
+        let key = marrow.sim_item_meta_key(full_hash("minecraft:potion"), meta)
+        let poison = full_hash("minecraft:poison")
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut host: marrow.SimState| {
+            let effects = Vec.new<marrow.EntityEffect>()
+            effects.push(marrow.EntityEffect { effect_hash: poison, amplifier: 1i32, duration_ticks: 813i32,
+                flags: marrow.ENTITY_EFFECT_FLAG_AMBIENT | marrow.ENTITY_EFFECT_FLAG_VISIBLE })
+            let _ = host.world_ops.industry.potion_effects.insert(key, move effects)
+        })
+        let spec = test_flight_spec(v[0u64].cat, quote.tool_idx, quote.tool_data)
+        spec.meta_id = out.meta_id
+        let hit = shot_hit(spec, cow, pos)
+        release_tip(hit, 1u8)
+        hit.kind = marrow.PROJ_EV_POST_HURT
+        projectile_contact(mut v[0u64], hit)
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut host: marrow.SimState| {
+            assert host.entity_combat.entity_effects_ex.len() == 1u64
+            let effect = host.entity_combat.entity_effects_ex[0u64]
+            assert effect.entity_id == cow.bits && effect.effect_hash == poison
+            assert effect.amplifier == 1u8 && effect.duration_ticks == 101i32
+            assert effect.flags == (marrow.EFFECT_APPLY_AMBIENT | marrow.EFFECT_APPLY_SHOW_PARTICLES)
+        })
+    }
+}
+
+priv fn cool_tip(mut st: TcLiveState, ni: u64) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let tick = 1u64
+    while tick <= 20u64 {
+        let ev = tick_smeltery_world(mut st.world, st.cat, st.cfg, tick)
+        assert ev.has_pending_meta == (tick == 20u64)
+        complete_casts(mut st.world, st.cat, mut ev)
+        if tick < 20u64 { assert st.world.nodes[ni].items[1u64].is_empty() }
+        tick += 1u64
+    }
+}
+
+priv fn test_tip_pour(mut st: TcLiveState, ni: u64, fluid: u64, simulate: bool) -> i64 needs { marrow.WorldRead } {
+    prepare_cast_input(mut st.world.nodes[ni], st.cat)
+    let pos = st.world.nodes[ni].pos
+    world_fluid_fill(mut st.world, st.cat, pos, fluid, 1000i64, simulate)
+}
+
+test "Projectile payload casts five flint points per bottle and clears a single shot after reload" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    let bottle = test_tip(sim, full_hash("minecraft:potion"), "minecraft:swiftness", 788u32, false)
+    let brew = full_hash("minecraft:swiftness")
+    provide { marrow.SimHost(sim) } {
+        let state = TcLiveState.new_boxed()
+        let v = std.Box.view_of_mut<TcLiveState>(mut state)
+        v[0u64].save_blocked = false
+        let pos = BlockCoord.new(0i32, 8i32, 64i32, 8i32)
+        let ni = v[0u64].world.put(TcNode.new(pos, tc_hash("seared_table"), .CastingTable, 2u8, 0i64, false, false))
+        let .Some(ti) = v[0u64].cat.tool_by_hash.lookup(tc_hash("arrow")) else { assert false; return }
+        let td = ToolData.default_for(v[0u64].cat, ti)
+        td.mark = MakerMark.flat(99u64)
+        let mid = intern_tool_meta(v[0u64].cat, ti, td)
+        let arrows = TcStack.new(tc_hash("arrow"), mid, 64u16, 7i32)
+        assert marrow.WorldWrite.set_player_slot(1u32, 0u16, stack_to_sh(arrows))
+        use_casting_surface(mut v[0u64], ni, container_use(pos, arrows, false), 0u16, arrows)
+        assert v[0u64].world.nodes[ni].items[0u64] == arrows.with_count(5i32)
+        assert marrow.WorldRead.player_slot_get(1u32, 0u16).amount == 2i64
+        let liquid = tc_hash("potion")
+        assert test_tip_pour(mut v[0u64], ni, liquid, false) == 0i64
+        v[0u64].server_tick += 5u64
+        assert marrow.WorldWrite.set_player_slot(1u32, 0u16, stack_to_sh(bottle))
+        let pour = container_use(pos, bottle, false)
+        marrow.sim_set_faults(sim, marrow.SimFaultConfig.fail_next(marrow.SIM_FAULT_SET_PLAYER_SLOT, 1u16))
+        use_casting_surface(mut v[0u64], ni, pour, 0u16, bottle)
+        assert v[0u64].world.nodes[ni].cast.kind == 0u8 && marrow.WorldRead.player_slot_get(1u32, 0u16) == stack_to_sh(bottle)
+        use_casting_surface(mut v[0u64], ni, pour, 0u16, bottle)
+        assert v[0u64].world.nodes[ni].cast.result_key == brew
+        assert marrow.WorldRead.player_slot_get(1u32, 0u16).key.bits == full_hash("minecraft:glass_bottle")
+        assert world_fluid_drain(mut v[0u64].world, pos, liquid, 250i64, false).is_empty()
+        let .Some(metas) = export_inventory(v[0u64]) else { assert false; return }
+        let save = encode_world_save(v[0u64].world, metas)
+        assert marrow.Save.save_blob(TC_SAVE_BLOB_KEY, save.view_of())
+        let next = TcLiveState.new_boxed()
+        let u = std.Box.view_of_mut<TcLiveState>(mut next)
+        assert restore_world(mut u[0u64])
+        cool_tip(mut u[0u64], ni)
+        let out = u[0u64].world.nodes[ni].items[1u64]
+        assert out.count == 5i32 && tip_identity(out.meta_id) == .Some(brew)
+        assert read_tool_meta(u[0u64].cat, ti, out.meta_id).mark == MakerMark.flat(99u64)
+        u[0u64].world.nodes[ni].items[1u64] = TcStack.empty()
+        u[0u64].world.nodes[ni].items[0u64] = out.with_count(1i32)
+        let water = full_hash("minecraft:water")
+        assert test_tip_pour(mut u[0u64], ni, water, true) == 50i64
+        assert test_tip_pour(mut u[0u64], ni, water, false) == 50i64
+        cool_tip(mut u[0u64], ni)
+        let clean = u[0u64].world.nodes[ni].items[1u64]
+        assert clean.count == 1i32 && dry_projectile(u[0u64].cat, clean.meta_id)
+        assert read_tool_meta(u[0u64].cat, ti, clean.meta_id).mark == MakerMark.flat(99u64)
+    }
+}
+
+test "Projectile payload fills every glass point or none and shatters only on a useful dose" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    let at = marrow.Vec3d { x: 8.5, y: 64.0, z: 7.0 }
+    let cow = marrow.sim_add_entity(sim, "minecraft:cow", 0i32, at, 0.5f32, 1.5f32, 25.0f32)
+    provide { marrow.SimHost(sim) } {
+        let state = TcLiveState.new_boxed()
+        let v = std.Box.view_of_mut<TcLiveState>(mut state)
+        v[0u64].save_blocked = false
+        let pos = BlockCoord.new(0i32, 8i32, 64i32, 8i32)
+        let ni = v[0u64].world.put(TcNode.new(pos, tc_hash("seared_fuel_tank"), .Tank, 2u8, 1000i64, false, false))
+        let .Some(ti) = v[0u64].cat.tool_by_hash.lookup(tc_hash("arrow")) else { assert false; return }
+        let .Some(glass) = v[0u64].cat.material_index("glass") else { assert false; return }
+        let td = ToolData.default_for(v[0u64].cat, ti)
+        let plain = compute_tool_stats(v[0u64].cat, ti, td)
+        td.mats[0u64] = glass
+        assert tipped_level(v[0u64].cat, ti, td) == 0u8
+        assert compute_tool_stats(v[0u64].cat, ti, td).projectile_x100 == plain.projectile_x100 - 75i32
+        assert tool_tank_capacity(v[0u64].cat, ti, td) == 50i64
+        let spec = test_flight_spec(v[0u64].cat, ti, td)
+        let arrows = TcStack.new(tc_hash("arrow"), spec.meta_id, 64u16, 3i32)
+        assert marrow.WorldWrite.set_player_slot(1u32, 0u16, stack_to_sh(arrows))
+        let ev = container_use(pos, arrows, false)
+        let venom = tc_hash("venom")
+        assert v[0u64].world.nodes[ni].tank.fill(venom, 149i64, false) == 149i64
+        assert try_tool_tank(mut v[0u64], ev, 0u16, arrows, pos)
+        assert v[0u64].world.nodes[ni].tank.total_mb() == 149i64
+        assert v[0u64].world.nodes[ni].tank.fill(venom, 1i64, false) == 1i64
+        marrow.sim_set_faults(sim, marrow.SimFaultConfig.fail_next(marrow.SIM_FAULT_SET_PLAYER_SLOT, 1u16))
+        assert try_tool_tank(mut v[0u64], ev, 0u16, arrows, pos)
+        assert v[0u64].world.nodes[ni].tank.total_mb() == 150i64
+        assert try_tool_tank(mut v[0u64], ev, 0u16, arrows, pos)
+        assert v[0u64].world.nodes[ni].tank.total_mb() == 0i64
+        let paid = marrow.WorldRead.player_slot_get(1u32, 0u16)
+        assert paid.amount == 3i64
+        spec.meta_id = paid.aux_val.to_u32()
+        assert read_fluid_item_meta(v[0u64].cat, spec.meta_id) == FluidStack.new(venom, 50i64)
+        assert !dry_projectile(v[0u64].cat, spec.meta_id)
+        let hit = shot_hit(spec, cow, at)
+        hit.kind = marrow.PROJ_EV_POST_HURT
+        projectile_contact(mut v[0u64], hit)
+        spec.meta_id = with_tool_fluid(v[0u64].cat, arrows.meta_id, FluidStack.new(full_hash("minecraft:water"), 50i64))
+        let dry = shot_hit(spec, cow, at)
+        dry.kind = marrow.PROJ_EV_POST_HURT
+        projectile_contact(mut v[0u64], dry)
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut host: marrow.SimState| {
+            assert host.entity_combat.projectiles[0u64].discarded && !host.entity_combat.projectiles[1u64].discarded
+            assert host.entity_combat.entity_effects_ex.len() == 2u64
+            let first = host.entity_combat.entity_effects_ex[0u64]
+            let second = host.entity_combat.entity_effects_ex[1u64]
+            assert first.effect_hash == full_hash("minecraft:poison") && first.duration_ticks == 100i32
+            assert second.effect_hash == full_hash("minecraft:strength") && second.duration_ticks == 200i32
+        })
+    }
+}
+
+test "Projectile payload spends a piercing dose once and keeps the bounce and Holy record" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    let at = marrow.Vec3d { x: 8.5, y: 64.0, z: 7.0 }
+    let cow = marrow.sim_add_entity(sim, "minecraft:cow", 0i32, at, 0.5f32, 1.5f32, 25.0f32)
+    let arrow = marrow.sim_add_entity(sim, "minecraft:arrow", 0i32, at, 0.2f32, 0.2f32, 1.0f32)
+    provide { marrow.SimHost(sim) } {
+        let state = TcLiveState.new_boxed()
+        let v = std.Box.view_of_mut<TcLiveState>(mut state)
+        let .Some(ti) = v[0u64].cat.tool_by_hash.lookup(tc_hash("arrow")) else { assert false; return }
+        let .Some(bone) = v[0u64].cat.material_index("bone") else { assert false; return }
+        let .Some(glass) = v[0u64].cat.material_index("glass") else { assert false; return }
+        let td = ToolData.default_for(v[0u64].cat, ti)
+        td.mats[0u64] = glass
+        td.mats[1u64] = bone
+        let spec = test_flight_spec(v[0u64].cat, ti, td)
+        assert spec.pierce_level == 1u8
+        spec.meta_id = with_tool_fluid(v[0u64].cat, spec.meta_id, FluidStack.new(tc_hash("venom"), 50i64))
+        let hit = shot_hit(spec, cow, at)
+        hit.kind = marrow.PROJ_EV_POST_HURT
+        hit.projectile = arrow
+        assert write_shot_state(arrow, HOLY_CHECKED | 2u16)
+        projectile_contact(mut v[0u64], hit)
+        assert shot_state(arrow) == .Some(SMASH_SPENT | HOLY_CHECKED | 2u16)
+        projectile_contact(mut v[0u64], hit)
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut host: marrow.SimState| {
+            assert host.entity_combat.entity_effects_ex.len() == 2u64
+        })
+    }
+}

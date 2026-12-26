@@ -339,7 +339,7 @@ pub fn MultiTank.move_to_bottom(mut t: MultiTank, idx: u8) -> bool {
 /// Active pending casting recipe resolution stored on a `CastingTable` or `CastingBasin`.
 @derive(Copy, Eq)
 pub struct CastJob {
-    /// `0=none, 1=item, 2=material_part, 3=composite_part, 4=tool, 5=bucket_fill, 6=container_fill`.
+    /// `0=none, 1=item, 2=material_part, 3=composite_part, 4=tool, 5=bucket_fill, 6=container_fill, 7=tipping`.
     pub kind: u8
     /// True if input cast is consumed on completion.
     pub consume_cast: bool
@@ -353,7 +353,7 @@ pub struct CastJob {
     pub result_hash: u64
     /// Result count.
     pub result_count: i32
-    /// Stable material keys survive catalog rebuilds while the mold is cooling.
+    /// Stable result material or potion key. A clearing job stores zero.
     pub result_key: u64
     /// Optional composite input or shield core.
     pub base_key: u64
@@ -769,6 +769,9 @@ priv fn match_pour(cat: TcCatalog, is_basin: bool, is_scorched: bool, cast: TcSt
     if fluid_hash == 0u64 { return CastJob.empty() }
     let ch = if cast.is_empty() { 0u64 } else { cast.item_hash }
     if is_scorched && ch == 0u64 { return CastJob.empty() }
+    if !is_basin && contents is .Some(tip) && tip.fluid_hash == tc_hash("potion") && cat.tool_by_hash.contains(ch)
+        && fluid_hash == full_hash("minecraft:water") { return tip_job(cast, 0u64, tip.amount) }
+    if cast.count > 1i32 && cat.tool_by_hash.contains(ch) { return CastJob.empty() }
     if ch != 0u64 && cat.container_fills.lookup(ch) is .Some(rule) {
         return container_cast(cat, is_basin, cast, rule, fluid_hash, contents)
     }
@@ -945,6 +948,12 @@ pub fn world_fluid_fill(mut w: TcWorld, cat: TcCatalog, pos: BlockCoord, fluid_h
 }
 
 @budget(max_heap_allocs: 0)
+priv fn begin_cast(mut node: TcNode, job: CastJob) {
+    node.cast = job
+    node.tank = MultiTank.new(job.target_mb, 1u8)
+}
+
+@budget(max_heap_allocs: 0)
 priv fn fill_from_source(mut w: TcWorld, cat: TcCatalog, pos: BlockCoord, fluid_hash: u64, amount: i64, simulate: bool, grade: u8) -> i64 {
     if fluid_hash == 0u64 || amount <= 0i64 { return 0i64 }
     let .Some(port) = w.find(pos) else { return 0i64 }
@@ -961,8 +970,7 @@ priv fn fill_from_source(mut w: TcWorld, cat: TcCatalog, pos: BlockCoord, fluid_
             if job.kind == 0u8 || job.target_mb <= 0i64 { return 0i64 }
             if simulate { return std.num.min(amount, job.target_mb) }
             if job.kind >= 2u8 && job.kind <= 4u8 { job.quality = grade }
-            w.nodes[ni].cast = job
-            w.nodes[ni].tank = MultiTank.new(job.target_mb, 1u8)
+            begin_cast(mut w.nodes[ni], job)
         } else if w.nodes[ni].cast.fluid_hash != fluid_hash { return 0i64 }
     }
     let got = w.nodes[ni].tank.fill(fluid_hash, amount, simulate)
@@ -986,7 +994,8 @@ pub fn world_fluid_drain(mut w: TcWorld, pos: BlockCoord, want_fluid: u64, max_a
     } else { want_fluid }
     let .Some(ni) = tank_owner(w, port) else { return FluidStack.empty() }
     let casting = w.nodes[ni].kind == .CastingTable || w.nodes[ni].kind == .CastingBasin
-    if casting && w.nodes[ni].cast.cool_ticks > 0i32 { return FluidStack.empty() }
+    if casting && (w.nodes[ni].cast.cool_ticks > 0i32
+        || (w.nodes[ni].cast.kind == TIP_CAST && w.nodes[ni].cast.result_key != 0u64)) { return FluidStack.empty() }
     let got = w.nodes[ni].tank.drain(fluid, max_amount, simulate)
     if !got.is_empty() && !simulate {
         if casting && w.nodes[ni].tank.count == 0u8 { w.nodes[ni].cast = CastJob.empty() }
@@ -1373,7 +1382,7 @@ pub fn tick_smeltery_world(mut w: TcWorld, cat: TcCatalog, cfg: TcConfig, tick: 
                     // inputs intact. Resolve only when cooling is complete.
                     let result_mat: u16 = cat.mat_by_hash.lookup(job.result_key) ?? IDX_NONE_U16
                     let base_mat: u16 = cat.mat_by_hash.lookup(job.base_key) ?? IDX_NONE_U16
-                    if (job.result_key != 0u64 && result_mat == IDX_NONE_U16)
+                    if (job.kind != TIP_CAST && job.result_key != 0u64 && result_mat == IDX_NONE_U16)
                         || (job.base_key != 0u64 && base_mat == IDX_NONE_U16)
                         || w.nodes[ni].items.len() < 2u64 || !w.nodes[ni].items[1u64].is_empty() {
                         ni += 1u64
@@ -1391,6 +1400,9 @@ pub fn tick_smeltery_world(mut w: TcWorld, cat: TcCatalog, cfg: TcConfig, tick: 
                         ev.has_pending_meta = true
                     } else if job.kind == 6u8 {
                         w.nodes[ni].pending_cast_meta = 3u8 // fluid container
+                        ev.has_pending_meta = true
+                    } else if job.kind == TIP_CAST {
+                        w.nodes[ni].pending_cast_meta = 4u8
                         ev.has_pending_meta = true
                     }
                     if w.nodes[ni].pending_cast_meta == 0u8 {
@@ -1465,6 +1477,7 @@ priv fn cast_metadata(n: TcNode, cat: TcCatalog) -> u32 needs { marrow.WorldRead
         return intern_tool_meta(cat, ti, td)
     }
     if n.pending_cast_meta == 3u8 { return finish_container_cast(n, cat) }
+    if n.pending_cast_meta == 4u8 { return finish_tip(n, cat) }
     0u32
 }
 

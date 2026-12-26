@@ -18,14 +18,16 @@ priv struct StorageLayout {
 priv const BULK_START: u64 = 15u64
 priv const STRAP_START: u64 = 36u64
 priv const SMELTING_START: u64 = STRAP_START + 5u64
-// Existing leggings keep their slot identities. The nine extra pockets
-// follow all previous compartments on disk, before the strap in the UI.
+// Overflow follows every existing compartment on disk, before the strap
+// in the UI. Two paid ranks, a trimmed shulker shell and a blood coating
+// can provide 36 + 9 + 9 + 3 pockets in addition to five straps.
 priv const EXTRA_POCKETS: u64 = SMELTING_START + 8u64
-priv const GEAR_ROWS: u64 = STRAP_START + 9u64 + 5u64
+priv const MAX_POCKETS: u64 = 57u64
+priv const GEAR_ROWS: u64 = MAX_POCKETS + 5u64
 
 @budget(max_heap_allocs: 0)
-priv fn empty_gear_rows() -> [marrow.ContainerSlot; 50] {
-    [marrow.container_slot_empty(); 50]
+priv fn empty_gear_rows() -> [marrow.ContainerSlot; 62] {
+    [marrow.container_slot_empty(); 62]
 }
 
 @budget(max_heap_allocs: 0)
@@ -80,13 +82,7 @@ priv fn ordinary_storage(cat: TcCatalog, ti: u16, td: ToolData) -> StorageLayout
         return StorageLayout { kind: .Sleeves, main: std.num.min(3u8, ranks).to_u64() * 3u64, reserve: 0u64, smelting: 0u8 }
     }
     if tool.armor_slot == 3u8 {
-        let mi = find_mod_or_none(cat.mod_by_hash, "pockets")
-        let layout = bag_layout(std.num.min(2u8, tool_applied_level(td, mi)).to_u64() * 18u64)
-        let shell = find_mod_or_none(cat.mod_by_hash, "shell_storage")
-        if tool_mod_level(cat, ti, td, shell) != 0u8 || tool_applied_level(td, shell) != 0u8 { layout.main += 9u64 }
-        let strap = find_mod_or_none(cat.mod_by_hash, "shield_strap")
-        layout.reserve = std.num.min(5u8, tool_applied_level(td, strap)).to_u64()
-        return layout
+        return leg_storage(cat, ti, td)
     }
     if slime_launcher(tool) {
         let slots = std.num.min(5u8, tool_applied_level(td, cat.m_sliver)).to_u64() * 3u64
@@ -103,23 +99,56 @@ priv fn ordinary_storage(cat: TcCatalog, ti: u16, td: ToolData) -> StorageLayout
     }
 }
 
+@budget(max_heap_allocs: 0)
+priv fn leg_storage(cat: TcCatalog, ti: u16, td: ToolData) -> StorageLayout {
+    let pockets = find_mod_or_none(cat.mod_by_hash, "pockets")
+    let shell = find_mod_or_none(cat.mod_by_hash, "shell_storage")
+    let strap = find_mod_or_none(cat.mod_by_hash, "shield_strap")
+    let rows = 0u64
+    let straps = 0u64
+    let shulker = 0u64
+    let base = false
+    let reverted = false
+    let cursor = trait_cursor()
+    cursor.include_disabled = true
+    while true {
+        let .Some(entry) = next_trait(cat, ti, td, mut cursor) else { break }
+        if entry.level == 0u8 { continue }
+        if entry.mod_idx == pockets { rows += entry.level.to_u64() }
+        else if entry.mod_idx == strap { straps += entry.level.to_u64() }
+        else if entry.mod_idx == shell { base = true }
+        else if entry.mod_idx == cat.m_shulker_box { shulker += entry.level.to_u64() }
+        else if entry.mod_idx == cat.m_reverted { reverted = true }
+    }
+    let slots = std.num.min(2u64, rows) * 18u64
+    if base { slots += 9u64 }
+    if shulker > 0u64 { slots += 3u64 * (1u64 + shulker) }
+    if reverted && cat.tools[ti.to_u64()].behavior == "slime_leggings" { slots += 3u64 }
+    let layout = bag_layout(std.num.min(MAX_POCKETS, slots))
+    layout.reserve = std.num.min(5u64, straps)
+    layout
+}
+
+// Removing a material can shrink a compartment just like removing a
+// modifier. Check the occupied physical addresses, even for a sparse bag.
+priv fn retained_storage(cat: TcCatalog, ti: u16, before: ToolData, after: ToolData) -> bool needs { marrow.WorldRead } {
+    if before.source_meta == 0u32 { return true }
+    let old = gear_storage(cat, ti, before)
+    let next = gear_storage(cat, ti, after)
+    if next.main >= old.main && next.reserve >= old.reserve && next.smelting >= old.smelting { return true }
+    let rows = empty_gear_rows()
+    storage_read(before.source_meta, next, mut rows).is_some()
+}
+
 priv fn detach_modifier(cat: TcCatalog, ti: u16, mut td: ToolData, mi: u16, all: bool) -> bool needs { marrow.WorldRead } {
     if mi.to_u64() >= cat.modifiers.len() { return false }
-    let id = cat.modifiers[mi.to_u64()].id
-    if mi == cat.m_rebalanced {
-        let next = ToolData.clone_of(td)
-        if !tool_remove_mod(mut next, mi, all) || !balanced_slots_fit(cat, ti, next) { return false }
-        td = move next
-        return true
-    }
     if mi == cat.m_soulbound && tool_applied_level(td, find_mod_or_none(cat.mod_by_hash, "soul_belt")) > 0u8 { return false }
     if mi == cat.m_slimeball && tool_applied_level(td, cat.m_sliver) > 0u8 { return false }
-    if td.source_meta != 0u32 && (mi == cat.m_smelting || id == "shell_storage" || id == "pockets" || id == "sleeves" || id == "shield_strap"
-        || id == "trick_quiver" || id == "bulk_quiver" || id == "item_frame" || id == "minimap" || mi == cat.m_sliver) {
+    if mi == cat.m_rebalanced || mi == cat.m_reverted || td.source_meta != 0u32 {
         let next = ToolData.clone_of(td)
         if !tool_remove_mod(mut next, mi, all) { return false }
-        let rows = empty_gear_rows()
-        if storage_read(td.source_meta, gear_storage(cat, ti, next), mut rows).is_none() { return false }
+        if (mi == cat.m_rebalanced || mi == cat.m_reverted) && !balanced_slots_fit(cat, ti, next) { return false }
+        if !retained_storage(cat, ti, td, next) { return false }
         td = move next
         return true
     }
@@ -147,7 +176,7 @@ priv fn storage_open(meta: u32, layout: StorageLayout, mut rows: [marrow.Contain
     -> Option<u64> needs { marrow.WorldRead } {
     oven = [marrow.container_slot_empty(); 8]
     if layout.smelting == 0u8 && layout.main <= STRAP_START { return storage_rows(meta, layout, mut rows) }
-    let all = [marrow.container_slot_empty(); 58]
+    let all = [marrow.container_slot_empty(); 70]
     let n = storage_rows(meta, layout, mut all)?
     let count = 0u64
     let reserve = 0u64
@@ -208,7 +237,7 @@ priv fn storage_rows(meta: u32, layout: StorageLayout, mut rows: [marrow.Contain
 
 priv fn storage_write(after: u32, rows: [marrow.ContainerSlot], oven: [marrow.ContainerSlot; 8]) -> u32 needs { marrow.WorldWrite } {
     if rows.len() > GEAR_ROWS { return META_INVALID }
-    let all = [marrow.container_slot_empty(); 58]
+    let all = [marrow.container_slot_empty(); 70]
     let n = rows.len()
     let i = 0u64
     while i < oven.len() {

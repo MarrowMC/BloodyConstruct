@@ -686,9 +686,23 @@ pub fn compute_tool_stats(cat: TcCatalog, tool_idx: u16, td: ToolData) -> ToolSt
     let ss = cat.tools[ti].slot_soul.to_i32() + td.bonus_soul.to_i32() - td.used_soul.to_i32()
     let vis: u32 = 0u32
 
+    let reverted = false
     let cursor = trait_cursor()
     while true {
         let .Some(me) = next_trait(cat, tool_idx, td, mut cursor) else { break }
+        // Historical slot counts are a fixed adjustment, even on trimmed
+        // or rebalanced armor. The wings lost only one upgrade.
+        if me.mod_idx == cat.m_reverted {
+            if !reverted && me.level > 0u8 {
+                reverted = true
+                fx.upgrades += 1i32
+                if cat.tools[ti].behavior != "slime_wings" {
+                    fx.upgrades += 1i32
+                    fx.abilities -= 1i32
+                }
+            }
+            continue
+        }
         if cursor.applied && me.mod_idx == cat.m_rebalanced && me.level > 0u8 {
             balance_slots(cat.tools[ti].behavior, me.flags, mut fx.upgrades, mut fx.abilities, mut fx.defenses)
         }
@@ -1323,6 +1337,10 @@ priv fn fill_tool_mcp1_base(mut p: component.ComponentPatch, cat: TcCatalog, too
     let raw: Vec<u8> = encode_bound_record(cat, tool_idx, td, .Equipment)
     if raw.is_empty() { return false }
     reset_equipment_effects(mut p, td)
+    if td.source_meta != 0u32 && ((cat.tools[tool_idx.to_u64()].flags & 64u32) != 0u32
+        || cat.tools[tool_idx.to_u64()].behavior == "fishing_rod") && tipped_level(cat, tool_idx, td) == 0u8 {
+        component.ComponentPatch.remove_key(mut p, TIPPED_KEY)
+    }
     component.ComponentPatch.set_key(mut p, KEY_TC_TOOL, raw.view_of())
     let rem = if td.broken { 0i32 } else { std.num.max(0i32, st.max_dur - td.damage) }
     primary_bar(mut p, rem, st.max_dur)
@@ -1623,6 +1641,15 @@ pub fn read_retex_meta(cat: TcCatalog, meta_id: u32) -> str needs { marrow.World
     s[(ei + 1u64)..s.len()].trim().clone()
 }
 
+/// A station produces ordinary equipment, a charged carrier or one
+/// converted vanilla arrow. A carrier can never reproduce a paid potion.
+@derive(Copy, Eq)
+pub enum StationOutput {
+    Tool
+    Bundle { shots: i32 }
+    Tipped { id: u64 }
+}
+
 /// Result of evaluating a Tinker Station / Anvil operation (pure, zero side effects).
 pub struct StationEval {
     /// True when a valid output is produced.
@@ -1631,8 +1658,8 @@ pub struct StationEval {
     pub tool_idx: u16
     /// Output `ToolData`.
     pub tool_data: ToolData
-    /// Bundle charges are distinct from the number of physical items.
-    pub bundle_shots: Option<i32>
+    /// The component payload to issue with the finished item.
+    pub output: StationOutput
     /// Physical output count, including material-dependent projectile batches.
     pub out_count: i32
     /// Count consumed from each of the 6 station slots (`0` = center tool, `1..=5` = inputs).
@@ -1651,7 +1678,7 @@ priv fn se_fail(msg: str) -> StationEval {
     StationEval {
         ok: false, tool_idx: IDX_NONE_U16,
         tool_data: ToolData.from_mats([IDX_NONE_U16; 5], 0u8),
-        out_count: 0i32, bundle_shots: .None, consume: [0i32; 6],
+        out_count: 0i32, output: .Tool, consume: [0i32; 6],
         swap_return_part: IDX_NONE_U16, swap_return_mat: IDX_NONE_U16, swap_return_quality: 0u8,
         message: msg.clone(),
     }
@@ -1770,6 +1797,15 @@ priv fn station_recipe(
     // ---- Case A: Tool Assembly (center slot empty, 2..5 parts in slots 1..=max_in) ----
     if slots[0u64].is_empty() {
         if non_empty == 0u64 { return se_fail("") }
+        if non_empty == 1u64 {
+            let slot = 1u64
+            while slot <= max_in {
+                if slots[slot].item_hash == full_hash("minecraft:tipped_arrow") {
+                    return quote_tipped_arrow(cat, slot, choice.potion[slot], rename)
+                }
+                slot += 1u64
+            }
+        }
         let ti = (cat.assembly.first.lookup(key) ?? IDX_NONE_U16).to_u64()
         while ti < cat.tools.len() {
             let pc: u64 = cat.tools[ti].part_count.to_u64()
@@ -1817,7 +1853,7 @@ priv fn station_recipe(
                     let out_count = if is_ammo { ammo_batch(cat, ti, td) } else { 1i32 }
                     return StationEval {
                         ok: true, tool_idx: ti.to_u16(), tool_data: td,
-                        out_count, bundle_shots: .None,
+                        out_count, output: .Tool,
                         consume: cons, swap_return_part: IDX_NONE_U16, swap_return_mat: IDX_NONE_U16, swap_return_quality: 0u8,
                         message: "Build ${cat.tools[ti].name}",
                     }
@@ -1843,7 +1879,7 @@ priv fn station_recipe(
             let td: ToolData = ToolData.clone_of(center_td)
             if !rn.is_empty() { td.custom_name = rn }
             return StationEval {
-                ok: true, tool_idx: tidx, tool_data: td, out_count: 1i32, bundle_shots: .None,
+                ok: true, tool_idx: tidx, tool_data: td, out_count: 1i32, output: .Tool,
                 consume: [1i32, 0i32, 0i32, 0i32, 0i32, 0i32],
                 swap_return_part: IDX_NONE_U16, swap_return_mat: IDX_NONE_U16, swap_return_quality: 0u8,
                 message: if engraving { "Apply mark".clone() } else { "Rename tool".clone() },
@@ -1880,7 +1916,7 @@ priv fn station_recipe(
                 if !rn.is_empty() { td.custom_name = rn }
                 cons[si] = 1i32
                 return StationEval {
-                    ok: true, tool_idx: tidx, tool_data: td, out_count: 1i32, bundle_shots: .None, consume: cons,
+                    ok: true, tool_idx: tidx, tool_data: td, out_count: 1i32, output: .Tool, consume: cons,
                     swap_return_part: IDX_NONE_U16, swap_return_mat: IDX_NONE_U16, swap_return_quality: 0u8,
                     message: "Repair with kit".clone(),
                 }
@@ -1942,7 +1978,7 @@ priv fn station_recipe(
                 message = if td.xp < center_td.xp { "${message} + ${loss} mining XP" } else { "Costs ${loss} mining XP" }
             }
             return StationEval {
-                ok: true, tool_idx: tidx, tool_data: td, out_count: 1i32, bundle_shots: .None, consume: cons,
+                ok: true, tool_idx: tidx, tool_data: td, out_count: 1i32, output: .Tool, consume: cons,
                 swap_return_part: if old_mat == IDX_NONE_U16 { IDX_NONE_U16 } else { pi },
                 swap_return_mat: old_mat, swap_return_quality: old_quality,
                 message,
@@ -1957,7 +1993,7 @@ priv fn station_recipe(
             td.bonus_abl += 1i16
             cons[si] = 1i32
             return StationEval {
-                ok: true, tool_idx: tidx, tool_data: td, out_count: 1i32, bundle_shots: .None, consume: cons,
+                ok: true, tool_idx: tidx, tool_data: td, out_count: 1i32, output: .Tool, consume: cons,
                 swap_return_part: IDX_NONE_U16, swap_return_mat: IDX_NONE_U16, swap_return_quality: 0u8,
                 message: "+1 Upgrade & Ability slot".clone(),
             }
@@ -1976,7 +2012,7 @@ priv fn station_recipe(
                 if mi == cat.m_luck { record_luck_rank(mut td, mi, cost.slot_kind == SLOT_UPGRADE) }
                 cons[si] = 1i32
                 return StationEval {
-                    ok: true, tool_idx: tidx, tool_data: td, out_count: 1i32, bundle_shots: .None, consume: cons,
+                    ok: true, tool_idx: tidx, tool_data: td, out_count: 1i32, output: .Tool, consume: cons,
                     swap_return_part: IDX_NONE_U16, swap_return_mat: IDX_NONE_U16, swap_return_quality: 0u8,
                     message: "Apply ${cat.modifiers[mi.to_u64()].name}",
                 }
@@ -2018,7 +2054,7 @@ priv fn station_recipe(
             if all_rep && total_used > 0i32 {
                 if !rn.is_empty() { td.custom_name = rn }
                 return StationEval {
-                    ok: true, tool_idx: tidx, tool_data: td, out_count: 1i32, bundle_shots: .None, consume: cons,
+                    ok: true, tool_idx: tidx, tool_data: td, out_count: 1i32, output: .Tool, consume: cons,
                     swap_return_part: IDX_NONE_U16, swap_return_mat: IDX_NONE_U16, swap_return_quality: 0u8,
                     message: "Repair tool".clone(),
                 }
@@ -2097,7 +2133,7 @@ priv fn station_recipe(
                         record_rank_slot(cat, mut td, mr.mod_idx, mr.slot_cost)
                         if !rn.is_empty() { td.custom_name = rn }
                         return StationEval {
-                            ok: true, tool_idx: tidx, tool_data: td, out_count: 1i32, bundle_shots: .None, consume: cons,
+                            ok: true, tool_idx: tidx, tool_data: td, out_count: 1i32, output: .Tool, consume: cons,
                             swap_return_part: IDX_NONE_U16, swap_return_mat: IDX_NONE_U16, swap_return_quality: 0u8,
                             message: "+ ${cat.modifiers[mr.mod_idx.to_u64()].name}",
                         }
@@ -2167,7 +2203,7 @@ priv fn station_recipe(
                 cons[0u64] = 1i32
                 cons[si] = use_n
                 return StationEval {
-                    ok: true, tool_idx: tidx, tool_data: td, out_count: 1i32, bundle_shots: .None, consume: cons,
+                    ok: true, tool_idx: tidx, tool_data: td, out_count: 1i32, output: .Tool, consume: cons,
                     swap_return_part: IDX_NONE_U16, swap_return_mat: IDX_NONE_U16, swap_return_quality: 0u8,
                     message: if rem_p > 0u16 { payment_balance(cat, ir.mod_idx, needed - rem_p) }
                         else { "+ ${cat.modifiers[ir.mod_idx.to_u64()].name}" },
@@ -2398,10 +2434,10 @@ pub fn intern_creative_slot_meta(slot_name: str, slot_kind: u8) -> u32 needs { m
 priv fn station_product(cat: TcCatalog, ev: StationEval) -> TcStack needs { marrow.WorldRead, marrow.WorldWrite } {
     if !ev.ok || ev.tool_idx.to_u64() >= cat.tools.len() { return TcStack.empty() }
     let base = cat.tools[ev.tool_idx.to_u64()].item_hash
-    let (item, mid) = if ev.bundle_shots is .Some(n) {
-        (bundle_hash(base), bind_bundle(cat, ev.tool_idx, ev.tool_data, n))
-    } else {
-        (base, intern_tool_meta(cat, ev.tool_idx, ev.tool_data))
+    let (item, mid) = match ev.output {
+        .Bundle { shots } => (bundle_hash(base), bind_bundle(cat, ev.tool_idx, ev.tool_data, shots)),
+        .Tipped { id } => (base, with_tip(intern_tool_meta(cat, ev.tool_idx, ev.tool_data), id)),
+        .Tool => (base, intern_tool_meta(cat, ev.tool_idx, ev.tool_data)),
     }
     if item == 0u64 || mid == 0u32 || mid == META_INVALID { return TcStack.empty() }
     TcStack.new(item, mid, cat.max_stack_of(item), ev.out_count)
