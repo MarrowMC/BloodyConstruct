@@ -1,0 +1,103 @@
+namespace tinkersconstruct
+
+test "Fire spills bind tagged providers once and honor exclusions without losing tanks or casts" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    let ethanol = full_hash("base:fuel")
+    let chemical = full_hash("base:solvent")
+    let ambiguous = full_hash("base:mixed")
+    let lava = full_hash("minecraft:lava")
+    let milk = full_hash("minecraft:milk")
+    let brew = tc_hash("potion_turtle_master")
+    marrow.sim_set_registry_ids(sim, full_hash("minecraft:fluid"), ["base:fuel", "base:solvent", "base:mixed", "minecraft:lava", "minecraft:milk"])
+    let .Some(info) = marrow.vanilla_fluid_info(lava) else { assert false; return }
+    for hash in [ethanol, chemical, ambiguous] { marrow.sim_set_fluid_info(sim, hash, info) }
+    marrow.sim_add_named_tag(sim, marrow.TAG_KIND_FLUID, "c:ethanol", [ethanol, ambiguous, lava])
+    marrow.sim_add_named_tag(sim, marrow.TAG_KIND_FLUID, "forge:ethanol", [ethanol])
+    marrow.sim_add_named_tag(sim, marrow.TAG_KIND_FLUID, "forge:acetaldehyde", [chemical, ambiguous])
+    marrow.sim_add_named_tag(sim, marrow.TAG_KIND_ITEM, "tconstruct:spilling/exclude", [ethanol])
+    provide { marrow.SimHost(sim) } {
+        brew_spill_fixture(sim)
+        let .Ok(before) = load_material_catalog() else { assert false; return }
+        assert spill_unit(before, ambiguous) == 0i64
+        for row in [(ethanol, 2u8, 6u8), (chemical, 3u8, 6u8), (lava, 1u8, 4u8)] {
+            let .Burn { damage, seconds, glow } = reaction(before, row.0) else { assert false; return }
+            assert !glow && row.1 == damage && row.2 == seconds
+        }
+        marrow.sim_add_named_tag(sim, marrow.TAG_KIND_FLUID, "tconstruct:spilling/exclude", [lava, chemical, milk, brew])
+        let cat = match load_material_catalog() { .Ok(loaded) => loaded, .Err(err) => { assert false; return } }
+        bind_spill_effects(mut cat)
+        for hash in [lava, chemical, milk, brew] {
+            assert cat.fluid_by_hash.contains(hash)
+            assert spill_unit(cat, hash) == 0i64 && !block_dose(cat, hash)
+        }
+        assert milk_fluid(cat, milk) && milk_fluid(cat, tc_hash("milk"))
+        assert cat.brew_by_fluid.contains(brew)
+        assert spill_unit(cat, ethanol) == 50i64
+    }
+}
+
+test "Fire spills round ignition to seconds, preserve active fire and still expose blazing targets" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    let cow = burst_mob(sim, 8.5, 64.0, 7.5)
+    let at = marrow.Vec3d { x: 8.5, y: 64.0, z: 6.5 }
+    let blaze = marrow.sim_add_entity(sim, "minecraft:blaze", 0i32, at, 0.4f32, 1.4f32, 20.0f32)
+    marrow.sim_set_entity_effects(sim, blaze, [standard_status(full_hash("minecraft:glowing"), 45i32, 0u8)])
+    provide { marrow.SimHost(sim) } {
+        let state = TcLiveState.new_boxed()
+        let v = std.Box.view_of_mut<TcLiveState>(mut state)
+        let _ = v[0u64].cat.fire_immune_types.insert(full_hash("minecraft:blaze"))
+        let _ = mining_equip(v[0u64].cat, "swasher", 0i32)
+        let held = sh_to_stack(v[0u64].cat, marrow.WorldRead.player_slot_get(1u32, 0u16))
+        let lava = FluidStack.new(full_hash("minecraft:lava"), 19i64)
+        assert spill_remaining(mut v[0u64], held, cow, lava, 1i64) == 0i64
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut host: marrow.SimState| {
+            assert host.ei.fire_ticks.lookup(cow.bits) == .Some(40i32)
+        })
+        assert marrow.WorldWrite.entity_set_fire(cow, 300i32)
+        marrow.sim_set_entity_flags(sim, cow, marrow.ENTITY_FLAG_LIVING | marrow.ENTITY_FLAG_ON_FIRE)
+        lava.amount = 100i64
+        assert spill_remaining(mut v[0u64], held, cow, lava, 1i64) == 50i64
+        assert spill_remaining(mut v[0u64], held, blaze, lava, 1i64) == 100i64
+        let blood = FluidStack.new(tc_hash("blazing_blood"), 100i64)
+        assert spill_remaining(mut v[0u64], held, blaze, blood, 1i64) == 50i64
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut host: marrow.SimState| {
+            assert host.ei.fire_ticks.lookup(cow.bits) == .Some(300i32) && !host.ei.fire_ticks.contains(blaze.bits)
+            assert host.automation.damage_ex_calls.len() == 2u64
+            assert host.automation.damage_ex_calls[1u64].damage_type == tc_hash("fluid_fire_melee")
+            assert host.automation.damage_ex_calls[1u64].amount == 1.0f32
+            assert host.entity_combat.entity_effects_ex.len() == 1u64
+            let effect = host.entity_combat.entity_effects_ex[0u64]
+            assert effect.effect_hash == full_hash("minecraft:glowing") && effect.duration_ticks == 145i32
+        })
+    }
+}
+
+test "Fire spills require a full shot and a permitted, supported face for fire or glow" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    light_fixture(sim)
+    provide { marrow.SimHost(sim) } {
+        let state = TcLiveState.new_boxed()
+        let v = std.Box.view_of_mut<TcLiveState>(mut state)
+        v[0u64].save_blocked = false
+        for row in [(full_hash("minecraft:lava"), 760u32), (tc_hash("blazing_blood"), 767u32)] {
+            let hit = glass_block_hit(sim, v[0u64].cat, row.0)
+            let amount = FluidStack.new(row.0, 50i64)
+            assert !release_smashing(mut v[0u64], hit, FluidStack.new(row.0, 49i64), false)
+            marrow.sim_set_player_may_interact(sim, 1u32, 0i32, 8i32, 65i32, 7i32, false)
+            assert !release_smashing(mut v[0u64], hit, amount, false)
+            marrow.sim_set_player_may_interact(sim, 1u32, 0i32, 8i32, 65i32, 7i32, true)
+            marrow.sim_set_block_can_survive(sim, 0i32, 8i32, 65i32, 7i32, row.1, 0u32)
+            assert !release_smashing(mut v[0u64], hit, amount, false)
+            let mask = marrow.BLOCK_CHECK_LOADED | marrow.BLOCK_CHECK_IN_BOUNDS | marrow.BLOCK_CHECK_CAN_SURVIVE
+            marrow.sim_set_block_can_survive(sim, 0i32, 8i32, 65i32, 7i32, row.1, mask)
+            assert release_smashing(mut v[0u64], hit, amount, false)
+            assert marrow.WorldRead.get_block(0i32, 8i32, 65i32, 7i32) == row.1
+            marrow.WorldWrite.set_block(0i32, 8i32, 65i32, 7i32, 0u32)
+        }
+    }
+}
