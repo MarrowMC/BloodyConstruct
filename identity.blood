@@ -76,19 +76,41 @@ priv fn record_tag(kind: ToolRecord) -> u8 {
 }
 
 pub fn encode_tool_bytes(cat: TcCatalog, td: ToolData) -> Vec<u8> {
-    encode_tool_record(cat, td, .Equipment)
+    encode_bound_record(cat, IDX_NONE_U16, td, .Equipment)
 }
 
-/// Preserve the v2 record until a tool earns mining XP. Version 3 adds
-/// four bytes after the mark. A full record fits in 485 bytes.
-priv fn encode_tool_record(cat: TcCatalog, td: ToolData, kind: ToolRecord) -> Vec<u8> {
+// A custom layout adds a v4 header to the ordinary v2/v3 record. Its 10
+// fixed bytes and at most five part keys fit with the 485-byte payload in
+// 535 bytes. Emit both into one buffer, without changing the native format.
+priv fn encode_bound_record(cat: TcCatalog, ti: u16, td: ToolData, kind: ToolRecord) -> Vec<u8> {
     if td.unreadable || td.mat_count > 5u8 || td.mod_count.to_u64() > MAX_TOOL_MODS || td.custom_name.len() > MAX_TOOL_NAME_BYTES {
         return Vec.new<u8>()
     }
     if td.damage < 0i32 || td.damage > 10_000_000i32 || td.overslime < 0i32 || td.overslime > 1_000_000i32
         || (td.disabled_mask >> td.mod_count.to_u32()) != 0u32 { return Vec.new<u8>() }
+    let count = 0u8
+    if ti != IDX_NONE_U16 {
+        if ti.to_u64() >= cat.tools.len() { return Vec.new<u8>() }
+        if cat.tools[ti.to_u64()].replaced_parts.is_some() {
+            count = cat.tools[ti.to_u64()].part_count
+            if count == 0u8 || count > 5u8 { return Vec.new<u8>() }
+        }
+    }
     let size = if td.pick_xp > 0u32 { 101u64 } else { 97u64 }
+    if count > 0u8 { size += 10u64 + 8u64 * count.to_u64() }
     let b = std.bytes.Bytes.with_capacity(size + td.mod_count.to_u64() * 14u64 + td.custom_name.len())
+    if count > 0u8 {
+        b.push_byte(4u8)
+        b.push_byte(count)
+        b.push_u64_le(cat.tools[ti.to_u64()].item_hash)
+        let slot = 0u64
+        while slot < count.to_u64() {
+            let pi = cat.tools[ti.to_u64()].parts[slot].to_u64()
+            if pi >= cat.parts.len() { return Vec.new<u8>() }
+            b.push_u64_le(cat.parts[pi].item_hash)
+            slot += 1u64
+        }
+    }
     b.push_byte(if td.pick_xp > 0u32 { 3u8 } else { 2u8 })
     b.push_byte(td.mat_count)
     b.push_byte(if td.broken { 1u8 } else { 0u8 })
@@ -141,6 +163,25 @@ priv fn encode_tool_record(cat: TcCatalog, td: ToolData, kind: ToolRecord) -> Ve
 /// malformed items as a whole. Dropping entries would also move toggle bits.
 pub fn decode_tool_bytes(cat: TcCatalog, raw: [u8]) -> Option<ToolData> {
     decode_tool_record(cat, raw, .Equipment)
+}
+
+// Resolve shape identity before interpreting a single slot. An unmarked
+// record is valid only against an ordinary native layout, and vice versa.
+priv fn decode_bound_record(cat: TcCatalog, ti: u16, raw: [u8], expected: ToolRecord) -> Option<ToolData> {
+    let t = ti.to_u64()
+    if t >= cat.tools.len() { return .None }
+    if !cat.tools[t].replaced_parts.is_some() { return decode_tool_record(cat, raw, expected) }
+    let count = cat.tools[t].part_count
+    let offset = 10u64 + 8u64 * count.to_u64()
+    if count == 0u8 || count > 5u8 || raw.len() <= offset || raw[0u64] != 4u8 || raw[1u64] != count
+        || wire.get_u64_le(raw, 2u64) != cat.tools[t].item_hash || (raw[offset] != 2u8 && raw[offset] != 3u8) { return .None }
+    let slot = 0u64
+    while slot < count.to_u64() {
+        let pi = cat.tools[t].parts[slot].to_u64()
+        if pi >= cat.parts.len() || wire.get_u64_le(raw, 10u64 + 8u64 * slot) != cat.parts[pi].item_hash { return .None }
+        slot += 1u64
+    }
+    decode_tool_record(cat, raw[offset..raw.len()], expected)
 }
 
 priv fn decode_tool_record(cat: TcCatalog, raw: [u8], expected: ToolRecord) -> Option<ToolData> {

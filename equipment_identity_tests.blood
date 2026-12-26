@@ -1,0 +1,119 @@
+namespace tinkersconstruct
+
+test "Equipment layout changes cannot refund a hammer head from a saved pick head" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    provide { marrow.SimHost(sim) } {
+        let native = TcCatalog.build()
+        let item = tc_hash("pickaxe")
+        let .Some(ti) = native.tool_by_hash.lookup(item) else { assert false; return }
+        let td = ToolData.default_for(native, ti)
+        td.qualities[0u64] = 2u8
+        let old = intern_tool_meta(native, ti, td)
+        assert old != 0u32 && old != META_INVALID
+        let path = "pack:bloodyconstruct/equipment/pick.json"
+        marrow.sim_push_data_resource(sim, marrow.DATA_DOMAIN_SERVER, path,
+            "{\"id\":\"tconstruct:pickaxe\",\"parts\":[\"tconstruct:hammer_head\",\"tconstruct:tool_handle\",\"tconstruct:tool_binding\"]}")
+        let .Ok(cat) = load_material_catalog() else { assert false; return }
+        let .Some(hammer) = cat.part_by_hash.lookup(tc_hash("hammer_head")) else { assert false; return }
+        let .Some(iron) = cat.material_index("iron") else { assert false; return }
+        let blocked = read_tool_meta(cat, ti, old)
+        assert blocked.unreadable && blocked.broken && intern_tool_meta(cat, ti, blocked) == old
+        let slots = [TcStack.empty(); 6]
+        slots[0u64] = TcStack.new(item, old, 1u16, 1i32)
+        slots[1u64] = TcStack.new(tc_hash("hammer_head"), intern_part_meta(cat, hammer, iron), 64u16, 1i32)
+        let blank = [IDX_NONE_U16; 6]
+        let mats = [IDX_NONE_U16; 6]
+        mats[1u64] = iron
+        let cfg = TcConfig.defaults()
+        assert !eval_tinker_station(cat, cfg, true, slots, blocked, mats, blank, "").ok
+        assert recoverable_parts(cat, slots[0u64]).n == 0u64
+
+        let custom = intern_tool_meta(cat, ti, td)
+        slots[0u64].meta_id = custom
+        let saved = read_tool_meta(cat, ti, custom)
+        let swap = eval_tinker_station(cat, cfg, true, slots, saved, mats, blank, "")
+        assert swap.ok && swap.swap_return_part == hammer && swap.swap_return_mat == td.mats[0u64]
+        assert swap.swap_return_quality == 2u8
+        assert read_tool_meta(native, ti, custom).unreadable
+        marrow.sim_push_data_resource(sim, marrow.DATA_DOMAIN_SERVER, path,
+            "{\"id\":\"tconstruct:pickaxe\",\"priority\":1,\"parts\":[\"tconstruct:pick_head\",\"tconstruct:tool_handle\",\"tconstruct:tool_binding\"]}")
+        let .Ok(restored) = load_material_catalog() else { assert false; return }
+        let original = read_tool_meta(restored, ti, old)
+        assert !original.unreadable && original.qualities[0u64] == 2u8
+        assert read_tool_meta(restored, ti, custom).unreadable
+        let bare = encode_tool_bytes(restored, original)
+        let bound = encode_bound_record(restored, ti, original, .Equipment)
+        assert bare.len() == bound.len()
+        let i = 0u64
+        while i < bare.len() {
+            assert bare[i] == bound[i]
+            i += 1u64
+        }
+    }
+}
+
+test "Equipment layout binds provider and ordered part IDs independent of catalog offsets" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    marrow.sim_set_registry_ids(sim, full_hash("minecraft:item"), ["field:rock_pick"])
+    register_rock_pick(sim)
+    provide { marrow.SimHost(sim) } {
+        let .Ok(cat) = load_material_catalog() else { assert false; return }
+        let .Some(ti) = cat.tool_by_hash.lookup(full_hash("field:rock_pick")) else { assert false; return }
+        assert read_tool_meta(cat, ti, 0u32).unreadable
+        let td = ToolData.default_for(cat, ti)
+        let id = intern_tool_meta(cat, ti, td)
+        let t = ti.to_u64()
+        let head = cat.tools[t].parts[0u64]
+        let handle = cat.tools[t].parts[1u64]
+        cat.tools[t].parts[0u64] = handle
+        cat.tools[t].parts[1u64] = head
+        assert read_tool_meta(cat, ti, id).unreadable
+        cat.parts.swap(head.to_u64(), handle.to_u64())
+        assert !read_tool_meta(cat, ti, id).unreadable
+        cat.tools[t].item_hash = full_hash("field:other_pick")
+        assert read_tool_meta(cat, ti, id).unreadable
+    }
+}
+
+test "Equipment layout accepts a full five-part record and rejects damaged envelopes" {
+    let cat = TcCatalog.build()
+    let .Some(ti) = cat.tool_by_hash.lookup(tc_hash("pickaxe")) else { assert false; return }
+    let t = ti.to_u64()
+    let parts = cat.tools[t].parts
+    cat.tools[t].replaced_parts = .Some(parts)
+    cat.tools[t].parts = [parts[0u64], parts[1u64], parts[2u64], parts[1u64], parts[2u64]]
+    cat.tools[t].part_count = 5u8
+    let td = ToolData.default_for(cat, ti)
+    td.mats[3u64] = td.mats[1u64]
+    td.mats[4u64] = td.mats[2u64]
+    td.custom_name = "012345678901234567890123456789012345678901234567".clone()
+    td.pick_xp = 7u32
+    let i = 0u16
+    while i < 24u16 {
+        assert tool_add_mod(mut td, i, 1u8)
+        i += 1u16
+    }
+    let raw = encode_bound_record(cat, ti, td, .Equipment)
+    assert raw.len() == 535u64 && raw[0u64] == 4u8 && raw[1u64] == 5u8
+    assert decode_tool_bytes(cat, raw.view_of()).is_none()
+    for end in [0u64, 1u64, 9u64, 49u64, 50u64, 51u64, 534u64] {
+        assert decode_bound_record(cat, ti, raw[0u64..end], .Equipment).is_none()
+    }
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    provide { marrow.SimHost(sim) } {
+        let p = component.ComponentPatch.new()
+        for extra in [false, true] {
+            if extra { raw.push(0u8) }
+            p.set_key(KEY_TC_TOOL, raw.view_of())
+            let patch = component.encode_patch(p)
+            let mid = marrow.WorldWrite.component_merge(0u32, patch.view_of())
+            assert mid != 0u32 && mid != META_INVALID
+            let read = read_tool_meta(cat, ti, mid)
+            if extra { assert read.unreadable && read.source_meta == mid }
+            else { assert !read.unreadable && read.mod_count == 24u8 && read.pick_xp == 7u32 && read.custom_name == td.custom_name }
+        }
+    }
+}
