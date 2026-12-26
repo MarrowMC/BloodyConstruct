@@ -1,0 +1,123 @@
+namespace tinkersconstruct
+
+// The low twelve bits retain the original bounce, Holy and spent-dose
+// layout. The first entity contact adds one fixed-size snapshot. A bounce
+// can still increase the live count without changing Rebound's first roll.
+priv const SHOT_BOUNCES: u32 = 0x01FFu32
+priv const HOLY_CHECKED: u32 = 0x0200u32
+priv const HOLY_BONUS: u32 = 0x0400u32
+priv const SMASH_SPENT: u32 = 0x0800u32
+priv const POWER_CHECKED: u32 = 0x1000u32
+priv const TARGET_FULL: u32 = 0x2000u32
+priv const WET_SHIFT: u32 = 14u32
+priv const ARMOR_SHIFT: u32 = 16u32
+priv const BOUNCE_SHIFT: u32 = 19u32
+
+priv fn shot_state(entity: ai.EntityId) -> Option<u32> needs { marrow.WorldRead } {
+    let bytes = [0u8; 5]
+    let n = marrow.WorldRead.entity_data_get(entity, mut bytes)
+    if n == -1i64 { return .Some(0u32) }
+    let bits = if n == 3i64 && bytes[0u64] == 1u8 {
+        let v = wire.get_u16_le(bytes, 1u64).to_u32()
+        if v >= POWER_CHECKED { return .None }
+        v
+    } else if n == 5i64 && bytes[0u64] == 2u8 {
+        let v = wire.get_u32_le(bytes, 1u64)
+        if (v & POWER_CHECKED) == 0u32 || ((v >> ARMOR_SHIFT) & 7u32) > 4u32
+            || (v >> BOUNCE_SHIFT) > (v & SHOT_BOUNCES) { return .None }
+        v
+    } else { return .None }
+    if (bits & SHOT_BOUNCES) > 509u32 || (bits & (HOLY_CHECKED | HOLY_BONUS)) == HOLY_BONUS { return .None }
+    .Some(bits)
+}
+
+priv fn write_shot_state(entity: ai.EntityId, bits: u32) -> bool needs { marrow.WorldWrite } {
+    if bits == 0u32 { return marrow.WorldWrite.entity_data_set(entity, []) }
+    if bits < POWER_CHECKED {
+        let bytes = [1u8, 0u8, 0u8]
+        wire.put_u16_le(mut bytes, 1u64, bits.to_u16())
+        return marrow.WorldWrite.entity_data_set(entity, bytes)
+    }
+    let bytes = [2u8, 0u8, 0u8, 0u8, 0u8]
+    wire.put_u32_le(mut bytes, 1u64, bits)
+    marrow.WorldWrite.entity_data_set(entity, bytes)
+}
+
+priv fn bounce_count(entity: ai.EntityId) -> Option<u16> needs { marrow.WorldRead } {
+    .Some((shot_state(entity)? & SHOT_BOUNCES).to_u16())
+}
+
+@derive(Copy, Eq)
+priv struct ContactPower {
+    ambush: u16
+    shock: u16
+    valiant: u16
+    rebound: u16
+    fins: u16
+    holy_x100: i32
+}
+
+@budget(max_heap_allocs: 0)
+priv fn plain_power() -> ContactPower {
+    ContactPower { ambush: 0u16, shock: 0u16, valiant: 0u16, rebound: 0u16, fins: 0u16, holy_x100: 0i32 }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn collect_power(mut power: ContactPower, name: str, rank: u16, ammo: bool) -> bool {
+    match name {
+        "ambush" => { power.ambush += rank },
+        "shock" => { power.shock += rank },
+        "valiant" => { power.valiant += rank },
+        "rebound" => { power.rebound += rank },
+        "fins" => { power.fins += rank },
+        "fins_ammo" => { if ammo { power.fins += rank } },
+        _ => { return false },
+    }
+    true
+}
+
+priv fn holy_target(entity: ai.EntityId) -> bool needs { marrow.WorldRead, marrow.Data } {
+    let .Some(target) = marrow.WorldRead.entity_get(entity) else { return false }
+    marrow.Data.tag_has(full_hash("minecraft:undead"), resource.key_from_bits(target.type_hash))
+}
+
+// Only inspect properties used by this projectile. Both the launcher and
+// its ammunition have already contributed their ranks before this call.
+priv fn sample_target(power: ContactPower, target: ai.EntityId, previous: u32) -> u32 needs { marrow.WorldRead, marrow.Data } {
+    let bits = previous | POWER_CHECKED | ((previous & SHOT_BOUNCES) << BOUNCE_SHIFT)
+    let flags = 0u32
+    if (power.ambush > 0u16 || power.shock > 0u16) && marrow.WorldRead.entity_details(target) is .Some(body) {
+        flags = body.flags
+        if full_health(body.health, body.max_health) { bits |= TARGET_FULL }
+    }
+    if power.fins > 0u16 || power.shock > 0u16 { bits |= water_contact(target, flags) << WET_SHIFT }
+    if power.valiant > 0u16 { bits |= armor_pieces(target) << ARMOR_SHIFT }
+    if power.holy_x100 > 0i32 && (bits & HOLY_CHECKED) == 0u32 {
+        bits |= HOLY_CHECKED
+        if holy_target(target) { bits |= HOLY_BONUS }
+    }
+    bits
+}
+
+@budget(max_heap_allocs: 0)
+priv fn target_power(power: ContactPower, bits: u32) -> f32 {
+    let wet = (bits >> WET_SHIFT) & 3u32
+    let pieces = (bits >> ARMOR_SHIFT) & 7u32
+    let gain = (bits >> BOUNCE_SHIFT).to_f32() * 0.5f32 * power.rebound.to_f32()
+    gain += pieces.to_f32() * 0.2f32 * power.valiant.to_f32()
+    gain += std.num.min(2u32, wet).to_f32() * 0.5f32 * power.shock.to_f32()
+    if wet == 3u32 { gain += power.fins.to_f32() }
+    if (bits & TARGET_FULL) != 0u32 { gain += 0.25f32 * power.ambush.to_f32() }
+    if (bits & HOLY_BONUS) != 0u32 { gain += power.holy_x100.to_f32() / 100.0f32 }
+    gain
+}
+
+priv fn contact_power(power: ContactPower, ev: marrow.ProjectileEvent) -> f32 needs { marrow.WorldRead, marrow.WorldWrite, marrow.Data } {
+    if power == plain_power() || ev.kind != marrow.PROJ_EV_HIT_ENTITY { return 0.0f32 }
+    let .Some(bits) = shot_state(ev.projectile) else { return 0.0f32 }
+    if (bits & POWER_CHECKED) == 0u32 {
+        bits = sample_target(power, ev.target, bits)
+        if !write_shot_state(ev.projectile, bits) { return 0.0f32 }
+    }
+    target_power(power, bits)
+}

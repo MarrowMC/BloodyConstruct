@@ -1,5 +1,12 @@
 namespace tinkersconstruct
 
+priv fn projectile_power(cat: TcCatalog, ti: u16, td: ToolData, stats: ToolStats, hit: marrow.ProjectileEvent)
+    -> f32 needs { marrow.WorldRead, marrow.WorldWrite, marrow.Data } {
+    let bonus = empty_shot_bonus()
+    collect_shot_traits(cat, ti, td, stats, mut bonus)
+    bonus.damage + contact_power(bonus.power, hit)
+}
+
 priv fn conditioned_arrow(cat: TcCatalog, ti: u16, td: ToolData, ai: u16, arrow: ToolData)
     -> marrow.ProjectileSpawnSpec needs { marrow.WorldRead, marrow.WorldWrite } {
     let bow = TcStack.new(cat.tools[ti.to_u64()].item_hash, intern_tool_meta(cat, ti, td), 1u16, 1i32)
@@ -75,5 +82,87 @@ test "Shot conditions exclude climbing swimming and riding for both Airborne and
         assert std.f32.abs(jump.base_damage - normal.base_damage - 1.0f32) < 0.0001f32
         assert jump.vel.z > normal.vel.z
         assert draw_stats(cat, ti, bow, 1u32).vel_x100 == compute_tool_stats(cat, ti, bow).vel_x100 + 10i32
+    }
+}
+
+test "Shot conditions share one Ambush and Shock decision across the ammunition and launcher" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let foe = offhand_zombie(sim)
+    marrow.sim_set_entity_data_mod_id(sim, "tconstruct")
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        defer reset_live_state()
+        on_init()
+        let cat = TcCatalog.build()
+        let .Some(ti) = cat.tool_by_hash.lookup(tc_hash("longbow")) else { assert false; return }
+        let .Some(arrow_idx) = cat.tool_by_hash.lookup(tc_hash("arrow")) else { assert false; return }
+        let .Some(manyullyn) = cat.material_index("manyullyn") else { assert false; return }
+        let .Some(electrum) = cat.material_index("electrum") else { assert false; return }
+        let td = ToolData.default_for(cat, ti)
+        td.mats[0u64] = manyullyn
+        td.mats[1u64] = electrum
+        let arrow = ToolData.default_for(cat, arrow_idx)
+        assert tool_add_mod(mut arrow, find_mod_or_none(cat.mod_by_hash, "ambush"), 1u8)
+        assert tool_add_mod(mut arrow, find_mod_or_none(cat.mod_by_hash, "shock"), 1u8)
+        let spec = conditioned_arrow(cat, ti, td, arrow_idx, arrow)
+        let hit = shot_hit(spec, foe.target_id, foe.hit_pos)
+        hit.projectile = marrow.sim_add_entity(sim, "tconstruct:arrow", 0i32, foe.hit_pos, 0.2f32, 0.2f32, 1.0f32)
+        let .Some(body) = marrow.WorldRead.entity_details(foe.target_id) else { assert false; return }
+        body.flags |= marrow.ED_FLAG_IN_WATER_OR_RAIN
+        marrow.sim_set_entity_details(sim, foe.target_id, .Some(body))
+        marrow.sim_set_damage_out(sim, hit.damage)
+        on_projectile_event(hit)
+        let wet = marrow.sim_damage_out(sim)
+        let .Some(old) = shot_state(hit.projectile) else { assert false; return }
+        assert (old & POWER_CHECKED) != 0u32 && (old & TARGET_FULL) != 0u32
+        body.flags = marrow.ED_FLAG_LIVING
+        body.health = 7.0f32
+        marrow.sim_set_entity_details(sim, foe.target_id, .Some(body))
+        marrow.sim_set_damage_out(sim, hit.damage)
+        on_projectile_event(hit)
+        assert marrow.sim_damage_out(sim) == wet
+        hit.projectile = marrow.sim_add_entity(sim, "tconstruct:arrow", 0i32, foe.hit_pos, 0.2f32, 0.2f32, 1.0f32)
+        marrow.sim_set_damage_out(sim, hit.damage)
+        on_projectile_event(hit)
+        let dry = marrow.sim_damage_out(sim)
+        assert std.f32.abs(wet - dry - 1.5f32) < 0.0001f32
+        marrow.sim_set_entity_flags(sim, foe.target_id, marrow.ENTITY_FLAG_LIVING | marrow.ENTITY_FLAG_IN_WATER)
+        hit.projectile = marrow.sim_add_entity(sim, "tconstruct:arrow", 0i32, foe.hit_pos, 0.2f32, 0.2f32, 1.0f32)
+        marrow.sim_set_damage_out(sim, hit.damage)
+        on_projectile_event(hit)
+        assert std.f32.abs(marrow.sim_damage_out(sim) - dry - 2.0f32) < 0.0001f32
+    }
+}
+
+test "Shot conditions preserve legacy Holy and spent payloads and lock Rebound to the first contact" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let foe = offhand_zombie(sim)
+    marrow.sim_set_entity_data_mod_id(sim, "tconstruct")
+    provide { marrow.SimHost(sim) } {
+        let spec = marrow.projectile_spawn_spec_default()
+        spec.entity_type_hash = tc_hash("arrow")
+        let hit = shot_hit(spec, foe.target_id, foe.hit_pos)
+        let shot = marrow.sim_add_entity(sim, "tconstruct:arrow", 0i32, foe.hit_pos, 0.2f32, 0.2f32, 1.0f32)
+        hit.projectile = shot
+        let power = plain_power()
+        power.holy_x100 = 75i32
+        power.rebound = 1u16
+        let old = SMASH_SPENT | HOLY_CHECKED | HOLY_BONUS | 1u32
+        assert write_shot_state(shot, old)
+        assert contact_power(power, hit) == 1.25f32
+        let .Some(locked) = shot_state(shot) else { assert false; return }
+        assert (locked & old) == old && (locked & POWER_CHECKED) != 0u32
+        assert write_shot_state(shot, locked + 1u32)
+        assert bounce_count(shot) == .Some(2u16) && contact_power(power, hit) == 1.25f32
+        // A saved bounce count greater than the live count, a fifth armor
+        // slot or a missing first-contact bit invalidates the entire record.
+        for invalid in [POWER_CHECKED | (2u32 << BOUNCE_SHIFT), POWER_CHECKED | (5u32 << ARMOR_SHIFT), 0u32] {
+            let raw = [2u8, 0u8, 0u8, 0u8, 0u8]
+            wire.put_u32_le(mut raw, 1u64, invalid)
+            assert marrow.WorldWrite.entity_data_set(shot, raw)
+            assert shot_state(shot).is_none() && contact_power(power, hit) == 0.0f32
+        }
     }
 }
