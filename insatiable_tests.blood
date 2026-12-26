@@ -1,0 +1,215 @@
+namespace tinkersconstruct
+
+priv fn melee_loss() -> marrow.LivingDamagedEvent needs { marrow.Core } {
+    let hit = marrow.Core.combat_info()
+    let attacker = ai.EntityId { bits: hit.attacker_id }
+    marrow.LivingDamagedEvent {
+        flags: hit.flags, dim: 0i32, victim: ai.EntityId { bits: hit.target_id }, attacker,
+        direct_entity: attacker, damage_type_hash: full_hash("minecraft:player_attack"), weapon_hash: hit.weapon_hash,
+        damage: 2.0f32, post_mitigation: 2.0f32, health_before: 20.0f32,
+    }
+}
+
+test "Insatiable melee requires a confirmed full strike and counts the installed material once" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        on_init()
+        defer reset_live_state()
+        let cat = TcCatalog.build()
+        let .Some(ti) = cat.tool_by_hash.lookup(tc_hash("longsword")) else { assert false; return }
+        let .Some(metal) = cat.material_index("nicrosil") else { assert false; return }
+        let td = ToolData.default_for(cat, ti)
+        td.mats[0u64] = metal
+        assert tool_mod_level(cat, ti, td, cat.m_insatiable) == 1u8
+        let sword = TcStack.new(tc_hash("longsword"), intern_tool_meta(cat, ti, td), 1u16, 1i32)
+        assert marrow.WorldWrite.set_player_slot(1u32, 0u16, stack_to_sh(sword))
+        let direct = marrow.COMBAT_FLAG_DIRECT
+        let full = direct | marrow.COMBAT_FLAG_FULL_STRENGTH
+        let effect = tc_hash("insatiable_melee")
+        assert hit_creature(sim, "minecraft:cow", direct) == 5.0f32
+        on_living_damaged(melee_loss())
+        assert marrow.sim_player_effect_get(sim, 1u64, effect).is_none()
+        let _ = hit_creature(sim, "minecraft:cow", full)
+        let wrong = melee_loss()
+        wrong.damage_type_hash = full_hash("minecraft:thorns")
+        on_living_damaged(wrong)
+        assert marrow.sim_player_effect_get(sim, 1u64, effect).is_none()
+        let scale = cat.tools[ti.to_u64()].mul_atk.to_f32() / 100.0f32
+        for prior in [0u8, 1u8, 2u8, 3u8, 4u8, 5u8] {
+            let damage = hit_creature(sim, "minecraft:cow", full)
+            assert damage == 5.0f32 + prior.to_f32() * scale / 2.0f32
+            let loss = melee_loss()
+            on_living_damaged(loss)
+            on_living_damaged(loss)
+            let .Some(buff) = marrow.sim_player_effect_get(sim, 1u64, effect) else { assert false; return }
+            assert buff.duration_ticks == 100i32 && buff.amplifier == std.num.min(4u8, prior)
+        }
+        assert marrow.sim_player_effect_get(sim, 1u64, tc_hash("insatiable_ranged")).is_none()
+    }
+}
+
+test "Insatiable ranged combines launcher and projectile ranks once and ignores a blocked shot" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    let pos = marrow.Vec3d { x: 8.5, y: 64.0, z: 7.0 }
+    let zombie = marrow.sim_add_entity(sim, "minecraft:zombie", 0i32, pos, 0.4f32, 1.9f32, 20.0f32)
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        on_init()
+        defer reset_live_state()
+        let cat = TcCatalog.build()
+        let .Some(bi) = cat.tool_by_hash.lookup(tc_hash("shortbow")) else { assert false; return }
+        let .Some(ti) = cat.tool_by_hash.lookup(tc_hash("arrow")) else { assert false; return }
+        let bow = ToolData.default_for(cat, bi)
+        let arrow = ToolData.default_for(cat, ti)
+        assert tool_add_mod(mut bow, cat.m_insatiable, 2u8) && tool_add_mod(mut arrow, cat.m_insatiable, 1u8)
+        let spec = marrow.projectile_spawn_spec_default()
+        spec.owner_eid = marrow.player_entity(1u32).bits
+        spec.entity_type_hash = tc_hash("arrow")
+        spec.item_hash = tc_hash("arrow")
+        spec.weapon_hash = tc_hash("shortbow")
+        spec.weapon_meta_id = intern_tool_meta(cat, bi, bow)
+        spec.meta_id = intern_tool_meta(cat, ti, arrow)
+        let effect = tc_hash("insatiable_ranged")
+        let hit = shot_hit(spec, zombie, pos)
+        on_projectile_event(hit)
+        let base = marrow.sim_damage_out(sim)
+        let end = hit
+        end.kind = marrow.PROJ_EV_POST_HURT
+        on_projectile_event(end)
+        on_living_damaged(shot_damage(hit))
+        assert marrow.sim_player_effect_get(sim, 1u64, effect).is_none()
+        let next = shot_hit(spec, zombie, pos)
+        on_projectile_event(next)
+        let loss = shot_damage(next)
+        loss.health_before = 20.0f32
+        on_living_damaged(loss)
+        on_living_damaged(loss)
+        let .Some(buff) = marrow.sim_player_effect_get(sim, 1u64, effect) else { assert false; return }
+        assert buff.amplifier == 0u8 && buff.duration_ticks == 200i32
+        assert marrow.sim_player_effect_get(sim, 1u64, tc_hash("insatiable_melee")).is_none()
+        on_projectile_event(shot_hit(spec, zombie, pos))
+        assert std.f32.abs(marrow.sim_damage_out(sim) - base - 0.75f32) < 0.0001f32
+    }
+}
+
+test "Insatiable Reborn shares the meter and applies the earned third level to wear" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        marrow.Save.cfg_set("tinkersconstruct.insatiable", "reborn")
+        on_init()
+        defer reset_live_state()
+        let cat = TcCatalog.build()
+        let .Some(ti) = cat.tool_by_hash.lookup(tc_hash("longsword")) else { assert false; return }
+        let td = ToolData.default_for(cat, ti)
+        assert tool_add_mod(mut td, cat.m_insatiable, 2u8)
+        let held = TcStack.new(tc_hash("longsword"), intern_tool_meta(cat, ti, td), 1u16, 1i32)
+        assert marrow.WorldWrite.set_player_slot(1u32, 0u16, stack_to_sh(held))
+        let effect = tc_hash("insatiable_melee")
+        marrow.sim_set_player_effects(sim, 1u32, [marrow.ActiveEffect { effect_hash: effect, amplifier: 1u32, duration_ticks: 1i32 }])
+        let damage = hit_creature(sim, "minecraft:cow", marrow.COMBAT_FLAG_DIRECT)
+        assert damage == 5.0f32 + 2.0f32 / 3.0f32
+        assert marrow.WorldRead.player_slot_get(1u32, 0u16).aux_val == held.meta_id.to_u64()
+        on_living_damaged(melee_loss())
+        let paid = marrow.WorldRead.player_slot_get(1u32, 0u16)
+        let worn = read_tool_meta(cat, ti, paid.aux_val.to_u32())
+        assert worn.damage == 2i32 && worn.xp == 1u32
+        let .Some(lease) = hk_claim() else { assert false; return }
+        defer marrow.state_release<std.Box<TcLiveState>>(move lease)
+        let sl = std.Box.view_of_mut<TcLiveState>(mut lease.value)
+        assert insatiable_rank(sl[0u64], 1u32, true) == 3u8
+        for expected in [4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 10u8] {
+            assert gain_insatiable(mut sl[0u64], 1u32, true) == expected
+        }
+        assert insatiable_rank(sl[0u64], 1u32, false) == 10u8
+        let .Some(buff) = marrow.sim_player_effect_get(sim, 1u64, effect) else { assert false; return }
+        assert buff.amplifier == 9u8 && buff.duration_ticks == 100i32
+        assert insatiable_wear(sl[0u64], 1u32, ti, td) == 3i32
+        assert insatiable_rank(sl[0u64], 2u32, false) == 0u8
+        sl[0u64].insatiable.clear()
+        let cleared: [marrow.ActiveEffect; 0] = []
+        marrow.sim_set_player_effects(sim, 1u32, cleared)
+        assert insatiable_rank(sl[0u64], 1u32, false) == 0u8
+    }
+}
+
+test "Insatiable Reborn debits the launcher and a fractional shot only on successful release" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    provide { marrow.SimHost(sim) } {
+        let state = TcLiveState.new_boxed()
+        let live = std.Box.view_of_mut<TcLiveState>(mut state)
+        live[0u64].cfg.ammo_wear = .Reborn
+        live[0u64].cfg.reborn_insatiable = true
+        let ev = armed_use(sim, live[0u64].cat, "shortbow")
+        let .Some(bi) = live[0u64].cat.tool_by_hash.lookup(ev.item_hash) else { assert false; return }
+        let .Some(ai) = live[0u64].cat.tool_by_hash.lookup(tc_hash("arrow")) else { assert false; return }
+        let bow = ToolData.default_for(live[0u64].cat, bi)
+        let arrow = ToolData.default_for(live[0u64].cat, ai)
+        assert tool_add_mod(mut bow, live[0u64].cat.m_insatiable, 1u8)
+        assert tool_add_mod(mut arrow, live[0u64].cat.m_insatiable, 1u8)
+        ev.meta_id = intern_tool_meta(live[0u64].cat, bi, bow)
+        let weapon = TcStack.new(ev.item_hash, ev.meta_id, 1u16, 1i32)
+        let packed = TcStack.new(tc_hash("arrow_bundle"), bind_bundle(live[0u64].cat, ai, arrow, 3i32), 1u16, 1i32)
+        assert marrow.WorldWrite.set_player_slot(1u32, 0u16, stack_to_sh(weapon))
+        assert marrow.WorldWrite.set_player_slot(1u32, 2u16, stack_to_sh(packed))
+        marrow.sim_set_player_effects(sim, 1u32, [marrow.ActiveEffect {
+            effect_hash: tc_hash("insatiable_melee"), amplifier: 9u32, duration_ticks: 50i32,
+        }])
+        marrow.sim_set_faults(sim, marrow.SimFaultConfig.fail_after(marrow.SIM_FAULT_SET_PLAYER_SLOT, 1u16, 1u16))
+        bow_action(mut live[0u64], ev, bi, 12u32, true)
+        assert marrow.WorldRead.player_slot_get(1u32, 0u16).aux_val == weapon.meta_id.to_u64()
+        assert marrow.WorldRead.player_slot_get(1u32, 2u16).aux_val == packed.meta_id.to_u64()
+        bow_action(mut live[0u64], ev, bi, 12u32, true)
+        let after = sh_to_stack(live[0u64].cat, marrow.WorldRead.player_slot_get(1u32, 2u16))
+        let .Some(left) = load_bundle(live[0u64].cat, after) else { assert false; return }
+        assert left.shots == 1i32 && left.td.ammo_credit == 7u8 && left.td.ammo_repairs == 0u8
+        let worn = marrow.WorldRead.player_slot_get(1u32, 0u16)
+        assert read_tool_meta(live[0u64].cat, bi, worn.aux_val.to_u32()).damage == 4i32
+        // If the carrier restoration is refused too, seven points remain
+        // on the carrier. A second loose arrow would duplicate that credit.
+        ev.meta_id = worn.aux_val.to_u32()
+        assert try_write_slot(mut live[0u64], 1u32, 2u16, packed)
+        marrow.sim_set_faults(sim, marrow.SimFaultConfig.fail_after(marrow.SIM_FAULT_SET_PLAYER_SLOT, 1u16, 2u16))
+        bow_action(mut live[0u64], ev, bi, 12u32, true)
+        assert marrow.WorldRead.player_slot_get(1u32, 2u16).aux_val == after.meta_id.to_u64()
+        let drops = marrow.sim_dropped_items_ex(sim)
+        assert drops.len() == 1u64 && drops[0u64].stack.amount == 1i64
+        assert drops[0u64].stack.key.bits == tc_hash("arrow")
+    }
+}
+
+test "Insatiable advances the ranged effect only when a staff sling succeeds" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        on_init()
+        defer reset_live_state()
+        let cat = TcCatalog.build()
+        let .Some(ti) = cat.tool_by_hash.lookup(tc_hash("sky_staff")) else { assert false; return }
+        let td = ToolData.default_for(cat, ti)
+        assert tool_add_mod(mut td, cat.m_insatiable, 1u8)
+        let ev = marrow.event_context_empty()
+        ev.player_id = 1u32
+        ev.item_hash = tc_hash("sky_staff")
+        let effect = tc_hash("insatiable_ranged")
+        let staff = TcStack.new(ev.item_hash, intern_tool_meta(cat, ti, td), 1u16, 1i32)
+        assert marrow.WorldWrite.set_player_slot(1u32, 0u16, stack_to_sh(staff))
+        let _ = staff_use(sim, ev)
+        assert marrow.sim_player_effect_get(sim, 1u64, effect).is_none()
+        ev.meta_id = staff.meta_id
+        assert staff_use(sim, ev)
+        let .Some(buff) = marrow.sim_player_effect_get(sim, 1u64, effect) else { assert false; return }
+        assert buff.duration_ticks == 200i32 && buff.amplifier == 0u8
+    }
+}

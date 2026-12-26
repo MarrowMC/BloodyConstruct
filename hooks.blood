@@ -93,7 +93,9 @@ pub struct TcLiveState {
     /// Shared recovery window across hands, stacks and weapon families.
     pub dash_ready: Map<u32, u64>
     pub weapon_use: Map<u32, WeaponUse>
-    pub shot_severing: Option<ShotSevering>
+    pub impact: Option<WeaponImpact>
+    /// Accepted effect writes that have not reached Marrow's next tick snapshot.
+    pub insatiable: Map<u32, (u8, u8)>
     /// Integrated-server C2S queue when `Net.send_server` returns `false`.
     pub local_c2s: Vec<(u32, TcC2s)>
     /// Coordinates undergoing internal `set_block` updates (suppresses recursive `on_block_place`).
@@ -157,7 +159,8 @@ pub fn TcLiveState.new_boxed() -> std.Box<TcLiveState> {
         rate: Vec.new<RateSlot>(),
         dash_ready: Map.new<u32, u64>(),
         weapon_use: Map.new<u32, WeaponUse>(),
-        shot_severing: .None,
+        impact: .None,
+        insatiable: Map.new<u32, (u8, u8)>(),
         local_c2s: Vec.new<(u32, TcC2s)>(),
         suppress_pos: Vec.new<BlockCoord>(),
         in_aoe: false,
@@ -236,6 +239,7 @@ pub fn load_tc_config() -> TcConfig needs { marrow.Save } {
     d.repair_kit_amount_x100 = cfg_i32("tinkersconstruct.repair_kit_amount_x100", d.repair_kit_amount_x100)
     d.ammo_repair = ammo_rules(marrow.Save.cfg_get("tinkersconstruct.ammo_repair", "standard"))
     d.ammo_wear = ammo_rules(marrow.Save.cfg_get("tinkersconstruct.ammo_wear", "standard"))
+    d.reborn_insatiable = marrow.Save.cfg_get("tinkersconstruct.insatiable", "modern") == "reborn"
     d.wither_bone_drop = cfg_bool("tinkersconstruct.wither_bone_drop", d.wither_bone_drop)
     d.drop_dragon_scales = cfg_bool("tinkersconstruct.drop_dragon_scales", d.drop_dragon_scales)
     d.allow_ingotless_alloys = cfg_bool("tinkersconstruct.allow_ingotless_alloys", d.allow_ingotless_alloys)
@@ -1493,6 +1497,7 @@ pub fn on_player_leave() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrit
     let sl: [TcLiveState] = std.Box.view_of_mut<TcLiveState>(mut lease.value)
     let _ = sl[0u64].dash_ready.remove(ev.player_id)
     let _ = sl[0u64].weapon_use.remove(ev.player_id)
+    let _ = sl[0u64].insatiable.remove(ev.player_id)
     let _ = sl[0u64].last_traits.remove(ev.player_id)
     close_player_workshop(mut sl[0u64], ev.player_id)
     practice_leave(mut sl[0u64], ev.player_id)
@@ -1514,6 +1519,8 @@ pub fn on_server_tick() needs { marrow.Net, marrow.Core, marrow.WorldRead, marro
     let sl: [TcLiveState] = std.Box.view_of_mut<TcLiveState>(mut lease.value)
     sl[0u64].has_server = true
     sl[0u64].server_tick += 1u64
+    sl[0u64].impact = .None
+    sl[0u64].insatiable.clear()
     if sl[0u64].server_tick % 20u64 == 1u64 && marrow.Data.data_revision() != sl[0u64].catalog_revision {
         reload_catalog(mut sl[0u64], false)
     }
@@ -2232,7 +2239,7 @@ pub fn on_item_action() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite
     let sel: u16 = if ev.hand == 1u8 { HK_OFFHAND_SLOT } else { marrow.WorldRead.player_selected_slot(pid.to_u64()).to_u16() }
     let hand = marrow.WorldRead.player_slot_get(pid, sel)
     if action_tool is .Some(ti) && (sl[0u64].cat.tools[ti.to_u64()].flags & 32u32) != 0u32 {
-        if try_staff_sling(sl[0u64], ev, ti, sel, hand) { marrow.Core.cancel_event() }
+        if try_staff_sling(mut sl[0u64], ev, ti, sel, hand) { marrow.Core.cancel_event() }
         return
     }
     let held: TcStack = sh_to_stack(sl[0u64].cat, hand)
@@ -2430,8 +2437,10 @@ pub fn on_combat_damage() needs { marrow.Core, marrow.WorldRead, marrow.WorldWri
 priv fn refresh_respawned_player(mut st: TcLiveState, old: u32, pid: u32) needs { marrow.WorldRead, marrow.WorldWrite, marrow.Data } {
     if pid == 0u32 { return }
     let _ = st.last_traits.remove(pid)
+    let _ = st.insatiable.remove(pid)
     if old != 0u32 && old != pid {
         let _ = st.last_traits.remove(old)
+        let _ = st.insatiable.remove(old)
         if st.local_pid == old { st.local_pid = pid }
         if practice_slot(st, old) is .Some(k) && practice_slot(st, pid).is_none() {
             st.practice[k] = (pid, st.practice[k].1)
@@ -2631,7 +2640,8 @@ pub fn on_world_load() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite,
     sl[0u64].local_pid = 0u32
     sl[0u64].dash_ready.clear()
     sl[0u64].weapon_use.clear()
-    sl[0u64].shot_severing = .None
+    sl[0u64].impact = .None
+    sl[0u64].insatiable.clear()
     sl[0u64].draw_timing = .None
     sl[0u64].rate.clear()
     sl[0u64].local_c2s.clear()
@@ -3510,20 +3520,21 @@ pub fn on_projectile_event(ev: marrow.ProjectileEvent) needs { marrow.Core, marr
             defer marrow.state_release<std.Box<TcLiveState>>(move lease)
             let sl: [TcLiveState] = std.Box.view_of_mut<TcLiveState>(mut lease.value)
             if ev.kind == marrow.PROJ_EV_POST_HURT {
-                if sl[0u64].shot_severing is .Some(shot) && shot.projectile == ev.projectile.bits {
-                    sl[0u64].shot_severing = .None
+                if sl[0u64].impact is .Some(shot) && shot.direct == ev.projectile.bits {
+                    sl[0u64].impact = .None
                 }
                 return
             }
             let wh: u64 = if ev.weapon_hash != 0u64 { ev.weapon_hash } else { ev.item_hash }
             let wm: u32 = if ev.weapon_hash != 0u64 { ev.weapon_meta_id } else { ev.item_meta_id }
-            let bonus = ammo_bonus(sl[0u64].cat, ev)
+            let (bonus, insatiable) = ammo_bonus(sl[0u64].cat, ev)
             let severing = 0u8
             if sl[0u64].cat.tool_by_hash.lookup(wh) is .Some(ti) {
                 let td: ToolData = read_tool_meta(sl[0u64].cat, ti, wm)
                 if !td.broken && !td.unreadable && !tool_has_missing_ids(td) {
                     bonus += compute_tool_stats(sl[0u64].cat, ti, td).projectile_x100.to_f32() / 100.0f32
                     severing = tool_mod_level(sl[0u64].cat, ti, td, sl[0u64].cat.m_severing)
+                    insatiable += tool_mod_level(sl[0u64].cat, ti, td, sl[0u64].cat.m_insatiable).to_u16()
                 }
                 if tool_mod_level(sl[0u64].cat, ti, td, sl[0u64].cat.m_enderference) > 0u8 {
                     let _ = marrow.WorldWrite.entity_effect_ex(ev.target.bits, tc_hash("enderference"), 100i32, 0u8, 0u8)
@@ -3537,7 +3548,7 @@ pub fn on_projectile_event(ev: marrow.ProjectileEvent) needs { marrow.Core, marr
                     let _ = marrow.WorldWrite.entity_set_fire(ev.target, fl.to_i32() * 100i32)
                 }
             }
-            remember_severing(mut sl[0u64], ev, severing)
+            bonus += projectile_impact(mut sl[0u64], ev, severing, insatiable)
             if bonus != 0.0f32 { marrow.WorldWrite.set_damage_out(std.num.max(0.0f32, ev.damage + bonus)) }
         }
     }
@@ -3546,7 +3557,7 @@ pub fn on_projectile_event(ev: marrow.ProjectileEvent) needs { marrow.Core, marr
 /// Handles post-mitigation living damage (`thorns` reflection via `apply_damage_ex`).
 pub fn on_living_damaged(ev: marrow.LivingDamagedEvent) needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Data } {
     if ev.damage <= 0.0f32 || ev.victim.bits == 0u64 { return }
-    confirm_shot_damage(ev)
+    confirm_weapon_damage(ev)
     spill_on_hit(ev)
     if ev.damage >= 2.0f32 && (ev.flags & marrow.COMBAT_FLAG_IS_EXPLOSION) != 0u32 {
         if marrow.WorldRead.entity_get(ev.victim) is .Some(target) && target.type_hash == full_hash("minecraft:ender_dragon") {

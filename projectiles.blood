@@ -1,57 +1,77 @@
 namespace tinkersconstruct
 
-/// Marrow calls hit, damage, death and post-hurt synchronously. Only hit has
-/// the fired stack. Keep one pending rank and discard it on a nested impact.
+/// Marrow calls hit, damage, death and post-hurt synchronously. Keep the
+/// attacking item and its eligible traits until health loss confirms the hit.
 @derive(Copy)
-pub struct ShotSevering {
+pub struct WeaponImpact {
     pub tick: u64
     pub dim: i32
-    pub projectile: u64
+    pub direct: u64
     pub owner: u64
     pub target: u64
-    pub level: u8
+    pub severing: u8
+    pub insatiable: bool
     pub damage_type: u64
+    pub held: TcStack
+    pub slot: u16
 }
 
-priv fn remember_severing(mut st: TcLiveState, ev: marrow.ProjectileEvent, level: u8) {
-    st.shot_severing = .None
-    if level == 0u8 || ev.projectile.bits == 0u64 || ev.owner.bits == 0u64
-        || ev.owner.bits == ev.projectile.bits || ev.owner.bits == ev.target.bits { return }
-    st.shot_severing = .Some(ShotSevering {
-        tick: st.server_tick, dim: ev.dim, projectile: ev.projectile.bits,
-        owner: ev.owner.bits, target: ev.target.bits, level: level, damage_type: 0u64,
+priv fn projectile_impact(mut st: TcLiveState, ev: marrow.ProjectileEvent, severing: u8,
+    rank: u16) -> f32 needs { marrow.WorldRead } {
+    st.impact = .None
+    if (severing == 0u8 && rank == 0u16) || ev.projectile.bits == 0u64 || ev.owner.bits == 0u64
+        || ev.owner.bits == ev.projectile.bits || ev.owner.bits == ev.target.bits { return 0.0f32 }
+    let .Some(pid) = marrow.entity_player_id(ev.owner) else { return 0.0f32 }
+    st.impact = .Some(WeaponImpact {
+        tick: st.server_tick, dim: ev.dim, direct: ev.projectile.bits,
+        owner: ev.owner.bits, target: ev.target.bits, severing, insatiable: rank > 0u16,
+        damage_type: 0u64, held: TcStack.empty(), slot: 0u16,
     })
+    if rank == 0u16 { return 0.0f32 }
+    let level = insatiable_rank(st, pid, true).to_f32()
+    if st.cfg.reborn_insatiable { level / 3.0f32 } else { level * rank.to_f32() / 4.0f32 }
 }
 
-/// A hit can be cancelled, blocked or absorbed. Only real lethal health loss
-/// can authorize the ensuing death, even for untagged custom damage types.
-priv fn confirm_shot_damage(ev: marrow.LivingDamagedEvent) needs { marrow.Core } {
-    if ev.direct_entity.bits == 0u64 || ev.direct_entity.bits == ev.attacker.bits { return }
+/// A hit can be cancelled, blocked or absorbed. Confirm each hit once
+/// and retain only a lethal projectile's Severing rank for the death hook.
+priv fn confirm_weapon_damage(ev: marrow.LivingDamagedEvent) needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite } {
+    if ev.direct_entity.bits == 0u64 || ev.attacker.bits == 0u64 { return }
     let .Some(lease) = hk_claim() else { return }
     defer marrow.state_release<std.Box<TcLiveState>>(move lease)
     let sl = std.Box.view_of_mut<TcLiveState>(mut lease.value)
-    let .Some(pending) = sl[0u64].shot_severing else { return }
-    if pending.projectile != ev.direct_entity.bits { return }
-    sl[0u64].shot_severing = .None
+    let .Some(pending) = sl[0u64].impact else { return }
+    if pending.direct != ev.direct_entity.bits { return }
+    sl[0u64].impact = .None
     if pending.tick != sl[0u64].server_tick || pending.dim != ev.dim || pending.target != ev.victim.bits
         || pending.owner != ev.attacker.bits || pending.damage_type != 0u64 || ev.damage_type_hash == 0u64
-        || (ev.flags & (marrow.COMBAT_FLAG_DIRECT | marrow.COMBAT_FLAG_IS_EXPLOSION)) != 0u32
-        || ev.health_before <= 0.0f32 || ev.damage != ev.health_before { return }
+        || (ev.flags & marrow.COMBAT_FLAG_IS_EXPLOSION) != 0u32
+        || ev.health_before <= 0.0f32 || ev.damage <= 0.0f32 || ev.damage > ev.health_before { return }
+    let .Some(pid) = marrow.entity_player_id(ev.attacker) else { return }
+    if pending.direct == pending.owner {
+        if (ev.flags & (marrow.COMBAT_FLAG_DIRECT | marrow.COMBAT_FLAG_PROJECTILE)) != marrow.COMBAT_FLAG_DIRECT
+            || ev.damage_type_hash != full_hash("minecraft:player_attack")
+            || (ev.weapon_hash != 0u64 && ev.weapon_hash != pending.held.item_hash) { return }
+        finish_insatiable_hit(mut sl[0u64], pid, pending)
+        return
+    }
+    if (ev.flags & marrow.COMBAT_FLAG_DIRECT) != 0u32 { return }
+    if pending.insatiable { let _ = gain_insatiable(mut sl[0u64], pid, true) }
+    if pending.severing == 0u8 || ev.damage != ev.health_before { return }
     let confirmed = pending
     confirmed.damage_type = ev.damage_type_hash
-    sl[0u64].shot_severing = .Some(confirmed)
+    sl[0u64].impact = .Some(confirmed)
 }
 
 priv fn death_severing(mut st: TcLiveState, ev: marrow.LivingDeathEvent) -> u8 needs { marrow.WorldRead } {
     if ev.direct_id.bits != ev.attacker_id.bits {
-        let .Some(shot) = st.shot_severing else { return 0u8 }
-        if shot.projectile != ev.direct_id.bits { return 0u8 }
-        st.shot_severing = .None
+        let .Some(shot) = st.impact else { return 0u8 }
+        if shot.direct != ev.direct_id.bits { return 0u8 }
+        st.impact = .None
         if shot.tick != st.server_tick || shot.dim != ev.dim || shot.target != ev.entity_id.bits
             || shot.owner != ev.attacker_id.bits || shot.damage_type == 0u64 || shot.damage_type != ev.damage_type_hash
             || (ev.flags & (marrow.LIVING_DEATH_FLAG_DIRECT | marrow.LIVING_DEATH_FLAG_IS_EXPLOSION)) != 0u32
             || marrow.entity_player_id(ev.attacker_id).is_none() { return 0u8 }
-        return shot.level
+        return shot.severing
     }
     if (ev.flags & (marrow.LIVING_DEATH_FLAG_DIRECT | marrow.LIVING_DEATH_FLAG_PROJECTILE | marrow.LIVING_DEATH_FLAG_IS_EXPLOSION))
         != marrow.LIVING_DEATH_FLAG_DIRECT || ev.damage_type_hash != full_hash("minecraft:player_attack") { return 0u8 }
@@ -120,17 +140,18 @@ priv fn try_throw_tool(mut st: TcLiveState, pid: u32, sel: u16, held: TcStack, c
 
 /// Evaluate the projectile's own head. Switching ammunition while a shot is in
 /// flight cannot change the bonus. The launcher contributes its modifiers once.
-priv fn ammo_bonus(cat: TcCatalog, ev: marrow.ProjectileEvent) -> f32 needs { marrow.WorldRead } {
-    if ev.item_meta_id == 0u32 { return 0.0f32 }
+priv fn ammo_bonus(cat: TcCatalog, ev: marrow.ProjectileEvent) -> (f32, u16) needs { marrow.WorldRead } {
+    if ev.item_meta_id == 0u32 { return (0.0f32, 0u16) }
     let bolt = ev.entity_type_hash == tc_hash("bolt")
-    if !bolt && ev.entity_type_hash != tc_hash("arrow") { return 0.0f32 }
-    let .Some(ti) = cat.tool_by_hash.lookup(ev.item_hash) else { return 0.0f32 }
-    if cat.tools[ti.to_u64()].behavior != (if bolt { "bolt" } else { "arrow" }) { return 0.0f32 }
+    if !bolt && ev.entity_type_hash != tc_hash("arrow") { return (0.0f32, 0u16) }
+    let .Some(ti) = cat.tool_by_hash.lookup(ev.item_hash) else { return (0.0f32, 0u16) }
+    if cat.tools[ti.to_u64()].behavior != (if bolt { "bolt" } else { "arrow" }) { return (0.0f32, 0u16) }
     let td = read_tool_meta(cat, ti, ev.item_meta_id)
-    if td.unreadable || td.broken || tool_has_missing_ids(td) || td.mat_count < 2u8 { return 0.0f32 }
+    if td.unreadable || td.broken || tool_has_missing_ids(td) || td.mat_count < 2u8 { return (0.0f32, 0u16) }
     let stats = compute_tool_stats(cat, ti, td)
     let extra = if ev.weapon_hash == 0u64 { 0i32 } else { stats.projectile_x100 }
-    std.num.max(0i32, stats.atk_x100).to_f32() / 400.0f32 + extra.to_f32() / 100.0f32
+    let rank = if ev.weapon_hash == 0u64 { 0u16 } else { tool_mod_level(cat, ti, td, cat.m_insatiable).to_u16() }
+    (std.num.max(0i32, stats.atk_x100).to_f32() / 400.0f32 + extra.to_f32() / 100.0f32, rank)
 }
 
 /// A hit event precedes damage. Discarding the entity there would also cancel

@@ -1,0 +1,70 @@
+namespace tinkersconstruct
+
+// Marrow owns duration, expiry and removal. Reads in the same tick need
+// the last accepted write until the host publishes its next effect list.
+priv fn insatiable_rank(st: TcLiveState, pid: u32, ranged: bool) -> u8 needs { marrow.WorldRead } {
+    let shot = ranged && !st.cfg.reborn_insatiable
+    if st.insatiable.lookup(pid) is .Some(writes) {
+        let level = if shot { writes.1 } else { writes.0 }
+        if level > 0u8 { return level }
+    }
+    let key = if shot { tc_hash("insatiable_ranged") } else { tc_hash("insatiable_melee") }
+    let effects = [marrow.active_effect_empty(); 64]
+    let count = marrow.WorldRead.player_effects(pid, mut effects).to_u64()
+    let i = 0u64
+    while i < count {
+        if effects[i].effect_hash == key && effects[i].duration_ticks != 0i32 {
+            let limit = if st.cfg.reborn_insatiable { 9u32 } else { 4u32 }
+            return std.num.min(limit, effects[i].amplifier).to_u8() + 1u8
+        }
+        i += 1u64
+    }
+    0u8
+}
+
+priv fn gain_insatiable(mut st: TcLiveState, pid: u32, ranged: bool) -> u8 needs { marrow.WorldRead, marrow.WorldWrite } {
+    let shot = ranged && !st.cfg.reborn_insatiable
+    let key = if shot { tc_hash("insatiable_ranged") } else { tc_hash("insatiable_melee") }
+    let duration = if shot { 200i32 } else { 100i32 }
+    let cap = if st.cfg.reborn_insatiable { 10u8 } else { 5u8 }
+    let level = insatiable_rank(st, pid, ranged)
+    let next = std.num.min(cap, level + 1u8)
+    if !marrow.WorldWrite.player_effect(pid.to_u64(), key, duration, next - 1u8, true, false) { return level }
+    let old = st.insatiable.lookup(pid) ?? (0u8, 0u8)
+    st.insatiable.insert(pid, if shot { (old.0, next) } else { (next, old.1) })
+    next
+}
+
+priv fn insatiable_wear(st: TcLiveState, pid: u32, ti: u16, td: ToolData) -> i32 needs { marrow.WorldRead } {
+    if !st.cfg.reborn_insatiable || tool_mod_level(st.cat, ti, td, st.cat.m_insatiable) == 0u8 { return 0i32 }
+    insatiable_rank(st, pid, true).to_i32() / 3i32
+}
+
+priv fn melee_insatiable(mut st: TcLiveState, pid: u32, ci: marrow.CombatEventInfo,
+    ti: u16, td: ToolData, held: TcStack, slot: u16) -> f32 needs { marrow.WorldRead } {
+    let rank = tool_mod_level(st.cat, ti, td, st.cat.m_insatiable)
+    if rank == 0u8 { return 0.0f32 }
+    let level = insatiable_rank(st, pid, false)
+    if st.cfg.reborn_insatiable || (ci.flags & marrow.COMBAT_FLAG_FULL_STRENGTH) != 0u32 {
+        st.impact = .Some(WeaponImpact {
+            tick: st.server_tick, dim: marrow.WorldRead.player_dim(pid), direct: ci.attacker_id,
+            owner: ci.attacker_id, target: ci.target_id, severing: 0u8, insatiable: true,
+            damage_type: 0u64, held, slot,
+        })
+    }
+    if st.cfg.reborn_insatiable { return level.to_f32() / 3.0f32 }
+    let scale = st.cat.tools[ti.to_u64()].mul_atk.to_f32() / 100.0f32
+    level.to_f32() * rank.to_f32() * scale / 2.0f32
+}
+
+// Reborn applies its new level before charging wear. A blocked hit cannot
+// earn a stack or spend the extra durability, even if the weapon changed.
+priv fn finish_insatiable_hit(mut st: TcLiveState, pid: u32, hit: WeaponImpact) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let level = gain_insatiable(mut st, pid, false)
+    if !st.cfg.reborn_insatiable || !current_hand(st, pid, hit.slot, hit.held) { return }
+    if sh_to_stack(st.cat, marrow.WorldRead.player_slot_get(pid, hit.slot)) != hit.held { return }
+    let .Some(ti) = st.cat.tool_by_hash.lookup(hit.held.item_hash) else { return }
+    let td = read_tool_meta(st.cat, ti, hit.held.meta_id)
+    if td.broken || td.unreadable || tool_has_missing_ids(td) { return }
+    wear_melee_weapon(mut st, pid, hit.slot, hit.held, ti, mut td, 1i32 + level.to_i32() / 3i32)
+}
