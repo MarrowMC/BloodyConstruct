@@ -1,0 +1,137 @@
+namespace tinkersconstruct
+
+test "Container casting matches the installed table and basin measures" {
+    let cat = TcCatalog.build()
+    let iron = tc_hash("molten_iron")
+    for name in ["seared", "scorched"] {
+        let hot = name == "scorched"
+        for row in [("fuel_tank", 250i64), ("fuel_gauge", 250i64), ("ingot_tank", 90i64), ("ingot_gauge", 90i64), ("lantern", 50i64)] {
+            let item = tc_hash("${name}_${row.0}")
+            let container = TcStack.new(item, 0u32, cat.max_stack_of(item), 1i32)
+            let basin = match_casting_job(cat, true, hot, container, IDX_NONE_U16, iron)
+            assert basin.kind == 6u8 && basin.target_mb == row.1 && basin.cool_total == 5i32
+            assert basin.consume_cast && basin.result_hash == item && basin.result_count == 1i32
+            let table = match_casting_job(cat, false, hot, container, IDX_NONE_U16, iron)
+            if row.0 == "lantern" { assert table.kind == 6u8 && table.target_mb == 10i64 }
+            else { assert table.kind == 0u8 }
+        }
+    }
+    let bucket = TcStack.new(full_hash("minecraft:bucket"), 0u32, 16u16, 1i32)
+    let can = TcStack.new(tc_hash("copper_can"), 0u32, 16u16, 1i32)
+    assert match_casting_job(cat, false, false, bucket, IDX_NONE_U16, iron).target_mb == MB_BUCKET
+    assert match_casting_job(cat, false, false, can, IDX_NONE_U16, iron).target_mb == CAP_COPPER_CAN
+    assert match_casting_job(cat, true, false, bucket, IDX_NONE_U16, iron).kind == 0u8
+    assert match_casting_job(cat, true, false, can, IDX_NONE_U16, iron).kind == 0u8
+}
+
+test "Container casting preserves a partial lantern through PortBus, reload and a failed finish" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    provide { marrow.SimHost(sim) } {
+        let first = TcLiveState.new_boxed()
+        let v = std.Box.view_of_mut<TcLiveState>(mut first)
+        let at = BlockCoord.new(0i32, 0i32, 64i32, 0i32)
+        let basin = v[0u64].world.put(TcNode.new(at, tc_hash("seared_basin"), .CastingBasin, 2u8, 0i64, false, false))
+        let iron = tc_hash("molten_iron")
+        let patch = component.ComponentPatch.new()
+        component.ComponentPatch.set_key(mut patch, "atelier:owner", [5u8, 7u8])
+        let base = marrow.WorldWrite.component_merge(0u32, component.encode_patch(patch).view_of())
+        let req = marrow.port_io_request_empty()
+        req.domain = marrow.PORT_DOMAIN_ITEM
+        req.op = marrow.PORT_IO_OP_INSERT
+        req.y = 64i32
+        req.amount = 2i64
+        req.resource_hash = tc_hash("seared_lantern")
+        req.meta_id = filled_container_meta(v[0u64].cat, base, FluidStack.new(iron, 43i64), CAP_LANTERN, false)
+        req.slot_start = marrow.PORT_IO_SLOT_ANY
+        req.simulate = true
+        assert sim_port_transfer(sim, mut v[0u64], req) == 1i64
+        assert v[0u64].world.nodes[basin].items[0u64].is_empty()
+        req.simulate = false
+        assert sim_port_transfer(sim, mut v[0u64], req) == 1i64
+        req.domain = marrow.PORT_DOMAIN_FLUID
+        req.resource_hash = iron
+        req.meta_id = 0u32
+        req.amount = 50i64
+        req.simulate = true
+        assert sim_port_transfer(sim, mut v[0u64], req) == 7i64
+        assert v[0u64].world.nodes[basin].cast.kind == 0u8
+        let .Some(meta) = export_inventory(v[0u64]) else { assert false; return }
+        let save = encode_world_save(v[0u64].world, meta)
+        assert marrow.Save.save_blob(TC_SAVE_BLOB_KEY, save.view_of())
+
+        let second = TcLiveState.new_boxed()
+        let u = std.Box.view_of_mut<TcLiveState>(mut second)
+        assert restore_world(mut u[0u64])
+        finish_lantern_cast(mut u[0u64], at, iron)
+    }
+}
+
+priv fn finish_lantern_cast(mut st: TcLiveState, at: BlockCoord, iron: u64) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let .Some(b) = st.world.find(at) else { assert false; return }
+    assert world_fluid_fill(mut st.world, st.cat, at, tc_hash("molten_gold"), 50i64, false) == 0i64
+    assert world_fluid_fill(mut st.world, st.cat, at, iron, 50i64, false) == 7i64
+    let input = st.world.nodes[b].items[0u64]
+    let tick = 1u64
+    while tick <= 6u64 {
+        let ev = tick_smeltery_world(mut st.world, st.cat, st.cfg, tick)
+        assert ev.has_pending_meta == (tick >= 5u64)
+        if tick == 5u64 { st.world.nodes[b].items[0u64].meta_id = 0u32 }
+        complete_casts(mut st.world, st.cat, mut ev)
+        if tick == 5u64 {
+            assert st.world.nodes[b].items[1u64].is_empty()
+            assert st.world.nodes[b].tank.amount_of(iron) == 7i64
+            st.world.nodes[b].items[0u64] = input
+        }
+        tick += 1u64
+    }
+    let out = st.world.nodes[b].items[1u64]
+    assert out.item_hash == tc_hash("seared_lantern") && out.count == 1i32
+    assert st.world.nodes[b].items[0u64].is_empty() && st.world.nodes[b].tank.total_mb() == 0i64
+    assert read_fluid_item_meta(st.cat, out.meta_id) == FluidStack.new(iron, CAP_LANTERN)
+    let bytes = [0u8; 2]
+    assert marrow.WorldRead.component_read(out.meta_id, full_hash("atelier:owner"), mut bytes) == 2i64
+    assert bytes[0u64] == 5u8 && bytes[1u64] == 7u8
+}
+
+test "Casting surface returns the original pattern, protects a refused take and resets each sand color" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    provide { marrow.SimHost(sim) } {
+        let state = TcLiveState.new_boxed()
+        let v = std.Box.view_of_mut<TcLiveState>(mut state)
+        v[0u64].save_blocked = false
+        let pos = BlockCoord.new(0i32, 8i32, 64i32, 8i32)
+        let ni = v[0u64].world.put(TcNode.new(pos, tc_hash("seared_table"), .CastingTable, 2u8, 0i64, false, false))
+        let pattern = marked_container(tc_hash("pick_head"), 1i32)
+        let hand = TcStack.empty()
+        for color in ["sand", "red_sand"] {
+            let blank = TcStack.new(tc_hash("blank_${color}_cast"), 0u32, 64u16, 1i32)
+            v[0u64].world.nodes[ni].items[0u64] = blank
+            v[0u64].server_tick += 5u64
+            assert marrow.WorldWrite.set_player_slot(1u32, 0u16, stack_to_sh(pattern))
+            let press = container_use(pos, pattern, false)
+            marrow.sim_set_faults(sim, marrow.SimFaultConfig.fail_next(marrow.SIM_FAULT_SET_PLAYER_SLOT, 1u16))
+            use_casting_surface(mut v[0u64], ni, press, 0u16, pattern)
+            assert v[0u64].world.nodes[ni].items[0u64] == blank && v[0u64].world.nodes[ni].items[1u64].is_empty()
+            use_casting_surface(mut v[0u64], ni, press, 0u16, pattern)
+            assert v[0u64].world.nodes[ni].items[0u64].item_hash == tc_hash("pick_head_${color}_cast")
+            assert v[0u64].world.nodes[ni].items[1u64] == pattern
+            assert marrow.stack_handle_is_empty(marrow.WorldRead.player_slot_get(1u32, 0u16))
+            let take = container_use(pos, hand, false)
+            marrow.sim_set_player_may_interact(sim, 1u32, pos.dim, pos.x, pos.y, pos.z, false)
+            use_casting_surface(mut v[0u64], ni, take, 0u16, hand)
+            assert v[0u64].world.nodes[ni].items[1u64] == pattern
+            marrow.sim_set_player_may_interact(sim, 1u32, pos.dim, pos.x, pos.y, pos.z, true)
+            use_casting_surface(mut v[0u64], ni, take, 0u16, hand)
+            assert marrow.WorldRead.player_slot_get(1u32, 0u16) == stack_to_sh(pattern)
+            assert v[0u64].world.nodes[ni].items[1u64].is_empty()
+            v[0u64].server_tick += 5u64
+            assert marrow.WorldWrite.set_player_slot(1u32, 0u16, marrow.stack_handle_empty())
+            use_casting_surface(mut v[0u64], ni, take, 0u16, hand)
+            assert marrow.WorldRead.player_slot_get(1u32, 0u16) == stack_to_sh(blank)
+            assert v[0u64].world.nodes[ni].items[0u64].is_empty()
+        }
+    }
+}

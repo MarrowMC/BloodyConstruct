@@ -1,0 +1,78 @@
+namespace tinkersconstruct
+
+// A single container changes in place. Splitting a stack or drawing in
+// creative needs one guaranteed output, including the saved drop fallback.
+priv fn exchange_container(mut st: TcLiveState, pid: u32, slot: u16, held: TcStack, out: TcStack, creative: bool) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    if !creative && held.count == 1i32 { return try_write_slot(mut st, pid, slot, out) }
+    if creative && st.world.pending_drops.len() >= TC_SAVE_MAX_DROPS.to_u64() { return false }
+    if !reserve_items(mut st, pid, slot, held, 1i32, creative) { return false }
+    give_or_drop(mut st, pid, out)
+    true
+}
+
+// Return true for a refused transfer too. A stale hand or failed write must
+// never fall through to the casting table's pattern insertion path.
+priv fn try_fluid_container_interact(
+    mut st: TcLiveState, ev: marrow.EventContext, slot: u16, held: TcStack, ni: u64,
+) -> bool needs { marrow.WorldRead, marrow.WorldWrite, marrow.Save } {
+    let can = held.item_hash == tc_hash("copper_can")
+    let bucket = full_hash("minecraft:bucket")
+    let filled = st.cat.fluid_by_bucket.lookup(held.item_hash)
+    if !can && held.item_hash != bucket && filled.is_none() { return false }
+    let pid = ev.player_id
+    let pos = st.world.nodes[ni].pos
+    if held.is_empty() || held.count > held.max_stack.to_i32() || ev.hand != 0u8 || ev.item_hash == 0u64
+        || ev.meta_id != held.meta_id || !block_hand_access(st, ev, slot, held, pos)
+        || marrow.WorldRead.player_slot_get(pid, slot) != stack_to_sh(held) { return true }
+    let .Some(stored) = checked_item_fluid(st.cat, held.meta_id) else { return true }
+    if !can && !stored.is_empty() { return true }
+    let capacity = if can { CAP_COPPER_CAN } else { MB_BUCKET }
+    let current = if filled is .Some(fi) { FluidStack.new(st.cat.fluids[fi.to_u64()].hash, MB_BUCKET) } else { stored }
+    let pour = !current.is_empty()
+    let fluid = if pour {
+        if current.amount > capacity || !st.cat.fluid_by_hash.contains(current.fluid_hash) { return true }
+        let accepted = world_fluid_fill(mut st.world, st.cat, pos, current.fluid_hash, current.amount, true)
+        if accepted != current.amount {
+            // A partially filled can is a valid top-up input on an empty table.
+            if can && current.amount < capacity && accepted == 0i64 && st.world.nodes[ni].kind == .CastingTable
+                && st.world.nodes[ni].items[0u64].is_empty() && st.world.nodes[ni].tank.total_mb() == 0i64 { return false }
+            return true
+        }
+        current
+    } else {
+        // Leave empty containers available as casts on an empty table.
+        let offered = world_fluid_drain(mut st.world, pos, 0u64, capacity, true)
+        if offered.is_empty() { return false }
+        if offered.amount != capacity || !st.cat.fluid_by_hash.contains(offered.fluid_hash) { return true }
+        offered
+    }
+
+    let creative = (ev.flags & HK_CREATIVE) != 0u32
+    if !creative || !pour {
+        let out = if can {
+            let mid = if pour { emptied_can_meta(held.meta_id) }
+                else { filled_container_meta(st.cat, held.meta_id, fluid, capacity, true) }
+            if mid == META_INVALID || mid == held.meta_id || (!pour && mid == 0u32) { return true }
+            TcStack.new(held.item_hash, mid, held.max_stack, 1i32)
+        } else {
+            let .Some(fi) = st.cat.fluid_by_hash.lookup(fluid.fluid_hash) else { return true }
+            let item = if pour { bucket } else { st.cat.fluids[fi.to_u64()].bucket_hash }
+            if item == 0u64 { return true }
+            TcStack.new(item, held.meta_id, st.cat.max_stack_of(item), 1i32)
+        }
+        if !exchange_container(mut st, pid, slot, held, out, creative) { return true }
+    }
+
+    // The lease keeps the simulated layer and casting recipe stable while
+    // the host accepts inventory writes. Only now commit the exact volume.
+    let sound = if pour {
+        let _ = world_fluid_fill(mut st.world, st.cat, pos, fluid.fluid_hash, fluid.amount, false)
+        if can { "minecraft:item.bucket.empty" } else { "minecraft:item.bucket.empty_lava" }
+    } else {
+        let _ = world_fluid_drain(mut st.world, pos, fluid.fluid_hash, fluid.amount, false)
+        if can { "minecraft:item.bucket.fill" } else { "minecraft:item.bucket.fill_lava" }
+    }
+    play_snd(pos, sound, 0.8f32, if can { 1.2f32 } else { 1.0f32 })
+    marrow.Save.mark_dirty()
+    true
+}

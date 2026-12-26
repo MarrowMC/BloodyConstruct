@@ -454,6 +454,15 @@ priv fn current_hand(st: TcLiveState, pid: u32, slot: u16, held: TcStack) -> boo
     true
 }
 
+priv fn block_hand_access(st: TcLiveState, ev: marrow.EventContext, slot: u16, held: TcStack, p: BlockCoord) -> bool needs { marrow.WorldRead } {
+    if st.save_blocked || slot > 8u16 || !mining_loaded(p) || !in_reach(ev.player_id, p) { return false }
+    if ev.item_hash != 0u64 && ev.item_hash != held.item_hash { return false }
+    let .Some(v) = marrow.WorldRead.player_vitals(ev.player_id) else { return false }
+    if (v.flags & marrow.PLAYER_FLAG_DEAD) != 0u32 || (v.game_mode != marrow.GAME_MODE_SURVIVAL && v.game_mode != marrow.GAME_MODE_CREATIVE) { return false }
+    if !marrow.WorldRead.player_may_interact(ev.player_id, p.dim, p.x, p.y, p.z) { return false }
+    current_hand(st, ev.player_id, slot, held)
+}
+
 // A loose shot changes the count. A carrier changes its components. In
 // either case, leave room to return the payment if its slot cannot roll back.
 priv fn reserve_stack_change(mut st: TcLiveState, pid: u32, slot: u16, held: TcStack, after: TcStack, creative: bool) -> bool needs { marrow.WorldWrite } {
@@ -1381,96 +1390,6 @@ priv fn handle_active_packet(mut st: TcLiveState, sender: u32, pkt: TcC2s) needs
     }
 }
 
-// ---- Bucket & Copper Can interaction helper ----
-
-priv fn try_fluid_container_interact(mut st: TcLiveState, pid: u32, slot: u16, held: TcStack, pos: BlockCoord, creative: bool) -> bool needs { marrow.WorldRead, marrow.WorldWrite, marrow.Save } {
-    if held.is_empty() { return false }
-    // 1. Filled bucket -> pour 1000 mB into tank/drain/melter/alloyer/casting
-    if st.cat.fluid_by_bucket.lookup(held.item_hash) is .Some(fi) {
-        let fh: u64 = st.cat.fluids[fi.to_u64()].hash
-        let can: i64 = world_fluid_fill(mut st.world, st.cat, pos, fh, MB_BUCKET, true)
-        if can == MB_BUCKET {
-            if !creative {
-                if !try_write_slot(mut st, pid, slot, TcStack.new(full_hash("minecraft:bucket"), 0u32, 16u16, 1i32)) { return false }
-            }
-            let _ = world_fluid_fill(mut st.world, st.cat, pos, fh, MB_BUCKET, false)
-            play_snd(pos, "minecraft:item.bucket.empty_lava", 0.8f32, 1.0f32)
-            marrow.Save.mark_dirty()
-            return true
-        }
-        return false
-    }
-    // 2. Empty bucket -> drain 1000 mB
-    if held.item_hash == full_hash("minecraft:bucket") {
-        let sim: FluidStack = world_fluid_drain(mut st.world, pos, 0u64, MB_BUCKET, true)
-        if sim.amount == MB_BUCKET {
-            if st.cat.fluid_by_hash.lookup(sim.fluid_hash) is .Some(fi) {
-                let bh: u64 = st.cat.fluids[fi.to_u64()].bucket_hash
-                if bh != 0u64 {
-                    let filled: TcStack = TcStack.new(bh, 0u32, 1u16, 1i32)
-                    if !creative {
-                        if held.count == 1i32 {
-                            if !try_write_slot(mut st, pid, slot, filled) { return false }
-                        } else {
-                            if !try_write_slot(mut st, pid, slot, held.with_count(held.count - 1i32)) { return false }
-                            give_or_drop(mut st, pid, filled)
-                        }
-                    } else {
-                        give_or_drop(mut st, pid, filled)
-                    }
-                    let _ = world_fluid_drain(mut st.world, pos, sim.fluid_hash, MB_BUCKET, false)
-                    play_snd(pos, "minecraft:item.bucket.fill_lava", 0.8f32, 1.0f32)
-                    marrow.Save.mark_dirty()
-                    return true
-                }
-            }
-        }
-        return false
-    }
-    // 3. Copper can (90 mB = 1 ingot)
-    if held.item_hash == tc_hash("copper_can") {
-        let cur: FluidStack = read_fluid_item_meta(st.cat, held.meta_id)
-        if cur.is_empty() {
-            let sim: FluidStack = world_fluid_drain(mut st.world, pos, 0u64, CAP_COPPER_CAN, true)
-            if sim.amount == CAP_COPPER_CAN {
-                let mid: u32 = intern_fluid_item_meta(st.cat, sim, CAP_COPPER_CAN, true)
-                if mid == 0u32 || mid == META_INVALID { return false }
-                let out: TcStack = TcStack.new(tc_hash("copper_can"), mid, 16u16, 1i32)
-                if held.count == 1i32 && !creative {
-                    if !try_write_slot(mut st, pid, slot, out) { return false }
-                } else {
-                    if !creative {
-                        if !try_write_slot(mut st, pid, slot, held.with_count(held.count - 1i32)) { return false }
-                    }
-                    give_or_drop(mut st, pid, out)
-                }
-                let _ = world_fluid_drain(mut st.world, pos, sim.fluid_hash, CAP_COPPER_CAN, false)
-                play_snd(pos, "minecraft:item.bucket.fill", 0.8f32, 1.2f32)
-                marrow.Save.mark_dirty()
-                return true
-            }
-        } else {
-            let can: i64 = world_fluid_fill(mut st.world, st.cat, pos, cur.fluid_hash, cur.amount, true)
-            if can == cur.amount {
-                if !creative {
-                    let emp: TcStack = TcStack.new(tc_hash("copper_can"), 0u32, 16u16, 1i32)
-                    if held.count == 1i32 {
-                        if !try_write_slot(mut st, pid, slot, emp) { return false }
-                    } else {
-                        if !try_write_slot(mut st, pid, slot, held.with_count(held.count - 1i32)) { return false }
-                        give_or_drop(mut st, pid, emp)
-                    }
-                }
-                let _ = world_fluid_fill(mut st.world, st.cat, pos, cur.fluid_hash, cur.amount, false)
-                play_snd(pos, "minecraft:item.bucket.empty", 0.8f32, 1.2f32)
-                marrow.Save.mark_dirty()
-                return true
-            }
-        }
-    }
-    false
-}
-
 // ---- Lifecycle Hooks ----
 
 /// Initializes `tinkersconstruct` runtime state and loads configuration.
@@ -2046,7 +1965,7 @@ pub fn on_block_interact() needs { marrow.Core, marrow.WorldRead, marrow.WorldWr
 
         // Bucket / copper can fill & drain on any fluid-bearing block
         if storage {
-            if try_fluid_container_interact(mut sl[0u64], pid, sel, held, pos, creative) {
+            if try_fluid_container_interact(mut sl[0u64], ev, sel, held, ni) {
                 marrow.Core.cancel_event()
                 return
             }
@@ -2089,79 +2008,7 @@ pub fn on_block_interact() needs { marrow.Core, marrow.WorldRead, marrow.WorldWr
         }
 
         if k == .CastingTable || k == .CastingBasin {
-            // Take cooled output first!
-            if !sl[0u64].world.nodes[ni].items[1u64].is_empty() {
-                let out_s: TcStack = sl[0u64].world.nodes[ni].items[1u64]
-                sl[0u64].world.nodes[ni].items[1u64] = TcStack.empty()
-                sl[0u64].world.nodes[ni].state_dirty = true
-                sl[0u64].world.revision += 1u64
-                give_or_drop(mut sl[0u64], pid, out_s)
-                play_snd(pos, "minecraft:entity.item.pickup", 0.6f32, 1.0f32)
-                marrow.Save.mark_dirty()
-                marrow.Core.cancel_event()
-                return
-            }
-            // Try bucket/can pour directly into table/basin
-            if try_fluid_container_interact(mut sl[0u64], pid, sel, held, pos, creative) {
-                marrow.Core.cancel_event()
-                return
-            }
-            // Don't remove cast while fluid is inside
-            if sl[0u64].world.nodes[ni].tank.total_mb() > 0i64 {
-                marrow.Core.cancel_event()
-                return
-            }
-            let cur: TcStack = sl[0u64].world.nodes[ni].items[0u64]
-            if cur.is_empty() && !held.is_empty() {
-                if !creative && !try_write_slot(mut sl[0u64], pid, sel, held.with_count(held.count - 1i32)) {
-                    marrow.Core.cancel_event()
-                    return
-                }
-                let one: TcStack = held.with_count(1i32)
-                sl[0u64].world.nodes[ni].items[0u64] = one
-                sl[0u64].world.nodes[ni].pending_cast_base_mat = if sl[0u64].cat.part_by_hash.lookup(one.item_hash) is .Some(pi) {
-                    read_part_meta(sl[0u64].cat, pi, one.meta_id)
-                } else { IDX_NONE_U16 }
-                sl[0u64].world.nodes[ni].state_dirty = true
-                sl[0u64].world.revision += 1u64
-                play_snd(pos, "tconstruct:casting_clicks", 0.5f32, 1.0f32)
-                marrow.Save.mark_dirty()
-            } else if !cur.is_empty() && !held.is_empty() && k == .CastingTable {
-                // Sand-cast molding!
-                let is_sand: bool = sl[0u64].cat.sand_casts.contains(cur.item_hash)
-                let is_red: bool = sl[0u64].cat.red_sand_casts.contains(cur.item_hash)
-                let molded: bool = false
-                if is_sand || is_red {
-                    let want_sk: u8 = if is_red { 1u8 } else { 0u8 }
-                    let mi: u64 = 0u64
-                    while mi < sl[0u64].cat.molding.len() {
-                        let mr: MoldingRecipe = sl[0u64].cat.molding[mi]
-                        if mr.sand_kind == want_sk && mr.pattern_hash == held.item_hash {
-                            if mr.consume_pattern && !creative && !try_write_slot(mut sl[0u64], pid, sel, held.with_count(held.count - 1i32)) { break }
-                            sl[0u64].world.nodes[ni].items[0u64] = TcStack.new(mr.result_hash, 0u32, 64u16, 1i32)
-                            sl[0u64].world.revision += 1u64
-                            play_snd(pos, "minecraft:block.sand.place", 0.7f32, 1.0f32)
-                            molded = true; break
-                        }
-                        mi += 1u64
-                    }
-                }
-                if !molded {
-                    sl[0u64].world.nodes[ni].items[0u64] = TcStack.empty()
-                    give_or_drop(mut sl[0u64], pid, cur)
-                    sl[0u64].world.nodes[ni].state_dirty = true
-                    sl[0u64].world.revision += 1u64
-                }
-                marrow.Save.mark_dirty()
-            } else if !cur.is_empty() {
-                sl[0u64].world.nodes[ni].items[0u64] = TcStack.empty()
-                sl[0u64].world.nodes[ni].pending_cast_base_mat = IDX_NONE_U16
-                sl[0u64].world.nodes[ni].state_dirty = true
-                sl[0u64].world.revision += 1u64
-                give_or_drop(mut sl[0u64], pid, cur)
-                play_snd(pos, "minecraft:entity.item.pickup", 0.5f32, 1.1f32)
-                marrow.Save.mark_dirty()
-            }
+            use_casting_surface(mut sl[0u64], ni, ev, sel, held)
             marrow.Core.cancel_event()
             return
         }

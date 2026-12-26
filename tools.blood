@@ -1072,21 +1072,17 @@ pub fn build_tool_armor_layers(cat: TcCatalog, tool_idx: u16, td: ToolData) -> V
     out
 }
 
-/// Builds the unwrapped canonical `MCP1` overlay for a modular tool (including `MITD` v2 dual
-/// durability + overslime bars, `marrow:item_layers`, `marrow:item_layers_large`, and `marrow:armor_layers`).
-pub fn build_tool_mcp1(cat: TcCatalog, td: ToolData, st: ToolStats) -> Vec<u8> {
-    let p: component.ComponentPatch = component.ComponentPatch.new()
-    if !fill_tool_mcp1_base(mut p, cat, td, st) { return Vec.new<u8>() }
-    component.encode_patch(p)
+priv fn primary_bar(mut p: component.ComponentPatch, rem: i32, maximum: i32) {
+    item_bar(mut p, rem, maximum, durability_bar_rgb(rem, maximum))
 }
 
-priv fn primary_bar(mut p: component.ComponentPatch, rem: i32, maximum: i32) {
-    let bv: [u8; 4] = [0u8; 4]
-    let bm: [u8; 4] = [0u8; 4]
-    let bc: [u8; 4] = [0u8; 4]
+priv fn item_bar(mut p: component.ComponentPatch, rem: i32, maximum: i32, color: u32) {
+    let bv = [0u8; 4]
+    let bm = [0u8; 4]
+    let bc = [0u8; 4]
     wire.put_u32_le(mut bv, 0u64, rem.to_u32())
     wire.put_u32_le(mut bm, 0u64, std.num.max(1i32, maximum).to_u32())
-    wire.put_u32_le(mut bc, 0u64, durability_bar_rgb(rem, maximum))
+    wire.put_u32_le(mut bc, 0u64, color)
     component.ComponentPatch.set_key(mut p, KEY_BAR_VAL, bv)
     component.ComponentPatch.set_key(mut p, KEY_BAR_MAX, bm)
     component.ComponentPatch.set_key(mut p, KEY_BAR_COL, bc)
@@ -1290,30 +1286,44 @@ priv fn patch_item_fluid(mut p: component.ComponentPatch, fs: FluidStack) {
 
 /// Interns a fluid-container `meta_id` (`copper_can`, `seared_*_tank`, `scorched_*_tank`, `lantern`).
 pub fn intern_fluid_item_meta(cat: TcCatalog, fs: FluidStack, cap: i64, is_can: bool) -> u32 needs { marrow.WorldWrite } {
-    if fs.is_empty() { return 0u32 }
-    let rgb: u32 = cat.fluid_rgb(fs.fluid_hash)
-    let p: component.ComponentPatch = component.ComponentPatch.new()
+    filled_container_meta(cat, 0u32, fs, cap, is_can)
+}
+
+priv fn filled_container_meta(cat: TcCatalog, base: u32, fs: FluidStack, cap: i64, is_can: bool) -> u32 needs { marrow.WorldWrite } {
+    if base == META_INVALID || fs.is_empty() || fs.amount > cap || cap > TC_I32_MAX { return 0u32 }
+    let rgb = cat.fluid_rgb(fs.fluid_hash)
+    let p = component.ComponentPatch.new()
     patch_item_fluid(mut p, fs)
-    let bv: [u8; 4] = [0u8; 4]; let bm: [u8; 4] = [0u8; 4]; let bc: [u8; 4] = [0u8; 4]
-    wire.put_u32_le(mut bv, 0u64, std.num.clamp(fs.amount, 0i64, TC_I32_MAX).to_u32())
-    wire.put_u32_le(mut bm, 0u64, std.num.clamp(cap, 1i64, TC_I32_MAX).to_u32())
-    wire.put_u32_le(mut bc, 0u64, rgb)
-    component.ComponentPatch.set_key(mut p, KEY_BAR_VAL, bv)
-    component.ComponentPatch.set_key(mut p, KEY_BAR_MAX, bm)
-    component.ComponentPatch.set_key(mut p, KEY_BAR_COL, bc)
+    item_bar(mut p, fs.amount.to_i32(), cap.to_i32(), rgb)
     let ov: Vec<u8> = component.encode_patch(p)
     if is_can {
         let col: i32 = rgb_to_signed_argb(rgb)
         let fnm: str = escape_snbt_str("${cat.fluid_name(fs.fluid_hash)} Copper Can")
         let snbt: str = "{\"minecraft:custom_model_data\":{flags:[1b],colors:[${col}]},\"minecraft:item_name\":{\"text\":\"${fnm}\"}}"
-        let ms: u32 = marrow.WorldWrite.component_intern_snbt(0u32, marrow.SNBT_ITEM_COMPONENTS, snbt)
-        if ms != META_INVALID {
+        let ms: u32 = marrow.WorldWrite.component_intern_snbt(base, marrow.SNBT_ITEM_COMPONENTS, snbt)
+        if ms != 0u32 && ms != META_INVALID {
             let m2: u32 = marrow.WorldWrite.component_merge(ms, ov.view_of())
-            if m2 != META_INVALID { return m2 }
+            if m2 != 0u32 && m2 != META_INVALID { return m2 }
         }
     }
-    let m1: u32 = marrow.WorldWrite.component_merge(0u32, ov.view_of())
+    let m1: u32 = marrow.WorldWrite.component_merge(base, ov.view_of())
     if m1 == META_INVALID { 0u32 } else { m1 }
+}
+
+// Zero is the canonical empty can. Remove only the keys owned by filling.
+priv fn emptied_can_meta(base: u32) -> u32 needs { marrow.WorldWrite } {
+    if base == 0u32 || base == META_INVALID { return META_INVALID }
+    let p = component.ComponentPatch.new()
+    for key in [KEY_TC_FLUID, KEY_BAR_VAL, KEY_BAR_MAX, KEY_BAR_COL, "minecraft:custom_model_data", "minecraft:item_name"] {
+        p.remove_key(key)
+    }
+    let bytes = component.encode_patch(p)
+    if bytes.is_empty() { return META_INVALID }
+    let updated = marrow.WorldWrite.component_merge(base, bytes.view_of())
+    if updated == META_INVALID || updated == 0u32 { return updated }
+    // Marrow interns explicit removals too. Only a byte-identical patch
+    // containing these removals alone can stack with a fresh empty can.
+    if updated == marrow.WorldWrite.component_merge(0u32, bytes.view_of()) { 0u32 } else { updated }
 }
 
 // Never treat a malformed or newer component as space for a refill.

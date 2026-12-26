@@ -453,7 +453,7 @@ pub struct TcNode {
     pub tool_forge: bool
     /// Optional cached `meta_id` for `Duct` fluid filter.
     pub filter_fluid: u64
-    /// Pending material-part/tool/can meta-intern marker after casting completes (`0` = none).
+    /// Pending material-part/tool/container meta-intern marker after casting completes (`0` = none).
     pub pending_cast_meta: u8
     /// Workmanship for the part or tool awaiting metadata.
     pub pending_cast_quality: u8
@@ -461,8 +461,8 @@ pub struct TcNode {
     pub pending_cast_mat: u16
     /// Pending cast secondary material index.
     pub pending_cast_base_mat: u16
-    /// Pending cast fluid hash (for `copper_can` filling).
-    pub pending_cast_fluid: u64
+    /// Contents of a component-bearing input, rebuilt on insertion and load.
+    pub cast_contents: Option<FluidStack>
     /// Unformed multiblock reason code (`0=ok, 1=no_floor, 2=bad_wall, 3=too_big, 4=no_fuel_tank, 5=missing_corner`).
     pub mb_error: u8
 }
@@ -513,7 +513,7 @@ pub fn TcNode.new(pos: BlockCoord, block_hash: u64, kind: NodeKind, facing: u8, 
         sel_idx: 0u32,
         retex_id: "".clone(), tool_forge: false,
         filter_fluid: 0u64,
-        pending_cast_meta: 0u8, pending_cast_quality: 0u8, pending_cast_mat: IDX_NONE_U16, pending_cast_base_mat: IDX_NONE_U16, pending_cast_fluid: 0u64,
+        pending_cast_meta: 0u8, pending_cast_quality: 0u8, pending_cast_mat: IDX_NONE_U16, pending_cast_base_mat: IDX_NONE_U16, cast_contents: .None,
         mb_error: 0u8,
     }
 }
@@ -755,29 +755,17 @@ pub fn match_casting_job(
     cast_part_mat: u16,
     fluid_hash: u64,
 ) -> CastJob {
-    if fluid_hash == 0u64 { return CastJob.empty() }
-    let ch: u64 = if cast.is_empty() { 0u64 } else { cast.item_hash }
-    if is_scorched && ch == 0u64 { return CastJob.empty() }
+    match_pour(cat, is_basin, is_scorched, cast, cast_part_mat, fluid_hash, .None)
+}
 
-    // 1. Container filling: empty bucket (1000 mB) or empty copper_can (90 mB)
-    if ch == full_hash("minecraft:bucket") {
-        if cat.fluid_by_hash.lookup(fluid_hash) is .Some(fi) {
-            let bh: u64 = cat.fluids[fi.to_u64()].bucket_hash
-            if bh != 0u64 {
-                return CastJob {
-                    kind: 5u8, consume_cast: true, switch_slots: false,
-                    fluid_hash, target_mb: MB_BUCKET, result_hash: bh, result_count: 1i32,
-                    result_key: 0u64, base_key: 0u64, quality: 0u8, cool_ticks: 0i32, cool_total: 10i32,
-                }
-            }
-        }
-    }
-    if !is_basin && ch == tc_hash("copper_can") && cast.meta_id == 0u32 {
-        return CastJob {
-            kind: 6u8, consume_cast: true, switch_slots: false,
-            fluid_hash, target_mb: CAP_COPPER_CAN, result_hash: tc_hash("copper_can"), result_count: 1i32,
-            result_key: 0u64, base_key: 0u64, quality: 0u8, cool_ticks: 0i32, cool_total: 10i32,
-        }
+@budget(max_heap_allocs: 0)
+priv fn match_pour(cat: TcCatalog, is_basin: bool, is_scorched: bool, cast: TcStack, cast_part_mat: u16,
+    fluid_hash: u64, contents: Option<FluidStack>) -> CastJob {
+    if fluid_hash == 0u64 { return CastJob.empty() }
+    let ch = if cast.is_empty() { 0u64 } else { cast.item_hash }
+    if is_scorched && ch == 0u64 { return CastJob.empty() }
+    if ch != 0u64 && cat.container_fills.lookup(ch) is .Some(rule) {
+        return container_cast(cat, is_basin, cast, rule, fluid_hash, contents)
     }
 
     // 2. Direct item casting (table or basin)
@@ -980,7 +968,7 @@ priv fn fill_from_source(mut w: TcWorld, cat: TcCatalog, pos: BlockCoord, fluid_
                 let is_b: bool = k == .CastingBasin
                 let is_s: bool = w.nodes[ni].is_scorched
                 let inp: TcStack = w.nodes[ni].items[0u64]
-                let job: CastJob = match_casting_job(cat, is_b, is_s, inp, w.nodes[ni].pending_cast_base_mat, fluid_hash)
+                let job: CastJob = match_pour(cat, is_b, is_s, inp, w.nodes[ni].pending_cast_base_mat, fluid_hash, w.nodes[ni].cast_contents)
                 if job.kind == 0u8 || job.target_mb <= 0i64 { return 0i64 }
                 let take: i64 = if amount < job.target_mb { amount } else { job.target_mb }
                 if !simulate {
@@ -1474,8 +1462,7 @@ pub fn tick_smeltery_world(mut w: TcWorld, cat: TcCatalog, cfg: TcConfig, tick: 
                         w.nodes[ni].pending_cast_base_mat = base_mat
                         ev.has_pending_meta = true
                     } else if job.kind == 6u8 {
-                        w.nodes[ni].pending_cast_meta = 3u8 // copper_can
-                        w.nodes[ni].pending_cast_fluid = job.fluid_hash
+                        w.nodes[ni].pending_cast_meta = 3u8 // fluid container
                         ev.has_pending_meta = true
                     }
                     if w.nodes[ni].pending_cast_meta == 0u8 {
@@ -1497,10 +1484,12 @@ pub fn tick_smeltery_world(mut w: TcWorld, cat: TcCatalog, cfg: TcConfig, tick: 
 @budget(max_heap_allocs: 0)
 priv fn commit_cast(mut n: TcNode, cat: TcCatalog, meta: u32, mut ev: TickEvents) {
     let job: CastJob = n.cast
-    let output: TcStack = TcStack.new(job.result_hash, meta, cat.max_stack_of(job.result_hash), job.result_count)
+    let mid = if job.kind == 5u8 { n.items[0u64].meta_id } else { meta }
+    let output: TcStack = TcStack.new(job.result_hash, mid, cat.max_stack_of(job.result_hash), job.result_count)
     if job.consume_cast {
         n.items[0u64] = TcStack.empty()
         n.pending_cast_base_mat = IDX_NONE_U16
+        n.cast_contents = .None
     }
     if job.switch_slots && n.items[0u64].is_empty() { n.items[0u64] = output }
     else { n.items[1u64] = output }
@@ -1547,10 +1536,7 @@ priv fn cast_metadata(n: TcNode, cat: TcCatalog) -> u32 needs { marrow.WorldRead
         td.qualities[1u64] = n.pending_cast_quality
         return intern_tool_meta(cat, ti, td)
     }
-    if n.pending_cast_meta == 3u8 {
-        let fs: FluidStack = FluidStack.new(n.pending_cast_fluid, CAP_COPPER_CAN)
-        return intern_fluid_item_meta(cat, fs, CAP_COPPER_CAN, true)
-    }
+    if n.pending_cast_meta == 3u8 { return finish_container_cast(n, cat) }
     0u32
 }
 
@@ -1574,7 +1560,6 @@ pub fn complete_casts(mut w: TcWorld, cat: TcCatalog, mut ev: TickEvents) needs 
             w.nodes[i].pending_cast_meta = 0u8
             w.nodes[i].pending_cast_quality = 0u8
             w.nodes[i].pending_cast_mat = IDX_NONE_U16
-            w.nodes[i].pending_cast_fluid = 0u64
         }
         i += 1u64
     }
@@ -1614,10 +1599,7 @@ pub fn rebind_metallurgy(mut w: TcWorld, cat: TcCatalog) needs { marrow.WorldRea
         }
         w.nodes[i].part_inputs.clear()
         if (kind == .CastingTable || kind == .CastingBasin) && !w.nodes[i].items.is_empty() {
-            let input = w.nodes[i].items[0u64]
-            w.nodes[i].pending_cast_base_mat = if cat.part_by_hash.lookup(input.item_hash) is .Some(pi) {
-                read_part_meta(cat, pi, input.meta_id)
-            } else { IDX_NONE_U16 }
+            prepare_cast_input(mut w.nodes[i], cat)
         }
         i += 1u64
     }
