@@ -76,6 +76,82 @@ test "Crafting callback restores the catalog on misses and leaves native matches
     }
 }
 
+test "Workshop click keeps the whole recipe until its last remainder can be saved" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let _ = marrow.sim_add_player(sim, 1u32, 0i32, marrow.Vec3d { x: 0.5, y: 64.0, z: 0.5 })
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        on_init()
+        on_world_load()
+        defer reset_live_state()
+        let .Some(lease) = hk_claim() else { assert false; return }
+        defer marrow.state_release<std.Box<TcLiveState>>(move lease)
+        let st = std.Box.view_of_mut<TcLiveState>(mut lease.value)
+        let at = BlockCoord.new(0i32, 0i32, 64i32, 0i32)
+        let ni = st[0u64].world.put(TcNode.new(at, tc_hash("crafting_station"), .CraftingStation, 2u8, 0i64, false, false))
+        let stone = TcStack.new(full_hash("minecraft:sandstone"), 0u32, 64u16, 1i32)
+        let chisel = TcStack.new(tc_hash("chisel"), 0u32, 1u16, 1i32)
+        let cut = TcStack.new(full_hash("minecraft:cut_sandstone"), 0u32, 64u16, 1i32)
+        let grid = [marrow.stack_handle_empty(); 9]
+        let rems = [marrow.stack_handle_empty(); 9]
+        grid[0u64] = stack_to_sh(stone)
+        grid[1u64] = stack_to_sh(chisel)
+        let mid = 0x12345678u32
+        rems[1u64] = grid[1u64]
+        rems[1u64].aux_val = mid.to_u64()
+        marrow.sim_add_crafting_recipe(sim, 3u8, 3u8, grid, stack_to_sh(cut), rems)
+        st[0u64].world.nodes[ni].items[0u64] = stone
+        st[0u64].world.nodes[ni].items[1u64] = chisel
+        open_node_screen(mut st[0u64], 1u32, at)
+        assert st[0u64].screen.craft_preview == cut
+        let sid = st[0u64].screen.session_id
+        let id = st[0u64].screen.quote.id
+        let rev = st[0u64].world.revision
+        handle_c2s(mut st[0u64], 1u32, .Click { session_id: sid, zone: ZONE_RESULT, slot: id, action: CLICK_LEFT, arg: 0u8 })
+        assert st[0u64].screen.carried.is_empty() && st[0u64].world.revision == rev
+        assert st[0u64].world.nodes[ni].items[0u64] == stone && st[0u64].world.nodes[ni].items[1u64] == chisel
+        assert st[0u64].world.pending_drops.is_empty() && marrow.sim_dropped_items_ex(sim).is_empty()
+
+        let patch = component.ComponentPatch.new()
+        patch.set_key("field:maker", [7u8, 9u8])
+        marrow.sim_set_component_bytes(sim, mid, 0u64, component.encode_patch(patch).view_of())
+        handle_c2s(mut st[0u64], 1u32, .Click { session_id: sid, zone: ZONE_RESULT, slot: id, action: CLICK_LEFT, arg: 0u8 })
+        assert st[0u64].screen.carried == cut && st[0u64].world.nodes[ni].items[0u64].is_empty()
+        assert st[0u64].world.nodes[ni].items[1u64].meta_id == mid
+        marrow.sim_clear_interned_components(sim)
+        let .Some(kept) = live_stack(st[0u64].world.components, st[0u64].world.nodes[ni].items[1u64]) else { assert false; return }
+        assert kept.item_hash == chisel.item_hash && kept.count == 1i32 && has_container_mark(kept.meta_id)
+    }
+}
+
+test "Workshop click changes the duct filter only after a successful inventory write" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let _ = marrow.sim_add_player(sim, 1u32, 0i32, marrow.Vec3d { x: 0.5, y: 64.0, z: 0.5 })
+    provide { marrow.SimHost(sim) } {
+        let box = TcLiveState.new_boxed()
+        let st = std.Box.view_of_mut<TcLiveState>(mut box)
+        let at = BlockCoord.new(0i32, 0i32, 64i32, 0i32)
+        let ni = st[0u64].world.put(TcNode.new(at, tc_hash("seared_duct"), .Duct, 2u8, 0i64, false, false))
+        let bucket = TcStack.new(full_hash("minecraft:water_bucket"), 0u32, 1u16, 1i32)
+        assert marrow.WorldWrite.set_player_slot(1u32, 0u16, stack_to_sh(bucket))
+        open_node_screen(mut st[0u64], 1u32, at)
+        let sid = st[0u64].screen.session_id
+        handle_c2s(mut st[0u64], 1u32, .Click { session_id: sid, zone: ZONE_PLAYER, slot: 0u16, action: CLICK_SHIFT, arg: 0u8 })
+        assert st[0u64].world.nodes[ni].filter_fluid == full_hash("minecraft:water")
+        let rev = st[0u64].world.revision
+        marrow.sim_set_faults(sim, marrow.SimFaultConfig.fail_next(marrow.SIM_FAULT_SET_PLAYER_SLOT, 1u16))
+        handle_c2s(mut st[0u64], 1u32, .Click { session_id: sid, zone: ZONE_NODE, slot: 0u16, action: CLICK_SHIFT, arg: 0u8 })
+        assert st[0u64].world.revision == rev && st[0u64].world.nodes[ni].items[0u64] == bucket
+        assert st[0u64].world.nodes[ni].filter_fluid == full_hash("minecraft:water")
+        assert marrow.stack_handle_is_empty(marrow.WorldRead.player_slot_get(1u32, 0u16))
+        handle_c2s(mut st[0u64], 1u32, .Click { session_id: sid, zone: ZONE_NODE, slot: 0u16, action: CLICK_SHIFT, arg: 0u8 })
+        assert st[0u64].world.nodes[ni].items[0u64].is_empty() && st[0u64].world.nodes[ni].filter_fluid == 0u64
+        assert marrow.WorldRead.player_slot_get(1u32, 0u16) == stack_to_sh(bucket)
+    }
+}
+
 test "Crafting repair requires a matching kit and honors the same pack price in both grids" {
     let sim = marrow.sim_new()
     defer marrow.sim_close(move sim)
