@@ -454,18 +454,28 @@ priv fn current_hand(st: TcLiveState, pid: u32, slot: u16, held: TcStack) -> boo
     true
 }
 
-// Keep one saved drop available until the host accepts or refuses the action.
-priv fn reserve_items(mut st: TcLiveState, pid: u32, slot: u16, held: TcStack, count: i32, creative: bool) -> bool needs { marrow.WorldWrite } {
-    if count <= 0i32 || count > held.count || !current_hand(st, pid, slot, held) { return false }
+// A loose shot changes the count. A carrier changes its components. In
+// either case, leave room to return the payment if its slot cannot roll back.
+priv fn reserve_stack_change(mut st: TcLiveState, pid: u32, slot: u16, held: TcStack, after: TcStack, creative: bool) -> bool needs { marrow.WorldWrite } {
+    if held.is_empty() || !current_hand(st, pid, slot, held) { return false }
     if creative { return true }
-    if st.world.pending_drops.len() >= TC_SAVE_MAX_DROPS.to_u64() { return false }
-    try_write_slot(mut st, pid, slot, held.with_count(held.count - count))
+    if after == held || st.world.pending_drops.len() >= TC_SAVE_MAX_DROPS.to_u64() { return false }
+    try_write_slot(mut st, pid, slot, after)
+}
+
+priv fn refund_stack_change(mut st: TcLiveState, pid: u32, slot: u16, held: TcStack, paid: TcStack, creative: bool) needs { marrow.WorldRead, marrow.WorldWrite } {
+    if !creative && !try_write_slot(mut st, pid, slot, held) {
+        drop_at_player_q(mut st, pid, paid)
+    }
+}
+
+priv fn reserve_items(mut st: TcLiveState, pid: u32, slot: u16, held: TcStack, count: i32, creative: bool) -> bool needs { marrow.WorldWrite } {
+    if count <= 0i32 || count > held.count { return false }
+    reserve_stack_change(mut st, pid, slot, held, held.with_count(held.count - count), creative)
 }
 
 priv fn refund_items(mut st: TcLiveState, pid: u32, slot: u16, held: TcStack, count: i32, creative: bool) needs { marrow.WorldRead, marrow.WorldWrite } {
-    if !creative && !try_write_slot(mut st, pid, slot, held) {
-        drop_at_player_q(mut st, pid, held.with_count(count))
-    }
+    refund_stack_change(mut st, pid, slot, held, held.with_count(count), creative)
 }
 
 // Commands operate on an existing stack. A failed component write must not
@@ -843,6 +853,9 @@ priv fn eval_station_live(st: TcLiveState, ni: u64) -> StationEval needs { marro
         }
         i += 1u64
     }
+    if quote_bundle(st.cat, st.cfg, slots, if is_anvil { 5u64 } else { 3u64 }, choice.repair_bonus) is .Some(bundle) {
+        return bundle
+    }
     let ctd: ToolData = if !slots[0u64].is_empty() && (st.cat.tool_by_hash.lookup(slots[0u64].item_hash) is .Some(ti)) {
         read_tool_meta(st.cat, ti, slots[0u64].meta_id)
     } else {
@@ -906,12 +919,10 @@ priv fn refresh_screen_preview(mut st: TcLiveState) needs { marrow.Core, marrow.
         if ev.ok { st.screen.station_preview = ev.output.stack(st.cat) }
     } else if k == .TinkerStation || k == .TinkersAnvil || k == .ScorchedAnvil {
         let ev: StationEval = eval_station_live(st, ni)
+        st.screen.station_preview = station_product(st.cat, ev)
         st.screen.station_msg = ev.message
         if ev.ok && ev.tool_idx.to_u64() < st.cat.tools.len() {
-            let mid: u32 = intern_tool_meta(st.cat, ev.tool_idx, ev.tool_data)
-            if mid == 0u32 || mid == META_INVALID { return }
-            let ih: u64 = st.cat.tools[ev.tool_idx.to_u64()].item_hash
-            st.screen.station_preview = TcStack.new(ih, mid, st.cat.max_stack_of(ih), ev.out_count)
+            if st.screen.station_preview.is_empty() { return }
             st.screen.has_preview_stats = true
             st.screen.preview_tool_idx = ev.tool_idx
             st.screen.preview_td = ev.tool_data
@@ -1199,12 +1210,17 @@ priv fn handle_active_packet(mut st: TcLiveState, sender: u32, pkt: TcC2s) needs
                         refresh_screen_preview(mut st)
                         return
                     }
+                    let out_s = st.screen.station_preview
+                    if ev.out_count != out_s.count || (ev.bundle_shots.is_some() || bundle_projectile(out_s.item_hash) != 0u64)
+                        && station_product(st.cat, ev) != out_s {
+                        refresh_screen_preview(mut st)
+                        return
+                    }
                     let pmid = 0u32
                     if ev.swap_return_part != IDX_NONE_U16 {
                         pmid = intern_part_meta_quality(st.cat, ev.swap_return_part, ev.swap_return_mat, ev.swap_return_quality)
                         if pmid == 0u32 || pmid == META_INVALID { return }
                     }
-                    let out_s = st.screen.station_preview
                     if !receive_result(mut inv, mut dirty, mut car, out_s, action) { return }
                     let s: u64 = 0u64
                     while s < 6u64 {
@@ -2836,6 +2852,15 @@ pub fn on_item_tooltip() needs { marrow.Core, marrow.Ui, marrow.WorldRead } {
     let .Some(lease) = hk_claim() else { return }
     defer marrow.state_release<std.Box<TcLiveState>>(move lease)
     let sl: [TcLiveState] = std.Box.view_of_mut<TcLiveState>(mut lease.value)
+    if bundle_projectile(ctx.item_hash) != 0u64 {
+        let carrier = TcStack.new(ctx.item_hash, ctx.meta_id, 1u16, 1i32)
+        if load_bundle(sl[0u64].cat, carrier) is .Some(bundle) {
+            let _ = marrow.Ui.tooltip_add_line("${bundle.shots} / ${bundle.capacity} shots", 0xFFCA70FFu32, marrow.TOOLTIP_STYLE_AFTER_TITLE)
+            let name = tool_display_name(sl[0u64].cat, bundle.ti, bundle.td)
+            let _ = marrow.Ui.tooltip_add_line(name, 0xBFC7D0FFu32, 0u8)
+        }
+        return
+    }
     let shift: bool = (ctx.flags & marrow.TOOLTIP_FLAG_SHIFT) != 0u32
     let adv: bool = (ctx.flags & marrow.TOOLTIP_FLAG_ADVANCED) != 0u32 && sl[0u64].cfg.modifier_ids_in_tooltips
     if sl[0u64].cat.tool_by_hash.lookup(ctx.item_hash) is .Some(ti) {

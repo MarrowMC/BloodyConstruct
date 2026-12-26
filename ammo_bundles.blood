@@ -1,0 +1,152 @@
+namespace tinkersconstruct
+
+// The item identifies the projectile family. Its tool component is always a
+// healthy single shot. The standard primary bar stores the paid shot count.
+priv struct AmmoBundle {
+    ti: u16
+    td: ToolData
+    shots: i32
+    capacity: i32
+}
+
+@budget(max_heap_allocs: 0)
+priv fn bundle_hash(item: u64) -> u64 {
+    if item == tc_hash("arrow") { tc_hash("arrow_bundle") }
+    else if item == tc_hash("bolt") { tc_hash("bolt_bundle") }
+    else { 0u64 }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn bundle_projectile(item: u64) -> u64 {
+    if item == tc_hash("arrow_bundle") { tc_hash("arrow") }
+    else if item == tc_hash("bolt_bundle") { tc_hash("bolt") }
+    else { 0u64 }
+}
+
+priv fn load_bundle(cat: TcCatalog, stack: TcStack) -> Option<AmmoBundle> needs { marrow.WorldRead } {
+    if stack.count != 1i32 || stack.meta_id == 0u32 || stack.meta_id == META_INVALID { return .None }
+    let .Some(ti) = cat.tool_by_hash.lookup(bundle_projectile(stack.item_hash)) else { return .None }
+    let td = read_tool_meta(cat, ti, stack.meta_id)
+    if td.broken || td.damage != 0i32 { return .None }
+    let .Some(cap) = ammo_capacity(cat, ti.to_u64(), td) else { return .None }
+    let bytes = [0u8; 4]
+    if marrow.WorldRead.component_read(stack.meta_id, component.component_key_hash(KEY_BAR_VAL), mut bytes) != 4i64 { return .None }
+    let paid = wire.get_u32_le(bytes, 0u64)
+    if marrow.WorldRead.component_read(stack.meta_id, component.component_key_hash(KEY_BAR_MAX), mut bytes) != 4i64 { return .None }
+    let saved = wire.get_u32_le(bytes, 0u64)
+    if saved == 0u32 || saved > 100_000u32 || paid > saved { return .None }
+    // A lower pack limit blocks refills until the surplus has been fired.
+    // A higher limit never creates free ammunition.
+    .Some(AmmoBundle { ti, td, shots: paid.to_i32(), capacity: cap.shots })
+}
+
+priv fn write_bundle(meta: u32, mut patch: component.ComponentPatch, shots: i32, capacity: i32) -> u32 needs { marrow.WorldWrite } {
+    primary_bar(mut patch, shots, std.num.max(shots, capacity))
+    let bytes = component.encode_patch(patch)
+    if bytes.is_empty() { return 0u32 }
+    let mid = marrow.WorldWrite.component_merge(meta, bytes.view_of())
+    if mid == META_INVALID { 0u32 } else { mid }
+}
+
+// Firing and recovery change three scalars. The part record, external
+// components and material layers stay on the same physical carrier.
+priv fn set_bundle_count(cat: TcCatalog, bundle: AmmoBundle, count: i32) -> u32 needs { marrow.WorldWrite } {
+    if count < 0i32 || count > std.num.max(bundle.shots, bundle.capacity) || bundle.ti.to_u64() >= cat.tools.len() { return 0u32 }
+    let patch = component.ComponentPatch.new()
+    write_bundle(bundle.td.source_meta, mut patch, count, bundle.capacity)
+}
+
+priv fn bind_bundle(cat: TcCatalog, ti: u16, td: ToolData, count: i32) -> u32 needs { marrow.WorldWrite } {
+    let .Some(cap) = ammo_capacity(cat, ti.to_u64(), td) else { return 0u32 }
+    if bundle_hash(cat.tools[ti.to_u64()].item_hash) == 0u64 || td.broken || td.damage != 0i32 || count < 0i32 || count > cap.shots {
+        return 0u32
+    }
+    let raw = encode_tool_bytes(cat, td)
+    if raw.is_empty() { return 0u32 }
+    let patch = component.ComponentPatch.new()
+    patch.set_key(KEY_TC_TOOL, raw.view_of())
+    patch.remove_key("minecraft:item_name")
+    write_tool_layers(mut patch, cat, ti, td)
+    write_bundle(td.source_meta, mut patch, count, cap.shots)
+}
+
+priv fn bundle_shot(cat: TcCatalog, bundle: AmmoBundle) -> TcStack needs { marrow.WorldWrite } {
+    if bundle.shots <= 0i32 { return TcStack.empty() }
+    let mid = intern_tool_meta(cat, bundle.ti, bundle.td)
+    if mid == 0u32 || mid == META_INVALID { return TcStack.empty() }
+    let item = cat.tools[bundle.ti.to_u64()].item_hash
+    TcStack.new(item, mid, cat.max_stack_of(item), 1i32)
+}
+
+// Binding spends one piece of string and exactly the loose shots that fit.
+// A refill uses loose matches, a matching head kit, or a head material.
+// A single price source is allowed per visit, like ordinary material repair.
+priv fn quote_bundle(cat: TcCatalog, cfg: TcConfig, slots: [TcStack; 6], limit: u64, bonus: u8)
+    -> Option<StationEval> needs { marrow.WorldRead } {
+    let center = slots[0u64]
+    let binding = bundle_hash(center.item_hash) != 0u64
+    if !binding && bundle_projectile(center.item_hash) == 0u64 { return .None }
+    let at = 0u64
+    let i = 1u64
+    while i <= limit {
+        if !slots[i].is_empty() {
+            if at != 0u64 {
+                if binding { return .None }
+                return .Some(se_fail("Choose one refill material"))
+            }
+            at = i
+        }
+        i += 1u64
+    }
+    let input = slots[at]
+    let consumed = [0i32; 6]
+    let supply = if binding {
+        if at == 0u64 || input.item_hash != full_hash("minecraft:string") { return .None }
+        if center.meta_id == 0u32 || center.count <= 0i32 || center.count > cat.max_stack_of(center.item_hash).to_i32() {
+            return .Some(se_fail("Use crafted ammunition"))
+        }
+        let .Some(ti) = cat.tool_by_hash.lookup(center.item_hash) else { return .None }
+        let td = read_tool_meta(cat, ti, center.meta_id)
+        let .Some(cap) = ammo_capacity(cat, ti.to_u64(), td) else { return .Some(se_fail("These parts cannot hold charges")) }
+        if td.broken || td.damage != 0i32 { return .Some(se_fail("Use intact ammunition")) }
+        consumed[0u64] = std.num.min(center.count, cap.shots)
+        consumed[at] = 1i32
+        AmmoBundle { ti, td, shots: consumed[0u64], capacity: cap.shots }
+    } else {
+        let .Some(bundle) = load_bundle(cat, center) else { return .Some(se_fail("Restore the missing ammunition data")) }
+        if at == 0u64 { return .Some(se_fail("Add matching ammunition or a head material")) }
+        if bundle.shots >= bundle.capacity { return .Some(se_fail("Bundle full")) }
+        let item = cat.tools[bundle.ti.to_u64()].item_hash
+        let per = if input.item_hash == item {
+            if input.meta_id == 0u32 { return .Some(se_fail("Use crafted ammunition")) }
+            let loose = read_tool_meta(cat, bundle.ti, input.meta_id)
+            if loose.broken || loose.damage != 0i32 || !same_ammo(bundle.td, loose) { return .Some(se_fail("Match the parts and upgrades")) }
+            1i32
+        } else {
+            let (mat, units, cost) = if input.item_hash == tc_hash("repair_kit") {
+                let (material, _) = read_loose_id(cat, input.meta_id, false)
+                let .Some(pi) = cat.part_by_hash.lookup(input.item_hash) else { return .Some(se_fail("Missing repair kit")) }
+                if !cat.accepts_part(material, pi) { return .Some(se_fail("Use a material repair kit")) }
+                (material, cfg.repair_kit_amount_x100, 100i32)
+            } else {
+                let .Some(row) = cat.mat_item_by_hash.lookup(input.item_hash) else { return .Some(se_fail("Match the projectile head")) }
+                let mr = cat.mat_items[row.to_u64()]
+                (mr.mat_idx, mr.value, mr.needed)
+            }
+            let amount = repair_quote(cat, bundle.ti.to_u64(), bundle.td, bundle.capacity * AMMO_WEAR, mat, units, cost)
+            if amount == 0i32 { return .Some(se_fail("Match the projectile head")) }
+            std.num.max(1i32, practice_repair(amount, bonus) / AMMO_WEAR)
+        }
+        let (used, added) = restoration(bundle.capacity - bundle.shots, per.to_i64(), input.count)
+        if used <= 0i32 { return .Some(se_fail("Bundle full")) }
+        consumed[0u64] = 1i32
+        consumed[at] = used
+        bundle.shots += added
+        move bundle
+    }
+    .Some(StationEval {
+        ok: true, tool_idx: supply.ti, tool_data: supply.td, out_count: 1i32, bundle_shots: .Some(supply.shots),
+        consume: consumed, swap_return_part: IDX_NONE_U16, swap_return_mat: IDX_NONE_U16, swap_return_quality: 0u8,
+        message: "${supply.shots} / ${supply.capacity} shots",
+    })
+}

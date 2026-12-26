@@ -1,8 +1,7 @@
 namespace tinkersconstruct
 
-// The native launcher starts the hand-use lifecycle. Only a server release
-// with supported ammunition takes over the shot. Foreign ammo keeps its own
-// ArrowItem factory and the host's loading, spread and consumption rules.
+// Loose ammo uses the native draw. A bundle can start the same lifecycle
+// without exposing the carrier as an ArrowItem to vanilla launchers.
 priv const DRAWN_CROSSBOW: str = "tconstruct:drawn_crossbow"
 priv const LONGBOW_DRAW: u16 = 20u16
 priv const CROSSBOW_DRAW: u16 = 25u16
@@ -83,19 +82,34 @@ priv fn set_drawn(meta: u32, drawn: bool) -> u32 needs { marrow.WorldWrite } {
     updated
 }
 
-@derive(Copy, Eq)
+// The vanilla crossbow stores a paid specialty projectile in a patch over
+// its empty default. Let the host discharge it before considering new ammo.
+priv fn native_crossbow_loaded(meta: u32) -> bool needs { marrow.WorldRead } {
+    if meta == 0u32 { return false }
+    let probe: [u8; 0] = []
+    marrow.WorldRead.component_read(meta, full_hash("minecraft:charged_projectiles"), mut probe) > 0i64
+}
+
 priv struct RangedAmmo {
     pub slot: u16
     pub stack: TcStack
     pub entity: u64
     pub tool: u16
+    pub bundle: Option<AmmoBundle>
+}
+
+priv enum AmmoChoice {
+    Native
+    Refuse
+    Ready { ammo: RangedAmmo }
 }
 
 // Prefer the other hand, followed by the hotbar and main inventory. Stop
 // at the first compatible item even if the host must fire it itself.
-priv fn first_ammo(cat: TcCatalog, pid: u32, hand: u16, cross: bool) -> Option<RangedAmmo> needs { marrow.WorldRead, marrow.Data } {
+priv fn first_ammo(cat: TcCatalog, pid: u32, hand: u16, cross: bool) -> AmmoChoice needs { marrow.WorldRead, marrow.Data } {
     let tag = if cross { tc_hash("crossbow_ammo") } else { full_hash("minecraft:arrows") }
     let other = if hand == HK_OFFHAND_SLOT { marrow.WorldRead.player_selected_slot(pid.to_u64()).to_u16() } else { HK_OFFHAND_SLOT }
+    let dry = false
     let i = 0u16
     while i <= 36u16 {
         let slot = if i == 0u16 { other } else { i - 1u16 }
@@ -104,23 +118,31 @@ priv fn first_ammo(cat: TcCatalog, pid: u32, hand: u16, cross: bool) -> Option<R
         let raw = marrow.WorldRead.player_slot_get(pid, slot)
         if raw.amount <= 0i64 || raw.key.bits == 0u64 { continue }
         let item = raw.key.bits
-        if slot == other && cross && item == full_hash("minecraft:firework_rocket") { return .None }
+        if slot == other && cross && item == full_hash("minecraft:firework_rocket") { return .Native }
+        let physical = bundle_projectile(item)
+        if physical != 0u64 {
+            if !cross && physical == tc_hash("bolt") { continue }
+            if raw.amount != 1i64 || raw.aux_val == 0u64 || raw.aux_val >= META_INVALID.to_u64() { return .Refuse }
+            let stack = TcStack.new(item, raw.aux_val.to_u32(), 1u16, 1i32)
+            let loaded = load_bundle(cat, stack)
+            let .Some(bundle) = loaded else { return .Refuse }
+            if bundle.shots == 0i32 { dry = true; continue }
+            let tool = bundle.ti
+            return .Ready { ammo: RangedAmmo { slot, stack, entity: physical, tool, bundle: move loaded } }
+        }
         if !marrow.Data.tag_has(tag, raw.key) { continue }
         let ti = cat.tool_by_hash.lookup(item) ?? IDX_NONE_U16
         let entity = if item == full_hash("minecraft:arrow") { tc_hash("arrow") }
             else if item == tc_hash("glass_arrow") { item }
             else if ti.to_u64() < cat.tools.len() && cat.tools[ti.to_u64()].behavior == "bolt" { tc_hash("bolt") }
             else if ti.to_u64() < cat.tools.len() && cat.tools[ti.to_u64()].behavior == "arrow" { tc_hash("arrow") }
-            else { return .None }
-        // Preserve invalid metadata as a refusal. TcStack.new would normalize
-        // it to zero and allow a damaged item to become a showcase stack.
-        let stack = TcStack {
-            item_hash: item, meta_id: if raw.aux_val >= META_INVALID.to_u64() { META_INVALID } else { raw.aux_val.to_u32() },
-            max_stack: cat.max_stack_of(item), count: std.num.min(100i64, raw.amount).to_i32(),
-        }
-        return .Some(RangedAmmo { slot, stack, entity, tool: ti })
+            else { return .Native }
+        let max_stack = cat.max_stack_of(item)
+        if raw.aux_val >= META_INVALID.to_u64() || raw.amount > max_stack.to_i64() { return .Refuse }
+        let stack = TcStack.new(item, raw.aux_val.to_u32(), max_stack, raw.amount.to_i32())
+        return .Ready { ammo: RangedAmmo { slot, stack, entity, tool: ti, bundle: .None } }
     }
-    .None
+    if dry { .Refuse } else { .Native }
 }
 
 // BowCore quantizes the draw to twentieths and multiplies the usual bow
@@ -136,9 +158,7 @@ priv fn shot_power(elapsed: u32, required: u32) -> f32 {
 priv fn launch_spec(
     cat: TcCatalog, pid: u32, ti: u16, bow: TcStack, stats: ToolStats,
     ammo: RangedAmmo, power: f32, creative: bool,
-) -> Option<marrow.ProjectileSpawnSpec> needs { marrow.WorldRead } {
-    let shot = ammo.stack
-    if shot.meta_id == META_INVALID || shot.count > shot.max_stack.to_i32() || shot.count < 1i32 { return .None }
+) -> Option<marrow.ProjectileSpawnSpec> needs { marrow.WorldRead, marrow.WorldWrite } {
     let .Some((p, yaw, pitch)) = marrow.WorldRead.player_pose(pid) else { return .None }
     if !std.f32.is_finite(yaw) || !std.f32.is_finite(pitch) { return .None }
     let cross = cat.tools[ti.to_u64()].behavior == "crossbow"
@@ -146,10 +166,18 @@ priv fn launch_spec(
     let nominal = if cross { 3.15f32 * CROSSBOW_VELOCITY } else if longbow { 3.0f32 * LONGBOW_VELOCITY } else { 3.0f32 * SHORTBOW_VELOCITY }
     let velocity = nominal * power * stats.vel_x100.to_f32() / 100.0f32
     let precision = 100i32
+    let shot = ammo.stack.with_count(1i32)
     if ammo.tool.to_u64() < cat.tools.len() {
-        let data = read_tool_meta(cat, ammo.tool, shot.meta_id)
-        if data.unreadable || data.broken || tool_has_missing_ids(data) { return .None }
-        let projectile = compute_tool_stats(cat, ammo.tool, data)
+        let projectile = if ammo.bundle is .Some(bundle) {
+            shot = bundle_shot(cat, bundle)
+            if shot.count != 1i32 || bundle_hash(shot.item_hash) != ammo.stack.item_hash
+                || shot.meta_id == 0u32 || shot.meta_id == META_INVALID { return .None }
+            compute_tool_stats(cat, ammo.tool, bundle.td)
+        } else {
+            let data = read_tool_meta(cat, ammo.tool, shot.meta_id)
+            if data.unreadable || data.broken || tool_has_missing_ids(data) { return .None }
+            compute_tool_stats(cat, ammo.tool, data)
+        }
         velocity *= projectile.vel_x100.to_f32() / 100.0f32
         precision = projectile.acc_x100
     }
@@ -192,17 +220,24 @@ priv fn commit_shot(
     ammo: RangedAmmo, spec: marrow.ProjectileSpawnSpec, creative: bool,
 ) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
     if updated == META_INVALID || (updated == 0u32 && bow.meta_id != 0u32) || !current_hand(st, pid, slot, bow) { return false }
-    if !reserve_items(mut st, pid, ammo.slot, ammo.stack, 1i32, creative) { return false }
+    let after = ammo.stack.with_count(ammo.stack.count - 1i32)
+    if !creative && ammo.bundle is .Some(bundle) {
+        let mid = set_bundle_count(st.cat, bundle, bundle.shots - 1i32)
+        if mid == 0u32 || mid == META_INVALID || mid == ammo.stack.meta_id { return false }
+        after = TcStack.new(ammo.stack.item_hash, mid, 1u16, 1i32)
+    }
+    let paid = TcStack.new(spec.item_hash, spec.meta_id, st.cat.max_stack_of(spec.item_hash), 1i32)
+    if !reserve_stack_change(mut st, pid, ammo.slot, ammo.stack, after, creative) { return false }
     let changed = updated != bow.meta_id
     if changed && !try_write_slot(mut st, pid, slot, TcStack.new(bow.item_hash, updated, 1u16, 1i32)) {
-        refund_items(mut st, pid, ammo.slot, ammo.stack, 1i32, creative)
+        refund_stack_change(mut st, pid, ammo.slot, ammo.stack, paid, creative)
         return false
     }
     if marrow.WorldWrite.spawn_projectile_ex(spec) == 0u64 {
         if changed && !try_write_slot(mut st, pid, slot, bow) {
             msg_player(pid, "Shot failed. Check your launcher.", true)
         }
-        refund_items(mut st, pid, ammo.slot, ammo.stack, 1i32, creative)
+        refund_stack_change(mut st, pid, ammo.slot, ammo.stack, paid, creative)
         return false
     }
     true
@@ -213,16 +248,18 @@ priv fn bow_action(
 ) needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Data } {
     let pid = ev.player_id
     let cross = st.cat.tools[ti.to_u64()].behavior == "crossbow"
-    let slot = if ev.hand == 1u8 { HK_OFFHAND_SLOT } else { marrow.WorldRead.player_selected_slot(pid.to_u64()).to_u16() }
+    let selected = marrow.WorldRead.player_selected_slot(pid.to_u64())
+    if ev.hand > 1u8 || selected > 8u32 { marrow.Core.cancel_event(); return }
+    let slot = if ev.hand == 1u8 { HK_OFFHAND_SLOT } else { selected.to_u16() }
     let raw = marrow.WorldRead.player_slot_get(pid, slot)
     if raw.key.bits != ev.item_hash || raw.amount != 1i64 || raw.aux_val >= META_INVALID.to_u64()
-        || (release && raw.aux_val != ev.meta_id.to_u64()) { marrow.Core.cancel_event(); return }
+        || raw.aux_val != ev.meta_id.to_u64() { marrow.Core.cancel_event(); return }
     let bow = TcStack.new(ev.item_hash, raw.aux_val.to_u32(), 1u16, 1i32)
     if !current_hand(st, pid, slot, bow) { marrow.Core.cancel_event(); return }
     let td = read_tool_meta(st.cat, ti, bow.meta_id)
     if td.unreadable || td.broken || tool_has_missing_ids(td) { marrow.Core.cancel_event(); return }
     let drawn = cross && crossbow_drawn(bow.meta_id)
-    if !release && !drawn { return }
+    if cross && !drawn && native_crossbow_loaded(bow.meta_id) { return }
     if release && (elapsed == 0u32 || drawn) { marrow.Core.cancel_event(); return }
 
     let .Some(vital) = marrow.WorldRead.player_vitals(pid) else { marrow.Core.cancel_event(); return }
@@ -237,10 +274,19 @@ priv fn bow_action(
         }
         return
     }
-    let .Some(ammo) = first_ammo(st.cat, pid, slot, cross) else {
+    let choice = first_ammo(st.cat, pid, slot, cross)
+    let .Ready { ammo } = choice else {
         if drawn {
             marrow.Core.cancel_event()
             msg_player(pid, "Use a bolt or arrow, or sneak and use to relax the string.", true)
+        } else if choice is .Refuse { marrow.Core.cancel_event() }
+        return
+    }
+    if !current_hand(st, pid, ammo.slot, ammo.stack) { marrow.Core.cancel_event(); return }
+    if !release && !drawn {
+        if ammo.bundle.is_some() {
+            marrow.Core.cancel_event()
+            let _ = marrow.WorldWrite.player_start_using_item(pid, ev.hand)
         }
         return
     }

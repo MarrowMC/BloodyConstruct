@@ -1,7 +1,7 @@
 namespace tinkersconstruct
 
 /// Extra material properties used only when the matching part is installed.
-/// Shaft and fletching yields are percentages of the physical batch size.
+/// Shaft and fletching yields are percentages for loose batches and charge capacity.
 @derive(Copy, Eq)
 pub struct RangedMaterial {
     pub limb_damage: i32
@@ -32,15 +32,29 @@ priv fn ranged_material(id: str) -> RangedMaterial {
     }
 }
 
-// Arrows and bolts share one yield calculation. The cast core's shaft
-// occupies the extra material position only after the station reads the core.
+priv const AMMO_WEAR: i32 = 10i32
+
+@derive(Copy, Eq)
+priv struct AmmoCapacity {
+    durability: i32
+    shots: i32
+    head: u16
+}
+
+@derive(Copy)
+priv struct AmmoMaterials {
+    head: u16
+    roles: u32
+    shaft: i32
+    bonus: i32
+    feathers: i32
+}
+
+// A bolt's cast shaft occupies the extra material position only after the
+// station reads the core. Loose batch previews can run before that step.
 @budget(max_heap_allocs: 0)
-priv fn ammo_batch(cat: TcCatalog, ti: u64, td: ToolData) -> i32 {
-    let bolt = cat.tools[ti].behavior == "bolt"
-    if !bolt && cat.tools[ti].behavior != "arrow" { return 4i32 }
-    let shaft = 100i32
-    let feathers = 100i32
-    let bonus = 0i32
+priv fn ammo_materials(cat: TcCatalog, ti: u64, td: ToolData, bolt: bool) -> AmmoMaterials {
+    let parts = AmmoMaterials { head: IDX_NONE_U16, roles: 0u32, shaft: 100i32, bonus: 0i32, feathers: 100i32 }
     let i = 0u64
     while i < td.mat_count.to_u64() && i < td.mats.len() {
         let mat = td.mats[i].to_u64()
@@ -49,15 +63,51 @@ priv fn ammo_batch(cat: TcCatalog, ti: u64, td: ToolData) -> i32 {
             if part < cat.parts.len() { cat.parts[part].stat_bit } else { 0u32 }
         } else if bolt && i == 2u64 { 1024u32 } else { 0u32 }
         if mat < cat.materials.len() {
-            if role == 1024u32 {
-                shaft = cat.materials[mat].ranged.shaft_yield
-                bonus = cat.materials[mat].ranged.shaft_bonus
+            if (cat.materials[mat].stat_mask & role) != 0u32 && td.qualities[i] <= 2u8 {
+                parts.roles |= role
+            }
+            if role == 1u32 || role == 512u32 {
+                parts.head = td.mats[i]
+            } else if role == 1024u32 {
+                parts.shaft = cat.materials[mat].ranged.shaft_yield
+                parts.bonus = cat.materials[mat].ranged.shaft_bonus
             } else if role == 2048u32 {
-                feathers = cat.materials[mat].ranged.fletching_yield
+                parts.feathers = cat.materials[mat].ranged.fletching_yield
             }
         }
         i += 1u64
     }
-    let amount = (4i32 * feathers * shaft + 5000i32) / 10000i32 + bonus
+    parts
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ammo_batch(cat: TcCatalog, ti: u64, td: ToolData) -> i32 {
+    let bolt = cat.tools[ti].behavior == "bolt"
+    if !bolt && cat.tools[ti].behavior != "arrow" { return 4i32 }
+    let parts = ammo_materials(cat, ti, td, bolt)
+    let amount = (4i32 * parts.feathers * parts.shaft + 5000i32) / 10000i32 + parts.bonus
     std.num.clamp(amount, 1i32, cat.max_stack_of(cat.tools[ti].item_hash).to_i32())
+}
+
+// Use the physical projectile's tool index and retain full precision until
+// the last conversion. The bundle counts only complete shots.
+@budget(max_heap_allocs: 0)
+priv fn ammo_capacity(cat: TcCatalog, ti: u64, td: ToolData) -> Option<AmmoCapacity> {
+    if ti >= cat.tools.len() || td.mat_count != 3u8 || td.unreadable || tool_has_missing_ids(td) { return .None }
+    let bolt = cat.tools[ti].behavior == "bolt"
+    if !bolt && cat.tools[ti].behavior != "arrow" { return .None }
+    let parts = ammo_materials(cat, ti, td, bolt)
+    let head_role = if bolt { 1u32 } else { 512u32 }
+    if parts.roles != (head_role | 1024u32 | 2048u32) || parts.head == IDX_NONE_U16 { return .None }
+    let head = cat.materials[parts.head.to_u64()].hd_dur.to_i64()
+    if head <= 0i64 { return .None }
+
+    // Reborn rounds after each operation. The shaft bonus is in whole shots
+    // and the bolt penalty applies to the entire result before truncation.
+    let fletched = std.num.max(1i64, (head * parts.feathers.to_i64() + 50i64) / 100i64)
+    let points = (fletched * parts.shaft.to_i64() + 50i64) / 100i64 + parts.bonus.to_i64() * AMMO_WEAR.to_i64()
+    if bolt { points = points * 4i64 / 5i64 }
+    if points < AMMO_WEAR.to_i64() { return .None }
+    let durability = std.num.min(points, 1_000_000i64).to_i32()
+    .Some(AmmoCapacity { durability, shots: durability / AMMO_WEAR, head: parts.head })
 }

@@ -1,0 +1,69 @@
+namespace tinkersconstruct
+
+// The caller checks the physical projectile family. A name or a level can
+// change during flight, but the installed parts and upgrades must still match.
+@budget(max_heap_allocs: 0)
+priv fn same_ammo(a: ToolData, b: ToolData) -> bool {
+    if a.unreadable || b.unreadable || tool_has_missing_ids(a) || tool_has_missing_ids(b)
+        || a.mat_count != 3u8 || b.mat_count != a.mat_count || a.mod_count != b.mod_count
+        || a.mod_count.to_u64() > MAX_TOOL_MODS || a.disabled_mask != b.disabled_mask { return false }
+    let i = 0u64
+    while i < a.mat_count.to_u64() {
+        if a.mats[i] == IDX_NONE_U16 || a.mats[i] != b.mats[i] || a.qualities[i] != b.qualities[i] { return false }
+        i += 1u64
+    }
+    i = 0u64
+    while i < a.mod_count.to_u64() {
+        if a.mods[i] != b.mods[i] { return false }
+        i += 1u64
+    }
+    true
+}
+
+// Only the pickup mailbox can debit the entity. Keep the original carrier
+// until the host acknowledges its exact credit, including partial stacks.
+priv fn refill_from_pickup(
+    mut st: TcLiveState, ev: marrow.ItemPickupEvent, carrier: u64,
+) needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite } {
+    let .Some(ti) = st.cat.tool_by_hash.lookup(ev.item_hash) else { return }
+    if ev.count > st.cat.max_stack_of(ev.item_hash).to_u32() { return }
+    let shot = read_tool_meta(st.cat, ti, ev.meta_id)
+    if shot.broken || shot.damage != 0i32 || shot.unreadable || tool_has_missing_ids(shot) { return }
+    let count = if ev.kind == marrow.PICKUP_KIND_ARROW { 1i32 } else { ev.count.to_i32() }
+    let pid = ev.player_id
+    let selected = marrow.WorldRead.player_selected_slot(pid.to_u64())
+    if selected >= 9u32 { return }
+    let i = 0u16
+    while i < 38u16 {
+        // Selected hand, offhand, then the other hotbar and inventory slots.
+        let slot = if i == 0u16 { selected.to_u16() } else if i == 1u16 { HK_OFFHAND_SLOT } else { i - 2u16 }
+        i += 1u16
+        if i > 2u16 && slot.to_u32() == selected { continue }
+        let raw = marrow.WorldRead.player_slot_get(pid, slot)
+        if raw.key.bits != carrier || raw.amount != 1i64 || raw.aux_val == 0u64 || raw.aux_val >= META_INVALID.to_u64() { continue }
+        let held = sh_to_stack(st.cat, raw)
+        if !current_hand(st, pid, slot, held) { continue }
+        let .Some(bundle) = load_bundle(st.cat, held) else { continue }
+        if bundle.ti != ti || bundle.shots >= bundle.capacity || !same_ammo(shot, bundle.td) { continue }
+        let credit = std.num.min(count, bundle.capacity - bundle.shots)
+        let mid = set_bundle_count(st.cat, bundle, bundle.shots + credit)
+        if !commit_tool_edit(mut st, pid, slot, held, mid) { return }
+        if !marrow.WorldWrite.item_pickup_set_consumed(credit.to_u32()) && !try_write_slot(mut st, pid, slot, held) {
+            marrow.Core.log(marrow.LogLevel.Error, "Could not restore ammunition for player ${pid} in slot ${slot} after pickup refusal.")
+        }
+        return
+    }
+}
+
+/// Recover paid projectiles and loose stacks. Unclaimed items and any
+/// remainder continue through the host's normal inventory pickup path.
+pub fn on_item_pickup(ev: marrow.ItemPickupEvent) needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite } {
+    if ev.player_id == 0u32 || ev.kind > marrow.PICKUP_KIND_MAX || ev.count == 0u32
+        || ev.meta_id == 0u32 || ev.meta_id == META_INVALID { return }
+    let carrier = bundle_hash(ev.item_hash)
+    if carrier == 0u64 { return }
+    let .Some(lease) = hk_claim() else { return }
+    defer marrow.state_release<std.Box<TcLiveState>>(move lease)
+    let sl = std.Box.view_of_mut<TcLiveState>(mut lease.value)
+    refill_from_pickup(mut sl[0u64], ev, carrier)
+}
