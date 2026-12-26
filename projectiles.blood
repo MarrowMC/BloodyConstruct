@@ -90,20 +90,31 @@ priv fn death_severing(mut st: TcLiveState, ev: marrow.LivingDeathEvent) -> u8 n
 
 priv const KNIFE_WINDUP: u32 = 15u32
 
-/// A template selects the motion and entity. The original provider owns the
-/// carried item and both metadata references throughout flight and recovery.
-priv fn try_throw_tool(mut st: TcLiveState, pid: u32, sel: u16, held: TcStack, creative: bool, elapsed: u32)
-    -> bool needs { marrow.WorldRead, marrow.WorldWrite, marrow.Data } {
-    let ih = held.item_hash
-    let .Some(ti) = st.cat.tool_by_hash.lookup(ih) else { return false }
-    let javelin = st.cat.tools[ti.to_u64()].behavior == "javelin"
-    let knife = st.cat.tools[ti.to_u64()].behavior == "throwing_knife"
-    if !javelin && !knife && st.cat.tools[ti.to_u64()].behavior != "throwing_axe"
-        && st.cat.tools[ti.to_u64()].behavior != "shuriken" { return false }
-    // A press has no elapsed ticks. Knives need 60% of a full draw.
-    if knife && elapsed * 5u32 < KNIFE_WINDUP * 3u32 { return false }
-    let .Some((pp, yaw, pitch)) = marrow.WorldRead.player_pose(pid) else { return false }
-    let dim: i32 = marrow.WorldRead.player_dim(pid)
+// Stackable throws use a registered entity. Modular throws preserve the
+// exact stack and its traits through flight and pickup.
+@budget(max_heap_allocs: 0)
+priv fn plain_throw_speed(item: u64) -> f32 {
+    if item == tc_hash("flint_shuriken") || item == tc_hash("quartz_shuriken") { return 1.8f32 }
+    if item == tc_hash("glow_ball") || item == tc_hash("efln_ball") { return 1.3f32 }
+    0.0f32
+}
+
+priv fn instant_throw(cat: TcCatalog, item: u64) -> bool {
+    if plain_throw_speed(item) > 0.0f32 { return true }
+    let .Some(ti) = cat.tool_by_hash.lookup(item) else { return false }
+    let family = cat.tools[ti.to_u64()].behavior
+    family == "shuriken" || family == "throwing_axe" || family == "javelin"
+}
+
+priv fn thrown_spec(cat: TcCatalog, pid: u32, item: TcStack, creative: bool, elapsed: u32, dim: i32,
+    pp: marrow.Vec3d, yaw: f32, pitch: f32) -> Option<marrow.ProjectileSpawnSpec> needs { marrow.WorldRead } {
+    let ih = item.item_hash
+    let .Some(ti) = cat.tool_by_hash.lookup(ih) else { return .None }
+    let family = cat.tools[ti.to_u64()].behavior
+    let javelin = family == "javelin"
+    let knife = family == "throwing_knife"
+    if !javelin && !knife && family != "throwing_axe" && family != "shuriken" { return .None }
+    if knife && elapsed * 5u32 < KNIFE_WINDUP * 3u32 { return .None }
     let yr: f64 = yaw.to_f64() * 0.0174532925f64
     let pr: f64 = pitch.to_f64() * 0.0174532925f64
     let cp: f64 = std.f64.cos(pr)
@@ -115,27 +126,55 @@ priv fn try_throw_tool(mut st: TcLiveState, pid: u32, sel: u16, held: TcStack, c
     spec.pos = marrow.Vec3d { x: pp.x, y: pp.y + 1.5f64, z: pp.z }
     spec.vel = marrow.Vec3d { x: -std.f64.sin(yr) * cp * spd, y: -std.f64.sin(pr) * spd, z: std.f64.cos(yr) * cp * spd }
     spec.item_hash = ih
-    spec.meta_id = held.meta_id
+    spec.meta_id = item.meta_id
     spec.weapon_hash = ih
-    spec.weapon_meta_id = held.meta_id
+    spec.weapon_meta_id = item.meta_id
     spec.pickup_mode = if creative { marrow.PROJ_PICKUP_CREATIVE_ONLY } else { marrow.PROJ_PICKUP_ALLOWED }
-    let td: ToolData = read_tool_meta(st.cat, ti, held.meta_id)
-    if td.broken || td.unreadable || tool_has_missing_ids(td) { return false }
-    let ts: ToolStats = compute_tool_stats(st.cat, ti, td)
-    flight_modifiers(st.cat, ti, td, mut spec)
-    thrown_properties(st.cat, ti, td, ts, mut spec)
+    let td: ToolData = read_tool_meta(cat, ti, item.meta_id)
+    if td.broken || td.unreadable || tool_has_missing_ids(td) { return .None }
+    let ts: ToolStats = compute_tool_stats(cat, ti, td)
+    flight_modifiers(cat, ti, td, mut spec)
+    thrown_properties(cat, ti, td, ts, mut spec)
     spec.flags = 0u8
     if knife {
         let progress = std.num.min(elapsed, KNIFE_WINDUP).to_f32() / KNIFE_WINDUP.to_f32()
         spec.inaccuracy = 10.0f32 - 9.0f32 * progress
         if elapsed * 2u32 >= KNIFE_WINDUP * 3u32 { spec.flags = marrow.PROJ_SPAWN_CRIT }
     }
-    if !reserve_items(mut st, pid, sel, held, 1i32, creative) { return false }
-    if marrow.WorldWrite.spawn_projectile_ex(spec) == 0u64 {
-        refund_items(mut st, pid, sel, held, 1i32, creative)
+    .Some(spec)
+}
+
+priv fn try_throw_tool(mut st: TcLiveState, pid: u32, sel: u16, held: TcStack, creative: bool, elapsed: u32)
+    -> bool needs { marrow.WorldRead, marrow.WorldWrite, marrow.Data } {
+    throw_from(mut st, pid, sel, held, held.with_count(held.count - 1i32), held, creative, elapsed)
+}
+
+// Pay from the hand or the equipped carrier. If restoring the original
+// carrier fails, refund just the projectile, never a second chestplate.
+priv fn throw_from(mut st: TcLiveState, pid: u32, slot: u16, before: TcStack, after: TcStack,
+    item: TcStack, creative: bool, elapsed: u32) -> bool needs { marrow.WorldRead, marrow.WorldWrite, marrow.Data } {
+    let speed = plain_throw_speed(item.item_hash)
+    if speed == 0.0f32 && !st.cat.tool_by_hash.lookup(item.item_hash).is_some() { return false }
+    let .Some((pp, yaw, pitch)) = marrow.WorldRead.player_pose(pid) else { return false }
+    let dim = marrow.WorldRead.player_dim(pid)
+    let ok = false
+    if speed > 0.0f32 {
+        let .Some(id) = marrow.Data.find_def_id(content.TBL_ENTITY.to_u8(), item.item_hash) else { return false }
+        let origin = marrow.Vec3d { x: pp.x, y: pp.y + 1.5f64, z: pp.z }
+        if !reserve_stack_change(mut st, pid, slot, before, after, creative) { return false }
+        ok = marrow.WorldWrite.spawn_projectile(id, pid, dim, origin, yaw, pitch, speed, 1.0f32)
+    } else {
+        let .Some(spec) = thrown_spec(st.cat, pid, item, creative, elapsed, dim, pp, yaw, pitch) else { return false }
+        if !reserve_stack_change(mut st, pid, slot, before, after, creative) { return false }
+        ok = marrow.WorldWrite.spawn_projectile_ex(spec) != 0u64
+    }
+    if !ok {
+        refund_stack_change(mut st, pid, slot, before, item.with_count(1i32), creative)
         return false
     }
-    play_snd(BlockCoord.new(dim, pp.x.to_i32(), pp.y.to_i32(), pp.z.to_i32()), "tconstruct:throw.shuriken", 0.8f32, 1.0f32)
+    let sound = if speed == 1.3f32 { "tconstruct:throw.throwball" } else { "tconstruct:throw.shuriken" }
+    let volume = if speed > 0.0f32 { 0.7f32 } else { 0.8f32 }
+    play_snd(BlockCoord.new(dim, pp.x.to_i32(), pp.y.to_i32(), pp.z.to_i32()), sound, volume, 1.0f32)
     true
 }
 
