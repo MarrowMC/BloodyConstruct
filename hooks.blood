@@ -903,11 +903,15 @@ priv fn in_reach(pid: u32, pos: BlockCoord) -> bool needs { marrow.WorldRead } {
     dx*dx + dy*dy + dz*dz <= HK_REACH_SQ
 }
 
-priv fn handle_c2s(mut st: TcLiveState, sender: u32, pkt: TcC2s) needs { marrow.WorldRead, marrow.WorldWrite, marrow.Save } {
+priv fn handle_c2s(mut st: TcLiveState, sender: u32, pkt: TcC2s) needs { marrow.WorldRead, marrow.WorldWrite, marrow.Save, marrow.Net } {
     let pid: u32 = if sender != 0u32 { sender } else { st.screen.player_id }
     if pid == 0u32 || !check_rate(mut st, pid) { return }
 
     match pkt {
+        .Train { choice, expected } => {
+            if sender != 0u32 { practice_request(mut st, sender, choice, expected) }
+            return
+        },
         .KeyAction { kind } => {
             if kind == 0u8 {
                 msg_player(pid, "Helmet interaction triggered", true)
@@ -1421,7 +1425,7 @@ pub fn on_player_leave() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrit
 
 /// Server tick: drains queued C2S, ticks Smeltery/Foundry/Melter/Alloyer/Faucet/Channel/Casting,
 /// runs entity melting, interns completed cast metadata, and syncs dirty blockstates/comparators.
-pub fn on_server_tick() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Save, marrow.Data } {
+pub fn on_server_tick() needs { marrow.Net, marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Save, marrow.Data } {
     let .Some(lease) = hk_claim() else { return }
     defer marrow.state_release<std.Box<TcLiveState>>(move lease)
     let sl: [TcLiveState] = std.Box.view_of_mut<TcLiveState>(mut lease.value)
@@ -2913,6 +2917,14 @@ pub fn on_world_render_instanced() needs { marrow.Core, marrow.WorldRead, marrow
     hk_render_world(mut sl[0u64], dim, tick, aoe.view_of())
 }
 
+// Inspection and ranged aiming share the same per-mod HUD mask. A failed
+// host update must be retried before the last applied state can change.
+priv fn set_crosshair_hidden(mut hidden: bool, requested: bool) needs { marrow.Ui } {
+    if hidden == requested { return }
+    let mask = if requested { marrow.HUD_SUPPRESS_CROSSHAIR } else { 0u32 }
+    if marrow.Ui.set_hud_suppress(mask) { hidden = requested }
+}
+
 /// Renders active Tinkers' 2D screens (stations, smeltery, foundry, melter, alloyer, books, config).
 pub fn on_hud_2d() needs { marrow.Core, marrow.Ui, marrow.Input, marrow.WorldRead, marrow.Net } {
     let .Some(lease) = hk_claim() else { return }
@@ -2925,20 +2937,16 @@ pub fn on_hud_2d() needs { marrow.Core, marrow.Ui, marrow.Input, marrow.WorldRea
         let is_ranged: bool = us.is_using && !marrow.Ui.gui_screen_open()
             && (us.item_hash == tc_hash("longbow") || us.item_hash == tc_hash("crossbow")
                 || us.item_hash == tc_hash("war_pick") || us.item_hash == tc_hash("javelin"))
+        let inspecting = sl[0u64].inspection.active && sl[0u64].inspection.hidden
+        set_crosshair_hidden(mut sl[0u64].crosshair_suppressed, is_ranged || inspecting)
         if is_ranged {
-            if !sl[0u64].crosshair_suppressed {
-                let _ = marrow.Ui.set_hud_suppress(marrow.HUD_SUPPRESS_CROSSHAIR)
-                sl[0u64].crosshair_suppressed = true
-            }
             let denom: f32 = if us.item_hash == tc_hash("crossbow") || us.item_hash == tc_hash("war_pick") { 25.0f32 } else { 20.0f32 }
             let prog: f32 = std.num.clamp(us.ticks_using / denom, 0.0f32, 1.0f32)
             render_tc_draw_reticle(prog)
-        } else if sl[0u64].crosshair_suppressed {
-            let _ = marrow.Ui.set_hud_suppress(0u32)
-            sl[0u64].crosshair_suppressed = false
         }
         return
     }
+    set_crosshair_hidden(mut sl[0u64].crosshair_suppressed, false)
     if !marrow.Ui.gui_screen_open() { return }
     let pid: u32 = if sl[0u64].screen.player_id != 0u32 { sl[0u64].screen.player_id } else { sl[0u64].local_pid }
     let inv: [TcStack; 36] = read_player_inv(sl[0u64], pid)
@@ -3009,7 +3017,9 @@ pub fn on_net_s2c() needs { marrow.Core, marrow.Net, marrow.Ui } {
     let n: u32 = 0u32
     while n < 16u32 {
         let .Some((_s, len)) = marrow.Net.recv(sl[0u64].net_ch, mut buf) else { break }
-        if len >= 1u32 && buf[0u64] == S2C_OPEN_CONFIG {
+        if len == 16u32 && buf[0u64] == S2C_PRACTICE && sl[0u64].screen.kind == .Book {
+            if decode_practice_view(buf[0u64..16u64]) is .Some(page) { sl[0u64].screen.training = page }
+        } else if len >= 1u32 && buf[0u64] == S2C_OPEN_CONFIG {
             let sc: TcScreen = TcScreen.closed()
             sc.kind = .Config; sc.cfg_draft = sl[0u64].cfg
             sc.pending_local_open = 2u8; sc.pending_local_id = TC_SCREEN_CONFIG
