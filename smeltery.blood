@@ -58,9 +58,18 @@ pub enum NodeKind {
     CastingBasin
     /// A placed tool, fuel and eight independent cooking positions.
     Skillet
+    /// A single hanging item, with optional drying progress.
+    DryingRack
+    /// Sealed seared storage. Shares the chamber and drains, with no firebox.
+    TinkerTank
 }
 
-/// Converts `NodeKind` to a compact wire byte (`0..=24`).
+@budget(max_heap_allocs: 0)
+priv fn vessel_controller(kind: NodeKind) -> bool {
+    kind == .TinkerTank || kind == .Smeltery || kind == .Foundry
+}
+
+/// Converts `NodeKind` to a compact wire byte (`0..=26`).
 @budget(max_heap_allocs: 0)
 pub fn node_kind_code(k: NodeKind) -> u8 {
     match k {
@@ -89,6 +98,8 @@ pub fn node_kind_code(k: NodeKind) -> u8 {
         .CastingTable => 22u8,
         .CastingBasin => 23u8,
         .Skillet => 24u8,
+        .DryingRack => 25u8,
+        .TinkerTank => 26u8,
     }
 }
 
@@ -121,6 +132,8 @@ pub fn node_kind_from_code(c: u8) -> Option<NodeKind> {
         22u8 => .Some(.CastingTable),
         23u8 => .Some(.CastingBasin),
         24u8 => .Some(.Skillet),
+        25u8 => .Some(.DryingRack),
+        26u8 => .Some(.TinkerTank),
         _ => .None,
     }
 }
@@ -128,6 +141,7 @@ pub fn node_kind_from_code(c: u8) -> Option<NodeKind> {
 /// Classifies a `tconstruct:*` block hash into `(NodeKind, tank_capacity, is_scorched, is_fuel_tank)`.
 @budget(max_heap_allocs: 0)
 pub fn classify_node_block(h: u64) -> Option<(NodeKind, i64, bool, bool)> {
+    if h == tc_hash("drying_rack") { return .Some((.DryingRack, 0i64, false, false)) }
     if h == tc_hash("crafting_station") { return .Some((.CraftingStation, 0i64, false, false)) }
     if h == tc_hash("part_builder") { return .Some((.PartBuilder, 0i64, false, false)) }
     if h == tc_hash("tinker_station") { return .Some((.TinkerStation, 0i64, false, false)) }
@@ -140,6 +154,7 @@ pub fn classify_node_block(h: u64) -> Option<(NodeKind, i64, bool, bool)> {
     if h == tc_hash("seared_melter") { return .Some((.Melter, CAP_MELTER, false, false)) }
     if h == tc_hash("seared_heater") { return .Some((.Heater, 0i64, false, false)) }
     if h == tc_hash("scorched_alloyer") { return .Some((.Alloyer, CAP_ALLOYER, true, false)) }
+    if h == tc_hash("tinker_tank_controller") { return .Some((.TinkerTank, 0i64, false, false)) }
     if h == tc_hash("smeltery_controller") { return .Some((.Smeltery, 0i64, false, false)) }
     if h == tc_hash("foundry_controller") { return .Some((.Foundry, 0i64, true, false)) }
     if h == tc_hash("seared_fuel_tank") || h == tc_hash("seared_fuel_gauge") { return .Some((.Tank, CAP_FUEL_TANK, false, true)) }
@@ -374,9 +389,9 @@ pub struct TcNode {
     pub state_dirty: bool
     /// Item inventory slots.
     pub items: Vec<TcStack>
-    /// Per-slot melting heat progress (in `1/10` tick-rate units, matching `items` for melter/smeltery/foundry).
+    /// Persistent processing progress per slot. Each type of station defines its own units.
     pub melt_prog: Vec<i32>
-    /// Per-slot melting required heat (`0` = no recipe, `-1` = fuel too cold).
+    /// Cached recipe requirement per slot, reconstructed after loading.
     pub melt_need: Vec<i32>
     /// Last resolved (component ID, material index) for part-bearing slots only.
     pub part_inputs: Vec<(u32, u16)>
@@ -450,7 +465,7 @@ pub fn TcNode.new(pos: BlockCoord, block_hash: u64, kind: NodeKind, facing: u8, 
         .ModifierWorktable => 3u64,
         .TinkersChest | .PartChest | .CastChest => 64u64,
         .Melter => 3u64,
-        .Heater => 1u64,
+        .Heater | .DryingRack => 1u64,
         .CastingTank => 2u64,
         .Duct => 1u64,
         .CastingTable | .CastingBasin => 2u64,
@@ -458,7 +473,7 @@ pub fn TcNode.new(pos: BlockCoord, block_hash: u64, kind: NodeKind, facing: u8, 
         _ => 0u64,
     }
     let max_layers: u8 = match kind {
-        .Smeltery | .Foundry => 32u8,
+        .Smeltery | .Foundry | .TinkerTank => 32u8,
         _ => 1u8,
     }
     let items: Vec<TcStack> = Vec.with_capacity<TcStack>(n_slots)
@@ -467,7 +482,7 @@ pub fn TcNode.new(pos: BlockCoord, block_hash: u64, kind: NodeKind, facing: u8, 
     let i: u64 = 0u64
     while i < n_slots {
         items.push(TcStack.empty())
-        if kind == .Melter || kind == .Skillet { mp.push(0i32); mn.push(0i32) }
+        if kind == .Melter || kind == .Skillet || kind == .DryingRack { mp.push(0i32); mn.push(0i32) }
         i += 1u64
     }
     let zero: BlockCoord = BlockCoord.new(pos.dim, 0i32, 0i32, 0i32)
@@ -477,7 +492,7 @@ pub fn TcNode.new(pos: BlockCoord, block_hash: u64, kind: NodeKind, facing: u8, 
         items, melt_prog: mp, melt_need: mn, part_inputs: Vec.new<(u32, u16)>(),
         tank: MultiTank.new(cap, max_layers),
         fuel_ticks: 0i32, fuel_total: 0i32, fuel_temp: 0i32, fuel_rate: 0i32, fuel_fluid: 0u64,
-        mb_min: zero, mb_max: zero, shape: VesselShape.empty(kind == .Smeltery || kind == .Foundry),
+        mb_min: zero, mb_max: zero, shape: VesselShape.empty(vessel_controller(kind)),
         fuel_tanks: [zero; 16], fuel_tank_count: 0u8,
         master: zero, has_master: false,
         pouring: false, last_powered: false, pour_fluid: 0u64, pour_rem: 0i64,
@@ -499,7 +514,7 @@ pub fn node_slot_limit(kind: NodeKind, item_max: u16) -> i32 {
         .TinkersChest => std.num.min(im, 16i32),
         .PartChest => std.num.min(im, 8i32),
         .CastChest => std.num.min(im, 4i32),
-        .Melter | .Smeltery | .Foundry | .CastingTable | .CastingBasin | .Duct => 1i32,
+        .Melter | .Smeltery | .Foundry | .CastingTable | .CastingBasin | .Duct | .DryingRack => 1i32,
         _ => im,
     }
 }
@@ -512,7 +527,7 @@ pub fn node_accepts_item(cat: TcCatalog, kind: NodeKind, slot: u64, item_hash: u
         .PartChest => cat.part_by_hash.contains(item_hash) || item_hash == tc_hash("pattern"),
         .CastChest => cat.cast_items.contains(item_hash),
         .Heater => solid_fuel_ticks(item_hash) > 0i32,
-        .Skillet => false,
+        .Skillet | .DryingRack => false,
         .CastingTable | .CastingBasin => slot == 0u64,
         .Duct => cat.fluid_by_bucket.contains(item_hash) || item_hash == tc_hash("copper_can"),
         .PartBuilder => slot < 2u64,
@@ -525,7 +540,8 @@ pub fn node_accepts_item(cat: TcCatalog, kind: NodeKind, slot: u64, item_hash: u
 pub fn node_comparator(n: TcNode) -> u8 {
     match n.kind {
         .Skillet => skillet_comparator(n),
-        .Tank | .CastingTank | .Melter | .Alloyer | .Smeltery | .Foundry =>
+        .DryingRack => drying_comparator(n),
+        .Tank | .CastingTank | .Melter | .Alloyer | .Smeltery | .Foundry | .TinkerTank =>
             comparator_from_ratio(n.tank.total_mb(), n.tank.capacity),
         .CastingTable | .CastingBasin => {
             if n.items.len() >= 2u64 && !n.items[1u64].is_empty() { 15u8 }
@@ -609,10 +625,10 @@ priv fn forget_controller(mut w: TcWorld, pos: BlockCoord) {
 /// Inserts or replaces a `TcNode` at `node.pos`, returning its index.
 pub fn TcWorld.put(mut w: TcWorld, move node: TcNode) -> u64 {
     let pos: BlockCoord = node.pos
-    let controller: bool = node.kind == .Smeltery || node.kind == .Foundry
+    let controller: bool = vessel_controller(node.kind)
     if w.find(pos) is .Some(i) {
         let old: NodeKind = w.nodes[i].kind
-        if old == .Smeltery || old == .Foundry { forget_controller(mut w, pos) }
+        if vessel_controller(old) { forget_controller(mut w, pos) }
         if controller { w.controllers.push(pos); w.recheck = true }
         w.nodes[i] = move node
         w.revision += 1u64
@@ -629,7 +645,7 @@ pub fn TcWorld.put(mut w: TcWorld, move node: TcNode) -> u64 {
 /// Removes and returns the `TcNode` at `pos` (swap-remove, keeps `index` exact).
 pub fn TcWorld.remove(mut w: TcWorld, pos: BlockCoord) -> Option<TcNode> {
     let .Some(idx) = w.find(pos) else { return .None }
-    if w.nodes[idx].kind == .Smeltery || w.nodes[idx].kind == .Foundry { forget_controller(mut w, pos) }
+    if vessel_controller(w.nodes[idx].kind) { forget_controller(mut w, pos) }
     let _ = w.index.remove(pos)
     let last: u64 = w.nodes.len() - 1u64
     if idx == last {
@@ -949,7 +965,7 @@ priv fn fill_from_source(mut w: TcWorld, cat: TcCatalog, pos: BlockCoord, fluid_
             if got > 0i64 && !simulate { w.nodes[ni].state_dirty = true; w.revision += 1u64 }
             got
         },
-        .Smeltery | .Foundry => {
+        .Smeltery | .Foundry | .TinkerTank => {
             if !w.nodes[ni].in_structure { return 0i64 }
             let got: i64 = w.nodes[ni].tank.fill(fluid_hash, amount, simulate)
             if got > 0i64 && !simulate { w.nodes[ni].state_dirty = true; w.revision += 1u64 }
@@ -1000,7 +1016,7 @@ pub fn world_fluid_drain(mut w: TcWorld, pos: BlockCoord, want_fluid: u64, max_a
             if !got.is_empty() && !simulate { w.nodes[ni].state_dirty = true; w.revision += 1u64 }
             got
         },
-        .Smeltery | .Foundry => {
+        .Smeltery | .Foundry | .TinkerTank => {
             if !w.nodes[ni].in_structure { return FluidStack.empty() }
             let got: FluidStack = w.nodes[ni].tank.drain(want_fluid, max_amount, simulate)
             if !got.is_empty() && !simulate { w.nodes[ni].state_dirty = true; w.revision += 1u64 }
@@ -1523,7 +1539,7 @@ pub fn rebind_metallurgy(mut w: TcWorld, cat: TcCatalog) needs { marrow.WorldRea
     let i = 0u64
     while i < w.nodes.len() {
         let kind = w.nodes[i].kind
-        if kind == .Smeltery || kind == .Foundry {
+        if vessel_controller(kind) {
             w.nodes[i].shape.dirty = true
             w.recheck = true
         }

@@ -522,7 +522,7 @@ priv fn sync_node_state(mut st: TcLiveState, ni: u64) needs { marrow.WorldRead, 
             set_block_quiet(mut st, pos, "${id}[active=${act},facing=${fac},in_structure=${ins}]")
         } else if k == .Heater {
             set_block_quiet(mut st, pos, "${id}[active=${act},facing=${fac}]")
-        } else if k == .Drain || k == .Duct || k == .Chute {
+        } else if k == .TinkerTank || k == .Drain || k == .Duct || k == .Chute {
             set_block_quiet(mut st, pos, "${id}[facing=${fac},in_structure=${ins}]")
         } else if (k == .CastingTable || k == .CastingBasin) && st.world.nodes[ni].is_scorched {
             let hi: str = if !st.world.nodes[ni].items[0u64].is_empty() || !st.world.nodes[ni].items[1u64].is_empty() { "true" } else { "false" }
@@ -656,9 +656,9 @@ pub fn refresh_multiblocks(mut st: TcLiveState) -> u64 needs { marrow.WorldRead,
 pub fn scan_multiblock(mut st: TcLiveState, ctrl_pos: BlockCoord) needs { marrow.WorldRead, marrow.WorldWrite } {
     let .Some(ci) = st.world.find(ctrl_pos) else { return }
     let k: NodeKind = st.world.nodes[ci].kind
-    if k != .Smeltery && k != .Foundry { return }
+    if !vessel_controller(k) { return }
     st.world.nodes[ci].shape.dirty = false
-    let foundry: bool = k == .Foundry
+    let storage = k == .TinkerTank
     let cnm: str = state_name_of(marrow.WorldRead.get_block(ctrl_pos.dim, ctrl_pos.x, ctrl_pos.y, ctrl_pos.z))
     if cnm.is_empty() || full_hash(state_block_id(cnm)) != st.world.nodes[ci].block_hash {
         mb_mark_fail(mut st, ctrl_pos, if cnm.is_empty() { 6u8 } else { 2u8 })
@@ -667,7 +667,7 @@ pub fn scan_multiblock(mut st: TcLiveState, ctrl_pos: BlockCoord) needs { marrow
     let fac: u8 = state_facing_of(cnm, st.world.nodes[ci].facing)
     st.world.nodes[ci].facing = fac
     let inside: BlockCoord = ctrl_pos.step(dir_opposite(fac))
-    let survey: VesselSurvey = survey_vessel(st.cat, inside, foundry)
+    let survey: VesselSurvey = survey_vessel(st.cat, inside, k)
     if survey.error != 0u8 { mb_mark_fail(mut st, ctrl_pos, survey.error); return }
 
     let tanks: [BlockCoord; 16] = [BlockCoord.new(ctrl_pos.dim, 0i32, 0i32, 0i32); 16]
@@ -681,11 +681,11 @@ pub fn scan_multiblock(mut st: TcLiveState, ctrl_pos: BlockCoord) needs { marrow
         let (p, h) = survey.shell[i]
         let grade: u8 = st.cat.machine_grade(h)
         if classify_node_block(h) is .Some((kind, _cap, _sc, is_ft)) {
-            if (kind == .Smeltery || kind == .Foundry) && p != ctrl_pos {
+            if vessel_controller(kind) && p != ctrl_pos {
                 mb_mark_fail(mut st, ctrl_pos, 8u8)
                 return
             }
-            if is_ft && tank_cnt < 16u8 {
+            if !storage && is_ft && tank_cnt < 16u8 {
                 tanks[tank_cnt.to_u64()] = p
                 tank_cnt += 1u8
                 if grade == 2u8 { gauge = true }
@@ -697,9 +697,9 @@ pub fn scan_multiblock(mut st: TcLiveState, ctrl_pos: BlockCoord) needs { marrow
         }
         i += 1u64
     }
-    if tank_cnt == 0u8 { mb_mark_fail(mut st, ctrl_pos, 4u8); return }
+    if !storage && tank_cnt == 0u8 { mb_mark_fail(mut st, ctrl_pos, 4u8); return }
     let shape: VesselShape = pack_shape(survey.cells.view_of(), survey.lo, survey.hi)
-    shape.quality = st.cat.metallurgy.grade(premium, lining, gauge)
+    if !storage { shape.quality = st.cat.metallurgy.grade(premium, lining, gauge) }
     i = 0u64
     while i < tank_cnt.to_u64() {
         let _ = ensure_node_from_world(mut st, tanks[i])
@@ -720,12 +720,14 @@ pub fn scan_multiblock(mut st: TcLiveState, ctrl_pos: BlockCoord) needs { marrow
         i += 1u64
     }
     release_servants(mut st.world, ctrl_pos, bound)
-    let cap: i64 = if foundry {
+    let cap: i64 = if storage {
+        st.cat.metallurgy.tank_mb_per_cell * shape.volume.to_i64()
+    } else if k == .Foundry {
         CAP_FOUNDRY_PER_BLOCK * (shape.volume.to_i64() + survey.shell.len().to_i64())
     } else {
         CAP_SMELTERY_PER_BLOCK * shape.volume.to_i64()
     }
-    let slots: u32 = std.num.min(shape.volume, MAX_SMELTERY_SLOTS)
+    let slots: u32 = if storage { 0u32 } else { std.num.min(shape.volume, MAX_SMELTERY_SLOTS) }
     let changed: bool = !st.world.nodes[ci].in_structure || st.world.nodes[ci].tank.capacity != cap
         || st.world.nodes[ci].mb_min != survey.lo || st.world.nodes[ci].mb_max != survey.hi
         || st.world.nodes[ci].fuel_tanks != tanks || st.world.nodes[ci].fuel_tank_count != tank_cnt
@@ -969,7 +971,7 @@ priv fn handle_active_packet(mut st: TcLiveState, sender: u32, pkt: TcC2s) needs
                 if index < 256u32 || index > 260u32 || st.world.nodes[ni].items.is_empty() { return }
                 let .Some(ti) = st.cat.tool_by_hash.lookup(st.world.nodes[ni].items[0u64].item_hash) else { return }
                 let target = (index - 256u32).to_u8()
-                if target >= st.cat.tools[ti.to_u64()].part_count { return }
+                if station_part(st.cat, ti.to_u64(), target.to_u64()).is_none() { return }
                 st.screen.swap_target = if target == st.screen.swap_target { 255u8 } else { target }
                 refresh_screen_preview(mut st)
                 return
@@ -1488,7 +1490,7 @@ pub fn on_server_tick() needs { marrow.Net, marrow.Core, marrow.WorldRead, marro
         build_creative_variants(mut sl[0u64])
     }
 
-    tick_workshop_fuel(mut sl[0u64])
+    tick_workshop_cooking(mut sl[0u64])
 
     // Dynamic mining speed (GAP-TC-07) & wearable/modifier trait scalars (GAP-ART-01)
     if now % 4u64 == 0u64 {
@@ -1730,7 +1732,7 @@ pub fn on_block_place() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite
     }
     let _ = sl[0u64].world.put(move nd)
     portbus_publish(mut sl[0u64].ports, pos, kind)
-    if kind == .Smeltery || kind == .Foundry {
+    if vessel_controller(kind) {
         scan_multiblock(mut sl[0u64], pos)
     }
     marrow.Save.mark_dirty()
@@ -1761,7 +1763,8 @@ pub fn on_block_break() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite
                 return
             }
             sl[0u64].world.nodes[bni].items[i] = TcStack.empty()
-            if bk == .Skillet {
+            if bk == .Skillet || bk == .DryingRack {
+                sl[0u64].world.nodes[bni].state_dirty = true
                 sl[0u64].world.nodes[bni].melt_prog[i] = 0i32
                 sl[0u64].world.nodes[bni].melt_need[i] = 0i32
             }
@@ -1916,8 +1919,9 @@ pub fn on_block_interact() needs { marrow.Core, marrow.WorldRead, marrow.WorldWr
     // 4. Stateful Tinkers' block (lazily register if placed via /setblock!)
     if ensure_node_from_world(mut sl[0u64], pos) is .Some(ni) {
         let k: NodeKind = sl[0u64].world.nodes[ni].kind
-        if k == .Skillet {
-            use_skillet(mut sl[0u64], ni, ev, sel, held)
+        if k == .Skillet || k == .DryingRack {
+            if k == .Skillet { use_skillet(mut sl[0u64], ni, ev, sel, held) }
+            else { use_drying_rack(mut sl[0u64], ni, ev, sel, held) }
             marrow.Core.cancel_event()
             return
         }
@@ -1929,7 +1933,7 @@ pub fn on_block_interact() needs { marrow.Core, marrow.WorldRead, marrow.WorldWr
         if sneak && !held.is_empty() { return } // allow sneak-placing faucets/hoppers against tanks/drains!
 
         // Bucket / copper can fill & drain on any fluid-bearing block
-        if k == .Tank || k == .CastingTank || k == .Drain || k == .Melter || k == .Alloyer || k == .ProxyTank {
+        if k == .TinkerTank || k == .Tank || k == .CastingTank || k == .Drain || k == .Melter || k == .Alloyer || k == .ProxyTank {
             if try_fluid_container_interact(mut sl[0u64], pid, sel, held, pos, creative) {
                 marrow.Core.cancel_event()
                 return
@@ -2051,7 +2055,7 @@ pub fn on_block_interact() needs { marrow.Core, marrow.WorldRead, marrow.WorldWr
         }
 
         // Open GUI for all station/chest/controller/melter/heater/alloyer/duct blocks!
-        if k == .Smeltery || k == .Foundry {
+        if vessel_controller(k) {
             scan_multiblock(mut sl[0u64], pos)
         } else if k == .Melter || k == .Alloyer {
             let _ = ensure_node_from_world(mut sl[0u64], pos.offset(0i32, -1i32, 0i32))
@@ -2179,6 +2183,7 @@ pub fn on_block_interact() needs { marrow.Core, marrow.WorldRead, marrow.WorldWr
 /// Dispatch plain item use after resolving the server-held stack.
 pub fn on_item_action() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Data, marrow.Net } {
     let ev: marrow.EventContext = marrow.Core.event_context()
+    if ev.item_hash == tc_hash("potion_launcher") { launcher_action(ev); return }
     if (ev.flags & (marrow.EV_FLAG_ITEM_USE_TICK | marrow.EV_FLAG_ITEM_RELEASE_USE | marrow.EV_FLAG_ITEM_FINISH_USE)) != 0u32 {
         weapon_use_event(ev)
         return
@@ -2979,7 +2984,7 @@ pub fn on_command_exec() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrit
         let i: u64 = 0u64
         while i < sl[0u64].world.nodes.len() {
             let k: NodeKind = sl[0u64].world.nodes[i].kind
-            if (k == .Smeltery || k == .Foundry) && sl[0u64].world.nodes[i].in_structure { formed += 1u32 }
+            if vessel_controller(k) && sl[0u64].world.nodes[i].in_structure { formed += 1u32 }
             i += 1u64
         }
         msg_player(pid, "Nodes: ${sl[0u64].world.nodes.len()}, formed smelteries/foundries: ${formed}", false)
@@ -3136,7 +3141,8 @@ pub fn on_command_exec() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrit
     }
     if sub == "materials" && tok.len() >= 3u64 {
         if tok[2u64] == "list" {
-            msg_player(pid, "Materials: ${td.mat_count} parts", false); return
+            let count = equipment_part_count(sl[0u64].cat, ti.to_u64(), td)
+            msg_player(pid, "Materials: ${count} parts", false); return
         }
         if perm < 2u8 { msg_player(pid, "Permission level 2 required.", false); return }
         if tok[2u64] == "set" && tok.len() >= 5u64 {
@@ -3242,12 +3248,14 @@ priv fn get_momentum(st: TcLiveState, pid: u32, now: u64) -> u32 {
     0u32
 }
 
-priv fn tick_workshop_fuel(mut st: TcLiveState) needs { marrow.WorldRead, marrow.WorldWrite, marrow.Save } {
+priv fn tick_workshop_cooking(mut st: TcLiveState) needs { marrow.WorldRead, marrow.WorldWrite, marrow.Save, marrow.Data } {
     let n: u64 = st.world.nodes.len()
     let i: u64 = 0u64
     while i < n {
         if st.world.nodes[i].kind == .Skillet {
             tick_skillet(mut st, i)
+        } else if st.world.nodes[i].kind == .DryingRack {
+            tick_drying_rack(mut st, i)
         } else if st.world.nodes[i].kind == .Heater && st.world.nodes[i].fuel_ticks <= 0i32
             && !st.world.nodes[i].items.is_empty() && !st.world.nodes[i].items[0u64].is_empty() {
             let pos: BlockCoord = st.world.nodes[i].pos
