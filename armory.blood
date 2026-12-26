@@ -165,17 +165,7 @@ priv fn wear_equipped_armor(
         || !std.f32.is_finite(hit.damage) || hit.damage <= 0.0f32
         || (hit.flags & marrow.COMBAT_FLAG_BYPASSES_ARMOR) != 0u32 { return false }
     let wear = if hit.damage >= 4_000_000.0f32 { 1_000_000i32 } else { std.num.max(1i32, hit.damage.to_i32() / 4i32) }
-    if counters.yaw.is_some() {
-        counters.sticky += tool_mod_level(cat, ti, td, cat.m_sticky).to_u16()
-        let rank = tool_mod_level(cat, ti, td, cat.m_springy)
-        // Each successful piece pays for its roll. Only the strongest
-        // rebound reaches the attacker, even with a full set.
-        if rank > 0u8 && rng_fraction(mut rng) < rank.to_f32() * 0.15f32 {
-            let force = 0.5f32 + 0.5f32 * rng_fraction(mut rng)
-            counters.rebound = std.num.max(counters.rebound, force)
-            wear += 1i32
-        }
-    }
+    wear += contact_wear(cat, ti, td, false, mut counters, mut rng)
     let progress = earn_use(mut td, cfg.progression.for_tool(cat.tools[ti.to_u64()]), 1u32)
     let (changed, _broke) = damage_tool(cat, ti, mut td, wear, mut rng)
     progress || changed
@@ -320,10 +310,48 @@ priv fn worn_attributes(mut out: str, cat: TcCatalog, ti: u16, td: ToolData, slo
     }
 }
 
+@derive(Copy)
 priv struct ArmorCounters {
     yaw: Option<f32>
     sticky: u16
     rebound: f32
+    thorns: f32
+    fire_ticks: i32
+    freezing_ticks: i32
+}
+
+@budget(max_heap_allocs: 0)
+priv fn armor_counters(yaw: Option<f32>) -> ArmorCounters {
+    ArmorCounters { yaw, sticky: 0u16, rebound: 0.0f32, thorns: 0.0f32, fire_ticks: 0i32, freezing_ticks: 0i32 }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn counter_roll(chance: f32, base: f32, spread: f32, mut rng: u64) -> f32 {
+    if chance <= 0.0f32 || (chance < 1.0f32 && rng_fraction(mut rng) >= chance) { return 0.0f32 }
+    base + spread * rng_fraction(mut rng)
+}
+
+// Roll once per active modifier and piece. The hit receives one write for
+// each result. Hurt immunity keeps the strongest Thorns hit. Ice stacks.
+@budget(max_heap_allocs: 0)
+priv fn contact_wear(cat: TcCatalog, ti: u16, td: ToolData, raised: bool, mut c: ArmorCounters, mut rng: u64) -> i32 {
+    if c.yaw.is_none() { return 0i32 }
+    c.sticky += tool_mod_level(cat, ti, td, cat.m_sticky).to_u16()
+    let rate = if raised { 0.30f32 } else { 0.15f32 }
+    let spring = tool_mod_level(cat, ti, td, cat.m_springy).to_f32()
+    let spikes = armor_rank_x1000(cat, ti, td, cat.m_thorns).to_f32() / 1000.0f32
+    let heat = armor_rank_x1000(cat, ti, td, cat.m_fiery).to_f32() / 1000.0f32
+    let ice = tool_mod_level(cat, ti, td, cat.m_freezing).to_f32()
+    let wear = 0i32
+    let force = counter_roll(spring * rate, 0.5f32, 0.5f32, mut rng)
+    if force > 0.0f32 { c.rebound = std.num.max(c.rebound, force); wear += 1i32 }
+    let damage = counter_roll(spikes * rate, 1.0f32, 3.0f32, mut rng)
+    if damage > 0.0f32 { c.thorns = std.num.max(c.thorns, damage); wear += 1i32 }
+    let fire = counter_roll(heat * rate, 1.0f32, 6.0f32, mut rng)
+    if fire > 0.0f32 { c.fire_ticks = std.num.max(c.fire_ticks, (fire + 0.5f32).to_i32() * 20i32); wear += 1i32 }
+    let frost = counter_roll(ice * rate, 2.0f32, 6.0f32, mut rng)
+    if frost > 0.0f32 { c.freezing_ticks += (frost * 40.0f32).to_i32(); wear += 1i32 }
+    wear
 }
 
 // One server snapshot supplies both the contact check and the direction
@@ -340,8 +368,9 @@ priv fn contact_yaw(hit: marrow.LivingDamagedEvent) -> Option<f32> needs { marro
     .Some(source.yaw)
 }
 
-priv fn apply_armor_counters(attacker: ai.EntityId, counters: ArmorCounters) needs { marrow.WorldWrite } {
+priv fn apply_armor_counters(hit: marrow.LivingDamagedEvent, counters: ArmorCounters) needs { marrow.WorldWrite } {
     let .Some(yaw) = counters.yaw else { return }
+    let attacker = hit.attacker
     if counters.sticky > 0u16 {
         let power = std.num.min(counters.sticky, 255u16)
         let _ = marrow.WorldWrite.entity_effect_ex(attacker.bits, full_hash("minecraft:slowness"), power.to_i32() * 100i32,
@@ -350,6 +379,15 @@ priv fn apply_armor_counters(attacker: ai.EntityId, counters: ArmorCounters) nee
     if counters.rebound > 0.0f32 {
         let angle = yaw.to_f64() * 0.017453292519943295f64
         let _ = marrow.WorldWrite.entity_knockback(attacker, counters.rebound, -std.f64.sin(angle), std.f64.cos(angle))
+    }
+    if counters.freezing_ticks > 0i32 {
+        if marrow.WorldWrite.entity_effect_ex(attacker.bits, full_hash("minecraft:freezing"), counters.freezing_ticks,
+            0u8, marrow.EFFECT_APPLY_SHOW_PARTICLES | marrow.EFFECT_APPLY_SHOW_ICON) {
+            let _ = marrow.WorldWrite.entity_set_fire(attacker, 0i32)
+        }
+    } else if counters.fire_ticks > 0i32 { let _ = marrow.WorldWrite.entity_set_fire(attacker, counters.fire_ticks) }
+    if counters.thorns > 0.0f32 {
+        let _ = marrow.WorldWrite.apply_damage_ex(attacker, full_hash("minecraft:thorns"), counters.thorns, hit.victim, 0u32, 0u8)
     }
 }
 

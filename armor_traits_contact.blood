@@ -1,0 +1,91 @@
+namespace tinkersconstruct
+
+// Only the hand that has raised this exact shield receives the doubled
+// counter chance. A slot switch cannot inherit a previous shield's timer.
+priv fn guarding_hand(st: TcLiveState, pid: u32, slot: u16, flags: u32, held: TcStack) -> Option<WeaponUse> {
+    if (flags & marrow.PLAYER_FLAG_USING_ITEM) == 0u32 { return .None }
+    let .Some(active) = st.weapon_use.lookup(pid) else { return .None }
+    if active.item != held.item_hash || active.meta != held.meta_id
+        || (active.hand == marrow.USE_HAND_OFF) != (slot == HK_OFFHAND_SLOT)
+        || st.server_tick < active.tick || st.server_tick - active.tick > 1u64 { return .None }
+    .Some(active)
+}
+
+// Wetting changes the chance, never the size of a dose. Use the post-wear
+// stack as the base so paying for fluid and wear needs just one slot write.
+priv fn wetting_dose(mut st: TcLiveState, pid: u32, slot: u16, ti: u16, td: ToolData, held: TcStack,
+    hit: marrow.LivingDamagedEvent, raised: bool) -> u32 needs { marrow.WorldRead, marrow.WorldWrite, marrow.Data } {
+    if hit.attacker.bits == hit.victim.bits || (hit.flags & marrow.COMBAT_FLAG_BYPASSES_INVULN) != 0u32 { return 0u32 }
+    let rank = tool_mod_level(st.cat, ti, td, st.cat.m_wetting)
+    if rank == 0u8 || marrow.Data.tag_has(full_hash("minecraft:bypasses_effects"), resource.key_from_bits(hit.damage_type_hash)) { return 0u32 }
+    let fluid = read_fluid_item_meta(st.cat, held.meta_id)
+    if fluid.is_empty() { return 0u32 }
+    let chance = rank.to_f32() * (if raised { 0.5f32 } else { 0.25f32 })
+    if rng_fraction(mut st.world.rng) >= chance { return 0u32 }
+    spill_dose(mut st, pid, slot, held, fluid, 1i64, hit.victim, false)
+}
+
+// A shield can counter a hit without receiving the wear or XP reserved
+// for worn armor. Commit a piece's counter results only after any required
+// wear reaches its original slot.
+priv fn react_equipment_slot(mut st: TcLiveState, pid: u32, slot: u16, hit: marrow.LivingDamagedEvent,
+    flags: u32, mut counters: ArmorCounters) -> bool needs { marrow.WorldRead, marrow.WorldWrite, marrow.Data } {
+    let stack = sh_to_stack(st.cat, marrow.WorldRead.player_slot_get(pid, slot))
+    if stack.count != 1i32 { return false }
+    let .Some(ti) = st.cat.tool_by_hash.lookup(stack.item_hash) else { return false }
+    let held = slot == HK_OFFHAND_SLOT || slot < 9u16
+    if held && ((st.cat.tools[ti.to_u64()].flags & 4u32) == 0u32 || !current_hand(st, pid, slot, stack)) { return false }
+    let td = read_tool_meta(st.cat, ti, stack.meta_id)
+    if held {
+        if td.broken || td.unreadable || tool_has_missing_ids(td) { return false }
+    } else if !active_armor_piece(st.cat, ti, td, slot) { return false }
+    let use_state: Option<WeaponUse> = if held { guarding_hand(st, pid, slot, flags, stack) } else { .None }
+    let raised = if use_state is .Some(guard) { guard.elapsed >= 5u32 } else { false }
+    let next = counters
+    let rng = st.world.rng
+    let changed = if held {
+        let wear = contact_wear(st.cat, ti, td, raised, mut next, mut rng)
+        let (paid, _) = damage_tool(st.cat, ti, mut td, wear, mut rng)
+        paid
+    } else {
+        wear_equipped_armor(st.cat, st.cfg, ti, mut td, slot, hit, mut next, mut rng)
+    }
+    st.world.rng = rng
+    let after = stack
+    if changed {
+        after.meta_id = intern_tool_meta(st.cat, ti, td)
+        if after.meta_id == 0u32 || after.meta_id == META_INVALID { return false }
+    }
+    let wet = if slot == 37u16 || held { wetting_dose(mut st, pid, slot, ti, td, after, hit, raised) } else { 0u32 }
+    if wet != 0u32 {
+        after.meta_id = wet
+    } else if changed && !try_write_slot(mut st, pid, slot, after) { return false }
+    counters = next
+    if use_state is .Some(active) && after.meta_id != stack.meta_id {
+        update_guard_use(mut st, pid, active, after.meta_id, td.broken)
+    }
+    td.broken
+}
+
+priv fn react_equipment(mut st: TcLiveState, pid: u32, hit: marrow.LivingDamagedEvent, flags: u32)
+    needs { marrow.WorldRead, marrow.WorldWrite, marrow.Data } {
+    let counters = armor_counters(contact_yaw(hit))
+    let broken = [false; 4]
+    let refresh = false
+    let slot = 36u16
+    while slot <= 39u16 {
+        if react_equipment_slot(mut st, pid, slot, hit, flags, mut counters) {
+            broken[(slot - 36u16).to_u64()] = true
+            refresh = true
+        }
+        slot += 1u16
+    }
+    let selected = marrow.WorldRead.player_selected_slot(pid.to_u64())
+    if selected < 9u32 && react_equipment_slot(mut st, pid, selected.to_u16(), hit, flags, mut counters) { refresh = true }
+    if react_equipment_slot(mut st, pid, HK_OFFHAND_SLOT, hit, flags, mut counters) { refresh = true }
+    if refresh {
+        let now = st.server_tick
+        refresh_player_traits(mut st, pid, now, broken)
+    }
+    apply_armor_counters(hit, counters)
+}
