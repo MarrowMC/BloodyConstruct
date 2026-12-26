@@ -54,6 +54,8 @@ pub struct TcLiveState {
     pub wg: TcWgCache
     /// Session-only active GUI state (never persisted!).
     pub screen: TcScreen
+    /// Client-local Echo preview and the current player's project book.
+    pub guide: GuideDesk
     /// Monotonic screen session token.
     pub next_sid: u32
     /// Monotonic server tick.
@@ -125,6 +127,7 @@ pub fn TcLiveState.new_boxed() -> std.Box<TcLiveState> {
         render: TcRenderCache.new(),
         wg: TcWgCache.empty(),
         screen: TcScreen.closed(),
+        guide: GuideDesk.new(),
         next_sid: 1u32,
         server_tick: 0u64,
         client_tick: 0u64,
@@ -177,7 +180,7 @@ priv fn hk_render_world(mut st: TcLiveState, dim: i32, tick: u64, aoe: [BlockCoo
 }
 
 priv fn hk_render_gui(mut st: TcLiveState, inv: [TcStack; 36]) -> Option<TcC2s> needs { marrow.Ui, marrow.Input, marrow.WorldRead } {
-    render_tc_gui(mut st.screen, st.world, st.cat, st.cfg, inv)
+    render_tc_gui(mut st.screen, mut st.guide, st.world, st.cat, st.cfg, inv)
 }
 
 priv fn hk_claim() -> Option<marrow.StateLease<std.Box<TcLiveState>>> needs { marrow.Core } {
@@ -404,8 +407,11 @@ priv fn try_write_slot(mut st: TcLiveState, pid: u32, slot: u16, s: TcStack) -> 
     true
 }
 
-priv fn write_player_slot(mut st: TcLiveState, pid: u32, slot: u16, s: TcStack) needs { marrow.WorldWrite } {
-    let _ = try_write_slot(mut st, pid, slot, s)
+// Commands operate on an existing stack. A failed component write must not
+// replace that stack with an uninstantiated showcase item or change its count.
+priv fn commit_tool_edit(mut st: TcLiveState, pid: u32, slot: u16, held: TcStack, mid: u32) -> bool needs { marrow.WorldWrite } {
+    if mid == 0u32 || mid == META_INVALID { return false }
+    try_write_slot(mut st, pid, slot, TcStack.new(held.item_hash, mid, held.max_stack, held.count))
 }
 
 priv fn give_or_drop(mut st: TcLiveState, pid: u32, s: TcStack) needs { marrow.WorldRead, marrow.WorldWrite } {
@@ -686,7 +692,7 @@ pub fn scan_multiblock(mut st: TcLiveState, ctrl_pos: BlockCoord) needs { marrow
     }
     if tank_cnt == 0u8 { mb_mark_fail(mut st, ctrl_pos, 4u8); return }
     let shape: VesselShape = pack_shape(survey.cells.view_of(), survey.lo, survey.hi)
-    if lining > 0u64 && premium * 2u64 >= lining { shape.quality = if gauge { 2u8 } else { 1u8 } }
+    shape.quality = st.cat.metallurgy.grade(premium, lining, gauge)
     i = 0u64
     while i < tank_cnt.to_u64() {
         let _ = ensure_node_from_world(mut st, tanks[i])
@@ -767,7 +773,14 @@ priv fn eval_station_live(st: TcLiveState, ni: u64) -> StationEval needs { marro
     } else {
         ToolData.from_mats([IDX_NONE_U16; 5], 0u8)
     }
-    quote_station(st.cat, st.cfg, is_anvil, slots, ctd, pmats, cmods, st.screen.rename_text, choice)
+    let result = quote_station(st.cat, st.cfg, is_anvil, slots, ctd, pmats, cmods, st.screen.rename_text, choice)
+    if result.ok && slots[0u64].is_empty() {
+        let actions = if practice_slot(st, st.screen.player_id) is .Some(profile) { st.practice[profile].1.actions } else { 0u32 }
+        if authorize_design(st.cat, st.world, st.world.nodes[ni].pos, result.tool_idx, actions) is .Some(reason) {
+            return se_fail(reason)
+        }
+    }
+    result
 }
 
 priv fn refresh_screen_preview(mut st: TcLiveState) needs { marrow.WorldRead, marrow.WorldWrite } {
@@ -813,6 +826,7 @@ priv fn refresh_screen_preview(mut st: TcLiveState) needs { marrow.WorldRead, ma
         st.screen.station_msg = ev.message
         if ev.ok && ev.tool_idx.to_u64() < st.cat.tools.len() {
             let mid: u32 = intern_tool_meta(st.cat, ev.tool_idx, ev.tool_data)
+            if mid == 0u32 || mid == META_INVALID { return }
             let ih: u64 = st.cat.tools[ev.tool_idx.to_u64()].item_hash
             st.screen.station_preview = TcStack.new(ih, mid, st.cat.max_stack_of(ih), ev.out_count)
             st.screen.has_preview_stats = true
@@ -952,6 +966,16 @@ priv fn handle_c2s(mut st: TcLiveState, sender: u32, pkt: TcC2s) needs { marrow.
             refresh_screen_preview(mut st)
             play_snd(pos, "minecraft:ui.button.click", 0.35f32, 1.0f32)
         },
+        .ExperimentAlloy { session_id, quote } => {
+            if session_id != st.screen.session_id || !st.cat.metallurgy.experiments { return }
+            watch_vessels(mut st.world)
+            if commit_experiment(mut st.world, st.cat, ni, quote) {
+                marrow.Save.mark_dirty()
+                play_snd(pos, "minecraft:block.fire.extinguish", 0.4f32, 1.2f32)
+            } else {
+                msg_player(pid, "The batch changed. Check the mixture and fuel.", true)
+            }
+        },
         .ReorderFluid { session_id, layer } => {
             if session_id != st.screen.session_id { return }
             if st.world.nodes[ni].tank.move_to_bottom(layer) {
@@ -1017,6 +1041,8 @@ priv fn handle_c2s(mut st: TcLiveState, sender: u32, pkt: TcC2s) needs { marrow.
             let orig_inv: [TcStack; 36] = read_player_inv(st, pid)
             let inv: [TcStack; 36] = orig_inv
             let orig_car: TcStack = st.screen.carried
+            if zone == ZONE_PLAYER && slot < 36u16 && !admit_component(mut st, inv[slot.to_u64()].meta_id) { return }
+            if (zone == ZONE_NODE || zone == ZONE_SIDE_CHEST) && !admit_component(mut st, orig_car.meta_id) { return }
             let orig_items: Vec<TcStack> = Vec.with_capacity<TcStack>(st.world.nodes[ni].items.len())
             let oi: u64 = 0u64
             while oi < st.world.nodes[ni].items.len() { orig_items.push(st.world.nodes[ni].items[oi]); oi += 1u64 }
@@ -1555,6 +1581,12 @@ pub fn on_client_tick() needs { marrow.Core, marrow.Input, marrow.Ui, marrow.Sav
     defer marrow.state_release<std.Box<TcLiveState>>(move lease)
     let sl: [TcLiveState] = std.Box.view_of_mut<TcLiveState>(mut lease.value)
     sl[0u64].client_tick += 1u64
+    if sl[0u64].guide.owner.is_empty() && (sl[0u64].screen.kind == .Book || sl[0u64].client_tick % 20u64 == 0u64) {
+        if marrow.WorldRead.player_uuid(marrow.LOCAL_PLAYER_ID) is .Some((hi, lo)) && (hi != 0u64 || lo != 0u64) {
+            sl[0u64].guide.owner = "profile/${hi}/${lo}"
+        }
+    }
+    service_guide(mut sl[0u64].guide)
     update_inspection(mut sl[0u64])
     if sl[0u64].ctab_ready && !sl[0u64].ctab_pushed {
         sl[0u64].ctab_pushed = true
@@ -2178,7 +2210,7 @@ pub fn on_block_interact() needs { marrow.Core, marrow.WorldRead, marrow.WorldWr
     // 6. Tool right-click actions: flint_and_brick (fire), glowing (place glow), mattock/kama (till), pickadze (path)
     if !held.is_empty() && (sl[0u64].cat.tool_by_hash.lookup(held.item_hash) is .Some(ti)) {
         let td: ToolData = read_tool_meta(sl[0u64].cat, ti, held.meta_id)
-        if !td.broken {
+        if !td.broken && !td.unreadable && !tool_has_missing_ids(td) {
             let tp: BlockCoord = pos.step(ev.face)
             if held.item_hash == tc_hash("flint_and_brick") || tool_mod_level(sl[0u64].cat, ti, td, sl[0u64].cat.m_firestarter) > 0u8 {
                 if marrow.WorldRead.get_block(tp.dim, tp.x, tp.y, tp.z) == 0u32 {
@@ -2296,7 +2328,7 @@ pub fn on_item_action() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite
             spec.pickup_mode = if creative { marrow.PROJ_PICKUP_CREATIVE_ONLY } else { marrow.PROJ_PICKUP_ALLOWED }
             if sl[0u64].cat.tool_by_hash.lookup(ih) is .Some(ti) {
                 let td: ToolData = read_tool_meta(sl[0u64].cat, ti, held.meta_id)
-                if td.broken { return }
+                if td.broken || td.unreadable || tool_has_missing_ids(td) { return }
                 let ts: ToolStats = compute_tool_stats(sl[0u64].cat, ti, td)
                 spec.base_damage = std.num.max(1.0f32, (ts.atk_x100 + 100i32).to_f32() * 0.01f32)
                 spec.flags = 0u8
@@ -2503,7 +2535,12 @@ pub fn on_combat_damage() needs { marrow.Core, marrow.WorldRead, marrow.WorldWri
                         if actor.game_mode == marrow.GAME_MODE_CREATIVE || actor.game_mode == marrow.GAME_MODE_SPECTATOR { return }
                         practice_use(mut sl[0u64], aid)
                         let bonus = practice_bonus(sl[0u64], aid, 2u64)
-                        if bonus > 0u8 { marrow.WorldWrite.set_damage_out(ci.damage_in * (1.0f32 + bonus.to_f32() / 100.0f32)) }
+                        let smash = if sl[0u64].cat.tools[ti.to_u64()].behavior == "mace" && actor.vy < -0.5f64 {
+                            std.num.min(12.0f32, (-actor.vy.to_f32() - 0.5f32) * 6.0f32)
+                        } else { 0.0f32 }
+                        if bonus > 0u8 || smash > 0.0f32 {
+                            marrow.WorldWrite.set_damage_out((ci.damage_in + smash) * (1.0f32 + bonus.to_f32() / 100.0f32))
+                        }
                         let earned = earn_use(mut td, sl[0u64].cfg.progression, 1u32)
                         let (ch, _brk) = damage_tool(sl[0u64].cat, ti, mut td, 1i32, mut rng)
                         sl[0u64].world.rng = rng
@@ -2566,7 +2603,15 @@ pub fn on_living_death() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrit
 /// Loot modification hook: applies `autosmelt` via `WorldRead.match_cooking` when mining with an `autosmelt` tool.
 pub fn on_loot_modify() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite } {
     let .Some(info) = marrow.WorldWrite.loot_info() else { return }
-    if info.block_hash == 0u64 { return }
+    if info.block_hash == 0u64 {
+        if info.table_hash != 0u64 {
+            let .Some(lease) = hk_claim() else { return }
+            defer marrow.state_release<std.Box<TcLiveState>>(move lease)
+            let data = std.Box.view_of<TcLiveState>(lease.value)
+            add_discoveries(data[0u64].cat, info.table_hash)
+        }
+        return
+    }
     let .Some(actors) = marrow.WorldWrite.loot_actors() else { return }
     let pid: u32 = (actors.this_entity.bits & 0xFFFF_FFFFu64).to_u32()
     if pid == 0u32 { return }
@@ -2663,10 +2708,12 @@ pub fn on_craft_eval() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite 
         if cnt == 2u32 && !tool_s.is_empty() && !kit_s.is_empty() {
             let .Some(ti) = sl[0u64].cat.tool_by_hash.lookup(tool_s.item_hash) else { return }
             let td: ToolData = read_tool_meta(sl[0u64].cat, ti, tool_s.meta_id)
+            if td.unreadable || tool_has_missing_ids(td) { return }
             if td.damage > 0i32 || td.broken {
                 let ts: ToolStats = compute_tool_stats(sl[0u64].cat, ti, td)
                 let _ = repair_tool(sl[0u64].cat, ti, mut td, std.num.max(1i32, ts.max_dur / 2i32))
                 let mid: u32 = intern_tool_meta(sl[0u64].cat, ti, td)
+                if mid == 0u32 || mid == META_INVALID { return }
                 let _ = marrow.WorldWrite.set_craft_output(stack_to_sh(TcStack.new(tool_s.item_hash, mid, 1u16, 1i32)), [])
             }
         }
@@ -2697,6 +2744,7 @@ pub fn on_craft_eval() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite 
         if cnt == 2u32 && !tool_s.is_empty() && restore > 0i32 {
             let .Some(ti) = sl[0u64].cat.tool_by_hash.lookup(tool_s.item_hash) else { return }
             let td: ToolData = read_tool_meta(sl[0u64].cat, ti, tool_s.meta_id)
+            if td.unreadable || tool_has_missing_ids(td) { return }
             if sl[0u64].cat.m_overslime != IDX_NONE_U16 && tool_mod_level(sl[0u64].cat, ti, td, sl[0u64].cat.m_overslime) == 0u8 {
                 let _ = tool_add_mod(mut td, sl[0u64].cat.m_overslime, 1u8)
             }
@@ -2704,6 +2752,7 @@ pub fn on_craft_eval() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite 
             if ts.overslime_cap > td.overslime {
                 td.overslime = std.num.min(ts.overslime_cap, td.overslime + restore)
                 let mid: u32 = intern_tool_meta(sl[0u64].cat, ti, td)
+                if mid == 0u32 || mid == META_INVALID { return }
                 let _ = marrow.WorldWrite.set_craft_output(stack_to_sh(TcStack.new(tool_s.item_hash, mid, 1u16, 1i32)), [])
             }
         }
@@ -2755,11 +2804,15 @@ pub fn on_craft_eval() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite 
 }
 
 /// Synchronous dynamic `PortBus` I/O hook (items + fluids, hoppers + cross-mod!).
-pub fn on_port_io() needs { marrow.Core, marrow.WorldWrite, marrow.Save } {
+pub fn on_port_io() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Save } {
     let .Some(req) = marrow.WorldWrite.port_io_request() else { return }
     let .Some(lease) = hk_claim() else { return }
     defer marrow.state_release<std.Box<TcLiveState>>(move lease)
     let sl: [TcLiveState] = std.Box.view_of_mut<TcLiveState>(mut lease.value)
+    if req.op == marrow.PORT_IO_OP_INSERT && !admit_component(mut sl[0u64], req.meta_id) {
+        let _ = marrow.port_io_reply_amount(0i64)
+        return
+    }
     if hk_port_io(mut sl[0u64], req) {
         marrow.Save.mark_dirty()
     }
@@ -2889,6 +2942,7 @@ pub fn on_hud_2d() needs { marrow.Core, marrow.Ui, marrow.Input, marrow.WorldRea
     let sl: [TcLiveState] = std.Box.view_of_mut<TcLiveState>(mut lease.value)
     if sl[0u64].screen.kind == .None {
         inspection_caption(sl[0u64].inspection, sl[0u64].cfg.still_inspect)
+        draw_guide_hud(sl[0u64].guide)
         let us: marrow.PlayerUseState = marrow.WorldRead.local_player_use_state(0.0f32)
         let is_ranged: bool = us.is_using && !marrow.Ui.gui_screen_open()
             && (us.item_hash == tc_hash("longbow") || us.item_hash == tc_hash("crossbow")
@@ -3090,22 +3144,35 @@ pub fn on_command_exec() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrit
                 let ms: Vec<str> = tok[3u64].split(",")
                 let k: u64 = 0u64
                 while k < ms.len() && k < 5u64 {
-                    if sl[0u64].cat.mat_by_hash.lookup(std.hash.xxh64(ms[k], 0u64)) is .Some(mi) {
-                        td.mats[k] = mi
-                        if k + 1u64 > td.mat_count.to_u64() { td.mat_count = (k + 1u64).to_u8() }
+                    let .Some(mi) = sl[0u64].cat.material_index(ms[k]) else {
+                        msg_player(pid, "Unknown material: ${ms[k]}", false)
+                        return
                     }
+                    td.mats[k] = mi
+                    if k + 1u64 > td.mat_count.to_u64() { td.mat_count = (k + 1u64).to_u8() }
                     k += 1u64
                 }
             }
             let mid: u32 = intern_tool_meta(sl[0u64].cat, ti, td)
+            if mid == 0u32 || mid == META_INVALID { return }
             give_or_drop(mut sl[0u64], pid, TcStack.new(ih, mid, sl[0u64].cat.max_stack_of(ih), 1i32))
             msg_player(pid, "Gave ${tool_display_name(sl[0u64].cat, ti, td)}", false)
             return
         }
         if sl[0u64].cat.part_by_hash.lookup(ih) is .Some(pi) {
-            let mname: str = if tok.len() >= 4u64 { tok[3u64].clone() } else { "cobalt".clone() }
-            let mi: u16 = sl[0u64].cat.mat_by_hash.lookup(std.hash.xxh64(mname, 0u64)) ?? 0u16
+            let mi = if tok.len() >= 4u64 {
+                let .Some(material) = sl[0u64].cat.material_index(tok[3u64]) else {
+                    msg_player(pid, "Unknown material: ${tok[3u64]}", false)
+                    return
+                }
+                material
+            } else { read_part_meta(sl[0u64].cat, pi, 0u32) }
+            if !sl[0u64].cat.accepts_part(mi, pi) {
+                msg_player(pid, "That material cannot make this part.", false)
+                return
+            }
             let mid: u32 = intern_part_meta(sl[0u64].cat, pi, mi)
+            if mid == 0u32 || mid == META_INVALID { return }
             give_or_drop(mut sl[0u64], pid, TcStack.new(ih, mid, 64u16, 1i32))
             msg_player(pid, "Gave ${sl[0u64].cat.materials[mi.to_u64()].name} ${sl[0u64].cat.parts[pi.to_u64()].name}", false)
             return
@@ -3140,6 +3207,10 @@ pub fn on_command_exec() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrit
         return
     }
     let td: ToolData = read_tool_meta(sl[0u64].cat, ti, held.meta_id)
+    if td.unreadable || tool_has_missing_ids(td) {
+        msg_player(pid, "Restore unavailable equipment data before editing this item.", false)
+        return
+    }
     if sub == "stats" {
         let ts: ToolStats = compute_tool_stats(sl[0u64].cat, ti, td)
         msg_player(pid, "${tool_display_name(sl[0u64].cat, ti, td)}: dur ${ts.max_dur - td.damage}/${ts.max_dur}, spd ${fmt_x100(ts.mspd_x100)}, atk ${fmt_x100(ts.atk_x100 + 100i32)}, tier ${tier_name(ts.harvest_tier)}, upg ${ts.free_upg}, abl ${ts.free_abl}", false)
@@ -3161,14 +3232,14 @@ pub fn on_command_exec() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrit
                     if ts_os.overslime_cap > 0i32 { td.overslime = std.num.max(1i32, (ts_os.overslime_cap * 3i32) / 4i32) }
                 }
                 let mid: u32 = intern_tool_meta(sl[0u64].cat, ti, td)
-                write_player_slot(mut sl[0u64], pid, sel, TcStack.new(held.item_hash, mid, 1u16, 1i32))
+                if !commit_tool_edit(mut sl[0u64], pid, sel, held, mid) { return }
                 msg_player(pid, "Added ${sl[0u64].cat.modifiers[mi.to_u64()].name} +${lv}", false)
             }
         } else if tok[2u64] == "remove" && tok.len() >= 4u64 {
             if sl[0u64].cat.mod_by_hash.lookup(std.hash.xxh64(tok[3u64], 0u64)) is .Some(mi) {
                 if tool_remove_mod(mut td, mi, true) {
                     let mid: u32 = intern_tool_meta(sl[0u64].cat, ti, td)
-                    write_player_slot(mut sl[0u64], pid, sel, TcStack.new(held.item_hash, mid, 1u16, 1i32))
+                    if !commit_tool_edit(mut sl[0u64], pid, sel, held, mid) { return }
                     msg_player(pid, "Removed ${tok[3u64]}", false)
                 }
             }
@@ -3182,11 +3253,11 @@ pub fn on_command_exec() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrit
         if perm < 2u8 { msg_player(pid, "Permission level 2 required.", false); return }
         if tok[2u64] == "set" && tok.len() >= 5u64 {
             let idx: u32 = parse_u32_or(tok[3u64], 99u32)
-            if idx < 5u32 && (sl[0u64].cat.mat_by_hash.lookup(std.hash.xxh64(tok[4u64], 0u64)) is .Some(mi)) {
+            if idx < 5u32 && (sl[0u64].cat.material_index(tok[4u64]) is .Some(mi)) {
                 td.mats[idx.to_u64()] = mi
                 if idx + 1u32 > td.mat_count.to_u32() { td.mat_count = (idx + 1u32).to_u8() }
                 let mid: u32 = intern_tool_meta(sl[0u64].cat, ti, td)
-                write_player_slot(mut sl[0u64], pid, sel, TcStack.new(held.item_hash, mid, 1u16, 1i32))
+                if !commit_tool_edit(mut sl[0u64], pid, sel, held, mid) { return }
                 msg_player(pid, "Set part ${idx} to ${tok[4u64]}", false)
             }
         }
@@ -3205,7 +3276,7 @@ pub fn on_command_exec() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrit
             else if tok[3u64] == "defense" { td.bonus_def += c }
             else if tok[3u64] == "souls" { td.bonus_soul += c }
             let mid: u32 = intern_tool_meta(sl[0u64].cat, ti, td)
-            write_player_slot(mut sl[0u64], pid, sel, TcStack.new(held.item_hash, mid, 1u16, 1i32))
+            if !commit_tool_edit(mut sl[0u64], pid, sel, held, mid) { return }
             msg_player(pid, "Added ${c} ${tok[3u64]} slot(s)", false)
         }
         return
@@ -3225,7 +3296,7 @@ pub fn on_command_exec() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrit
             td.broken = rem == 0i32
         }
         let mid: u32 = intern_tool_meta(sl[0u64].cat, ti, td)
-        write_player_slot(mut sl[0u64], pid, sel, TcStack.new(held.item_hash, mid, 1u16, 1i32))
+        if !commit_tool_edit(mut sl[0u64], pid, sel, held, mid) { return }
         let btag: str = if td.broken { " (BROKEN)" } else { "" }
         msg_player(pid, "Durability: ${ts.max_dur - td.damage}/${ts.max_dur}${btag}", false)
     }
@@ -3370,7 +3441,7 @@ priv fn tick_player_traits(mut st: TcLiveState, now: u64) needs { marrow.WorldRe
             let held: TcStack = sh_to_stack(st.cat, marrow.WorldRead.player_slot_get(pid, sel.to_u16()))
             if !held.is_empty() && (st.cat.tool_by_hash.lookup(held.item_hash) is .Some(ti)) {
                 let td: ToolData = read_tool_meta(st.cat, ti, held.meta_id)
-                if td.broken {
+                if td.broken || td.unreadable || tool_has_missing_ids(td) {
                     mult = 0.05f32
                 } else {
                     let ts: ToolStats = compute_tool_stats(st.cat, ti, td)
@@ -3484,7 +3555,7 @@ priv fn build_creative_variants(mut st: TcLiveState) needs { marrow.WorldWrite }
         while ti < st.cat.tools.len() && st.ctab_tools.len() < 2000u64 {
             let td: ToolData = ToolData.default_for(st.cat, ti.to_u16())
             let mid: u32 = intern_tool_meta(st.cat, ti.to_u16(), td)
-            if mid != META_INVALID {
+            if mid != 0u32 && mid != META_INVALID {
                 st.ctab_tools.push(marrow.CreativeTabStack { item_hash: st.cat.tools[ti].item_hash, meta_id: mid, flags: 0u32 })
             }
             ti += 1u64
@@ -3539,7 +3610,7 @@ priv fn build_creative_variants(mut st: TcLiveState) needs { marrow.WorldWrite }
         while mi < st.cat.materials.len() && st.ctab_parts.len() < 2048u64 {
             if (st.cat.materials[mi].stat_mask & need) != 0u32 && (st.cat.materials[mi].flags & 2u32) == 0u32 {
                 let mid: u32 = intern_part_meta(st.cat, pi.to_u16(), mi.to_u16())
-                if mid != META_INVALID {
+                if mid != 0u32 && mid != META_INVALID {
                     st.ctab_parts.push(marrow.CreativeTabStack { item_hash: ph, meta_id: mid, flags: 0u32 })
                 }
                 interned += 1u32
@@ -3574,6 +3645,7 @@ priv fn handle_extra_craft_eval(cat: TcCatalog, ci: marrow.CraftInput, rh: u64, 
         if cnt == 2u32 && !tool_s.is_empty() && (dye_col is .Some(col)) {
             if cat.tool_by_hash.lookup(tool_s.item_hash) is .Some(ti) {
                 let td: ToolData = read_tool_meta(cat, ti, tool_s.meta_id)
+                if td.unreadable || tool_has_missing_ids(td) { return true }
                 td.dye_rgb = col
                 let mid: u32 = intern_tool_meta(cat, ti, td)
                 if mid != 0u32 && mid != META_INVALID {
@@ -3600,6 +3672,7 @@ priv fn handle_extra_craft_eval(cat: TcCatalog, ci: marrow.CraftInput, rh: u64, 
         if cnt == 2u32 && !tool_s.is_empty() && has_bacon {
             if cat.tool_by_hash.lookup(tool_s.item_hash) is .Some(ti) {
                 let td: ToolData = read_tool_meta(cat, ti, tool_s.meta_id)
+                if td.unreadable || tool_has_missing_ids(td) { return true }
                 if (td.damage > 0i32 || td.broken) && tool_mod_level(cat, ti, td, cat.m_tasty) > 0u8 {
                     let _ = repair_tool(cat, ti, mut td, 25i32)
                     let mid: u32 = intern_tool_meta(cat, ti, td)
@@ -3911,6 +3984,7 @@ pub fn on_entity_spawn() needs { marrow.Core, marrow.WorldRead } {
 
 /// A catalog belongs to one world. Never leak the previous world's pack into a failed load.
 priv fn initialize_catalog(mut st: TcLiveState) needs { marrow.Core, marrow.Data, marrow.WorldRead, marrow.WorldWrite } {
+    st.guide = GuideDesk.new()
     reload_catalog(mut st, true)
 }
 
@@ -3932,6 +4006,11 @@ priv fn reload_catalog(mut st: TcLiveState, initial: bool) needs { marrow.Core, 
         },
     }
     if !initial {
+        st.guide.previews.clear()
+        st.guide.search.clear()
+        st.guide.search_error = "".clone()
+        st.guide.tool = IDX_NONE_U16
+        st.guide.dirty = true
         rebind_metallurgy(mut st.world, st.cat)
         if st.screen.kind == .Node { refresh_screen_preview(mut st) }
     }

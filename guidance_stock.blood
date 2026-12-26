@@ -1,0 +1,106 @@
+namespace tinkersconstruct
+
+/// Live stock is separate from a player's Echo checkmarks. A comparison never
+/// mutates the saved plan, the station or the inventory.
+@derive(Copy, Eq)
+pub struct GuideCheck {
+    pub tool: u16
+    pub mats: [u16; 5]
+    pub required: [i32; 6]
+    pub held: [i32; 6]
+    pub ready: u64
+    pub total: u64
+    pub luck: bool
+    pub anvil: bool
+    pub unavailable: bool
+    pub changed: bool
+}
+
+priv fn identify_plan(cat: TcCatalog, cfg: TcConfig, plan: echo.Plan) -> GuideCheck {
+    let out = GuideCheck {
+        tool: IDX_NONE_U16, mats: [IDX_NONE_U16; 5], required: [0i32; 6], held: [0i32; 6],
+        ready: 0u64, total: plan.row_count(), luck: false, anvil: false, unavailable: true, changed: false,
+    }
+    let .Some(ti) = cat.tool_by_hash.lookup(full_hash(plan.anchor.id)) else { return out }
+    let t = ti.to_u64()
+    let count = cat.tools[t].part_count.to_u64()
+    if count == 0u64 || count > 5u64 || out.total < count || out.total > count + 1u64 { return out }
+    out.anvil = (cat.tools[t].flags & 1u32) != 0u32
+    out.luck = out.total > count
+    out.tool = ti
+    let i = 0u64
+    while i < out.total {
+        let .Some(row) = plan.row(i) else { return out }
+        let .Some(item) = row.item else { return out }
+        if i < count {
+            let pi = cat.tools[t].parts[i]
+            let .Some(mi) = cat.material_index(item.id) else { return out }
+            if !cat.accepts_part(mi, pi) { return out }
+            if item.kind != "bloodyconstruct:${cat.parts[pi.to_u64()].id}/${i}" { return out }
+            out.required[i] = cat.parts[pi.to_u64()].cost
+            out.mats[i] = mi
+        } else {
+            if item.id != "minecraft:lapis_lazuli" { return out }
+            let .Some(pay) = payment_recipe(cat, cfg.progression, tool_cat_mask(cat, ti), full_hash(item.id)) else { return out }
+            if pay.amt_per == 0u16 || pay.mod_idx != cat.m_luck || pay.max_lvl == 0u8 { return out }
+            out.required[i] = (pay.needed_per_lvl.to_i32() + pay.amt_per.to_i32() - 1i32) / pay.amt_per.to_i32()
+        }
+        if row.quantity != out.required[i].to_u32() { out.changed = true }
+        i += 1u64
+    }
+    out.unavailable = false
+    out
+}
+
+// Credit finished parts first. Reserve each part once, then distribute loose
+// material units across whatever remains, including duplicate slot types.
+pub fn check_guide(cat: TcCatalog, cfg: TcConfig, plan: echo.Plan, inv: [TcStack; 36], station: [TcStack]) -> GuideCheck needs { marrow.WorldRead } {
+    let out = identify_plan(cat, cfg, plan)
+    if out.unavailable { return out }
+    let t = out.tool.to_u64()
+    let count = cat.tools[t].part_count.to_u64()
+    let slots = 36u64 + std.num.min(6u64, station.len())
+    let pass = 0u64
+    while pass < 2u64 {
+        let i = 0u64
+        while i < slots {
+            let s = if i < 36u64 { inv[i] } else { station[i - 36u64] }
+            i += 1u64
+            if s.is_empty() { continue }
+            if pass == 0u64 {
+                let .Some(pi) = cat.part_by_hash.lookup(s.item_hash) else { continue }
+                let mi = read_part_meta(cat, pi, s.meta_id)
+                let left = s.count
+                let j = 0u64
+                while j < count && left > 0i32 {
+                    if out.held[j] == 0i32 && cat.tools[t].parts[j] == pi && out.mats[j] == mi {
+                        out.held[j] = out.required[j]
+                        left -= 1i32
+                    }
+                    j += 1u64
+                }
+            } else if out.luck && s.item_hash == full_hash("minecraft:lapis_lazuli") {
+                out.held[count] += std.num.min(out.required[count] - out.held[count], s.count)
+            } else if cat.mat_item_by_hash.lookup(s.item_hash) is .Some(index) {
+                let mr = cat.mat_items[index.to_u64()]
+                let units = (s.count.to_i64() / mr.needed.to_i64()) * mr.value.to_i64()
+                let j = 0u64
+                while j < count && units > 0i64 {
+                    if out.mats[j] == mr.mat_idx {
+                        let take = std.num.min(units, (out.required[j] - out.held[j]).to_i64())
+                        out.held[j] += take.to_i32()
+                        units -= take
+                    }
+                    j += 1u64
+                }
+            }
+        }
+        pass += 1u64
+    }
+    let j = 0u64
+    while j < out.total {
+        if out.held[j] >= out.required[j] { out.ready += 1u64 }
+        j += 1u64
+    }
+    out
+}

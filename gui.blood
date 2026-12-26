@@ -8,7 +8,7 @@ namespace tinkersconstruct
 // - Screens:
 //   1. Crafting Station (3x3 + result + adjacent chest side panel + connected tabs)
 //   2. Part Builder (pattern + material + leftover + 24-pattern grid + material stats + result)
-//   3. Tinker Station / Tinkers' Anvil / Scorched Anvil (23-layout selector + positioned slots +
+//   3. Tinker Station / Tinkers' Anvil / Scorched Anvil (layout selector + positioned slots +
 //      rename box + result + right-hand colored stats/traits panel)
 //   4. Modifier Worktable (tool + 2 inputs + Extract/Remove/Toggle/Sort + modifier list well)
 //   5. Tinkers' / Part / Cast Chest (scrollable 8x4 grid + pixel scrollbar)
@@ -71,7 +71,7 @@ pub struct TcScreen {
     pub wt_mod_slot: u8
     /// Active guidebook index (`0..=5`).
     pub book_idx: u8
-    /// Active guidebook tab (`0=Guide, 1=Materials, 2=Alloys, 3=Modifiers`).
+    /// Active guidebook tab (`0=Guide, 1=Materials, 2=Alloys, 3=Modifiers, 4=Echo, 5=Pins, 6=Find`).
     pub book_tab: u8
     /// Active guidebook spread index (2 pages per spread).
     pub book_page: u32
@@ -473,7 +473,8 @@ priv fn g_draw_fluid_tank(
             sy += 5.0f32
         }
         let it: marrow.Interaction = marrow.Ui.sense_ex("${id}.l.${i}", marrow.UiRole.Button, "fluid", 0.0f32, false, clickable, lr)
-        if it.hovered {
+        // A disabled button never reports hover. Read-only tanks still expose the liquid under the pointer.
+        if it.hovered || (!clickable && marrow.Ui.hit_test(lr)) {
             hovered_layer = i.to_i32()
             g_fill(marrow.rect(lr.x, lr.y, lr.w, 1.0f32), 0xFFFF_FFFFu32)
             g_fill(marrow.rect(lr.x, lr.y + lr.h - 1.0f32, lr.w, 1.0f32), 0xFFFF_FFFFu32)
@@ -517,6 +518,60 @@ priv fn g_draw_fluid_tank(
     }
 }
 
+/// Preview a single reaction using exactly the same amounts as the server.
+priv fn g_reaction_tip(cat: TcCatalog, cfg: TcConfig, tank: MultiTank, recipe: AlloyRecipe, mut tip: Vec<(str, u32)>) {
+    let heat = if cfg.temp_celsius { "${recipe.temp_c} C" } else { "${recipe.temp_c + 273i32} K" }
+    let .Some(after) = react(tank, recipe) else { return }
+    let label = cat.fluid_name(recipe.out_fluid)
+    tip.push(("Makes ${recipe.out_amount} mB ${label} at ${heat}", 0xFFCC_66FFu32))
+    let i = 0u64
+    while i < recipe.input_count.to_u64() {
+        let input = recipe.inputs[i]
+        let left = after.amount_of(input.fluid_hash)
+        let name = cat.fluid_name(input.fluid_hash)
+        tip.push(("${input.amount} mB ${name}, ${left} mB left", 0xD8D8_D8FFu32))
+        i += 1u64
+    }
+}
+
+priv fn g_vessel_tank(
+    w: TcWorld, cat: TcCatalog, cfg: TcConfig, ni: u64, x: f32, y: f32, sid: u32,
+    mut out_pkt: Option<TcC2s>, mut tip: Vec<(str, u32)>,
+) needs { marrow.Ui } {
+    let height = 60.0f32
+    if cat.metallurgy.experiments && w.nodes[ni].kind == .Smeltery {
+        if quote_experiment(w, cat, ni) is .Some(q) {
+            height = 44.0f32
+            let button = marrow.rect(x, y + 46.0f32, 54.0f32, 14.0f32)
+            if g_btn("tc.sm.mix", "Mix batch", button, true) && out_pkt.is_none() {
+                out_pkt = .Some(.ExperimentAlloy { session_id: sid, quote: q })
+            }
+            if marrow.Ui.hit_test(button) {
+                tip.push(("Mix all measured metal".clone(), 0x77DD_FFFFu32))
+                g_reaction_tip(cat, cfg, w.nodes[ni].tank, q.recipe, mut tip)
+                if q.charge.is_empty() {
+                    tip.push(("Uses one tick of stored heat".clone(), 0xD8D8_D8FFu32))
+                } else {
+                    let name = cat.fluid_name(q.charge.fluid_hash)
+                    tip.push(("Starts a burn with ${q.charge.amount} mB ${name}", 0xD8D8_D8FFu32))
+                }
+            }
+        }
+    }
+    let area = marrow.rect(x, y, 54.0f32, height)
+    g_draw_fluid_tank("tc.sm.tk", area, w.nodes[ni].tank, cat, cfg, true, sid, mut out_pkt, mut tip)
+    if !marrow.Ui.hit_test(area) { return }
+    let excess = w.nodes[ni].tank.total_mb() - w.nodes[ni].tank.capacity
+    if excess > 0i64 {
+        tip.push(("Drain ${excess} mB to reach capacity", 0xFF99_44FFu32))
+    } else if w.nodes[ni].kind == .Smeltery && w.nodes[ni].tank.count >= 2u8 {
+        if next_reaction(cat, w.nodes[ni].tank, 100000i32) is .Some(recipe) {
+            tip.push(("Automatic alloy".clone(), 0x77DD_FFFFu32))
+            g_reaction_tip(cat, cfg, w.nodes[ni].tank, recipe, mut tip)
+        }
+    }
+}
+
 priv fn g_draw_fuel_gauge(r: marrow.Rect, w: TcWorld, cat: TcCatalog, cfg: TcConfig, ni: u64, mut tip: Vec<(str, u32)>) needs { marrow.Ui } {
     g_well(r, 0x1A1A_1EFFu32)
     let k: NodeKind = w.nodes[ni].kind
@@ -551,7 +606,7 @@ priv fn g_draw_fuel_gauge(r: marrow.Rect, w: TcWorld, cat: TcCatalog, cfg: TcCon
                 if w.nodes[ni].fuel_ticks == 0i32 && !b.is_empty() {
                     if cat.find_fuel(b.fluid_hash) is .Some(fuel) {
                         if b.amount >= fuel.amount {
-                            let adjusted = w.nodes[ni].shape.adjust_fuel(fuel)
+                            let adjusted = cat.metallurgy.adjust_fuel(w.nodes[ni].shape.quality, fuel)
                             if adjusted.temp_c > f_temp { f_temp = adjusted.temp_c }
                         }
                     }
@@ -590,7 +645,10 @@ priv fn g_draw_fuel_gauge(r: marrow.Rect, w: TcWorld, cat: TcCatalog, cfg: TcCon
             tip.push(("${volume} usable cells", 0xD8D8_D8FFu32))
             if grade == 0u8 {
                 tip.push(("Standard casts".clone(), 0xD8D8_D8FFu32))
-                tip.push(("Upgrade half the lining for fine casts".clone(), 0x77DD_FFFFu32))
+                if cat.metallurgy.quality {
+                    let need = cat.metallurgy.lining_percent
+                    tip.push(("Upgrade ${need}% of the lining for fine casts", 0x77DD_FFFFu32))
+                }
             } else {
                 if grade == 1u8 {
                     tip.push(("Fine casts from upgraded lining".clone(), 0x77FF_77FFu32))
@@ -598,9 +656,14 @@ priv fn g_draw_fuel_gauge(r: marrow.Rect, w: TcWorld, cat: TcCatalog, cfg: TcCon
                 } else {
                     tip.push(("Exceptional casts from lining and gauge".clone(), 0xFFCC_66FFu32))
                 }
-                let percent = grade.to_u32() * 10u32
-                let heat = grade.to_u32() * 100u32
-                tip.push(("Next burn: +${heat} C, +${percent}% speed and duration", 0xD8D8_D8FFu32))
+                let speed = grade.to_i32() * cat.metallurgy.speed_percent
+                let duration = grade.to_i32() * cat.metallurgy.duration_percent
+                let heat = grade.to_i32() * cat.metallurgy.heat_per_grade
+                tip.push(("Next burn: +${heat} C, +${speed}% speed, +${duration}% duration", 0xD8D8_D8FFu32))
+                if grade == 2u8 && cat.metallurgy.ore_bonus_percent > 0i64 {
+                    let bonus = cat.metallurgy.ore_bonus_percent
+                    tip.push(("+${bonus}% primary metal from ore", 0x77FF_77FFu32))
+                }
             }
         }
     }
@@ -643,7 +706,7 @@ priv fn g_draw_wrapped(id_pfx: str, text: str, x: f32, y: f32, max_w: f32, max_l
     }
 }
 
-priv fn g_render_book(mut sc: TcScreen, cat: TcCatalog, vw: f32, vh: f32) needs { marrow.Ui } {
+priv fn g_render_book(mut sc: TcScreen, mut desk: GuideDesk, cat: TcCatalog, cfg: TcConfig, inv: [TcStack; 36], vw: f32, vh: f32) needs { marrow.Ui, marrow.WorldRead } {
     g_fill(marrow.rect(0.0f32, 0.0f32, vw, vh), 0x0000_00A8u32)
     let bw: f32 = 340.0f32
     let bh: f32 = 212.0f32
@@ -674,12 +737,13 @@ priv fn g_render_book(mut sc: TcScreen, cat: TcCatalog, vw: f32, vh: f32) needs 
     g_fill(marrow.rect(gx + 174.0f32, gy + 24.0f32, 158.0f32, bh - 50.0f32), 0xEFE0_BEFFu32)
     g_fill(marrow.rect(gx + 166.0f32, gy + 24.0f32, 8.0f32, bh - 50.0f32), 0xC8B4_8AFFu32) // spine crease
 
-    g_text("tc.bk.title", book_title, gx + 10.0f32, gy + 8.0f32, 0xFFF3_D1FFu32, true)
+    let title = if sc.book_tab >= 4u8 { "Echo Workshop" } else if sc.book_idx == 5u8 { "Encyclopedia" } else { book_title }
+    g_text("tc.bk.title", title, gx + 10.0f32, gy + 8.0f32, 0xFFF3_D1FFu32, true)
     // Section tabs on top-right
-    let tlabels: [str; 4] = ["Guide", "Mats", "Alloys", "Mods"]
+    let tlabels: [str; 5] = ["Guide", "Mats", "Alloys", "Mods", "Echo"]
     let ti: u64 = 0u64
-    while ti < 4u64 {
-        let tr: marrow.Rect = marrow.rect(gx + 162.0f32 + ti.to_f32() * 42.0f32, gy + 4.0f32, 40.0f32, 16.0f32)
+    while ti < 5u64 {
+        let tr: marrow.Rect = marrow.rect(gx + 122.0f32 + ti.to_f32() * 42.0f32, gy + 4.0f32, 40.0f32, 16.0f32)
         if g_btn("tc.bk.t.${ti}", tlabels[ti], tr, sc.book_tab != ti.to_u8()) {
             sc.book_tab = ti.to_u8()
             sc.book_page = 0u32
@@ -687,6 +751,10 @@ priv fn g_render_book(mut sc: TcScreen, cat: TcCatalog, vw: f32, vh: f32) needs 
         ti += 1u64
     }
 
+    if sc.book_tab >= 4u8 {
+        draw_guide(mut sc, mut desk, cat, cfg, inv, gx, gy)
+        return
+    }
     let total_items: u32 = 0u32
     if sc.book_tab == 0u8 {
         let idxs: Vec<u64> = Vec.new<u64>()
@@ -851,6 +919,7 @@ priv fn g_render_config(mut sc: TcScreen, vw: f32, vh: f32) needs { marrow.Ui } 
 /// Renders the active Tinkers' Construct GUI (if any) and returns an optional `TcC2s` packet to send.
 pub fn render_tc_gui(
     mut sc: TcScreen,
+    mut desk: GuideDesk,
     w: TcWorld,
     cat: TcCatalog,
     cfg: TcConfig,
@@ -861,7 +930,7 @@ pub fn render_tc_gui(
     if vw < 64.0f32 || vh < 64.0f32 { return .None }
 
     if sc.kind == .Book {
-        g_render_book(mut sc, cat, vw, vh)
+        g_render_book(mut sc, mut desk, cat, cfg, inv, vw, vh)
         return .None
     }
     if sc.kind == .Config {
@@ -1007,7 +1076,7 @@ pub fn render_tc_gui(
         }
     } else if kind == .TinkerStation || kind == .TinkersAnvil || kind == .ScorchedAnvil {
         let is_anvil: bool = kind != .TinkerStation
-        // Left layout selector (Repair/Modify + 23 tool layouts)
+        // Left layout selector (Repair/Modify + tool layouts)
         let lx: f32 = gx - 90.0f32
         if lx >= 2.0f32 {
             g_panel(marrow.rect(lx, gy, 86.0f32, 146.0f32), "tc.ts.lay")
@@ -1085,12 +1154,17 @@ pub fn render_tc_gui(
         if rx + sw <= vw {
             g_panel(marrow.rect(rx, gy, sw, ph), "tc.ts.stats")
             g_well(marrow.rect(rx + 5.0f32, gy + 6.0f32, sw - 10.0f32, ph - 12.0f32), 0x1E20_24FFu32)
+            let progress = guide_station(desk, cat, cfg, inv, w.nodes[ni].items.view_of(), is_anvil)
+            if !progress.is_empty() {
+                guide_label("tc.ts.echo", progress, rx + 9.0f32, gy + ph - 17.0f32, sw - 18.0f32, 0xFFD5_80FFu32)
+            }
             if sc.has_preview_stats && sc.preview_tool_idx.to_u64() < cat.tools.len() {
                 let nm: str = tool_display_name(cat, sc.preview_tool_idx, sc.preview_td)
                 g_text("tc.ts.sn", nm, rx + 9.0f32, gy + 10.0f32, 0xFFFF_FFFFu32, true)
                 let lines: Vec<(str, u32)> = build_tool_tooltip(cat, sc.preview_tool_idx, sc.preview_td, true, false)
                 let li: u64 = 0u64
-                while li < lines.len() && li < 14u64 {
+                let lines_visible = if progress.is_empty() { 14u64 } else { 12u64 }
+                while li < lines.len() && li < lines_visible {
                     g_text("tc.ts.sl.${li}", lines[li].0, rx + 9.0f32, gy + 23.0f32 + li.to_f32() * 10.0f32, lines[li].1, true)
                     li += 1u64
                 }
@@ -1209,11 +1283,7 @@ pub fn render_tc_gui(
                 if g_btn("tc.sm.dn", "v", marrow.rect(gx + 75.0f32, gy + 64.0f32, 12.0f32, 14.0f32), sc.scroll < max_sc) { sc.scroll += 1u32 }
             }
             // Center: stacked multi-fluid tank (click to move fluid to bottom!)
-            g_draw_fluid_tank("tc.sm.tk", marrow.rect(gx + 90.0f32, gy + 19.0f32, 54.0f32, 60.0f32), w.nodes[ni].tank, cat, cfg, true, sid, mut out_pkt, mut tip)
-            if marrow.Ui.hit_test(marrow.rect(gx + 90.0f32, gy + 19.0f32, 54.0f32, 60.0f32)) {
-                let excess = w.nodes[ni].tank.total_mb() - w.nodes[ni].tank.capacity
-                if excess > 0i64 { tip.push(("Drain ${excess} mB to reach capacity", 0xFF99_44FFu32)) }
-            }
+            g_vessel_tank(w, cat, cfg, ni, gx + 90.0f32, gy + 19.0f32, sid, mut out_pkt, mut tip)
             // Right: fuel gauge
             g_draw_fuel_gauge(marrow.rect(gx + 150.0f32, gy + 19.0f32, 16.0f32, 60.0f32), w, cat, cfg, ni, mut tip)
         }

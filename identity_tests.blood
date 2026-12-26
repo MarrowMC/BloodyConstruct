@@ -311,3 +311,117 @@ test "loading table inputs and deferred drops remaps the same part and preserves
         reset_live_state()
     }
 }
+
+test "an edited tool preserves foreign components, clears unearned enchantments and scales prior wear" {
+    let cat = TcCatalog.build()
+    let .Some(ti) = cat.tool_by_hash.lookup(tc_hash("pickaxe")) else { assert false; return }
+    let td = ToolData.default_for(cat, ti)
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    provide { marrow.SimHost(sim) } {
+        let p = component.ComponentPatch.new()
+        let legacy = legacy_pick_fixture()
+        component.ComponentPatch.set_key(mut p, KEY_TC_TOOL, legacy)
+        component.ComponentPatch.set_key(mut p, "example:owner", [7u8, 9u8])
+        let ench = component.encode_enchantments_payload([component.EnchantmentEntry { id: .Named("minecraft:efficiency"), level: 4i32 }])
+        component.ComponentPatch.set_key(mut p, component.KEY_ENCHANTMENTS, ench.view_of())
+        component.ComponentPatch.set_key(mut p, component.KEY_STORED_ENCHANTMENTS, ench.view_of())
+        let payload = component.encode_patch(p)
+        let old = marrow.WorldWrite.component_merge(0u32, payload.view_of())
+        assert old != META_INVALID && old != 0u32
+        let original = read_tool_meta(cat, ti, old)
+        original.mark = 1u64
+        let id = intern_tool_meta(cat, ti, original)
+        let bytes = [0u8; 128]
+        assert marrow.WorldRead.component_read(id, full_hash("example:owner"), mut bytes) == 2i64
+        assert bytes[0u64] == 7u8 && bytes[1u64] == 9u8
+        assert marrow.WorldRead.component_read(id, full_hash(component.KEY_ENCHANTMENTS), mut bytes) <= 0i64
+        assert marrow.WorldRead.component_read(id, full_hash(component.KEY_STORED_ENCHANTMENTS), mut bytes) <= 0i64
+        assert read_tool_meta(cat, ti, id).mark == 1u64
+
+        let before = compute_tool_stats(cat, ti, td).max_dur
+        td.damage = before / 3i32
+        let worn = intern_tool_meta(cat, ti, td)
+        td.broken = true
+        td.damage = before
+        let broken = intern_tool_meta(cat, ti, td)
+        cat.materials[td.mats[0u64].to_u64()].hd_dur += 271i32
+        let after = compute_tool_stats(cat, ti, td).max_dur
+        assert before != after
+        let adjusted = read_tool_meta(cat, ti, worn)
+        let expected = ((before / 3i32).to_i64() * after.to_i64() + before.to_i64() - 1i64) / before.to_i64()
+        assert adjusted.damage == expected.to_i32()
+        let saved = intern_tool_meta(cat, ti, adjusted)
+        assert read_tool_meta(cat, ti, saved).damage == adjusted.damage
+        let locked = read_tool_meta(cat, ti, broken)
+        assert locked.broken && locked.damage == after
+    }
+}
+
+test "base equipment has no table enchantability and rejects vanilla anvil combinations" {
+    let cat = TcCatalog.build()
+    let raw = build_content_defs()
+    let i = 0u64
+    while i < cat.tools.len() {
+        let .Some(item) = content.find_item(raw.view_of(), cat.tools[i].item_hash) else { assert false; return }
+        assert item.enchantability == 0u16
+        i += 1u64
+    }
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        on_init()
+        let ev = marrow.AnvilEvalEvent {
+            player_id: 1u32, dim: 0i32,
+            left: stack_to_sh(TcStack.new(full_hash("minecraft:iron_pickaxe"), 0u32, 1u16, 1i32)),
+            right: stack_to_sh(TcStack.new(full_hash("minecraft:enchanted_book"), 0u32, 1u16, 1i32)),
+            rename_len: 0u16, rename_bytes: [0u8; 128],
+        }
+        on_anvil_eval(ev)
+        assert !marrow.sim_event_cancelled(sim)
+        let p = component.ComponentPatch.new()
+        component.ComponentPatch.set_key(mut p, KEY_TC_TOOL, legacy_pick_fixture())
+        let patch = component.encode_patch(p)
+        let mid = marrow.WorldWrite.component_merge(0u32, patch.view_of())
+        ev.left = stack_to_sh(TcStack.new(tc_hash("pickaxe"), mid, 1u16, 1i32))
+        on_anvil_eval(ev)
+        assert marrow.sim_event_cancelled(sim)
+        marrow.sim_clear_anvil_result(sim)
+        ev.right = marrow.stack_handle_empty()
+        on_anvil_eval(ev)
+        assert !marrow.sim_event_cancelled(sim)
+        reset_live_state()
+    }
+}
+
+test "a full tool payload fits the metadata buffer and removing one modifier shifts only later toggles" {
+    let cat = TcCatalog.build()
+    let .Some(ti) = cat.tool_by_hash.lookup(tc_hash("pickaxe")) else { assert false; return }
+    let td = ToolData.default_for(cat, ti)
+    td.custom_name = "012345678901234567890123456789012345678901234567".clone()
+    let i = 0u16
+    while i < 24u16 {
+        assert tool_add_mod(mut td, i, 1u8)
+        i += 1u16
+    }
+    td.disabled_mask = 0x800005u32
+    let raw = encode_tool_bytes(cat, td)
+    assert raw.len() == 481u64
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    provide { marrow.SimHost(sim) } {
+        let id = intern_tool_meta(cat, ti, td)
+        assert id != 0u32 && id != META_INVALID
+        let restored = read_tool_meta(cat, ti, id)
+        assert restored.mod_count == 24u8 && restored.custom_name == td.custom_name
+        assert tool_remove_mod(mut restored, 1u16, true)
+        assert restored.disabled_mask == 0x400003u32
+        let patch = component.ComponentPatch.new()
+        raw.push(0u8)
+        component.ComponentPatch.set_key(mut patch, KEY_TC_TOOL, raw.view_of())
+        let bytes = component.encode_patch(patch)
+        let too_long = marrow.WorldWrite.component_merge(0u32, bytes.view_of())
+        assert read_tool_meta(cat, ti, too_long).unreadable
+    }
+}

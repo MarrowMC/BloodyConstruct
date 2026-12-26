@@ -1,0 +1,207 @@
+namespace tinkersconstruct
+
+test "Echo quotes the same ingot, upgrade and armor costs as the station and flags changed offers" {
+    let cat = TcCatalog.build()
+    let .Some(pick) = cat.tool_by_hash.lookup(tc_hash("pickaxe")) else { assert false; return }
+    let .Some(plate) = cat.tool_by_hash.lookup(tc_hash("plate_chestplate")) else { assert false; return }
+    let .Some(osmium) = cat.material_index("osmium") else { assert false; return }
+    let .Some(string) = cat.material_index("string") else { assert false; return }
+    let cfg = TcConfig.defaults()
+    let mats = ToolData.default_for(cat, pick).mats
+    mats[0u64] = osmium
+    let .Ok(first) = quote_guide(cat, cfg, pick, mats, true) else { assert false; return }
+    assert first.plan.row_count() == 4u64
+    let .Some(head) = first.plan.row(0u64) else { assert false; return }
+    assert head.quantity == 2u32 && head.name.contains("Osmium")
+    let .Some(luck) = first.plan.row(3u64) else { assert false; return }
+    assert luck.quantity == cfg.progression.lapis_per_rank.to_u32()
+    assert first.plan.recipe_status(first.offers) == echo.RecipeStatus.Available
+    cfg.progression.lapis_per_rank = 42u16
+    let .Ok(next) = quote_guide(cat, cfg, pick, mats, true) else { assert false; return }
+    assert first.plan.recipe_status(next.offers) == echo.RecipeStatus.Changed
+    assert next.stats.free_upg == first.stats.free_upg && next.stats.max_dur == first.stats.max_dur
+    mats[0u64] = string
+    assert quote_guide(cat, cfg, pick, mats, false) is .Err(_)
+    let armor = ToolData.default_for(cat, plate).mats
+    armor[0u64] = osmium
+    let .Ok(chest) = quote_guide(cat, cfg, plate, armor, false) else { assert false; return }
+    let .Some(plating) = chest.plan.row(0u64) else { assert false; return }
+    assert plating.quantity == 6u32 && chest.stats.armor_x100 > 0i32
+}
+
+test "Echo pins survive a world save and preserve checkmarks without touching another player" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let cat = TcCatalog.build()
+    let .Some(pick) = cat.tool_by_hash.lookup(tc_hash("pickaxe")) else { assert false; return }
+    let mats = ToolData.default_for(cat, pick).mats
+    let .Ok(quote) = quote_guide(cat, TcConfig.defaults(), pick, mats, false) else { assert false; return }
+    provide { marrow.SimHost(sim) } {
+        let guide = GuideDesk.new()
+        guide.owner = "profile/17".clone()
+        service_guide(mut guide)
+        assert guide.books.len() == 1u64 && guide.books[0u64].entries().is_empty()
+        queue_plan(mut guide, quote.plan, false)
+        service_guide(mut guide)
+        assert guide.books[0u64].entries().len() == 1u64
+        let plan = guide.books[0u64].entries()[0u64].clone()
+        assert plan.toggle(0u64)
+        queue_plan(mut guide, plan, false)
+        service_guide(mut guide)
+        let after = GuideDesk.new()
+        after.owner = guide.owner.clone()
+        service_guide(mut after)
+        let saved = after.books[0u64].entries()[0u64].clone()
+        assert saved.ready_count() == 1u64 && saved.anchor == quote.plan.anchor
+        let guest = GuideDesk.new()
+        guest.owner = "profile/19".clone()
+        service_guide(mut guest)
+        assert guest.books[0u64].entries().is_empty()
+        queue_plan(mut after, saved, true)
+        service_guide(mut after)
+        assert after.books[0u64].entries().is_empty()
+        let check = GuideDesk.new()
+        check.owner = guide.owner.clone()
+        service_guide(mut check)
+        assert check.books[0u64].entries().is_empty()
+    }
+}
+test "shopping checks charge shared ingots once, recognize finished parts and report a revised recipe" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    provide { marrow.SimHost(sim) } {
+        let cat = TcCatalog.build()
+        let .Some(pick) = cat.tool_by_hash.lookup(tc_hash("pickaxe")) else { assert false; return }
+        let .Some(iron) = cat.material_index("iron") else { assert false; return }
+        let cfg = TcConfig.defaults()
+        let mats = [iron, iron, iron, IDX_NONE_U16, IDX_NONE_U16]
+        let .Ok(quoted) = quote_guide(cat, cfg, pick, mats, false) else { assert false; return }
+        let stock = [TcStack.empty(); 36]
+        let station = [TcStack.empty(); 6]
+        stock[1u64] = TcStack.new(full_hash("minecraft:iron_ingot"), 0u32, 64u16, 2i32)
+        let short = check_guide(cat, cfg, quoted.plan, stock, station)
+        assert short.ready == 1u64 && short.total == 3u64
+        let pi = cat.tools[pick.to_u64()].parts[0u64]
+        let meta = intern_part_meta(cat, pi, iron)
+        assert meta != 0u32
+        station[1u64] = TcStack.new(tc_hash("pick_head"), meta, 64u16, 1i32)
+        let full = check_guide(cat, cfg, quoted.plan, stock, station)
+        assert full.ready == 3u64 && !full.changed && !full.unavailable
+        assert stock[1u64].count == 2i32 && station[1u64].count == 1i32
+        cat.parts[pi.to_u64()].cost = 3i32
+        let revised = check_guide(cat, cfg, quoted.plan, stock, station)
+        assert revised.changed && !revised.unavailable
+        cat.materials[iron.to_u64()].stat_mask = 0u32
+        assert check_guide(cat, cfg, quoted.plan, stock, station).unavailable
+    }
+}
+
+test "a malformed Echo document stays intact after an attempted edit" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    provide { marrow.SimHost(sim) } {
+        let guide = GuideDesk.new()
+        guide.owner = "profile/27".clone()
+        let key = full_hash("tconstruct:echo/profile/27")
+        assert marrow.Save.save_blob(key, "incomplete")
+        service_guide(mut guide)
+        assert guide.blocked && guide.books.is_empty()
+        service_guide(mut guide)
+        let data = [0u8; 32]
+        assert marrow.Save.load_blob(key, mut data) == 10i64
+        assert std.bytes.eq(data[0u64..10u64], "incomplete")
+    }
+}
+test "the handbook Echo tab pins, checks and unpins a real project" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    provide { marrow.SimHost(sim) } {
+        let cat = TcCatalog.build()
+        let cfg = TcConfig.defaults()
+        let screen = TcScreen.closed()
+        screen.kind = .Book
+        let desk = GuideDesk.new()
+        desk.owner = "profile/31".clone()
+        service_guide(mut desk)
+        let inv = [TcStack.empty(); 36]
+        marrow.sim_click(sim, "tc.bk.t.4")
+        g_render_book(mut screen, mut desk, cat, cfg, inv, 640.0f32, 360.0f32)
+        assert screen.book_tab == 4u8 && desk.previews.len() == 1u64
+        marrow.sim_click(sim, "tc.echo.pin")
+        g_render_book(mut screen, mut desk, cat, cfg, inv, 640.0f32, 360.0f32)
+        assert desk.queued.len() == 1u64
+        service_guide(mut desk)
+        assert desk.books[0u64].entries().len() == 1u64
+        marrow.sim_click(sim, "tc.echo.pins")
+        g_render_book(mut screen, mut desk, cat, cfg, inv, 640.0f32, 360.0f32)
+        assert screen.book_tab == 5u8
+        marrow.sim_click(sim, "tc.echo.check.0")
+        g_render_book(mut screen, mut desk, cat, cfg, inv, 640.0f32, 360.0f32)
+        service_guide(mut desk)
+        assert desk.books[0u64].entries()[0u64].ready_count() == 1u64
+        marrow.sim_click(sim, "tc.echo.remove")
+        g_render_book(mut screen, mut desk, cat, cfg, inv, 640.0f32, 360.0f32)
+        service_guide(mut desk)
+        assert desk.books[0u64].entries().is_empty()
+    }
+}
+
+test "Echo search indexes the six books, live material facts, equipment and modifier costs" {
+    let cat = TcCatalog.build()
+    let cfg = TcConfig.defaults()
+    cfg.progression.lapis_per_rank = 37u16
+    let .Ok(reader) = guide_reader(cat, cfg) else { assert false; return }
+    assert reader.count() > cat.book_pages.len() + cat.materials.len() + cat.tools.len()
+    reader.search("osmium 975")
+    assert reader.count() >= 1u64
+    let .Some(hit) = reader.result(0u64) else { assert false; return }
+    assert hit.title == "Osmium" && hit.summary.contains("90 mB")
+    reader.search("luck 37 lapis")
+    assert reader.count() >= 1u64
+    reader.search("tconstruct:pickaxe")
+    assert reader.count() >= 1u64
+    let books = [false; 6]
+    let i = 0u64
+    while i < cat.book_pages.len() {
+        let b = cat.book_pages[i].book_idx.to_u64()
+        if !books[b] {
+            reader.search(cat.book_pages[i].title)
+            assert reader.count() > 0u64
+            books[b] = true
+        }
+        i += 1u64
+    }
+    assert books == [true; 6]
+}
+
+test "client tick loads the local UUID plan and a world reset reopens its saved rows" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let _ = marrow.sim_add_player(sim, marrow.LOCAL_PLAYER_ID, 0i32, marrow.Vec3d { x: 1.0, y: 67.0, z: 5.0 })
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        on_init()
+        on_world_load()
+        let i = 0u64
+        while i < 20u64 { on_client_tick(); i += 1u64 }
+        let .Some(lease) = hk_claim() else { assert false; return }
+        let sl = std.Box.view_of_mut<TcLiveState>(mut lease.value)
+        assert !sl[0u64].guide.owner.is_empty() && sl[0u64].guide.books.len() == 1u64
+        let .Some(pick) = sl[0u64].cat.tool_by_hash.lookup(tc_hash("pickaxe")) else { assert false; return }
+        let mats = ToolData.default_for(sl[0u64].cat, pick).mats
+        let .Ok(quote) = quote_guide(sl[0u64].cat, sl[0u64].cfg, pick, mats, false) else { assert false; return }
+        queue_plan(mut sl[0u64].guide, quote.plan, false)
+        marrow.state_release<std.Box<TcLiveState>>(move lease)
+        on_client_tick()
+        on_hud_2d()
+        on_world_load()
+        i = 0u64
+        while i < 20u64 { on_client_tick(); i += 1u64 }
+        let .Some(after) = hk_claim() else { assert false; return }
+        defer marrow.state_release<std.Box<TcLiveState>>(move after)
+        let rows = std.Box.view_of_mut<TcLiveState>(mut after.value)
+        assert rows[0u64].guide.books.len() == 1u64
+        assert rows[0u64].guide.books[0u64].entries().len() == 1u64
+        assert rows[0u64].guide.books[0u64].entries()[0u64] == quote.plan
+    }
+}

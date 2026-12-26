@@ -35,8 +35,10 @@ pub struct ToolData {
     pub missing: Vec<(u8, u64)>
     /// A malformed or newer record cannot be edited by this reader.
     pub unreadable: bool
-    /// Original metadata for a failed read. Never persisted into another item.
+    /// Host patch to preserve unrelated components on the next write.
     pub source_meta: u32
+    /// Durability maximum for the current damage, recovered from the saved bar.
+    pub wear_basis: i32
     /// True when durability reached `0` (tool is broken, never destroyed).
     pub broken: bool
     /// Accumulated durability damage (`0..=max_dur`).
@@ -75,7 +77,7 @@ pub struct ToolData {
 pub fn ToolData.clone_of(td: ToolData) -> ToolData {
     ToolData {
         qualities: td.qualities, xp: td.xp, level: td.level, mark: td.mark,
-        missing: td.missing.clone(), unreadable: td.unreadable, source_meta: td.source_meta,
+        missing: td.missing.clone(), unreadable: td.unreadable, source_meta: td.source_meta, wear_basis: td.wear_basis,
         mats: td.mats, mat_count: td.mat_count, broken: td.broken,
         damage: td.damage, overslime: td.overslime,
         bonus_upg: td.bonus_upg, bonus_abl: td.bonus_abl, bonus_def: td.bonus_def, bonus_soul: td.bonus_soul,
@@ -91,7 +93,7 @@ pub fn ToolData.from_mats(mats: [u16; 5], mat_count: u8) -> ToolData {
     let empty_m: ModEntry = ModEntry { mod_idx: IDX_NONE_U16, level: 0u8, flags: 0u8, progress: 0u16, needed: 0u16 }
     ToolData {
         qualities: [0u8; 5], xp: 0u32, level: 0u16, mark: 0u64,
-        missing: Vec.new<(u8, u64)>(), unreadable: false, source_meta: 0u32,
+        missing: Vec.new<(u8, u64)>(), unreadable: false, source_meta: 0u32, wear_basis: 0i32,
         mats, mat_count: if mat_count > 5u8 { 5u8 } else { mat_count },
         broken: false, damage: 0i32, overslime: 0i32,
         bonus_upg: 0i16, bonus_abl: 0i16, bonus_def: 0i16, bonus_soul: 0i16,
@@ -169,7 +171,7 @@ pub struct ToolStats {
 /// Returns the combined level of `mod_idx` (innate traits + material traits + enabled applied modifiers).
 @budget(max_heap_allocs: 0)
 pub fn tool_mod_level(cat: TcCatalog, tool_idx: u16, td: ToolData, mod_idx: u16) -> u8 {
-    if mod_idx == IDX_NONE_U16 { return 0u8 }
+    if mod_idx == IDX_NONE_U16 || td.unreadable || tool_has_missing_ids(td) { return 0u8 }
     let total: i32 = 0i32
     if tool_idx.to_u64() < cat.tools.len() {
         let ti: u64 = tool_idx.to_u64()
@@ -1001,12 +1003,14 @@ pub fn build_tool_armor_layers(cat: TcCatalog, tool_idx: u16, td: ToolData) -> V
 /// durability + overslime bars, `marrow:item_layers`, `marrow:item_layers_large`, and `marrow:armor_layers`).
 pub fn build_tool_mcp1(cat: TcCatalog, td: ToolData, st: ToolStats) -> Vec<u8> {
     let p: component.ComponentPatch = component.ComponentPatch.new()
-    fill_tool_mcp1_base(mut p, cat, td, st)
+    if !fill_tool_mcp1_base(mut p, cat, td, st) { return Vec.new<u8>() }
     component.encode_patch(p)
 }
 
-priv fn fill_tool_mcp1_base(mut p: component.ComponentPatch, cat: TcCatalog, td: ToolData, st: ToolStats) {
+priv fn fill_tool_mcp1_base(mut p: component.ComponentPatch, cat: TcCatalog, td: ToolData, st: ToolStats) -> bool {
     let raw: Vec<u8> = encode_tool_bytes(cat, td)
+    if raw.is_empty() { return false }
+    reset_equipment_effects(mut p, td)
     component.ComponentPatch.set_key(mut p, KEY_TC_TOOL, raw.view_of())
     // Primary MITD bar: durability (always shown when damaged or broken)
     let bv: [u8; 4] = [0u8; 4]
@@ -1028,12 +1032,13 @@ priv fn fill_tool_mcp1_base(mut p: component.ComponentPatch, cat: TcCatalog, td:
     }
     component.ComponentPatch.set_key(mut p, KEY_OS_VAL, ov_v)
     component.ComponentPatch.set_key(mut p, KEY_OS_MAX, ov_m)
+    true
 }
 
 /// Builds the full unwrapped canonical `MCP1` overlay including dynamic client layer payloads.
 pub fn build_tool_mcp1_full(cat: TcCatalog, tool_idx: u16, td: ToolData, st: ToolStats) -> Vec<u8> {
     let p: component.ComponentPatch = component.ComponentPatch.new()
-    fill_tool_mcp1_base(mut p, cat, td, st)
+    if !fill_tool_mcp1_base(mut p, cat, td, st) { return Vec.new<u8>() }
     let sm: Vec<marrow.ItemLayerSpec> = build_tool_item_layers(cat, tool_idx, td, false)
     if !sm.is_empty() {
         let sb: Vec<u8> = marrow.encode_item_layers_text(sm.view_of())
@@ -1054,17 +1059,25 @@ pub fn build_tool_mcp1_full(cat: TcCatalog, tool_idx: u16, td: ToolData, st: Too
 
 /// Interns a modular tool's `MCP1` + `26.4.1` `DataComponentPatch` SNBT and returns the new `meta_id`.
 pub fn intern_tool_meta(cat: TcCatalog, tool_idx: u16, td: ToolData) -> u32 needs { marrow.WorldWrite } {
-    if td.unreadable || (tool_has_missing_ids(td) && td.source_meta != 0u32) { return td.source_meta }
-    let st: ToolStats = compute_tool_stats(cat, tool_idx, td)
-    let snbt: str = build_tool_snbt(cat, tool_idx, td, st)
-    let ov: Vec<u8> = build_tool_mcp1_full(cat, tool_idx, td, st)
-    let ms: u32 = marrow.WorldWrite.component_intern_snbt(0u32, marrow.SNBT_ITEM_COMPONENTS, snbt)
-    if ms != META_INVALID {
-        let m2: u32 = marrow.WorldWrite.component_merge(ms, ov.view_of())
-        if m2 != META_INVALID { return m2 }
+    if td.unreadable || tool_has_missing_ids(td) { return td.source_meta }
+    if tool_idx.to_u64() >= cat.tools.len() { return 0u32 }
+    let st = compute_tool_stats(cat, tool_idx, td)
+    if td.wear_basis > 0i32 && td.wear_basis != st.max_dur {
+        let adjusted = ToolData.clone_of(td)
+        adjust_saved_wear(mut adjusted, st.max_dur)
+        return write_equipment(cat, tool_idx, adjusted, st)
     }
-    let m1: u32 = marrow.WorldWrite.component_merge(0u32, ov.view_of())
-    if m1 == META_INVALID { 0u32 } else { m1 }
+    write_equipment(cat, tool_idx, td, st)
+}
+
+priv fn write_equipment(cat: TcCatalog, tool_idx: u16, td: ToolData, st: ToolStats) -> u32 needs { marrow.WorldWrite } {
+    let ov = build_tool_mcp1_full(cat, tool_idx, td, st)
+    if ov.is_empty() { return 0u32 }
+    let base = marrow.WorldWrite.component_merge(td.source_meta, ov.view_of())
+    if base == META_INVALID || base == 0u32 { return 0u32 }
+    let snbt = build_tool_snbt(cat, tool_idx, td, st)
+    let result = marrow.WorldWrite.component_intern_snbt(base, marrow.SNBT_ITEM_COMPONENTS, snbt)
+    if result == META_INVALID { 0u32 } else { result }
 }
 
 /// Only an uninstantiated creative item receives showcase materials. Preserve
@@ -1076,6 +1089,14 @@ pub fn read_tool_meta(cat: TcCatalog, tool_idx: u16, meta_id: u32) -> ToolData n
     if rc > 0i64 && rc.to_u64() <= buf.len() {
         if decode_tool_bytes(cat, buf[0u64..rc.to_u64()]) is .Some(td) {
             td.source_meta = meta_id
+            if (td.damage > 0i32 || td.broken) && !tool_has_missing_ids(td) && tool_idx.to_u64() < cat.tools.len() {
+                let bar = [0u8; 4]
+                if marrow.WorldRead.component_read(meta_id, component.component_key_hash(KEY_BAR_MAX), mut bar) == 4i64 {
+                    let old = wire.get_u32_le(bar, 0u64)
+                    if old > 0u32 && old <= 10_000_000u32 { td.wear_basis = old.to_i32() }
+                }
+                adjust_saved_wear(mut td, compute_tool_stats(cat, tool_idx, td).max_dur)
+            }
             return td
         }
     }
@@ -1130,18 +1151,17 @@ pub fn read_part_meta(cat: TcCatalog, part_idx: u16, meta_id: u32) -> u16 needs 
     if part_idx.to_u64() >= cat.parts.len() { return IDX_NONE_U16 }
     if meta_id != 0u32 { return read_loose_id(cat, meta_id, false).0 }
     // Default compatible material for un-instantiated creative-tab part
-    let need_bit: u32 = if part_idx.to_u64() < cat.parts.len() { cat.parts[part_idx.to_u64()].stat_bit } else { 1u32 }
     let prefs: [str; 6] = ["cobalt", "iron", "wood", "leather", "string", "feather"]
     let k: u64 = 0u64
     while k < 6u64 {
         if cat.mat_by_hash.lookup(std.hash.xxh64(prefs[k], 0u64)) is .Some(mi) {
-            if (cat.materials[mi.to_u64()].stat_mask & need_bit) != 0u32 { return mi }
+            if cat.accepts_part(mi, part_idx) { return mi }
         }
         k += 1u64
     }
     let i: u64 = 0u64
     while i < cat.materials.len() {
-        if (cat.materials[i].stat_mask & need_bit) != 0u32 { return i.to_u16() }
+        if cat.accepts_part(i.to_u16(), part_idx) { return i.to_u16() }
         i += 1u64
     }
     IDX_NONE_U16
@@ -1371,6 +1391,13 @@ pub fn quote_station(
 ) -> StationEval {
     let result = station_recipe(cat, cfg, is_anvil, slots, center_td, part_mats, crystal_mods, rename, choice)
     if result.ok && choice.mark is .Some(mark) { result.tool_data.mark = mark }
+    if result.ok && (result.tool_data.damage > 0i32 || result.tool_data.broken) {
+        if result.tool_data.wear_basis == 0i32 {
+            result.tool_data.wear_basis = compute_tool_stats(cat, result.tool_idx, center_td).max_dur
+        }
+        let maximum = compute_tool_stats(cat, result.tool_idx, result.tool_data).max_dur
+        adjust_saved_wear(mut result.tool_data, maximum)
+    }
     result
 }
 
@@ -1785,6 +1812,8 @@ pub struct PartBuilderEval {
     pub mat_idx: u16
     /// Count consumed from pattern slot (`0`).
     pub cons_pattern: i32
+    /// Equipment design being traced, or IDX_NONE_U16 for ordinary parts.
+    pub design: u16
     /// Count consumed from material slot (`1`).
     pub cons_mat: i32
     /// Optional leftover item hash.
@@ -1800,7 +1829,7 @@ pub struct PartBuilderEval {
 pub fn eval_part_builder(cat: TcCatalog, pat: TcStack, mat: TcStack, sel_idx: u32) -> PartBuilderEval {
     let none: PartBuilderEval = PartBuilderEval {
         ok: false, out_hash: 0u64, out_count: 0i32, part_idx: IDX_NONE_U16, mat_idx: IDX_NONE_U16,
-        cons_pattern: 0i32, cons_mat: 0i32, leftover_hash: 0u64, leftover_count: 0i32, cost: 0i32,
+        cons_pattern: 0i32, design: IDX_NONE_U16, cons_mat: 0i32, leftover_hash: 0u64, leftover_count: 0i32, cost: 0i32,
     }
     if pat.is_empty() { return none }
 
@@ -1816,7 +1845,7 @@ pub fn eval_part_builder(cat: TcCatalog, pat: TcStack, mat: TcStack, sel_idx: u3
                         out_hash: cat.item_part_builder[i].result_hash,
                         out_count: cat.item_part_builder[i].result_count,
                         part_idx: IDX_NONE_U16, mat_idx: IDX_NONE_U16,
-                        cons_pattern: 1i32, cons_mat: 0i32,
+                        cons_pattern: 1i32, design: IDX_NONE_U16, cons_mat: 0i32,
                         leftover_hash: 0u64, leftover_count: 0i32,
                         cost: 1i32,
                     }
@@ -1857,7 +1886,7 @@ pub fn eval_part_builder(cat: TcCatalog, pat: TcStack, mat: TcStack, sel_idx: u3
         out_hash: cat.part_builder[pb_i].result_hash,
         out_count: cat.part_builder[pb_i].result_count,
         part_idx: pi, mat_idx: mr.mat_idx,
-        cons_pattern: 1i32, cons_mat: need_items,
+        cons_pattern: 1i32, design: IDX_NONE_U16, cons_mat: need_items,
         leftover_hash: lo_h, leftover_count: lo_c,
         cost,
     }
