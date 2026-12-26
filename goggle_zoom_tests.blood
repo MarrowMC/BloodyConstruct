@@ -1,0 +1,142 @@
+namespace tinkersconstruct
+
+test "Classic goggles consume one crouching press locally and reset the previous multiplier on world change" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        defer reset_live_state()
+        let cfg = TcConfig.defaults()
+        assert !cfg.classic_goggles
+        cfg.classic_goggles = true
+        save_tc_config(cfg)
+        assert load_tc_config().classic_goggles
+        on_init()
+        on_world_load()
+        let .Some(lease) = hk_claim() else { assert false; return }
+        let st = std.Box.view_of_mut<TcLiveState>(mut lease.value)
+        st[0u64].local_pid = 1u32
+        let .Some(ti) = st[0u64].cat.tool_by_hash.lookup(tc_hash("travelers_helmet")) else { assert false; return }
+        let head = ToolData.default_for(st[0u64].cat, ti)
+        assert tool_add_mod(mut head, find_mod_or_none(st[0u64].cat.mod_by_hash, "night_vision"), 1u8)
+        armor_trait_slot(st[0u64].cat, ti, head, 39u16)
+        marrow.state_release<std.Box<TcLiveState>>(move lease)
+        let .Some(v) = marrow.WorldRead.player_vitals(1u32) else { assert false; return }
+        v.flags = marrow.PLAYER_FLAG_SNEAKING
+        marrow.sim_set_player_vitals(sim, 1u32, .Some(v))
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut host: marrow.SimState| {
+            host.sent.clear()
+            marrow.sim_tap_keybind(mut host, tc_hash("helmet_interact"))
+        })
+        on_client_tick()
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut host: marrow.SimState| {
+            assert host.fov_scale == 0.3f32 && host.sent.is_empty()
+            host.keybinds.just_pressed.clear()
+        })
+        v.flags = 0u32
+        marrow.sim_set_player_vitals(sim, 1u32, .Some(v))
+        on_client_tick()
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut host: marrow.SimState| {
+            assert host.fov_scale == 0.3f32 && host.sent.is_empty()
+            marrow.sim_tap_keybind(mut host, tc_hash("helmet_interact"))
+        })
+        on_client_tick()
+        let press = last_workshop_packet(sim)
+        assert press.len() == 2u64 && press[0u64] == 8u8 && press[1u64] == 0u8
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut host: marrow.SimState| {
+            host.keybinds.just_pressed.clear()
+        })
+        on_world_load()
+        on_client_tick()
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut host: marrow.SimState| { assert host.fov_scale == 1.0f32 })
+    }
+}
+
+test "Classic goggles keep hand scopes and prefer a stronger Zoom without stacking it twice" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    provide { marrow.SimHost(sim) } {
+        let state = TcLiveState.new_boxed()
+        let st = std.Box.view_of_mut<TcLiveState>(mut state)
+        st[0u64].local_pid = 1u32
+        let .Some(ti) = st[0u64].cat.tool_by_hash.lookup(tc_hash("travelers_helmet")) else { assert false; return }
+        let td = ToolData.default_for(st[0u64].cat, ti)
+        let zoom = find_mod_or_none(st[0u64].cat.mod_by_hash, "zoom")
+        assert tool_add_mod(mut td, zoom, 1u8)
+        armor_trait_slot(st[0u64].cat, ti, td, 39u16)
+        let .Some(v) = marrow.WorldRead.player_vitals(1u32) else { assert false; return }
+        v.flags = marrow.PLAYER_FLAG_SNEAKING
+        marrow.sim_set_player_vitals(sim, 1u32, .Some(v))
+        let idle = marrow.player_use_state_empty()
+        assert sight_frame(mut st[0u64], idle, true, true) == (0.1f32, true)
+        st[0u64].cfg.classic_goggles = true
+        assert sight_frame(mut st[0u64], idle, true, true) == (0.3f32, false)
+        assert sight_frame(mut st[0u64], idle, true, false) == (0.3f32, false)
+        let use_state = marrow.player_use_state_empty()
+        use_state.is_using = true
+        use_state.ticks_using = 60.0f32
+        use_state.item_hash = tc_hash("shortbow")
+        let .Some(bi) = st[0u64].cat.tool_by_hash.lookup(use_state.item_hash) else { assert false; return }
+        let bow = ToolData.default_for(st[0u64].cat, bi)
+        assert tool_add_mod(mut bow, find_mod_or_none(st[0u64].cat.mod_by_hash, "scope"), 1u8)
+        armor_trait_slot(st[0u64].cat, bi, bow, 0u16)
+        let scoped = sight_frame(mut st[0u64], use_state, false, false)
+        assert std.f32.abs(scoped.0 - 0.12f32) < 0.00001f32
+        assert tool_add_mod(mut bow, zoom, 1u8)
+        armor_trait_slot(st[0u64].cat, bi, bow, 0u16)
+        let closer = sight_frame(mut st[0u64], use_state, false, false)
+        assert std.f32.abs(closer.0 - 0.04f32) < 0.00001f32
+        assert sight_frame(mut st[0u64], idle, false, false) == (0.3f32, false)
+        assert sight_frame(mut st[0u64], idle, false, true) == (1.0f32, false)
+    }
+}
+
+test "Classic goggles cancel on gear replacement reload death and menus and defer to map and fuse actions" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    provide { marrow.SimHost(sim) } {
+        let state = TcLiveState.new_boxed()
+        let st = std.Box.view_of_mut<TcLiveState>(mut state)
+        st[0u64].local_pid = 1u32
+        st[0u64].cfg.classic_goggles = true
+        let .Some(ti) = st[0u64].cat.tool_by_hash.lookup(tc_hash("travelers_helmet")) else { assert false; return }
+        let td = ToolData.default_for(st[0u64].cat, ti)
+        armor_trait_slot(st[0u64].cat, ti, td, 39u16)
+        let .Some(v) = marrow.WorldRead.player_vitals(1u32) else { assert false; return }
+        v.flags = marrow.PLAYER_FLAG_SNEAKING
+        marrow.sim_set_player_vitals(sim, 1u32, .Some(v))
+        let idle = marrow.player_use_state_empty()
+        let active = (0.3f32, false)
+        let reset = (1.0f32, false)
+        assert sight_frame(mut st[0u64], idle, false, true) == active
+        td.mark = MakerMark.flat(43u64)
+        armor_trait_slot(st[0u64].cat, ti, td, 39u16)
+        assert sight_frame(mut st[0u64], idle, false, false) == reset
+        assert sight_frame(mut st[0u64], idle, false, true) == active
+        st[0u64].catalog_revision += 1u64
+        assert sight_frame(mut st[0u64], idle, false, false) == reset
+        assert sight_frame(mut st[0u64], idle, false, true) == active
+        v.health = 0.0f32
+        marrow.sim_set_player_vitals(sim, 1u32, .Some(v))
+        assert sight_frame(mut st[0u64], idle, false, false) == reset
+        v.health = 20.0f32
+        marrow.sim_set_player_vitals(sim, 1u32, .Some(v))
+        assert sight_frame(mut st[0u64], idle, false, false) == reset
+        assert sight_frame(mut st[0u64], idle, false, true) == active
+        st[0u64].screen.kind = .Book
+        assert !update_sights(mut st[0u64]) && !st[0u64].sights.magnified
+        st[0u64].screen.kind = .None
+        assert sight_frame(mut st[0u64], idle, false, true) == active
+        assert marrow.WorldWrite.set_player_slot(1u32, 39u16, marrow.stack_handle_empty())
+        assert sight_frame(mut st[0u64], idle, false, false) == reset
+        for mi in [st[0u64].cat.m_self_destructive, find_mod_or_none(st[0u64].cat.mod_by_hash, "minimap")] {
+            let bound = ToolData.clone_of(td)
+            assert tool_add_mod(mut bound, mi, 1u8)
+            armor_trait_slot(st[0u64].cat, ti, bound, 39u16)
+            assert sight_frame(mut st[0u64], idle, false, true) == (1.0f32, true)
+        }
+    }
+}

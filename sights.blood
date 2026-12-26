@@ -11,22 +11,33 @@ priv struct SightPiece {
     preview: Option<StorageLayout>
     selected: u8
     map_key: bool
+    goggles: bool
 }
 
 pub struct Sights {
     pieces: [SightPiece; 6]
+    owner: u32
+    magnified: bool
     revision: u64
     applied: f32
 }
 
 pub fn Sights.new() -> Sights {
     let empty = empty_sight(marrow.stack_handle_empty())
-    Sights { pieces: [empty; 6], revision: 0u64, applied: 1.0f32 }
+    Sights { pieces: [empty; 6], owner: 0u32, magnified: false, revision: 0u64, applied: 1.0f32 }
+}
+
+// Lifecycle hooks without camera access leave a pending reset for the next
+// client tick. Marrow also clears per-mod multipliers on disconnect.
+priv fn reset_sights(mut sights: Sights) {
+    let dirty = sights.applied != 1.0f32
+    sights = Sights.new()
+    if dirty { sights.applied = 0.0f32 }
 }
 
 @budget(max_heap_allocs: 0)
 priv fn empty_sight(stack: marrow.StackHandle) -> SightPiece {
-    SightPiece { stack, scale: 1.0f32, scope: false, zoom: false, preview: .None, selected: 0u8, map_key: false }
+    SightPiece { stack, scale: 1.0f32, scope: false, zoom: false, preview: .None, selected: 0u8, map_key: false, goggles: false }
 }
 
 priv fn read_sight(cat: TcCatalog, slot: u16, stack: marrow.StackHandle) -> SightPiece needs { marrow.WorldRead } {
@@ -43,6 +54,8 @@ priv fn read_sight(cat: TcCatalog, slot: u16, stack: marrow.StackHandle) -> Sigh
     piece.zoom = tool_mod_level(cat, ti, td, find_mod_or_none(cat.mod_by_hash, "zoom")) != 0u8
     if slot == 39u16 {
         piece.map_key = enabled_rank(td, find_mod_or_none(cat.mod_by_hash, "minimap")) > 0i32
+        piece.goggles = cat.tools[ti.to_u64()].behavior == "travelers_helmet" && !piece.map_key
+            && tool_mod_level(cat, ti, td, cat.m_self_destructive) == 0u8
     }
     if slot < 37u16 || slot > 39u16 { return piece }
     let id = if slot == 39u16 { "item_frame" } else if slot == 38u16 { "sleeves" } else { "shield_strap" }
@@ -56,30 +69,35 @@ priv fn read_sight(cat: TcCatalog, slot: u16, stack: marrow.StackHandle) -> Sigh
     piece
 }
 
-priv fn sight_scale(mut st: TcLiveState, use_state: marrow.PlayerUseState, helmet: bool) -> f32 needs { marrow.WorldRead } {
+// The second result forwards a helmet press to the server. A local
+// magnification change must never arm a helmet or toggle Night Vision.
+priv fn sight_frame(mut st: TcLiveState, use_state: marrow.PlayerUseState, helmet: bool, pressed: bool)
+    -> (f32, bool) needs { marrow.WorldRead } {
     let pid = st.local_pid
     let selected = marrow.WorldRead.player_selected_slot(pid.to_u64())
-    if selected > 8u32 { return 1.0f32 }
+    if selected > 8u32 { st.sights.magnified = false; return (1.0f32, false) }
     let slots = [selected.to_u16(), HK_OFFHAND_SLOT, 36u16, 37u16, 38u16, 39u16]
     let scale = 1.0f32
     let i = 0u64
     while i < slots.len() {
         let stack = marrow.WorldRead.player_slot_get(pid, slots[i])
-        if st.sights.revision != st.catalog_revision || st.sights.pieces[i].stack != stack {
+        if st.sights.revision != st.catalog_revision || st.sights.owner != pid || st.sights.pieces[i].stack != stack {
+            if i == 5u64 { st.sights.magnified = false }
             st.sights.pieces[i] = read_sight(st.cat, slots[i], stack)
         }
         scale *= st.sights.pieces[i].scale
         i += 1u64
     }
     st.sights.revision = st.catalog_revision
-    let zoom = helmet && st.sights.pieces[5u64].zoom
-    if zoom && st.sights.pieces[5u64].map_key {
-        if marrow.WorldRead.player_vitals(pid) is .Some(v) && (v.flags & marrow.PLAYER_FLAG_SNEAKING) != 0u32 { zoom = false }
-    }
+    st.sights.owner = pid
+    let head = st.sights.pieces[5u64]
+    let classic = st.cfg.classic_goggles && head.goggles
+    if !classic { st.sights.magnified = false }
+    let zoom = false
     if use_state.is_using && use_state.hand <= 1u8 {
         let hand = st.sights.pieces[use_state.hand.to_u64()]
         if hand.stack.key.bits == use_state.item_hash {
-            zoom = zoom || hand.zoom
+            zoom = hand.zoom
             if hand.scope && use_state.ticks_using > 0.0f32 {
                 let draw = draw_duration(mut st, use_state)
                 let ticks = if draw > 0.0f32 { draw } else { 20.0f32 }
@@ -87,14 +105,21 @@ priv fn sight_scale(mut st: TcLiveState, use_state: marrow.PlayerUseState, helme
             }
         }
     }
-    if zoom { scale *= 0.1f32 }
-    if scale != 1.0f32 {
-        let .Some(v) = marrow.WorldRead.player_vitals(pid) else { return 1.0f32 }
-        if v.health <= 0.0f32 || v.game_mode == marrow.GAME_MODE_SPECTATOR || (v.flags & marrow.PLAYER_FLAG_DEAD) != 0u32 {
-            return 1.0f32
-        }
+    if scale == 1.0f32 && !zoom && !st.sights.magnified && !(helmet && head.zoom) && !(classic && pressed) {
+        return (scale, pressed)
     }
-    scale
+    let .Some(v) = marrow.WorldRead.player_vitals(pid) else { st.sights.magnified = false; return (1.0f32, false) }
+    if v.health <= 0.0f32 || v.game_mode == marrow.GAME_MODE_SPECTATOR || (v.flags & marrow.PLAYER_FLAG_DEAD) != 0u32 {
+        st.sights.magnified = false
+        return (1.0f32, false)
+    }
+    let crouch = (v.flags & marrow.PLAYER_FLAG_SNEAKING) != 0u32
+    let toggle = crouch && classic && pressed
+    if toggle { st.sights.magnified = !st.sights.magnified }
+    if helmet && head.zoom && !(crouch && (head.map_key || classic)) { zoom = true }
+    if zoom { scale *= 0.1f32 }
+    else if st.sights.magnified { scale *= 0.3f32 }
+    (scale, pressed && !toggle)
 }
 
 priv fn preview_item(cat: TcCatalog, key: str, row: marrow.ContainerSlot, x: f32, y: f32) needs { marrow.Ui } {
@@ -164,13 +189,18 @@ priv fn draw_equipment_hud(st: TcLiveState) needs { marrow.WorldRead, marrow.Ui 
     }
 }
 
-priv fn update_sights(mut st: TcLiveState) needs { marrow.WorldRead, marrow.Input, marrow.Ui, marrow.Gpu } {
-    let scale = if st.screen.kind == .None && !marrow.Ui.gui_screen_open() {
-        let helmet = marrow.Input.keybind_down(st.equipment_keys[0u64])
-        sight_scale(mut st, marrow.WorldRead.local_player_use_state(0.0f32), helmet)
-    } else { 1.0f32 }
+priv fn update_sights(mut st: TcLiveState) -> bool needs { marrow.WorldRead, marrow.Input, marrow.Ui, marrow.Gpu } {
+    let (scale, forward) = if st.screen.kind == .None && !marrow.Ui.gui_screen_open() {
+        let key = st.equipment_keys[0u64]
+        sight_frame(mut st, marrow.WorldRead.local_player_use_state(0.0f32),
+            marrow.Input.keybind_down(key), marrow.Input.keybind_just_pressed(key))
+    } else {
+        st.sights.magnified = false
+        (1.0f32, false)
+    }
     if scale != st.sights.applied {
         marrow.Gpu.set_fov(scale)
         st.sights.applied = scale
     }
+    forward
 }
