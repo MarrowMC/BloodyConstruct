@@ -1,5 +1,17 @@
 namespace tinkersconstruct
 
+/// The two historical schedules set prices only. Both use typed upgrade slots.
+@derive(Copy, Eq)
+pub enum LapisCurve {
+    Fixed
+    Gtnh
+    Reborn
+}
+
+pub fn lapis_curve(name: str) -> LapisCurve {
+    if name == "gtnh" { .Gtnh } else if name == "reborn" { .Reborn } else { .Fixed }
+}
+
 /// Shared equipment progression policy. A zero step disables the associated reward.
 @derive(Copy, Eq)
 pub struct Progression {
@@ -11,6 +23,7 @@ pub struct Progression {
     pub slot_interval: u16
     /// Material cost per rank. Zero restores the multi-ingredient Luck recipes.
     pub lapis_per_rank: u16
+    pub lapis_curve: LapisCurve
     /// Maximum rank reachable by feeding lapis.
     pub luck_cap: u8
     /// Productive actions per personal skill point. Zero disables the tree.
@@ -21,20 +34,51 @@ pub struct Progression {
 
 /// Base game defaults, shared by the workshop and handbook.
 pub fn Progression.defaults() -> Progression {
-    Progression { base_xp: 100u32, max_level: 99u16, slot_interval: 2u16, lapis_per_rank: 60u16, luck_cap: 3u8,
+    Progression { base_xp: 100u32, max_level: 99u16, slot_interval: 2u16, lapis_per_rank: 60u16, lapis_curve: .Fixed, luck_cap: 3u8,
         practice_interval: 250u32, perk_cap: 5u8, perk_percent: 2u8 }
+}
+
+pub fn luck_limit(rules: Progression) -> u8 {
+    if rules.lapis_per_rank == 0u16 { return 0u8 }
+    if rules.lapis_curve == .Fixed { rules.luck_cap } else { std.num.min(rules.luck_cap, 3u8) }
+}
+
+/// Charge only the difference between adjacent cumulative milestones.
+pub fn lapis_price(rules: Progression, completed: u8) -> u16 {
+    if completed >= luck_limit(rules) { return 0u16 }
+    match rules.lapis_curve {
+        .Fixed => rules.lapis_per_rank,
+        .Gtnh => if completed == 0u8 { 100u16 } else if completed == 1u8 { 200u16 } else { 150u16 },
+        .Reborn => 60u16 * (completed.to_u16() + 1u16),
+    }
+}
+
+priv const LAPIS_PER_BLOCK: i32 = 9i32
+
+priv fn lapis_units(item: u64) -> u16 {
+    if item == full_hash("minecraft:lapis_lazuli") { return 1u16 }
+    if item == full_hash("minecraft:lapis_block") { return LAPIS_PER_BLOCK.to_u16() }
+    0u16
+}
+
+priv fn lapis_recipe(cat: TcCatalog, item: u64, needed: u16, limit: u8) -> IncModRecipe {
+    IncModRecipe {
+        mod_idx: cat.m_luck, slot_kind: SLOT_UPGRADE, slot_cost: 1u8,
+        min_lvl: 1u8, max_lvl: limit, tool_mask: 7u8,
+        ing_hash: item, amt_per: lapis_units(item), needed_per_lvl: needed,
+    }
 }
 
 /// Resolve a single material payment, including pack policy, before the station spends anything.
 pub fn payment_recipe(cat: TcCatalog, rules: Progression, mask: u8, item: u64) -> Option<IncModRecipe> {
-    if rules.lapis_per_rank > 0u16 && item == full_hash("minecraft:lapis_lazuli") && (mask & 7u8) != 0u8 {
+    if rules.lapis_per_rank > 0u16 && lapis_units(item) > 0u16 && (mask & 7u8) != 0u8 {
         if cat.m_luck == IDX_NONE_U16 { return .None }
-        return .Some(IncModRecipe {
-            mod_idx: cat.m_luck, slot_kind: SLOT_UPGRADE, slot_cost: 1u8,
-            min_lvl: 1u8, max_lvl: rules.luck_cap, tool_mask: 7u8,
-            ing_hash: item, amt_per: 1u16, needed_per_lvl: rules.lapis_per_rank,
-        })
+        return .Some(lapis_recipe(cat, item, lapis_price(rules, 0u8), luck_limit(rules)))
     }
+    inherited_payment(cat, mask, item)
+}
+
+priv fn inherited_payment(cat: TcCatalog, mask: u8, item: u64) -> Option<IncModRecipe> {
     let i = 0u64
     while i < cat.inc_mod_recipes.len() {
         let r = cat.inc_mod_recipes[i]
@@ -77,18 +121,59 @@ pub fn modifier_conflict(cat: TcCatalog, ti: u16, td: ToolData, candidate: u16) 
     false
 }
 
-/// Slot receipts for lapis are distinct from the older ability-slot Luck recipes.
-pub fn rank_receipt(cat: TcCatalog, me: ModEntry) -> Option<SalvageRecipe> {
-    if me.mod_idx == cat.m_luck && (me.flags & 1u8) != 0u8 {
-        return .Some(SalvageRecipe { mod_idx: me.mod_idx, slot_kind: SLOT_UPGRADE, slot_cost: 1u8 })
-    }
-    cat.find_salvage(me.mod_idx)
-}
-
-pub fn mark_lapis_rank(mut td: ToolData, mi: u16) {
+/// A reserved rank keeps its quoted price if a pack later changes or
+/// disables the schedule. Standard recipes and crystals cannot overwrite it.
+priv fn pending_payment(td: ToolData, mod_idx: u16) -> Option<ModEntry> {
     let i = 0u64
     while i < td.mod_count.to_u64() {
-        if td.mods[i].mod_idx == mi { td.mods[i].flags = td.mods[i].flags | 1u8; return }
+        let m = td.mods[i]
+        if m.mod_idx == mod_idx && m.progress > 0u16 { return .Some(m) }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn station_payment(cat: TcCatalog, rules: Progression, mask: u8, item: u64, td: ToolData) -> Option<IncModRecipe> {
+    if td.mod_count != 0u8 && lapis_units(item) != 0u16 {
+        if pending_payment(td, cat.m_luck) is .Some(m) {
+            if m.needed <= m.progress || m.level == 255u8 { return .None }
+            return .Some(lapis_recipe(cat, item, m.needed, m.level + 1u8))
+        }
+        // A pack switching back from the older recipes can leave a partly
+        // paid Killager rank. Complete it before accepting fresh Luck.
+        if rules.lapis_per_rank > 0u16 && inherited_payment(cat, mask, item) is .Some(old) {
+            if pending_payment(td, old.mod_idx).is_some() { return .Some(old) }
+        }
+    }
+    payment_recipe(cat, rules, mask, item)
+}
+
+/// Bit zero identifies incremental payment in existing saves. Bits 1 to 3
+/// remember which ranks used the three older recipes on mixed tools.
+priv fn luck_flags(flags: u8, previous: u8, incremental: bool) -> u8 {
+    if previous >= 3u8 { return if (flags & 1u8) == 0u8 { flags | 15u8 } else { flags } }
+    let bit = 2u8 << previous
+    if !incremental { return flags | bit }
+    let prior = if (flags & 1u8) == 0u8 { bit - 2u8 } else { 0u8 }
+    (flags | prior | 1u8) & ~bit
+}
+
+pub fn rank_receipt(cat: TcCatalog, me: ModEntry) -> Option<SalvageRecipe> {
+    if me.mod_idx != cat.m_luck { return cat.find_salvage(me.mod_idx) }
+    if me.level == 0u8 || me.progress > 0u16 { return .None }
+    let legacy = (me.flags & 1u8) == 0u8 || (me.level <= 3u8 && (me.flags & (1u8 << me.level)) != 0u8)
+    if !legacy { return .Some(SalvageRecipe { mod_idx: me.mod_idx, slot_kind: SLOT_UPGRADE, slot_cost: 1u8 }) }
+    if me.level == 1u8 { return .Some(SalvageRecipe { mod_idx: me.mod_idx, slot_kind: SLOT_ABILITY, slot_cost: 1u8 }) }
+    .Some(SalvageRecipe { mod_idx: me.mod_idx, slot_kind: SLOT_NONE, slot_cost: 0u8 })
+}
+
+priv fn record_luck_rank(mut td: ToolData, mi: u16, incremental: bool) {
+    let i = 0u64
+    while i < td.mod_count.to_u64() {
+        if td.mods[i].mod_idx == mi {
+            td.mods[i].flags = luck_flags(td.mods[i].flags, td.mods[i].level - 1u8, incremental)
+            return
+        }
         i += 1u64
     }
 }
@@ -106,7 +191,7 @@ pub fn crystal_cost(cat: TcCatalog, rules: Progression, ti: u16, td: ToolData, m
     }
     let mask = tool_cat_mask(cat, ti)
     if mi == cat.m_luck && rules.lapis_per_rank > 0u16 {
-        if level >= rules.luck_cap || (mask & 7u8) == 0u8 { return .None }
+        if level >= luck_limit(rules) || (mask & 7u8) == 0u8 { return .None }
         return .Some(SalvageRecipe { mod_idx: mi, slot_kind: SLOT_UPGRADE, slot_cost: 1u8 })
     }
     i = 0u64
