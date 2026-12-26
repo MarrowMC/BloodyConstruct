@@ -884,6 +884,10 @@ priv fn direct_wear(mut td: ToolData, amount: i32, maximum: i32) -> (bool, bool)
 /// Computes the display name of `(tool_idx, td)` (e.g. `"Manyullyn Pickaxe"` or `"Broken Cobalt Sword"`).
 pub fn tool_display_name(cat: TcCatalog, tool_idx: u16, td: ToolData) -> str {
     if !td.custom_name.is_empty() { return td.custom_name.clone() }
+    material_tool_name(cat, tool_idx, td)
+}
+
+priv fn material_tool_name(cat: TcCatalog, tool_idx: u16, td: ToolData) -> str {
     if tool_idx.to_u64() >= cat.tools.len() { return "Tinker Tool".clone() }
     let ti: u64 = tool_idx.to_u64()
     let tname: str = cat.tools[ti].name.clone()
@@ -940,12 +944,13 @@ pub fn build_tool_snbt(cat: TcCatalog, tool_idx: u16, td: ToolData, st: ToolStat
     }
     out.push("]}")
 
-    // 2. Display name (item_name / custom_name)
-    let nm: str = escape_snbt_str(tool_display_name(cat, tool_idx, td))
+    // Keep the underlying item name current when a named tool changes
+    // material. Otherwise a rename retains the previous head's identity.
+    let base_name = escape_snbt_str(material_tool_name(cat, tool_idx, td))
+    out.push(",\"minecraft:item_name\":{\"text\":\"${base_name}\"}")
     if !td.custom_name.is_empty() {
+        let nm = escape_snbt_str(td.custom_name)
         out.push(",\"minecraft:custom_name\":{\"text\":\"${nm}\",\"italic\":true}")
-    } else {
-        out.push(",\"minecraft:item_name\":{\"text\":\"${nm}\"}")
     }
 
     // 3. minecraft:tool (damage_per_block: 0 so vanilla NEVER destroys the tool at 0 durability!)
@@ -1396,12 +1401,23 @@ pub fn intern_tool_meta(cat: TcCatalog, tool_idx: u16, td: ToolData) -> u32 need
 }
 
 priv fn write_equipment(cat: TcCatalog, tool_idx: u16, td: ToolData, st: ToolStats) -> u32 needs { marrow.WorldWrite } {
+    merge_equipment(cat, tool_idx, td, st, false)
+}
+
+priv fn merge_equipment(cat: TcCatalog, tool_idx: u16, td: ToolData, st: ToolStats, resizing: bool) -> u32 needs { marrow.WorldWrite } {
     let ov = build_tool_mcp1_full(cat, tool_idx, td, st)
     if ov.is_empty() { return 0u32 }
     let base = marrow.WorldWrite.component_merge(td.source_meta, ov.view_of())
     if base == META_INVALID || base == 0u32 { return 0u32 }
     let snbt = build_tool_snbt(cat, tool_idx, td, st)
     let result = marrow.WorldWrite.component_intern_snbt(base, marrow.SNBT_ITEM_COMPONENTS, snbt)
+    // No opaque component may be multiplied or destroyed when a swap
+    // changes quantity. Compare the finished patch with a clean render.
+    if resizing {
+        let clean = marrow.WorldWrite.component_merge(0u32, ov.view_of())
+        if clean == META_INVALID || clean == 0u32
+            || marrow.WorldWrite.component_intern_snbt(clean, marrow.SNBT_ITEM_COMPONENTS, snbt) != result { return 0u32 }
+    }
     if result == META_INVALID { 0u32 } else { result }
 }
 
@@ -1933,10 +1949,10 @@ priv fn station_recipe(
             if traveler_relining(cat, cfg, tidx, center_td, inp, si, choice.target, rn) is .Some(result) { return result }
         }
 
-        // Replace one part on a repaired tool and return the original.
+        // Replace one part on a repaired tool. A batch of ammunition
+        // consumes the replacement without returning a whole original part.
         if cat.part_by_hash.lookup(inp.item_hash) is .Some(pi) {
-            // One projectile represents only a fraction of the parts spent on a batch.
-            if (cat.tools[tidx.to_u64()].flags & 64u32) != 0u32 { return se_fail("Rebuild ammunition as a batch") }
+            let ammo = (cat.tools[tidx.to_u64()].flags & 64u32) != 0u32
             let new_mat: u16 = part_mats[si]
             if !accepts_installation(cat, tidx.to_u64(), new_mat, pi) || choice.quality[si] > 2u8 { return se_fail("Incompatible material") }
             let target = 5u64
@@ -1976,7 +1992,23 @@ priv fn station_recipe(
             }
             if !rn.is_empty() { td.custom_name = rn }
             cons[si] = 1i32
-            let message = if td.xp < center_td.xp {
+            let quantity = 1i32
+            if ammo {
+                if after.free_upg < 0i16 || after.free_abl < 0i16 || after.free_def < 0i16 || after.free_soul < 0i16 {
+                    return se_fail("Replacement leaves too few slots")
+                }
+                let .Some((spent, count)) = ammo_swap_counts(cat, tidx.to_u64(), slots[0u64], center_td, td)
+                    else { return se_fail("Use a matching batch of loose ammunition") }
+                cons[0u64] = spent
+                quantity = count
+            }
+            let message = if ammo {
+                let batch = "Swap ${cons[0u64]} for ${quantity}"
+                if td.xp < center_td.xp {
+                    let cost = center_td.xp - td.xp
+                    "${batch}, costs ${cost} XP"
+                } else { batch }
+            } else if td.xp < center_td.xp {
                 let cost = center_td.xp - td.xp
                 "Costs ${cost} XP"
             } else {
@@ -1990,9 +2022,9 @@ priv fn station_recipe(
                 message = if td.xp < center_td.xp { "${message} + ${loss} mining XP" } else { "Costs ${loss} mining XP" }
             }
             return StationEval {
-                ok: true, tool_idx: tidx, tool_data: td, out_count: 1i32, output: .Tool, consume: cons,
-                swap_return_part: if old_mat == IDX_NONE_U16 { IDX_NONE_U16 } else { pi },
-                swap_return_mat: old_mat, swap_return_quality: old_quality,
+                ok: true, tool_idx: tidx, tool_data: td, out_count: quantity, output: .Tool, consume: cons,
+                swap_return_part: if ammo || old_mat == IDX_NONE_U16 { IDX_NONE_U16 } else { pi },
+                swap_return_mat: if ammo { IDX_NONE_U16 } else { old_mat }, swap_return_quality: if ammo { 0u8 } else { old_quality },
                 message,
             }
         }
@@ -2470,11 +2502,19 @@ pub fn intern_creative_slot_meta(slot_name: str, slot_kind: u8) -> u32 needs { m
 priv fn station_product(cat: TcCatalog, ev: StationEval) -> TcStack needs { marrow.WorldRead, marrow.WorldWrite } {
     if !ev.ok || ev.tool_idx.to_u64() >= cat.tools.len() { return TcStack.empty() }
     let base = cat.tools[ev.tool_idx.to_u64()].item_hash
+    let ammo = (cat.tools[ev.tool_idx.to_u64()].flags & 64u32) != 0u32
     let (item, mid) = match ev.output {
         .Bundle { shots } => (bundle_hash(base), bind_bundle(cat, ev.tool_idx, ev.tool_data, shots)),
         .Tipped { id } => (base, with_tip(intern_tool_meta(cat, ev.tool_idx, ev.tool_data), id)),
-        .Tool => (base, intern_tool_meta(cat, ev.tool_idx, ev.tool_data)),
+        .Tool => {
+            if ammo && ev.consume[0u64] > 0i32 && ev.consume[0u64] != ev.out_count {
+                let stats = compute_tool_stats(cat, ev.tool_idx, ev.tool_data)
+                (base, merge_equipment(cat, ev.tool_idx, ev.tool_data, stats, true))
+            } else { (base, intern_tool_meta(cat, ev.tool_idx, ev.tool_data)) }
+        },
     }
     if item == 0u64 || mid == 0u32 || mid == META_INVALID { return TcStack.empty() }
-    TcStack.new(item, mid, cat.max_stack_of(item), ev.out_count)
+    let limit = if ammo && item == base { projectile_limit(cat, item, mid) } else { cat.max_stack_of(item) }
+    if ev.out_count > limit.to_i32() { return TcStack.empty() }
+    TcStack.new(item, mid, limit, ev.out_count)
 }
