@@ -1,6 +1,7 @@
 namespace tinkersconstruct
 
 priv const EAT_TICKS: u32 = 16u32
+priv const SLURP_TICKS: u32 = 21u32
 
 @derive(Copy)
 priv struct ToolBite {
@@ -34,8 +35,30 @@ priv fn tool_bite(cat: TcCatalog, ti: u16, td: ToolData) -> Option<ToolBite> {
     .Some(ToolBite { hunger, saturation_x100: 2i32 * hunger * modifier, cost, savory: savory > 0i32, honey: honey > 0i32 })
 }
 
-priv fn begin_bite(mut st: TcLiveState, ev: marrow.EventContext, ti: u16, td: ToolData)
+priv fn can_slurp(cat: TcCatalog, pid: u32, ti: u16, td: ToolData) -> bool needs { marrow.WorldRead } {
+    let .Some((fluid, level)) = tank_ability(cat, ti, td, "slurping") else { return false }
+    let dose = FluidStack.new(fluid.fluid_hash, std.num.min(fluid.amount, SPILL_UNIT * level.to_i64()))
+    entity_dose(pid, marrow.player_entity(pid), marrow.WorldRead.player_dim(pid), dose).is_some()
+}
+
+priv fn drink_tool(mut st: TcLiveState, pid: u32, slot: u16, ti: u16, held: TcStack, td: ToolData)
+    -> u32 needs { marrow.WorldRead, marrow.WorldWrite } {
+    if st.save_blocked || td.source_meta != held.meta_id { return 0u32 }
+    let .Some((fluid, level)) = tank_ability(st.cat, ti, td, "slurping") else { return 0u32 }
+    let .Some(vit) = sling_ready(pid, held.item_hash) else { return 0u32 }
+    let creative = vit.game_mode == marrow.GAME_MODE_CREATIVE
+    let mid = spill_dose(mut st, pid, slot, held, fluid, level.to_i64(), marrow.player_entity(pid), creative)
+    if mid != 0u32 && (mid != held.meta_id || creative) {
+        marrow.WorldWrite.play_sound(full_hash("minecraft:entity.generic.drink"), 0u64, marrow.WorldRead.player_dim(pid),
+            marrow.WorldRead.player_pos(pid), 0.5f32, 1.0f32, 0u16)
+    }
+    mid
+}
+
+priv fn begin_consuming(mut st: TcLiveState, ev: marrow.EventContext, ti: u16, td: ToolData)
     -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    if st.save_blocked { return false }
+    if can_slurp(st.cat, ev.player_id, ti, td) { return start_draw(mut st, ev, .Slurp) }
     if tool_bite(st.cat, ti, td).is_none() || !marrow.WorldRead.player_can_eat(ev.player_id, false) { return false }
     start_draw(mut st, ev, .Eat)
 }
@@ -117,15 +140,19 @@ priv fn eat_tool(mut st: TcLiveState, pid: u32, slot: u16, ti: u16, before: TcSt
     .Some((next, td.broken))
 }
 
-// A separate draw can still feed the player at tick sixteen. Preserve the
-// updated stack identity for release without resetting the charge window.
-priv fn eat_during_use(mut st: TcLiveState, pid: u32, ti: u16, mut active: WeaponUse) -> bool
+// A second ability can feed the player at tick 16 or drink at tick 21
+// without resetting a draw. Release must match the paid stack.
+priv fn consume_during_use(mut st: TcLiveState, pid: u32, ti: u16, mut active: WeaponUse) -> bool
     needs { marrow.WorldRead, marrow.WorldWrite } {
-    let stop = active.action == .Eat
+    let drink = active.elapsed == SLURP_TICKS
+    let stop = if drink { active.action == .Slurp } else { active.action == .Eat }
     if weapon_use_slot(st, pid, active) is .Some(slot) {
         let td = read_tool_meta(st.cat, ti, active.meta)
-        if tool_bite(st.cat, ti, td) is .Some(bite) {
-            let held = TcStack.new(active.item, active.meta, 1u16, 1i32)
+        let held = TcStack.new(active.item, active.meta, 1u16, 1i32)
+        if drink {
+            let mid = drink_tool(mut st, pid, slot, ti, held, td)
+            if mid != 0u32 { active.meta = mid }
+        } else if tool_bite(st.cat, ti, td) is .Some(bite) {
             if eat_tool(mut st, pid, slot, ti, held, bite, false) is .Some((mid, broken)) {
                 active.meta = mid
                 if broken { stop = true }

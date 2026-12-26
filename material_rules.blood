@@ -2,21 +2,23 @@ namespace tinkersconstruct
 
 priv const MATERIAL_NO_LOOT: u32 = 16u32
 
+// Names and bit positions follow the stored material stat mask.
+priv const MATERIAL_ROLES: [str; 20] = [
+    "head", "handle", "binding", "limb", "grip", "bowstring", "plating", "maille", "shield_core", "arrow_head",
+    "arrow_shaft", "fletching", "shell", "repair", "trim", "ribcage", "laces", "slime", "cuirass", "skull",
+]
+
 priv fn role_bit(name: str) -> u32 {
-    match name {
-        "head" => 1u32, "handle" => 2u32, "binding" => 4u32,
-        "limb" => 8u32, "grip" => 16u32, "bowstring" => 32u32,
-        "plating" => 64u32, "maille" => 128u32, "shield_core" => 256u32,
-        "arrow_head" => 512u32, "arrow_shaft" => 1024u32, "fletching" => 2048u32,
-        "shell" => SHELL_ROLE, "repair" => REPAIR_ROLE, "trim" => TRIM_ROLE,
-        "ribcage" => RIBCAGE_ROLE, "laces" => LACES_ROLE,
-        "slime" => SLIME_ROLE, "cuirass" => CUIRASS_ROLE, "skull" => SKULL_ROLE,
-        _ => 0u32,
+    let i = 0u64
+    while i < MATERIAL_ROLES.len() {
+        if MATERIAL_ROLES[i] == name { return 1u32 << i.to_u32() }
+        i += 1u64
     }
+    0u32
 }
 
 priv fn read_roles(value: std.json.DocNode) -> Option<u32> {
-    if !value.is_array() || value.len() == 0u64 || value.len() > 20u64 { return .None }
+    if !value.is_array() || value.len() == 0u64 || value.len() > MATERIAL_ROLES.len() { return .None }
     let mask = 0u32
     let iter = value.elems()
     loop {
@@ -32,6 +34,12 @@ priv fn read_roles(value: std.json.DocNode) -> Option<u32> {
 // Copy gameplay stats and traits, never identity, item bindings, dedicated assets
 // or a provider's permission to shape the ingot cold at a Part Builder.
 priv fn material_from_template(m: MaterialSpec, id: str, name: str) -> MaterialSpec {
+    let groups = Vec.with_capacity<PartTrait>(m.role_traits.len())
+    let i = 0u64
+    while i < m.role_traits.len() {
+        groups.push(m.role_traits[i])
+        i += 1u64
+    }
     MaterialSpec {
         id: id.clone(), id_hash: full_hash(id), name: name.clone(), tier: m.tier,
         color_rgb: m.color_rgb, flags: 0u32, stat_mask: m.stat_mask,
@@ -43,7 +51,7 @@ priv fn material_from_template(m: MaterialSpec, id: str, name: str) -> MaterialS
         plating: m.plating, trim_durability_x100: m.trim_durability_x100,
         traits: m.traits, trait_count: m.trait_count,
         armor_traits: m.armor_traits, armor_trait_count: m.armor_trait_count,
-        part_trait: m.part_trait, armor_part_trait: m.armor_part_trait, skull_trait: m.skull_trait, armor_override: m.armor_override,
+        role_traits: move groups, armor_override: m.armor_override,
     }
 }
 
@@ -97,9 +105,9 @@ priv fn set_material_stat(mut m: MaterialSpec, key: str, n: i64) -> bool {
     true
 }
 
-priv fn set_material_traits(mut cat: TcCatalog, mi: u16, obj: std.json.DocNode, armor: bool) -> Option<str> {
+priv fn set_material_traits(mut cat: TcCatalog, mi: u16, obj: std.json.DocNode, armor: bool, role: u32) -> Option<str> {
     if !obj.is_object() || obj.len() > 4u64 { return .Some("expected up to four traits") }
-    let traits = cat.materials[mi.to_u64()].traits
+    let traits = [empty_mod_entry(); 4]
     let count = 0u64
     let iter = obj.fields()
     loop {
@@ -117,15 +125,29 @@ priv fn set_material_traits(mut cat: TcCatalog, mi: u16, obj: std.json.DocNode, 
         traits[count] = ModEntry { mod_idx: idx, level: level.to_u8(), flags: 0u8, progress: 0u16, needed: 0u16 }
         count += 1u64
     }
-    // A pack may replace one group without erasing the other group's role override.
-    if armor {
-        cat.materials[mi.to_u64()].armor_part_trait = .None
-        cat.materials[mi.to_u64()].skull_trait = .None
+    // Split a shared row when only one of its roles changes. An explicit
+    // empty row suppresses the fallback for just that part.
+    let m = mi.to_u64()
+    let keep = 0u64
+    let i = 0u64
+    while i < cat.materials[m].role_traits.len() {
+        let row = cat.materials[m].role_traits[i]
+        i += 1u64
+        if role != 0u32 { row.roles &= ~role }
+        else if armor_trait_role(row.roles) == armor { continue }
+        if row.roles != 0u32 {
+            cat.materials[m].role_traits[keep] = row
+            keep += 1u64
+        }
+    }
+    cat.materials[m].role_traits.truncate(keep)
+    if role != 0u32 {
+        cat.materials[m].role_traits.push(PartTrait { roles: role, entries: traits, count: count.to_u8(), fixed_bonus: false })
+    } else if armor {
         cat.materials[mi.to_u64()].armor_override = true
         cat.materials[mi.to_u64()].armor_traits = traits
         cat.materials[mi.to_u64()].armor_trait_count = count.to_u8()
     } else {
-        cat.materials[mi.to_u64()].part_trait = .None
         cat.materials[mi.to_u64()].traits = traits
         cat.materials[mi.to_u64()].trait_count = count.to_u8()
     }
@@ -147,6 +169,7 @@ priv fn apply_material_fields(mut cat: TcCatalog, mi: u16, mut writers: Map<str,
         let val = entry.value
         if !seen.insert(key.clone()) { return .Some("duplicate field ${key}") }
         if key == "id" || key == "layer" || key == "priority" || key == "optional" { continue }
+        if key == "role_traits" { continue }
         if key == "machine_grades" || key == "part_costs" {
             if apply_workshop_rules(mut cat, mut writers, r, key, val) is .Some(err) { return .Some(err) }
             continue
@@ -170,7 +193,15 @@ priv fn apply_material_fields(mut cat: TcCatalog, mi: u16, mut writers: Map<str,
             let .Some(flag) = val.as_bool() else { return .Some("expected boolean enabled") }
             enabled = flag
         } else if key == "traits" || key == "armor_traits" {
-            if set_material_traits(mut cat, mi, val, key == "armor_traits") is .Some(err) { return .Some(err) }
+            let armor = key == "armor_traits"
+            // Replacing a group also replaces its specific rows. Claim the
+            // affected fields, so two files cannot win by directory order.
+            for name in MATERIAL_ROLES {
+                let bit = role_bit(name)
+                if bit == REPAIR_ROLE || armor_trait_role(bit) != armor { continue }
+                if record_rule(mut cat, mut writers, r, id, "role_traits.${name}") is .Some(err) { return .Some(err) }
+            }
+            if set_material_traits(mut cat, mi, val, armor, 0u32) is .Some(err) { return .Some(err) }
         } else if key == "toughness" {
             let n = val.as_u64() ?? 0u64
             if n == 0u64 || n > 1000u64 { return .Some("toughness outside 1..1000") }
@@ -180,6 +211,22 @@ priv fn apply_material_fields(mut cat: TcCatalog, mi: u16, mut writers: Map<str,
         } else {
             let .Some(n) = val.as_i64() else { return .Some("expected numeric field ${key}") }
             if !set_material_stat(mut cat.materials[m], key, n) { return .Some("unknown or out-of-range field ${key}") }
+        }
+    }
+    // Narrow overrides in the same resource always follow broad defaults,
+    // independently of JSON member order. Track conflicts per named role.
+    if root.get("role_traits") is .Some(obj) {
+        if !obj.is_object() { return .Some("role_traits must name part roles") }
+        let roles = 0u32
+        let iter = obj.fields()
+        loop {
+            let .Some(entry) = iter.next(obj) else { break }
+            let name = entry.key_str()
+            let role = role_bit(name)
+            if role == 0u32 || role == REPAIR_ROLE || (roles & role) != 0u32 { return .Some("unknown or duplicate trait role ${name}") }
+            roles |= role
+            if record_rule(mut cat, mut writers, r, id, "role_traits.${name}") is .Some(err) { return .Some(err) }
+            if set_material_traits(mut cat, mi, entry.value, armor_trait_role(role), role) is .Some(err) { return .Some(err) }
         }
     }
     if automatic {
