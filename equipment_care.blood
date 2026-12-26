@@ -204,10 +204,31 @@ priv fn quote_station_care(cat: TcCatalog, ti: u16, td: ToolData, durability: i3
 
 @derive(Copy, Eq)
 priv enum Care {
-    Kit
+    Repair
     Slime
     Dye
     Bacon
+}
+
+// The host takes one item per occupied cell, even from a full stack.
+// Keep the original indices so an unused ingredient goes back to its owner.
+priv fn grid_materials(cat: TcCatalog, ti: u16, mut td: ToolData, ci: marrow.CraftInput,
+    tool_slot: u64, mut debit: [i32; 9]) -> i32 needs { marrow.WorldRead } {
+    if !cat.tools[ti.to_u64()].repairs.grid || td.damage <= 0i32 { return 0i32 }
+    let inputs = [TcStack.empty(); 9]
+    let n = ci.slots.len()
+    let i = 0u64
+    while i < n {
+        let sh = ci.slots[i]
+        if i != tool_slot && sh.amount > 0i64 {
+            if cat.part_by_hash.contains(sh.key.bits) || !dry_crafting_input(cat, sh) { return 0i32 }
+            inputs[i] = sh_to_stack(cat, sh).with_count(1i32)
+        }
+        i += 1u64
+    }
+    let stats = compute_tool_stats(cat, ti, td)
+    let .Ok(paid) = pay_materials(cat, ti, mut td, stats, inputs[0u64..n], mut debit[0u64..n], 0u8) else { return 0i32 }
+    paid
 }
 
 // The host consumes one item per occupied cell. Return excess ingredients
@@ -237,21 +258,24 @@ priv fn craft_equipment(cat: TcCatalog, kit_units: i32, ci: marrow.CraftInput, k
                 if color == 0u32 { return }
                 mix_pigment(mut mix, color)
             } else if count == 0i32 { first = sh_to_stack(cat, sh) }
-            else if sh.key.bits != first.item_hash { return }
+            else if kind != .Repair && sh.key.bits != first.item_hash { return }
             count += 1i32
         }
     }
     if ti == IDX_NONE_U16 || count == 0i32 { return }
     let td = read_tool_meta(cat, ti, ci.slots[tool_slot].aux_val.to_u32())
     if td.unreadable || tool_has_missing_ids(td) { return }
+    let raw = kind == .Repair && first.item_hash != tc_hash("repair_kit") && first.item_hash != tc_hash("polishing_kit")
+    let debit = [0i32; 9]
     let used = match kind {
-        .Kit => {
-            if first.item_hash != tc_hash("polishing_kit") && (first.item_hash != tc_hash("repair_kit") || count != 1i32) { return }
+        .Repair => if raw { grid_materials(cat, ti, mut td, ci, tool_slot, mut debit) } else {
+            if first.item_hash == tc_hash("repair_kit") && count != 1i32 { return }
             let .Some(pi) = cat.part_by_hash.lookup(first.item_hash) else { return }
             let material = IDX_NONE_U16
             i = 0u64
             while i < ci.slots.len() {
                 if i != tool_slot && ci.slots[i].amount > 0i64 {
+                    if ci.slots[i].key.bits != first.item_hash { return }
                     let .Some(part) = craft_loose_part(cat, ci.slots[i], pi) else { return }
                     if material != IDX_NONE_U16 && part.0 != material { return }
                     material = part.0
@@ -279,17 +303,18 @@ priv fn craft_equipment(cat: TcCatalog, kit_units: i32, ci: marrow.CraftInput, k
     if mid == 0u32 || mid == META_INVALID { return }
     let item = cat.tools[ti.to_u64()].item_hash
     let result = stack_to_sh(TcStack.new(item, mid, cat.max_stack_of(item), 1i32))
-    if used == count {
+    if used == count && !raw {
         let _ = marrow.WorldWrite.set_craft_output(result, [])
         return
     }
     let rem = [marrow.stack_handle_empty(); 9]
-    let left = used
+    // Material prices can vary by cell. Other recipes debit a uniform prefix.
+    let left = if raw { 0i32 } else { used }
     i = 0u64
     while i < ci.slots.len() {
         if i != tool_slot && ci.slots[i].amount > 0i64 {
             if left > 0i32 { left -= 1i32 }
-            else { rem[i] = ci.slots[i]; rem[i].amount = 1i64 }
+            else if debit[i] == 0i32 { rem[i] = ci.slots[i]; rem[i].amount = 1i64 }
         }
         i += 1u64
     }

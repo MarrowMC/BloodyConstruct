@@ -5,6 +5,7 @@ priv const MAX_REPAIRS: u16 = 999u16
 @derive(Copy, Eq)
 pub struct RepairPolicy {
     pub historical: bool
+    pub grid: bool
     pub limit: i16
     pub travel_item: u64
 }
@@ -16,7 +17,7 @@ priv fn default_repairs(family: str) -> RepairPolicy {
         "travelers_leggings" => tc_hash("amethyst_bronze_ingot"),
         _ => 0u64,
     }
-    RepairPolicy { historical: false, limit: -1i16, travel_item }
+    RepairPolicy { historical: false, grid: false, limit: -1i16, travel_item }
 }
 
 @budget(max_heap_allocs: 0)
@@ -66,45 +67,45 @@ priv fn pay_kits(cat: TcCatalog, ti: u16, mut td: ToolData, limit: i32, amount: 
     used
 }
 
-// The standard curve buys the minimum number of stack items. The classic
-// curve takes one item per occupied cell and prices all cells together.
-priv fn quote_material_repair(cat: TcCatalog, ti: u16, td: ToolData, stats: ToolStats,
-    slots: [TcStack; 6], limit: u64, bonus: u8, name: str) -> Option<StationEval> {
-    if td.damage <= 0i32 { return .None }
+// Both callers supply a disposable preview and one debit per input cell.
+// A zero result leaves the station free to try another recipe. A policy
+// refusal is final. Never publish a preview without a positive payment.
+priv fn pay_materials(cat: TcCatalog, ti: u16, mut td: ToolData, stats: ToolStats,
+    slots: [TcStack], mut consume: [i32], bonus: u8) -> Result<i32, str> {
+    if td.damage <= 0i32 || slots.len() != consume.len() { return .Ok(0i32) }
     let tool = cat.tools[ti.to_u64()]
     let primary = tool.primary_part.to_u64()
-    if primary >= td.mat_count.to_u64() || td.mats[primary] == IDX_NONE_U16 { return .None }
+    if primary >= td.mat_count.to_u64() || td.mats[primary] == IDX_NONE_U16 { return .Ok(0i32) }
     let policy = tool.repairs
     let travel = policy.historical && policy.travel_item != 0u64
     let material = IDX_NONE_U16
-    let next = ToolData.clone_of(td)
-    let consume = [1i32, 0i32, 0i32, 0i32, 0i32, 0i32]
     let used = 0i32
     let value = 0.0f32
-    let i = 0u64
-    while i < limit {
-        i += 1u64
+    let pos = 0u64
+    while pos < slots.len() {
+        let i = pos
+        pos += 1u64
         let slot = slots[i]
         if slot.is_empty() { continue }
-        if slot.count > slot.max_stack.to_i32() { return .None }
+        if slot.count > slot.max_stack.to_i32() { return .Ok(0i32) }
         if travel {
-            if slot.item_hash != policy.travel_item { return .None }
+            if slot.item_hash != policy.travel_item { return .Ok(0i32) }
             value += 2.0f32
             consume[i] = 1i32
         } else {
-            let row = cat.mat_item_by_hash.lookup(slot.item_hash)?
+            let .Some(row) = cat.mat_item_by_hash.lookup(slot.item_hash) else { return .Ok(0i32) }
             let input = cat.mat_items[row.to_u64()]
-            if input.value <= 0i32 || input.needed <= 0i32 || (material != IDX_NONE_U16 && input.mat_idx != material) { return .None }
+            if input.value <= 0i32 || input.needed <= 0i32 || (material != IDX_NONE_U16 && input.mat_idx != material) { return .Ok(0i32) }
             material = input.mat_idx
             if policy.historical {
-                if material != td.mats[primary] { return .None }
+                if material != td.mats[primary] { return .Ok(0i32) }
                 value += 2.0f32 * input.value.to_f32() / input.needed.to_f32()
                 consume[i] = 1i32
             } else {
                 let rate = repair_rate(cat, ti.to_u64(), td, stats.max_dur, material, input.value, input.needed)
-                if rate.points <= 0i64 { return .None }
+                if rate.points <= 0i64 { return .Ok(0i32) }
                 let available = repairs_available(policy, td.repairs, used + slot.count) - used
-                consume[i] = apply_repairs(cat, ti, mut next, stats.max_dur, rate, available, bonus, .MaterialStack).0
+                consume[i] = apply_repairs(cat, ti, mut td, stats.max_dur, rate, available, bonus, .MaterialStack).0
             }
         }
         used += consume[i]
@@ -112,13 +113,25 @@ priv fn quote_material_repair(cat: TcCatalog, ti: u16, td: ToolData, stats: Tool
     if policy.historical && used > 0i32 {
         let points = classic_repair(tool.behavior, stats.assembly_dur, stats.free_upg, td.repairs, used, value)
         if !travel && used > 1i32 && points - td.damage > points / used {
-            return .Some(se_fail("Use fewer repair inputs"))
+            return .Err("Use fewer repair inputs")
         }
-        if repairs_available(policy, td.repairs, used) < used { return .Some(se_fail("Repair limit exceeded")) }
-        if repair_stack(cat, ti, mut next, stats.max_dur, points, 1i32).0 == 0i32 { return .None }
+        if repairs_available(policy, td.repairs, used) < used { return .Err("Repair limit exceeded") }
+        if repair_stack(cat, ti, mut td, stats.max_dur, points, 1i32).0 == 0i32 { return .Ok(0i32) }
     }
-    if used == 0i32 { return .None }
-    record_repairs(policy, mut next, used)
+    record_repairs(policy, mut td, used)
+    .Ok(used)
+}
+
+priv fn quote_material_repair(cat: TcCatalog, ti: u16, td: ToolData, stats: ToolStats,
+    slots: [TcStack; 6], limit: u64, bonus: u8, name: str) -> Option<StationEval> {
+    if td.damage <= 0i32 { return .None }
+    let next = ToolData.clone_of(td)
+    let consume = [1i32, 0i32, 0i32, 0i32, 0i32, 0i32]
+    let end = limit + 1u64
+    match pay_materials(cat, ti, mut next, stats, slots[1u64..end], mut consume[1u64..end], bonus) {
+        .Err(message) => return .Some(se_fail(message)),
+        .Ok(used) => { if used == 0i32 { return .None } },
+    }
     if !name.is_empty() { next.custom_name = name.clone() }
     .Some(StationEval {
         ok: true, tool_idx: ti, tool_data: next, out_count: 1i32, output: .Tool, consume,
