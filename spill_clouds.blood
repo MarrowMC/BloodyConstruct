@@ -1,0 +1,121 @@
+namespace tinkersconstruct
+
+// Typed potion fluid contains a base brew. Resolve the effects once at
+// reload. The current ten brews have at most two timed effects. Leave
+// four slots for pack replacements and reject any incomplete reading.
+@derive(Copy, Eq)
+pub struct BrewEffects {
+    entries: [marrow.EntityEffect; 4]
+}
+
+priv fn bind_spill_effects(mut cat: TcCatalog) needs { marrow.Data, marrow.WorldRead, marrow.WorldWrite } {
+    cat.brew_effects.clear()
+    cat.spill_names.clear()
+    if read_material_registry("minecraft:mob_effect", mut cat.spill_names).is_some() {
+        cat.spill_names.clear()
+        return
+    }
+    let page = [marrow.potion_info_empty(); 64]
+    let offset = 0u32
+    while offset < 65536u32 {
+        let n = marrow.WorldRead.potion_list(offset, mut page)
+        for info in page[0u64..n.to_u64()] {
+            let .Some(id) = cat.fluid_by_brew.lookup(info.id_hash) else { continue }
+            if info.effect_count == 0u16 || info.effect_count > 4u16 || (info.flags & marrow.POTION_FLAG_INSTANT) != 0u32 { continue }
+            let base = base_brew(info.id_hash)
+            if base == 0u32 { continue }
+            let entries = [marrow.entity_effect_empty(); 4]
+            if marrow.WorldRead.item_potion_effects(full_hash("minecraft:potion"), base, mut entries) != info.effect_count.to_u32() { continue }
+            let complete = true
+            for entry in entries[0u64..info.effect_count.to_u64()] {
+                if entry.duration_ticks <= 0i32 || entry.amplifier < 0i32 || entry.amplifier > 255i32
+                    || !cat.spill_names.contains(entry.effect_hash) || instant_tip(entry.effect_hash) { complete = false; break }
+            }
+            if complete { cat.brew_effects.insert(id, BrewEffects { entries }) }
+        }
+        if n < 64u32 { break }
+        offset += n
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn status_flags(entry: marrow.EntityEffect) -> u8 {
+    let flags = 0u8
+    if (entry.flags & marrow.ENTITY_EFFECT_FLAG_AMBIENT) != 0u32 { flags |= marrow.EFFECT_APPLY_AMBIENT }
+    if (entry.flags & marrow.ENTITY_EFFECT_FLAG_VISIBLE) != 0u32 { flags |= marrow.EFFECT_APPLY_SHOW_PARTICLES }
+    if (entry.flags & marrow.ENTITY_EFFECT_FLAG_SHOW_ICON) != 0u32 { flags |= marrow.EFFECT_APPLY_SHOW_ICON }
+    flags
+}
+
+@budget(max_heap_allocs: 0)
+priv fn standard_status(id: u64, ticks: i32, amplifier: u8) -> marrow.EntityEffect {
+    marrow.EntityEffect { effect_hash: id, duration_ticks: ticks, amplifier: amplifier.to_i32(),
+        flags: marrow.ENTITY_EFFECT_FLAG_VISIBLE | marrow.ENTITY_EFFECT_FLAG_SHOW_ICON }
+}
+
+// SET raises an equal effect only to the requested rank. Keep the
+// denominator intact until rounding so a partial top-up pays once.
+priv fn bounded_status(active: [marrow.EntityEffect], entry: marrow.EntityEffect, amount: i64, limit: i64, denominator: i64) -> SpillEffect {
+    let old = 0i64
+    for status in active {
+        if status.effect_hash != entry.effect_hash { continue }
+        if status.amplifier > entry.amplifier { return .Skip }
+        if status.amplifier == entry.amplifier {
+            if status.duration_ticks < 0i32 { return .Skip }
+            old = status.duration_ticks.to_i64()
+        }
+        break
+    }
+    let duration = entry.duration_ticks.to_i64()
+    let total = std.num.min(old + duration * amount / denominator, duration * limit / denominator)
+    if total <= old || total > TC_I32_MAX { return .Skip }
+    let cost = ((total - old) * denominator + duration - 1i64) / duration
+    .Status { id: entry.effect_hash, ticks: total.to_i32(), amplifier: entry.amplifier.to_u8(), cost, flags: status_flags(entry) }
+}
+
+// The regular potion recipe scales a brew to one quarter per 50 mB.
+// Timed metal and venom clouds use their respective unscaled doses.
+priv const POTION_SCALE_MB: i64 = SPILL_UNIT * 4i64
+
+priv fn spill_cloud(cat: TcCatalog, ev: marrow.ProjectileEvent, fluid: FluidStack)
+    -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    let .Some((hi, lo)) = marrow.WorldRead.entity_uuid(ev.owner) else { return false }
+    let entries = [marrow.entity_effect_empty(); 4]
+    let denominator = SPILL_UNIT
+    if fluid.fluid_hash == tc_hash("venom") {
+        entries[0u64] = standard_status(full_hash("minecraft:poison"), 100i32, 0u8)
+        entries[1u64] = standard_status(full_hash("minecraft:strength"), 200i32, 0u8)
+    } else if cat.brew_effects.lookup(fluid.fluid_hash) is .Some(brew) {
+        entries = brew.entries
+        denominator = POTION_SCALE_MB
+    } else {
+        let .Some(recipe) = metal_spill(cat, fluid.fluid_hash) else { return false }
+        let .Timed { ids, duration, amplifier } = recipe.bonus else { return false }
+        let i = 0u64
+        while i < 3u64 && ids[i] != 0u64 {
+            entries[i] = standard_status(ids[i], duration.to_i32(), amplifier)
+            i += 1u64
+        }
+        denominator = METAL_DOSE
+    }
+    let effects = "".clone()
+    for entry in entries {
+        if entry.effect_hash == 0u64 { break }
+        let time = entry.duration_ticks.to_i64() * fluid.amount / denominator
+        if time <= 10i64 || time > TC_I32_MAX { continue }
+        let name = if entry.effect_hash == full_hash("minecraft:poison") { "minecraft:poison".clone() }
+            else if entry.effect_hash == full_hash("minecraft:strength") { "minecraft:strength".clone() }
+            else { cat.spill_names.get_cloned(entry.effect_hash) ?? "".clone() }
+        if !content.is_strict_resource_id(name) { return false }
+        let ambient = (entry.flags & marrow.ENTITY_EFFECT_FLAG_AMBIENT) != 0u32
+        let particles = (entry.flags & marrow.ENTITY_EFFECT_FLAG_VISIBLE) != 0u32
+        let icon = (entry.flags & marrow.ENTITY_EFFECT_FLAG_SHOW_ICON) != 0u32
+        let comma = if effects.is_empty() { "" } else { "," }
+        let amp = entry.amplifier
+        effects = "${effects}${comma}{id:\"${name}\",duration:${time},amplifier:${amp},ambient:${ambient},show_particles:${particles},show_icon:${icon}}"
+    }
+    if effects.is_empty() { return false }
+    let owner = potion_owner(hi, lo)
+    let tag = "{Owner:${owner},Duration:600,WaitTime:10,Radius:1.0f,RadiusOnUse:-0.5f,RadiusPerTick:-0.0016666667f,potion_contents:{custom_effects:[${effects}]}}"
+    marrow.WorldWrite.spawn_entity_nbt(ev.dim, ev.pos, full_hash("minecraft:area_effect_cloud"), tag).bits != 0u64
+}
