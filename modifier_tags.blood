@@ -1,0 +1,184 @@
+namespace tinkersconstruct
+
+// Modifier tags name effects, unlike the item tags that supply their payments.
+// Resolve tag references at catalog load so worktable and combat never walk a graph.
+priv const MODIFIER_TAG_ROOT: str = "tinkering/tags/modifiers"
+priv const BLOCK_REMOVAL: u16 = 1u16
+priv const BLOCK_EXTRACTION: u16 = 2u16
+priv const BLOCK_UPGRADE_BOOK: u16 = 4u16
+priv const BLOCK_SLOTLESS: u16 = 8u16
+priv const BLOCK_INK: u16 = 16u16
+priv const FRIEND_TAG: u16 = 32u16
+
+priv const SLIME_DEFENSE_TAG: u16 = 64u16
+priv const GEM_TAG: u16 = 128u16
+
+priv const MODIFIER_SETS: [(str, u16, str); 8] = [
+    ("remove_blacklist", BLOCK_REMOVAL, "creative_slot,stat_override"),
+    ("extract_blacklist/tools", BLOCK_EXTRACTION, "embellishment,dyed,trim,banner,rebalanced,overslime,#remove_blacklist"),
+    ("extract_blacklist/upgrade", BLOCK_UPGRADE_BOOK, "leaping,reflecting,returning"),
+    ("extract_blacklist/slotless", BLOCK_SLOTLESS, "luck,tool_belt,feather_fall"),
+    ("invisible_ink_blacklist", BLOCK_INK, "embellishment,dyed,trim,banner,creative_slot,stat_override,shiny,golden"),
+    ("slime_defense", SLIME_DEFENSE_TAG, "melee_protection,projectile_protection,fire_protection,magic_protection,blast_protection"),
+    ("gems", GEM_TAG, "diamond,emerald"),
+    ("overslime_friend", FRIEND_TAG, "overgrowth,overcast,overburn,overlord,overshield,overwield,overforced,overslime_friend,overworked"),
+]
+
+priv struct ModifierMember {
+    id: str
+    nested: bool
+    required: bool
+}
+
+priv struct ModifierSet {
+    id: str
+    layers: Vec<u64>
+    members: Vec<ModifierMember>
+    loaded: bool
+}
+
+priv struct ModifierSets {
+    ids: Map<str, u64>
+    sets: Vec<ModifierSet>
+}
+
+priv fn modifier_set(mut tags: ModifierSets, id: str) -> u64 {
+    if tags.ids.get_cloned(id) is .Some(i) { return i }
+    let i = tags.sets.len()
+    tags.ids.insert(id.clone(), i)
+    tags.sets.push(ModifierSet { id: id.clone(), layers: Vec.new<u64>(), members: Vec.new<ModifierMember>(), loaded: false })
+    i
+}
+
+priv fn read_member(node: std.json.DocNode) -> Option<ModifierMember> {
+    let id = if node.is_object() { rule_string(node, "id") } else { node.as_str()? }
+    let required = true
+    if node.is_object() {
+        if node.get("required") is .Some(value) {
+            if node.len() != 2u64 { return .None }
+            required = value.as_bool()?
+        } else if node.len() != 1u64 { return .None }
+    }
+    let nested = id.starts_with("#")
+    let name = id[(if nested { 1u64 } else { 0u64 })..id.len()]
+    if !content.is_strict_resource_id(name) { return .None }
+    .Some(ModifierMember { id: name.clone(), nested, required })
+}
+
+priv fn read_modifier_set(file: PackResource, mut members: Vec<ModifierMember>) -> Option<str> {
+    let source = "${file.file}[${file.layer}]"
+    let doc = try {
+        std.json.Doc.parse_bytes_with(file.bytes.view_of(), std.json.ParseOptions { max_depth: 8u64, surrogates: .Reject })?
+    } catch { e => return .Some("${source} invalid JSON ${e.format()}") }
+    let root = doc.root()
+    let .Some(values) = root.get("values") else { return .Some("${source} missing values") }
+    if !values.is_array() { return .Some("${source} expected a values array") }
+    if root.get("replace") is .Some(value) {
+        let .Some(replace) = value.as_bool() else { return .Some("${source} expected boolean replace") }
+        if root.len() != 2u64 { return .Some("${source} unexpected or duplicate field") }
+        if replace { members.clear() }
+    } else if root.len() != 1u64 { return .Some("${source} unexpected or duplicate field") }
+    let iter = values.elems()
+    loop {
+        let .Some(node) = iter.next(values) else { break }
+        let .Some(member) = read_member(node) else { return .Some("${source} invalid modifier tag entry") }
+        members.push(move member)
+    }
+    .None
+}
+
+// A frame holds a set and its next member. Visit each reachable set once per
+// root so shared children preserve first-occurrence order without duplicating work.
+priv fn resolve_modifier_set(mut cat: TcCatalog, files: Vec<PackResource>, mut tags: ModifierSets,
+    start: u64, policy: u16) -> Option<str> {
+    let stack = Vec.filled<(u64, u64)>(tags.sets.len(), (0u64, 0u64))
+    let state = Vec.filled<u8>(tags.sets.len(), 0u8)
+    stack[0u64] = (start, 0u64)
+    state[start] = 1u8
+    let depth = 0u64
+    loop {
+        let (i, next) = stack[depth]
+        if !tags.sets[i].loaded {
+            let layer = 0u64
+            while layer < tags.sets[i].layers.len() {
+                let fi = tags.sets[i].layers[layer]
+                if read_modifier_set(files[fi], mut tags.sets[i].members) is .Some(err) { return .Some(err) }
+                layer += 1u64
+            }
+            tags.sets[i].loaded = true
+        }
+        if next == tags.sets[i].members.len() {
+            state[i] = 2u8
+            if depth == 0u64 { break }
+            depth -= 1u64
+            continue
+        }
+        stack[depth] = (i, next + 1u64)
+        let entry = tags.sets[i].members[next]
+        let id = entry.id
+        if entry.nested {
+            let .Some(child) = tags.ids.get_cloned(id) else {
+                if entry.required { return .Some("${tags.sets[i].id} missing modifier tag #${id}") }
+                continue
+            }
+            if state[child] == 1u8 { return .Some("modifier tag cycle ${tags.sets[i].id} -> ${id}") }
+            if state[child] == 2u8 { continue }
+            state[child] = 1u8
+            depth += 1u64
+            stack[depth] = (child, 0u64)
+            continue
+        }
+        let found: Option<u16> = if id.starts_with("tconstruct:") { cat.mod_by_hash.lookup(full_hash(id[11u64..id.len()])) } else { .None }
+        let .Some(mi) = found else {
+            if entry.required { return .Some("${tags.sets[i].id} missing modifier ${id}") }
+            continue
+        }
+        let m = mi.to_u64()
+        if (cat.modifiers[m].policy & policy) != 0u16 { continue }
+        cat.modifiers[m].policy = cat.modifiers[m].policy | policy
+        if policy == FRIEND_TAG { cat.modifiers[m].coating = cat.modifiers[m].coating | SLIME_FRIEND }
+        else if policy == SLIME_DEFENSE_TAG { cat.spawn_equipment.defenses.push(mi) }
+        else if policy == GEM_TAG { cat.spawn_equipment.gems.push(mi) }
+    }
+    .None
+}
+
+priv fn compile_modifier_sets(mut cat: TcCatalog, files: Vec<PackResource>) -> Option<str> {
+    let tags = ModifierSets { ids: Map.new<str, u64>(), sets: Vec.new<ModifierSet>() }
+    for (path, _, defaults) in MODIFIER_SETS {
+        let i = modifier_set(mut tags, "tconstruct:${path}")
+        for value in defaults.split(",") {
+            if value.is_empty() { continue }
+            let nested = value.starts_with("#")
+            let key = value[(if nested { 1u64 } else { 0u64 })..value.len()]
+            tags.sets[i].members.push(ModifierMember { id: "tconstruct:${key}", nested, required: true })
+        }
+    }
+    let fi = 0u64
+    while fi < files.len() {
+        let file = files[fi].file
+        let parts = file.split(":")
+        if parts.len() != 2u64 || !parts[1u64].starts_with("${MODIFIER_TAG_ROOT}/") || !file.ends_with(".json") {
+            return .Some("invalid modifier tag path ${file}")
+        }
+        let name = parts[1u64]
+        let path = name[(MODIFIER_TAG_ROOT.len() + 1u64)..(name.len() - 5u64)]
+        let id = "${parts[0u64]}:${path}"
+        if !content.is_strict_resource_id(id) { return .Some("invalid modifier tag ${file}") }
+        let i = modifier_set(mut tags, id)
+        tags.sets[i].layers.push(fi)
+        fi += 1u64
+    }
+    let i = 0u64
+    for row in MODIFIER_SETS {
+        if resolve_modifier_set(mut cat, files, mut tags, i, row.1) is .Some(err) { return .Some(err) }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn load_modifier_sets(mut cat: TcCatalog) -> Option<str> needs { marrow.Data } {
+    let files = Vec.new<PackResource>()
+    if read_pack_resources(MODIFIER_TAG_ROOT, Set.new<u64>(), mut files) is .Some(err) { return .Some(err) }
+    compile_modifier_sets(mut cat, files)
+}
