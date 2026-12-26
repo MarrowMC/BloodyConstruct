@@ -339,7 +339,7 @@ pub fn MultiTank.move_to_bottom(mut t: MultiTank, idx: u8) -> bool {
 /// Active pending casting recipe resolution stored on a `CastingTable` or `CastingBasin`.
 @derive(Copy, Eq)
 pub struct CastJob {
-    /// `0=none, 1=item, 2=material_part, 3=composite_part, 4=tool, 5=bucket_fill, 6=container_fill, 7=tipping`.
+    /// `0=none, 1=item, 2=material_part, 3=composite_part, 4=tool, 5=copy_components, 6=container_fill, 7=tipping`.
     pub kind: u8
     /// True if input cast is consumed on completion.
     pub consume_cast: bool
@@ -793,23 +793,18 @@ priv fn match_pour(cat: TcCatalog, is_basin: bool, is_scorched: bool, cast: TcSt
     let primary = if cat.fluid_by_hash.lookup(fluid_hash) is .Some(fi) && cat.fluids[fi.to_u64()].bucket_hash == full_hash("minecraft:milk_bucket") {
         tc_hash("milk")
     } else { fluid_hash }
-    let list_len: u64 = if is_basin { cat.cast_basin.len() } else { cat.cast_table.len() }
-    let i: u64 = 0u64
-    while i < list_len {
-        let r: CastingRecipe = if is_basin { cat.cast_basin[i] } else { cat.cast_table[i] }
-        if r.fluid_hash == primary && r.cast_hash == ch {
-            return CastJob {
-                kind: 1u8, consume_cast: r.consume_cast, switch_slots: r.switch_slots,
-                fluid_hash, target_mb: r.amount, result_hash: r.result_hash, result_count: r.result_count,
-                result_key: 0u64, base_key: 0u64, quality: 0u8, cool_ticks: 0i32, cool_total: r.cool_time,
-            }
-        }
-        i += 1u64
+    let key = CastKey { mold: ch, fluid: primary }
+    let fixed = if is_basin { cat.cast_basin.lookup(key) } else { cat.cast_table.lookup(key) }
+    if fixed is .Some(recipe) {
+        if ch != 0u64 && (cast.count != 1i32 || cast.meta_id == META_INVALID) { return CastJob.empty() }
+        let job = recipe
+        job.fluid_hash = fluid_hash
+        return job
     }
 
     // 3. Material-part casting (gold/sand/red_sand cast + molten material -> tool part)
+    let i = 0u64
     if cat.find_mat_fluid(fluid_hash, IDX_NONE_U16) is .Some(mf) {
-        i = 0u64
         while i < cat.mat_cast.len() {
             let mc: MatCastRecipe = cat.mat_cast[i]
             if mc.is_basin == is_basin && mc.cast_hash == ch {
@@ -1147,8 +1142,15 @@ pub fn tick_smeltery_world(mut w: TcWorld, cat: TcCatalog, cfg: TcConfig, tick: 
                         ni += 1u64
                         continue
                     }
+                    if job.kind == COPY_CAST && !job.consume_cast && !template_matches(w.nodes[ni], cat) {
+                        ni += 1u64
+                        continue
+                    }
                     w.nodes[ni].pending_cast_quality = job.quality
-                    if job.kind == 2u8 || job.kind == 3u8 {
+                    if job.kind == 1u8 && controller_mold(w.nodes[ni].items[0u64].item_hash, job.result_hash) {
+                        w.nodes[ni].pending_cast_meta = 5u8 // controller casing
+                        ev.has_pending_meta = true
+                    } else if job.kind == 2u8 || job.kind == 3u8 {
                         w.nodes[ni].pending_cast_meta = 1u8 // part
                         w.nodes[ni].pending_cast_mat = result_mat
                         ev.has_pending_meta = true
@@ -1183,7 +1185,7 @@ pub fn tick_smeltery_world(mut w: TcWorld, cat: TcCatalog, cfg: TcConfig, tick: 
 @budget(max_heap_allocs: 0)
 priv fn commit_cast(mut n: TcNode, cat: TcCatalog, meta: u32, mut ev: TickEvents) {
     let job: CastJob = n.cast
-    let mid = if job.kind == 5u8 { n.items[0u64].meta_id } else { meta }
+    let mid = if job.kind == COPY_CAST { n.items[0u64].meta_id } else { meta }
     let output: TcStack = TcStack.new(job.result_hash, mid, cat.max_stack_of(job.result_hash), job.result_count)
     if job.consume_cast {
         n.items[0u64] = TcStack.empty()
@@ -1241,13 +1243,14 @@ priv fn cast_metadata(n: TcNode, cat: TcCatalog) -> u32 needs { marrow.WorldRead
 }
 
 // Recipes read the live mold, but a retry must retain its original saved ID.
-priv fn finish_cast_metadata(mut n: TcNode, cat: TcCatalog, cache: InventoryComponents) -> u32 needs { marrow.WorldRead, marrow.WorldWrite } {
+priv fn finish_cast_metadata(mut n: TcNode, cat: TcCatalog, cache: InventoryComponents) -> Option<u32> needs { marrow.WorldRead, marrow.WorldWrite } {
+    if n.pending_cast_meta == 5u8 { return controller_finish(n, cat) }
     let original = n.items[0u64]
-    let .Some(input) = live_stack(cache, original) else { return 0u32 }
+    let .Some(input) = live_stack(cache, original) else { return .None }
     n.items[0u64] = input
     let mid = cast_metadata(n, cat)
     n.items[0u64] = original
-    mid
+    if mid == 0u32 || mid == META_INVALID { .None } else { .Some(mid) }
 }
 
 /// Intern before spending any metal. A failed write leaves the original
@@ -1257,8 +1260,7 @@ pub fn complete_casts(mut w: TcWorld, cat: TcCatalog, mut ev: TickEvents) needs 
     let i: u64 = 0u64
     while i < w.nodes.len() {
         if w.nodes[i].pending_cast_meta != 0u8 {
-            let mid = finish_cast_metadata(mut w.nodes[i], cat, w.components)
-            if mid != 0u32 && admit_component(mut w, mid) {
+            if finish_cast_metadata(mut w.nodes[i], cat, w.components) is .Some(mid) && admit_component(mut w, mid) {
                 // Old pours can predate the consumed-base flag.
                 if cat.tool_by_hash.lookup(w.nodes[i].cast.result_hash) is .Some(ti)
                     && (slime_suit(cat.tools[ti.to_u64()].behavior) || cat.tools[ti.to_u64()].behavior == "plate_shield") {

@@ -1,0 +1,145 @@
+namespace tinkersconstruct
+
+/// Fixed casts are indexed by both inputs. Materials and part composites
+/// resolve after these recipes because their outputs depend on the mold.
+@derive(Copy, Eq, Hash)
+pub struct CastKey {
+    pub mold: u64
+    pub fluid: u64
+}
+
+// Fixed buckets transfer their components. A smithing template instead
+// keeps the original in the mold slot and copies the entire stack.
+priv const COPY_CAST: u8 = 5u8
+
+priv fn template_cast(mut table: Map<CastKey, CastJob>, mold: u64) {
+    if mold == 0u64 { return }
+    let key = CastKey { mold, fluid: tc_hash("molten_diamond") }
+    if table.contains(key) { return }
+    let job = CastJob.empty()
+    job.kind = COPY_CAST
+    job.fluid_hash = key.fluid
+    job.target_mb = 500i64
+    job.result_hash = mold
+    job.result_count = 1i32
+    job.cool_total = 186i32
+    table.insert(key, job)
+}
+
+priv fn default_templates(mut table: Map<CastKey, CastJob>) {
+    for name in ["bolt", "coast", "dune", "eye", "flow", "host", "raiser", "rib", "sentry",
+        "shaper", "silence", "snout", "spire", "tide", "vex", "ward", "wayfinder", "wild"] {
+        template_cast(mut table, full_hash("minecraft:${name}_armor_trim_smithing_template"))
+    }
+}
+
+priv fn textured_controller(item: u64) -> bool {
+    item == tc_hash("smeltery_controller") || item == tc_hash("foundry_controller")
+}
+
+priv fn controller_mold(mold: u64, result: u64) -> bool {
+    textured_controller(result) && mold != tc_hash("seared_heater") && mold != tc_hash("seared_melter")
+}
+
+// Tag expansion runs once while loading the catalog. Fixed molds take
+// precedence over replacements contributed by an overlapping pack tag.
+priv fn index_casts(mut index: Map<CastKey, CastJob>, lines: Vec<str>, basin: bool,
+    seared: Option<Vec<u64>>, scorched: Option<Vec<u64>>) {
+    let smeltery = CastJob.empty()
+    let foundry = CastJob.empty()
+    let i = 0u64
+    while i < lines.len() {
+        let fields = lines[i].split("|")
+        i += 1u64
+        if fields.len() < 8u64 { continue }
+        let mold = if fields[0u64].is_empty() { 0u64 } else { full_hash(fields[0u64]) }
+        let job = CastJob.empty()
+        job.kind = 1u8
+        job.consume_cast = parse_u32_or(fields[1u64], 0u32) != 0u32
+        job.fluid_hash = full_hash(fields[2u64])
+        job.target_mb = parse_i32_or(fields[3u64], if basin { 810i32 } else { 90i32 }).to_i64()
+        job.result_hash = full_hash(fields[4u64])
+        job.result_count = parse_i32_or(fields[5u64], 1i32)
+        job.cool_total = parse_i32_or(fields[6u64], if basin { 80i32 } else { 40i32 })
+        job.switch_slots = parse_u32_or(fields[7u64], 0u32) != 0u32
+        if basin && controller_mold(mold, job.result_hash) {
+            if seared.is_some() && job.result_hash == tc_hash("smeltery_controller") { smeltery = job; continue }
+            if scorched.is_some() && job.result_hash == tc_hash("foundry_controller") { foundry = job; continue }
+        }
+        let key = CastKey { mold, fluid: job.fluid_hash }
+        if !index.contains(key) { index.insert(key, job) }
+    }
+    if seared is .Some(keys) { brick_casts(mut index, smeltery, keys.view_of()) }
+    if scorched is .Some(keys) { brick_casts(mut index, foundry, keys.view_of()) }
+}
+
+priv fn brick_casts(mut index: Map<CastKey, CastJob>, job: CastJob, members: [u64]) {
+    if job.kind == 0u8 { return }
+    for mold in members {
+        let key = CastKey { mold, fluid: job.fluid_hash }
+        if mold != 0u64 && !index.contains(key) { index.insert(key, job) }
+    }
+}
+
+priv fn load_fixed_casts(mut cat: TcCatalog, seared: Option<Vec<u64>>, scorched: Option<Vec<u64>>) {
+    let chunks = Vec.new<str>()
+    raw_cast_table_chunks(mut chunks)
+    index_casts(mut cat.cast_table, parse_lines_of(chunks), false, .None, .None)
+    template_cast(mut cat.cast_table, full_hash("minecraft:netherite_upgrade_smithing_template"))
+    chunks.clear()
+    raw_cast_basin_chunks(mut chunks)
+    index_casts(mut cat.cast_basin, parse_lines_of(chunks), true, seared, scorched)
+}
+
+priv fn cast_tag(id: str) -> Result<Option<Vec<u64>>, str> needs { marrow.Data } {
+    let members = [0u64; 512]
+    let n = match item_tag_override(id, mut members) {
+        .Err(reason) => return .Err(reason.clone()),
+        .Ok(.None) => return .Ok(.None),
+        .Ok(.Some(count)) => count,
+    }
+    let result = Vec.with_capacity<u64>(n)
+    for key in members[0u64..n] { result.push(key) }
+    .Ok(.Some(move result))
+}
+
+priv fn bind_casts(mut cat: TcCatalog) -> Option<str> needs { marrow.Data } {
+    let seared = match cast_tag("smeltery_bricks") { .Ok(keys) => keys, .Err(err) => return .Some(err) }
+    let scorched = match cast_tag("foundry_bricks") { .Ok(keys) => keys, .Err(err) => return .Some(err) }
+    load_fixed_casts(mut cat, seared, scorched)
+    match cast_tag("minecraft:trim_templates") {
+        .Err(err) => return .Some(err),
+        .Ok(.None) => default_templates(mut cat.cast_table),
+        .Ok(.Some(keys)) => {
+            let i = 0u64
+            while i < keys.len() { template_cast(mut cat.cast_table, keys[i]); i += 1u64 }
+        },
+    }
+    .None
+}
+
+// The mold is locked for the duration of the pour. Reject altered inputs or
+// missing recipe providers before returning any copy of a component patch.
+@budget(max_heap_allocs: 0)
+priv fn template_matches(n: TcNode, cat: TcCatalog) -> bool {
+    let mold = n.items[0u64]
+    if n.kind != .CastingTable || mold.count != 1i32 || mold.meta_id == META_INVALID || mold.item_hash != n.cast.result_hash { return false }
+    let job = n.cast
+    job.cool_ticks = 0i32
+    cat.cast_table.lookup(CastKey { mold: mold.item_hash, fluid: job.fluid_hash }) == .Some(job)
+}
+
+// A pack can include a non-block ingredient. Only block items supply a
+// casing texture. A failed lookup of the block's ID or patch is retryable.
+priv fn controller_finish(n: TcNode, cat: TcCatalog) -> Option<u32> needs { marrow.WorldRead, marrow.WorldWrite } {
+    let mold = n.items[0u64]
+    if n.kind != .CastingBasin || mold.count != 1i32 || mold.meta_id == META_INVALID { return .None }
+    let job = n.cast
+    job.cool_ticks = 0i32
+    if cat.cast_basin.lookup(CastKey { mold: mold.item_hash, fluid: job.fluid_hash }) != .Some(job) { return .None }
+    let .Some(sid) = marrow.WorldRead.item_to_block(mold.item_hash) else { return .Some(0u32) }
+    let material = state_block_id(state_name_of(sid))
+    if material.len() > 120u64 || !content.is_strict_resource_id(material) { return .None }
+    let mid = table_item_meta(job.result_hash, material, false)
+    if mid == 0u32 || mid == META_INVALID { .None } else { .Some(mid) }
+}
