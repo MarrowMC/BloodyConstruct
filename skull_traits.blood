@@ -31,7 +31,7 @@ priv fn default_skull_trait(cat: TcCatalog, id: str) -> Option<PartTrait> {
 
 @derive(Copy)
 priv struct SkullBenefits {
-    boon: f32
+    boon: u8
     balm: f32
     piglin_safe: bool
     guard: bool
@@ -46,7 +46,7 @@ priv fn skull_benefits(cat: TcCatalog, ti: u16, td: ToolData) -> SkullBenefits {
         find_mod_or_none(cat.mod_by_hash, "chrysophilite"), find_mod_or_none(cat.mod_by_hash, "gold_guard"),
     ], mut ranks)
     SkullBenefits {
-        boon: if ranks[0u64] > 0u8 { 0.15f32 + 0.1f32 * ranks[0u64].to_f32() } else { 0.0f32 },
+        boon: ranks[0u64],
         balm: if ranks[1u64] > 0u8 { 0.1f32 + 0.1f32 * ranks[1u64].to_f32() } else { 0.0f32 },
         piglin_safe: ranks[2u64] >= 2u8 || ranks[3u64] >= 2u8,
         guard: ranks[3u64] > 0u8,
@@ -67,19 +67,57 @@ priv fn golden_armor(item: u64, slot: u16) -> bool {
     }
 }
 
-// The host removes effects for nonpositive durations, including -1.
-// Copy finite instances only and keep the source's presentation flags.
+@budget(max_heap_allocs: 0)
+priv fn boon_duration(rank: u8) -> f32 {
+    if rank == 0u8 { 1.0f32 } else { std.num.min(16.0f32, 1.15f32 + 0.1f32 * rank.to_f32()) }
+}
+
+// Copy the source's presentation flags. A negative duration would
+// remove the effect on the target, so leave infinite instances alone.
+priv fn copy_status(target: ai.EntityId, effect: marrow.EntityEffect, ticks: i32, extra: u8) needs { marrow.WorldWrite } {
+    if ticks <= 0i32 || effect.amplifier < 0i32 || effect.amplifier > 255i32 || !milk_curable(effect.effect_hash) { return }
+    let flags = extra
+    if (effect.flags & marrow.ENTITY_EFFECT_FLAG_AMBIENT) != 0u32 { flags |= marrow.EFFECT_APPLY_AMBIENT }
+    if (effect.flags & marrow.ENTITY_EFFECT_FLAG_VISIBLE) != 0u32 { flags |= marrow.EFFECT_APPLY_SHOW_PARTICLES }
+    if (effect.flags & marrow.ENTITY_EFFECT_FLAG_SHOW_ICON) != 0u32 { flags |= marrow.EFFECT_APPLY_SHOW_ICON }
+    let _ = marrow.WorldWrite.entity_effect_ex(target.bits, effect.effect_hash, ticks, effect.amplifier.to_u8(), flags)
+}
+
 priv fn spread_plague(attacker: ai.EntityId, victim: ai.EntityId) needs { marrow.WorldRead, marrow.WorldWrite } {
     let effects = [marrow.entity_effect_empty(); 64]
     let n = marrow.WorldRead.entity_effects(attacker, mut effects).to_u64()
     for effect in effects[0u64..n] {
-        if (effect.flags & marrow.ENTITY_EFFECT_FLAG_BENEFICIAL) != 0u32 || effect.duration_ticks <= 0i32
-            || effect.amplifier < 0i32 || effect.amplifier > 255i32 || !milk_curable(effect.effect_hash) { continue }
-        let flags = 0u8
-        if (effect.flags & marrow.ENTITY_EFFECT_FLAG_AMBIENT) != 0u32 { flags |= marrow.EFFECT_APPLY_AMBIENT }
-        if (effect.flags & marrow.ENTITY_EFFECT_FLAG_VISIBLE) != 0u32 { flags |= marrow.EFFECT_APPLY_SHOW_PARTICLES }
-        if (effect.flags & marrow.ENTITY_EFFECT_FLAG_SHOW_ICON) != 0u32 { flags |= marrow.EFFECT_APPLY_SHOW_ICON }
-        let _ = marrow.WorldWrite.entity_effect_ex(victim.bits, effect.effect_hash, effect.duration_ticks, effect.amplifier.to_u8(), flags)
+        if (effect.flags & marrow.ENTITY_EFFECT_FLAG_BENEFICIAL) == 0u32 {
+            copy_status(victim, effect, effect.duration_ticks, 0u8)
+        }
+    }
+}
+
+// Equipment publication resets the duration multiplier before rewriting
+// these effects. Do not revive a helmet grant removed in the same refresh.
+priv fn retire_boon(wearer: ai.EntityId, old: EquipmentTraits) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let factor = std.num.max(0.0f32, 1.0f32 - 0.2f32 * old.boon.to_f32())
+    let effects = [marrow.entity_effect_empty(); 64]
+    let n = marrow.WorldRead.entity_effects(wearer, mut effects).to_u64()
+    for effect in effects[0u64..n] {
+        if (effect.flags & marrow.ENTITY_EFFECT_FLAG_BENEFICIAL) == 0u32 || effect.duration_ticks <= 1i32
+            || (old.milk.is_some() && effect.effect_hash == full_hash("minecraft:resistance"))
+            || (old.revenge.is_some() && effect.effect_hash == full_hash("minecraft:strength")) { continue }
+        let ticks = std.num.max(1i32, (factor * effect.duration_ticks.to_f32()).to_i32())
+        copy_status(wearer, effect, ticks, marrow.EFFECT_APPLY_REPLACE_SHORTER)
+    }
+}
+
+// Marrow exposes air in player vitals. Never seed a mob's air from a
+// guessed maximum, or a hit on a drowning mob could refill its lungs.
+priv fn take_breath(pid: u32, ev: marrow.LivingDamagedEvent) needs { marrow.WorldRead, marrow.WorldWrite } {
+    if marrow.WorldRead.player_vitals(pid) is .Some(actor) && actor.max_air > 0i32 && actor.air < actor.max_air {
+        let refill = std.num.min(actor.air.to_i64() + 60i64, actor.max_air.to_i64())
+        if refill >= 0i64 { let _ = marrow.WorldWrite.entity_set_air_supply(ev.attacker, refill.to_i32()) }
+    }
+    if marrow.entity_player_id(ev.victim) is .Some(target) && marrow.WorldRead.player_vitals(target) is .Some(victim)
+        && victim.air > 0i32 {
+        let _ = marrow.WorldWrite.entity_set_air_supply(ev.victim, std.num.max(0i32, victim.air - 60i32))
     }
 }
 
@@ -92,19 +130,23 @@ priv fn skull_strike(st: TcLiveState, pid: u32, ev: marrow.LivingDamagedEvent)
     let .Some(ti) = st.cat.tool_by_hash.lookup(gear.item_hash) else { return }
     let td = read_tool_meta(st.cat, ti, gear.meta_id)
     if !active_armor_piece(st.cat, ti, td, 39u16) { return }
-    let ranks = [0u8; 3]
+    let ranks = [0u8; 4]
     protection_ranks(st.cat, ti, td, [find_mod_or_none(st.cat.mod_by_hash, "slow_bones"),
-        find_mod_or_none(st.cat.mod_by_hash, "withered"), find_mod_or_none(st.cat.mod_by_hash, "plague")], mut ranks)
-    if ranks[0u64] > 0u8 && ((ev.flags & marrow.COMBAT_FLAG_PROJECTILE) != 0u32 || damage_in_tag(ev.damage_type_hash, "minecraft:is_projectile")) {
+        find_mod_or_none(st.cat.mod_by_hash, "withered"), find_mod_or_none(st.cat.mod_by_hash, "plague"),
+        find_mod_or_none(st.cat.mod_by_hash, "breathtaking")], mut ranks)
+    let contact = (ranks[2u64] > 0u8 || ranks[3u64] > 0u8) && ev.direct_entity.bits == ev.attacker.bits
+        && (ev.flags & marrow.COMBAT_FLAG_DIRECT) != 0u32
+    let projectile = (ev.flags & marrow.COMBAT_FLAG_PROJECTILE) != 0u32
+        || ((ranks[0u64] > 0u8 || contact) && damage_in_tag(ev.damage_type_hash, "minecraft:is_projectile"))
+    if ranks[0u64] > 0u8 && projectile {
         status_target(ev.victim, full_hash("minecraft:slowness"), 300i32, 2u16 * ranks[0u64].to_u16())
     }
     if ranks[1u64] > 0u8 && damage_in_tag(ev.damage_type_hash, "tconstruct:protection/melee") {
         status_target(ev.victim, full_hash("minecraft:wither"), 120i32, 1u16)
     }
-    if ranks[2u64] > 0u8 && ev.direct_entity.bits == ev.attacker.bits
-        && (ev.flags & (marrow.COMBAT_FLAG_DIRECT | marrow.COMBAT_FLAG_PROJECTILE)) == marrow.COMBAT_FLAG_DIRECT
-        && !damage_in_tag(ev.damage_type_hash, "minecraft:is_projectile") {
-        spread_plague(ev.attacker, ev.victim)
+    if contact && !projectile {
+        if ranks[2u64] > 0u8 { spread_plague(ev.attacker, ev.victim) }
+        if ranks[3u64] > 0u8 { take_breath(pid, ev) }
     }
 }
 
