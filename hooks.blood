@@ -34,11 +34,14 @@ priv struct RateSlot {
 @derive(Copy, Eq)
 priv struct EquipmentTraits {
     pub mask: u32
+    pub fortune: i16
+    pub looting: i16
     pub break_speed: f32
     pub bounce: f32
     pub jumps: f32
     pub experience: f32
     pub night_vision: f32
+    pub harmful_duration: f32
 }
 
 /// Boxed persistent runtime state for `tinkersconstruct`.
@@ -1164,7 +1167,6 @@ priv fn handle_active_packet(mut st: TcLiveState, sender: u32, pkt: TcC2s) needs
                         refresh_screen_preview(mut st)
                         return
                     }
-                    play_snd(pos, "tconstruct:little_saw", 0.7f32, 1.0f32)
                     changed = true
                 } else if k == .TinkerStation || k == .TinkersAnvil || k == .ScorchedAnvil {
                     let ev: StationEval = eval_station_live(st, ni)
@@ -1273,9 +1275,10 @@ priv fn handle_active_packet(mut st: TcLiveState, sender: u32, pkt: TcC2s) needs
 
             if changed {
                 let written: u64 = 0u64
-                let all_ok: bool = true
+                // Keep room to retry every spill if the host refuses a drop.
+                let all_ok = click_drops.len() + st.world.pending_drops.len() <= TC_SAVE_MAX_DROPS.to_u64()
                 let i: u64 = 0u64
-                while i < 36u64 {
+                while all_ok && i < 36u64 {
                     if (dirty & (1u64 << i)) != 0u64 {
                         if try_write_slot(mut st, pid, i.to_u16(), inv[i]) {
                             written = written | (1u64 << i)
@@ -1306,6 +1309,10 @@ priv fn handle_active_packet(mut st: TcLiveState, sender: u32, pkt: TcC2s) needs
                         }
                     }
                     return
+                }
+                if k == .PartBuilder && zone == ZONE_RESULT {
+                    if orig_items[0u64].item_hash == tc_hash("venom_bottle") { let _ = rng_next(mut st.world.rng) }
+                    play_snd(pos, "tconstruct:little_saw", 0.7f32, 1.0f32)
                 }
                 if k == .Furnace {
                     let batch = 0u64
@@ -2427,7 +2434,7 @@ pub fn on_entity_interact() needs { marrow.Core, marrow.WorldRead, marrow.WorldW
 }
 
 /// Handles modular tool combat modifiers (`necrotic`, `lacerating`, `fiery`, `bouncy` boots, `bonk` sound, tool/armor durability).
-pub fn on_combat_damage() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite } {
+pub fn on_combat_damage() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Data } {
     let ci: marrow.CombatEventInfo = marrow.Core.combat_info()
     if (ci.flags & marrow.COMBAT_FLAG_ITEM_ENTITY) != 0u32 { return }
     let .Some(lease) = hk_claim() else { return }
@@ -2439,7 +2446,10 @@ pub fn on_combat_damage() needs { marrow.Core, marrow.WorldRead, marrow.WorldWri
         let tid: u32 = (ci.target_id & 0xFFFF_FFFFu64).to_u32()
         if tid != 0u32 {
             let boots: TcStack = sh_to_stack(sl[0u64].cat, marrow.WorldRead.player_slot_get(tid, 36u16))
-            if boots.item_hash == tc_hash("slime_boots") {
+            if boots.count == 1i32 && boots.item_hash == tc_hash("slime_boots") {
+                let .Some(ti) = sl[0u64].cat.tool_by_hash.lookup(boots.item_hash) else { return }
+                let td = read_tool_meta(sl[0u64].cat, ti, boots.meta_id)
+                if !active_armor_piece(sl[0u64].cat, ti, td, 36u16) { return }
                 marrow.WorldWrite.set_damage_out(0.0f32)
                 marrow.Core.cancel_event()
                 let _ = marrow.WorldWrite.player_set_move(tid, marrow.MOVE_ADD_IMPULSE | marrow.MOVE_NO_FALL_DAMAGE, 0.0f32, 0.65f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32)
@@ -2496,7 +2506,9 @@ pub fn on_combat_damage() needs { marrow.Core, marrow.WorldRead, marrow.WorldWri
                         if actor.game_mode == marrow.GAME_MODE_CREATIVE || actor.game_mode == marrow.GAME_MODE_SPECTATOR { return }
                         practice_use(mut sl[0u64], aid)
                         let bonus = practice_bonus(sl[0u64], aid, 2u64)
-                        let hit = direct_weapon_damage(sl[0u64].cat.tools[ti.to_u64()], ci.damage_in, actor, bonus, mut rng)
+                        let damage = ci.damage_in + sprint_bonus(sl[0u64].cat.tools[ti.to_u64()], actor, ci)
+                            + creature_damage(sl[0u64].cat, ti, td, ci)
+                        let hit = direct_weapon_damage(sl[0u64].cat.tools[ti.to_u64()], damage, actor, bonus, mut rng)
                         if hit != ci.damage_in { marrow.WorldWrite.set_damage_out(hit) }
                         let earned = earn_use(mut td, sl[0u64].cfg.progression, 1u32)
                         let (ch, _brk) = damage_tool(sl[0u64].cat, ti, mut td, 1i32, mut rng)
@@ -2514,14 +2526,45 @@ pub fn on_combat_damage() needs { marrow.Core, marrow.WorldRead, marrow.WorldWri
     }
 }
 
+/// A respawn replaces the entity even when the inventory and ID survive.
+/// Never reuse a cache of successful writes against the previous entity.
+priv fn refresh_respawned_player(mut st: TcLiveState, old: u32, pid: u32) needs { marrow.WorldRead, marrow.WorldWrite, marrow.Data } {
+    if pid == 0u32 { return }
+    let _ = st.last_traits.remove(pid)
+    if old != 0u32 && old != pid {
+        let _ = st.last_traits.remove(old)
+        if st.local_pid == old { st.local_pid = pid }
+        if practice_slot(st, old) is .Some(k) && practice_slot(st, pid).is_none() {
+            st.practice[k] = (pid, st.practice[k].1)
+        }
+        let i = 0u64
+        while i < st.players.len() {
+            if st.players[i] == old {
+                let tail = try { st.players.pop()? } catch { NotFound { .. } => break }
+                if i < st.players.len() { st.players[i] = tail }
+                break
+            }
+            i += 1u64
+        }
+    }
+    track_player(mut st, pid)
+    let now = st.server_tick
+    refresh_player_traits(mut st, pid, now, [false; 4])
+}
+
 /// Apply death drops and Severing once the host confirms death.
-pub fn on_living_death() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite } {
+pub fn on_living_death() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Data } {
     let .Some(ev) = marrow.WorldRead.living_death_event() else { return }
-    if ev.kind != marrow.LIVING_DEATH_EV_DEATH { return }
+    if ev.kind != marrow.LIVING_DEATH_EV_DEATH && ev.kind != marrow.LIVING_DEATH_EV_RESPAWN { return }
     let .Some(lease) = hk_claim() else { return }
     defer marrow.state_release<std.Box<TcLiveState>>(move lease)
     let sl: [TcLiveState] = std.Box.view_of_mut<TcLiveState>(mut lease.value)
+    if ev.kind == marrow.LIVING_DEATH_EV_RESPAWN {
+        refresh_respawned_player(mut sl[0u64], ev.old_player_id, ev.player_id)
+        return
+    }
     if (ev.flags & marrow.LIVING_DEATH_FLAG_IS_PLAYER) != 0u32 {
+        let _ = sl[0u64].last_traits.remove(ev.player_id)
         close_player_workshop(mut sl[0u64], ev.player_id)
         return
     }
@@ -3366,10 +3409,10 @@ priv fn publish_equipment_traits(mut cache: Map<u32, EquipmentTraits>, pid: u32,
     let old = previous ?? next
     let eid = marrow.player_entity(pid)
     let ok = true
-    if full || old.mask != next.mask {
+    if full || old.mask != next.mask || old.fortune != next.fortune || old.looting != next.looting {
         let managed = marrow.TRAIT_NO_AIR_MINE_PENALTY | marrow.TRAIT_NO_WATER_MINE_PENALTY
             | marrow.TRAIT_PIGLIN_SAFE | marrow.TRAIT_GAZE_DISGUISED | marrow.TRAIT_REPEL_CREEPERS | marrow.TRAIT_NO_FREEZE
-        ok = marrow.WorldWrite.entity_set_traits(eid, next.mask, managed & (~next.mask), 0i16, 0i16)
+        ok = marrow.WorldWrite.entity_set_traits(eid, next.mask, managed & (~next.mask), next.fortune, next.looting)
     }
     let scalars = [
         (marrow.TRAIT_STAT_BREAK_SPEED_MULT, old.break_speed, next.break_speed),
@@ -3377,6 +3420,7 @@ priv fn publish_equipment_traits(mut cache: Map<u32, EquipmentTraits>, pid: u32,
         (marrow.TRAIT_STAT_JUMP_COUNT, old.jumps, next.jumps),
         (marrow.TRAIT_STAT_XP_DROP_MULT, old.experience, next.experience),
         (marrow.TRAIT_STAT_NIGHT_VISION_SCALE, old.night_vision, next.night_vision),
+        (marrow.TRAIT_STAT_BAD_EFFECT_DURATION_MULT, old.harmful_duration, next.harmful_duration),
     ]
     let i = 0u64
     while i < scalars.len() {
@@ -3397,100 +3441,118 @@ priv fn tick_player_traits(mut st: TcLiveState, now: u64) needs { marrow.WorldRe
     while pi < st.players.len() {
         let pid: u32 = st.players[pi]
         pi += 1u64
-        if marrow.WorldRead.player_vitals(pid).is_none() { continue }
-        let eid = marrow.player_entity(pid)
-        let dim: i32 = marrow.WorldRead.player_dim(pid)
-        let pp: marrow.Vec3d = marrow.WorldRead.player_pos(pid)
-        let set_m: u32 = 0u32
-        let mult: f32 = 1.0f32
-        let bouncy: f32 = 0.0f32
-        let jumps: f32 = 0.0f32
-        let night = false
-        let xp_mult: f32 = 1.0f32
-
-        let as_i: u16 = 36u16
-        while as_i <= 39u16 {
-            let arm: TcStack = sh_to_stack(st.cat, marrow.WorldRead.player_slot_get(pid, as_i))
-            if !arm.is_empty() && (st.cat.tool_by_hash.lookup(arm.item_hash) is .Some(ati)) {
-                let atd: ToolData = read_tool_meta(st.cat, ati, arm.meta_id)
-                if !atd.broken {
-                    if as_i == 39u16 { night = night_vision_active(st.cat, ati, atd) }
-                    if arm.item_hash == tc_hash("slime_boots") || tool_mod_level(st.cat, ati, atd, st.cat.m_bouncy) > 0u8 {
-                        bouncy = 0.9f32
-                    }
-                    let dj: u8 = tool_mod_level(st.cat, ati, atd, st.cat.m_double_jump)
-                    if dj > 0u8 { jumps += dj.to_f32() }
-                    if tool_mod_level(st.cat, ati, atd, st.cat.m_aqua_affinity) > 0u8 { set_m = set_m | marrow.TRAIT_NO_WATER_MINE_PENALTY }
-                    if tool_mod_level(st.cat, ati, atd, st.cat.m_golden) > 0u8 { set_m = set_m | marrow.TRAIT_PIGLIN_SAFE }
-                    if tool_mod_level(st.cat, ati, atd, st.cat.m_enderman_disguise) > 0u8 { set_m = set_m | marrow.TRAIT_GAZE_DISGUISED }
-                    if tool_mod_level(st.cat, ati, atd, st.cat.m_creeper_disguise) > 0u8 { set_m = set_m | marrow.TRAIT_REPEL_CREEPERS }
-                    if tool_mod_level(st.cat, ati, atd, st.cat.m_insulated) > 0u8 { set_m = set_m | marrow.TRAIT_NO_FREEZE }
-                    let exl: u8 = tool_mod_level(st.cat, ati, atd, st.cat.m_experienced)
-                    if exl > 0u8 { xp_mult += 0.25f32 * exl.to_f32() }
-                }
-            }
-            as_i += 1u16
-        }
-
-        let sel: u32 = marrow.WorldRead.player_selected_slot(pid.to_u64())
-        if sel <= 8u32 {
-            let held: TcStack = sh_to_stack(st.cat, marrow.WorldRead.player_slot_get(pid, sel.to_u16()))
-            if !held.is_empty() && (st.cat.tool_by_hash.lookup(held.item_hash) is .Some(ti)) {
-                let td: ToolData = read_tool_meta(st.cat, ti, held.meta_id)
-                if td.broken || td.unreadable || tool_has_missing_ids(td) {
-                    mult = 0.05f32
-                } else {
-                    let ts: ToolStats = compute_tool_stats(st.cat, ti, td)
-                    let mask = st.cat.tools[ti.to_u64()].eff_mask
-                    if (mask & 15u8) != 0u8 {
-                        let skill = if (mask & 8u8) != 0u8 { 1u64 } else { 0u64 }
-                        mult += practice_bonus(st, pid, skill).to_f32() / 100.0f32
-                    }
-                    let dw: u8 = tool_mod_level(st.cat, ti, td, st.cat.m_dwarven)
-                    if dw > 0u8 && pp.y < 64.0f64 {
-                        let depth: f32 = std.num.clamp((64.0f64 - pp.y).to_f32(), 0.0f32, 128.0f32)
-                        mult += (depth / 64.0f32) * 0.5f32 * dw.to_f32()
-                    }
-                    let mom: u8 = tool_mod_level(st.cat, ti, td, st.cat.m_momentum)
-                    if mom > 0u8 {
-                        let streak: u32 = get_momentum(st, pid, now)
-                        mult += (streak.to_f32() / 32.0f32) * 0.25f32 * mom.to_f32()
-                    }
-                    let hyd: u8 = tool_mod_level(st.cat, ti, td, st.cat.m_hydraulic)
-                    if hyd > 0u8 {
-                        set_m = set_m | marrow.TRAIT_NO_WATER_MINE_PENALTY
-                        let fsid: u32 = marrow.WorldRead.get_block(dim, pp.x.to_i32(), pp.y.to_i32(), pp.z.to_i32())
-                        if state_name_of(fsid).contains("water") { mult += 0.45f32 * hyd.to_f32() }
-                    }
-                    let ls: u8 = tool_mod_level(st.cat, ti, td, st.cat.m_lightspeed)
-                    if ls > 0u8 {
-                        let (bl, _sl) = marrow.WorldRead.light_at(dim, pp.x.to_i32(), pp.y.to_i32() + 1i32, pp.z.to_i32())
-                        if bl >= 5u8 { mult += ((bl - 4u8).to_f32() / 11.0f32) * 0.35f32 * ls.to_f32() }
-                    }
-                    let sb: u8 = tool_mod_level(st.cat, ti, td, st.cat.m_stonebound)
-                    if sb > 0u8 && td.damage > 0i32 && ts.max_dur > 0i32 {
-                        let frac: f32 = std.num.clamp(td.damage.to_f32() / ts.max_dur.to_f32(), 0.0f32, 1.0f32)
-                        mult += frac * 0.4f32 * sb.to_f32()
-                    }
-                    if tool_mod_level(st.cat, ti, td, st.cat.m_airborne) > 0u8 {
-                        set_m = set_m | marrow.TRAIT_NO_AIR_MINE_PENALTY
-                    }
-                    if mining_preview(st, ti, td, pid, sel, dim, true) is .Some(area) {
-                        let seed = area.cuts[0u64]
-                        if seed.hardness > 0.05f32 {
-                            let ratio = std.num.clamp(seed.hardness / area.hardest, 0.05f32, 1.0f32)
-                            let _ = marrow.WorldWrite.player_set_break_speed_mult(eid, dim, seed.pos.x, seed.pos.y, seed.pos.z, ratio)
-                        }
-                    }
-                }
-            }
-        }
-
-        publish_equipment_traits(mut st.last_traits, pid, EquipmentTraits {
-            mask: set_m, break_speed: mult, bounce: bouncy, jumps, experience: xp_mult,
-            night_vision: if night { 1.0f32 } else { 0.0f32 },
-        })
+        refresh_player_traits(mut st, pid, now, [false; 4])
     }
+}
+
+// Slot writes can reach the host after the damage callback. Exclude freshly
+// broken pieces immediately while preserving bonuses from the rest of the set.
+priv fn refresh_player_traits(mut st: TcLiveState, pid: u32, now: u64, broken: [bool; 4]) needs { marrow.WorldRead, marrow.WorldWrite, marrow.Data } {
+    let .Some(vitals) = marrow.WorldRead.player_vitals(pid) else { return }
+    if vitals.health <= 0.0f32 { return }
+    let eid = marrow.player_entity(pid)
+    let dim: i32 = marrow.WorldRead.player_dim(pid)
+    let pp: marrow.Vec3d = marrow.WorldRead.player_pos(pid)
+    let set_m: u32 = 0u32
+    let mult: f32 = 1.0f32
+    let bouncy: f32 = 0.0f32
+    let jumps: f32 = 0.0f32
+    let night = false
+    let fortune = 0i16
+    let looting = 0i16
+    let magic = 0u8
+    let xp_mult: f32 = 1.0f32
+
+    let as_i: u16 = 36u16
+    while as_i <= 39u16 {
+        if broken[(as_i - 36u16).to_u64()] { as_i += 1u16; continue }
+        let arm: TcStack = sh_to_stack(st.cat, marrow.WorldRead.player_slot_get(pid, as_i))
+        if arm.count == 1i32 && (st.cat.tool_by_hash.lookup(arm.item_hash) is .Some(ati)) {
+            let atd: ToolData = read_tool_meta(st.cat, ati, arm.meta_id)
+            if active_armor_piece(st.cat, ati, atd, as_i) {
+                if as_i == 39u16 { night = night_vision_active(st.cat, ati, atd) }
+                if arm.item_hash == tc_hash("slime_boots") || tool_mod_level(st.cat, ati, atd, st.cat.m_bouncy) > 0u8 {
+                    bouncy = 0.9f32
+                }
+                let dj: u8 = tool_mod_level(st.cat, ati, atd, st.cat.m_double_jump)
+                if dj > 0u8 { jumps += dj.to_f32() }
+                if tool_mod_level(st.cat, ati, atd, st.cat.m_dreambound) > 0u8 { jumps += 1.0f32 }
+                let lucky = tool_mod_level(st.cat, ati, atd, st.cat.m_fortunate)
+                if lucky > 0u8 { fortune += 1i16 }
+                if lucky >= 2u8 { looting += 1i16 }
+                // Magic damage protection stacks. Duration uses only the strongest piece.
+                magic = std.num.max(magic, tool_mod_level(st.cat, ati, atd, st.cat.m_magic_protection))
+                if tool_mod_level(st.cat, ati, atd, st.cat.m_aqua_affinity) > 0u8 { set_m = set_m | marrow.TRAIT_NO_WATER_MINE_PENALTY }
+                if tool_mod_level(st.cat, ati, atd, st.cat.m_golden) > 0u8 { set_m = set_m | marrow.TRAIT_PIGLIN_SAFE }
+                if tool_mod_level(st.cat, ati, atd, st.cat.m_enderman_disguise) > 0u8 { set_m = set_m | marrow.TRAIT_GAZE_DISGUISED }
+                if tool_mod_level(st.cat, ati, atd, st.cat.m_creeper_disguise) > 0u8 { set_m = set_m | marrow.TRAIT_REPEL_CREEPERS }
+                if tool_mod_level(st.cat, ati, atd, st.cat.m_insulated) > 0u8 { set_m = set_m | marrow.TRAIT_NO_FREEZE }
+                let exl: u8 = tool_mod_level(st.cat, ati, atd, st.cat.m_experienced)
+                if exl > 0u8 { xp_mult += 0.25f32 * exl.to_f32() }
+            }
+        }
+        as_i += 1u16
+    }
+
+    let sel: u32 = marrow.WorldRead.player_selected_slot(pid.to_u64())
+    if sel <= 8u32 {
+        let held: TcStack = sh_to_stack(st.cat, marrow.WorldRead.player_slot_get(pid, sel.to_u16()))
+        if !held.is_empty() && (st.cat.tool_by_hash.lookup(held.item_hash) is .Some(ti)) {
+            let td: ToolData = read_tool_meta(st.cat, ti, held.meta_id)
+            if td.broken || td.unreadable || tool_has_missing_ids(td) {
+                mult = 0.05f32
+            } else {
+                let ts: ToolStats = compute_tool_stats(st.cat, ti, td)
+                let mask = st.cat.tools[ti.to_u64()].eff_mask
+                if (mask & 15u8) != 0u8 {
+                    let skill = if (mask & 8u8) != 0u8 { 1u64 } else { 0u64 }
+                    mult += practice_bonus(st, pid, skill).to_f32() / 100.0f32
+                }
+                let dw: u8 = tool_mod_level(st.cat, ti, td, st.cat.m_dwarven)
+                if dw > 0u8 && pp.y < 64.0f64 {
+                    let depth: f32 = std.num.clamp((64.0f64 - pp.y).to_f32(), 0.0f32, 128.0f32)
+                    mult += (depth / 64.0f32) * 0.5f32 * dw.to_f32()
+                }
+                let mom: u8 = tool_mod_level(st.cat, ti, td, st.cat.m_momentum)
+                if mom > 0u8 {
+                    let streak: u32 = get_momentum(st, pid, now)
+                    mult += (streak.to_f32() / 32.0f32) * 0.25f32 * mom.to_f32()
+                }
+                let hyd: u8 = tool_mod_level(st.cat, ti, td, st.cat.m_hydraulic)
+                if hyd > 0u8 {
+                    set_m = set_m | marrow.TRAIT_NO_WATER_MINE_PENALTY
+                    let fsid: u32 = marrow.WorldRead.get_block(dim, pp.x.to_i32(), pp.y.to_i32(), pp.z.to_i32())
+                    if state_name_of(fsid).contains("water") { mult += 0.45f32 * hyd.to_f32() }
+                }
+                let ls: u8 = tool_mod_level(st.cat, ti, td, st.cat.m_lightspeed)
+                if ls > 0u8 {
+                    let (bl, _sl) = marrow.WorldRead.light_at(dim, pp.x.to_i32(), pp.y.to_i32() + 1i32, pp.z.to_i32())
+                    if bl >= 5u8 { mult += ((bl - 4u8).to_f32() / 11.0f32) * 0.35f32 * ls.to_f32() }
+                }
+                let sb: u8 = tool_mod_level(st.cat, ti, td, st.cat.m_stonebound)
+                if sb > 0u8 && td.damage > 0i32 && ts.max_dur > 0i32 {
+                    let frac: f32 = std.num.clamp(td.damage.to_f32() / ts.max_dur.to_f32(), 0.0f32, 1.0f32)
+                    mult += frac * 0.4f32 * sb.to_f32()
+                }
+                if tool_mod_level(st.cat, ti, td, st.cat.m_airborne) > 0u8 {
+                    set_m = set_m | marrow.TRAIT_NO_AIR_MINE_PENALTY
+                }
+                if mining_preview(st, ti, td, pid, sel, dim, true) is .Some(area) {
+                    let seed = area.cuts[0u64]
+                    if seed.hardness > 0.05f32 {
+                        let ratio = std.num.clamp(seed.hardness / area.hardest, 0.05f32, 1.0f32)
+                        let _ = marrow.WorldWrite.player_set_break_speed_mult(eid, dim, seed.pos.x, seed.pos.y, seed.pos.z, ratio)
+                    }
+                }
+            }
+        }
+    }
+
+    publish_equipment_traits(mut st.last_traits, pid, EquipmentTraits {
+        mask: set_m, fortune, looting, break_speed: mult, bounce: bouncy, jumps, experience: xp_mult,
+        night_vision: if night { 1.0f32 } else { 0.0f32 },
+        harmful_duration: 1.0f32 - 0.05f32 * std.num.min(20u8, magic).to_f32(),
+    })
 }
 
 priv fn build_creative_variants(mut st: TcLiveState) needs { marrow.WorldWrite } {
@@ -3654,60 +3716,7 @@ priv fn handle_extra_craft_eval(cat: TcCatalog, ci: marrow.CraftInput, rh: u64, 
         }
         return true
     }
-    if rh == tc_hash("travelers_helmet") || rh == tc_hash("travelers_chestplate")
-        || rh == tc_hash("travelers_leggings") || rh == tc_hash("travelers_boots") || rh == tc_hash("travelers_shield") {
-        let .Some(ti) = cat.tool_by_hash.lookup(rh) else { return true }
-        let is_sh: bool = rh == tc_hash("travelers_shield")
-        if is_sh && ci.width == 3u8 && ci.height == 2u8 && n == 6u64 {
-            let c0: u64 = ci.slots[1u64].key.bits
-            let l0: u64 = ci.slots[3u64].key.bits
-            if ci.slots[0u64].key.bits == full_hash("minecraft:stick") && ci.slots[2u64].key.bits == full_hash("minecraft:stick")
-                && c0 != 0u64 && c0 == ci.slots[4u64].key.bits && l0 != 0u64 && l0 == ci.slots[5u64].key.bits {
-                if (cat.mat_item_by_hash.lookup(c0) is .Some(ci0)) && (cat.mat_item_by_hash.lookup(l0) is .Some(li0)) {
-                    let td: ToolData = ToolData.from_mats([cat.mat_items[ci0.to_u64()].mat_idx, cat.mat_items[li0.to_u64()].mat_idx, IDX_NONE_U16, IDX_NONE_U16, IDX_NONE_U16], 2u8)
-                    let mid: u32 = intern_tool_meta(cat, ti, td)
-                    if mid != 0u32 && mid != META_INVALID {
-                        let _ = marrow.WorldWrite.set_craft_output(stack_to_sh(TcStack.new(rh, mid, 1u16, 1i32)), [])
-                    }
-                }
-            }
-        } else if !is_sh && ci.width == 3u8 && ci.height == 3u8 && n == 9u64 {
-            let (c_idx, l_idx, ok_pat): (u64, u64, bool) = if rh == tc_hash("travelers_chestplate") {
-                (4u64, 0u64, ci.slots[1u64].key.bits == full_hash("minecraft:string")
-                    && ci.slots[0u64].key.bits == ci.slots[2u64].key.bits && ci.slots[0u64].key.bits == ci.slots[3u64].key.bits
-                    && ci.slots[0u64].key.bits == ci.slots[5u64].key.bits && ci.slots[0u64].key.bits == ci.slots[6u64].key.bits
-                    && ci.slots[0u64].key.bits == ci.slots[8u64].key.bits && ci.slots[4u64].key.bits == ci.slots[7u64].key.bits)
-            } else if rh == tc_hash("travelers_boots") {
-                (3u64, 6u64, ci.slots[0u64].key.bits == full_hash("minecraft:string") && ci.slots[2u64].key.bits == full_hash("minecraft:string")
-                    && marrow.stack_handle_is_empty(ci.slots[1u64]) && marrow.stack_handle_is_empty(ci.slots[4u64]) && marrow.stack_handle_is_empty(ci.slots[7u64])
-                    && ci.slots[3u64].key.bits == ci.slots[5u64].key.bits && ci.slots[6u64].key.bits == ci.slots[8u64].key.bits)
-            } else if rh == tc_hash("travelers_helmet") {
-                (6u64, 0u64, marrow.stack_handle_is_empty(ci.slots[1u64]) && marrow.stack_handle_is_empty(ci.slots[7u64])
-                    && ci.slots[0u64].key.bits == ci.slots[2u64].key.bits && ci.slots[0u64].key.bits == ci.slots[4u64].key.bits
-                    && ci.slots[6u64].key.bits == ci.slots[8u64].key.bits
-                    && (ci.slots[3u64].key.bits == full_hash("minecraft:glass_pane") || ci.slots[3u64].key.bits == tc_hash("clear_glass_pane"))
-                    && ci.slots[3u64].key.bits == ci.slots[5u64].key.bits)
-            } else {
-                (3u64, 0u64, marrow.stack_handle_is_empty(ci.slots[4u64]) && marrow.stack_handle_is_empty(ci.slots[7u64])
-                    && ci.slots[1u64].key.bits == full_hash("minecraft:string")
-                    && ci.slots[0u64].key.bits == ci.slots[2u64].key.bits && ci.slots[0u64].key.bits == ci.slots[6u64].key.bits
-                    && ci.slots[0u64].key.bits == ci.slots[8u64].key.bits && ci.slots[3u64].key.bits == ci.slots[5u64].key.bits)
-            }
-            if ok_pat {
-                let ch: u64 = ci.slots[c_idx].key.bits
-                let lh: u64 = ci.slots[l_idx].key.bits
-                if (cat.mat_item_by_hash.lookup(ch) is .Some(ci0)) && (cat.mat_item_by_hash.lookup(lh) is .Some(li0)) {
-                    let td: ToolData = ToolData.from_mats([cat.mat_items[ci0.to_u64()].mat_idx, cat.mat_items[li0.to_u64()].mat_idx, IDX_NONE_U16, IDX_NONE_U16, IDX_NONE_U16], 2u8)
-                    let mid: u32 = intern_tool_meta(cat, ti, td)
-                    if mid != 0u32 && mid != META_INVALID {
-                        let _ = marrow.WorldWrite.set_craft_output(stack_to_sh(TcStack.new(rh, mid, 1u16, 1i32)), [])
-                    }
-                }
-            }
-        }
-        return true
-    }
-    false
+    craft_traveler(cat, ci)
 }
 
 /// Handles custom projectile impacts: `glow_ball` (places `tconstruct:glow`), `efln_ball`
@@ -3763,7 +3772,7 @@ pub fn on_projectile_event(ev: marrow.ProjectileEvent) needs { marrow.Core, marr
 }
 
 /// Handles post-mitigation living damage (`thorns` reflection via `apply_damage_ex`).
-pub fn on_living_damaged(ev: marrow.LivingDamagedEvent) needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite } {
+pub fn on_living_damaged(ev: marrow.LivingDamagedEvent) needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Data } {
     if ev.damage <= 0.0f32 || ev.victim.bits == 0u64 { return }
     if ev.damage >= 2.0f32 && (ev.flags & marrow.COMBAT_FLAG_IS_EXPLOSION) != 0u32 {
         if marrow.WorldRead.entity_get(ev.victim) is .Some(target) && target.type_hash == full_hash("minecraft:ender_dragon") {
@@ -3788,25 +3797,34 @@ pub fn on_living_damaged(ev: marrow.LivingDamagedEvent) needs { marrow.Core, mar
     let sl: [TcLiveState] = std.Box.view_of_mut<TcLiveState>(mut lease.value)
     cutlass_reaction(sl[0u64], vid, vitals)
     let thorns_lv: u32 = 0u32
+    let broken = [false; 4]
+    let refresh = false
     let as_i: u16 = 36u16
     while as_i <= 39u16 {
         let arm: TcStack = sh_to_stack(sl[0u64].cat, marrow.WorldRead.player_slot_get(vid, as_i))
-        if !arm.is_empty() && (sl[0u64].cat.tool_by_hash.lookup(arm.item_hash) is .Some(ati)) {
+        if arm.count == 1i32 && (sl[0u64].cat.tool_by_hash.lookup(arm.item_hash) is .Some(ati)) {
             let atd: ToolData = read_tool_meta(sl[0u64].cat, ati, arm.meta_id)
-            if !atd.broken && !atd.unreadable && !tool_has_missing_ids(atd) {
+            if active_armor_piece(sl[0u64].cat, ati, atd, as_i) {
                 let rng = sl[0u64].world.rng
                 let changed = wear_equipped_armor(sl[0u64].cat, sl[0u64].cfg, ati, mut atd, as_i, ev, mut rng)
                 sl[0u64].world.rng = rng
                 if changed {
                     let mid = intern_tool_meta(sl[0u64].cat, ati, atd)
                     if mid != 0u32 && mid != META_INVALID {
-                        let _ = try_write_slot(mut sl[0u64], vid, as_i, TcStack.new(arm.item_hash, mid, 1u16, 1i32))
+                        if try_write_slot(mut sl[0u64], vid, as_i, TcStack.new(arm.item_hash, mid, 1u16, 1i32)) && atd.broken {
+                            broken[(as_i - 36u16).to_u64()] = true
+                            refresh = true
+                        }
                     }
                 }
                 thorns_lv += tool_mod_level(sl[0u64].cat, ati, atd, sl[0u64].cat.m_thorns).to_u32()
             }
         }
         as_i += 1u16
+    }
+    if refresh {
+        let now = sl[0u64].server_tick
+        refresh_player_traits(mut sl[0u64], vid, now, broken)
     }
     if thorns_lv > 0u32 && ev.attacker.bits != 0u64 && ev.attacker.bits != ev.victim.bits {
         let _ = marrow.WorldWrite.apply_damage_ex(ev.attacker, full_hash("minecraft:thorns"), std.num.min(8.0f32, thorns_lv.to_f32() * 1.5f32), ev.victim, 0u32, 0u8)

@@ -10,6 +10,13 @@ pub enum BuilderDetail {
         material: u16
         quality: u8
     }
+    Bolt {
+        index: u16
+        shaft: u16
+        shaft_grade: u8
+        head: u16
+        head_grade: u8
+    }
     Stencil { index: u16 }
     Design { index: u16 }
 }
@@ -30,8 +37,15 @@ pub fn BuilderProduct.stack(p: BuilderProduct, cat: TcCatalog) -> TcStack needs 
     if p.item_hash == 0u64 || p.count <= 0i32 { return TcStack.empty() }
     let mid = match p.detail {
         .Plain => { return TcStack.new(p.item_hash, 0u32, cat.max_stack_of(p.item_hash), p.count) },
-        .Design { index } => intern_stencil(cat.tools[index.to_u64()].item_hash, cat.tools[index.to_u64()].name),
-        .Stencil { index } => intern_stencil(cat.parts[index.to_u64()].item_hash, cat.parts[index.to_u64()].name),
+        .Design { index } => {
+            if index.to_u64() >= cat.tools.len() { return TcStack.empty() }
+            intern_stencil(cat.tools[index.to_u64()].item_hash, cat.tools[index.to_u64()].name)
+        },
+        .Stencil { index } => {
+            if index.to_u64() >= cat.parts.len() { return TcStack.empty() }
+            intern_stencil(cat.parts[index.to_u64()].item_hash, cat.parts[index.to_u64()].name)
+        },
+        .Bolt { index, shaft, shaft_grade, head, head_grade } => intern_bolt_core(cat, index, shaft, shaft_grade, head, head_grade),
         .Part { index, material, quality } => intern_part_meta_quality(cat, index, material, quality),
     }
     if mid == 0u32 || mid == META_INVALID { return TcStack.empty() }
@@ -65,6 +79,7 @@ priv fn no_build() -> PartBuilderEval {
 @derive(Copy)
 pub struct BuilderMenu {
     pub count: u64
+    pub pinned: Option<u64>
     pub group: Option<u64>
     pub recovery: Option<Recovery>
 }
@@ -75,7 +90,7 @@ pub fn builder_menu(cat: TcCatalog, pattern: TcStack) -> BuilderMenu {
     let group = cat.builder_groups.lookup(key)
     let shapes = if key == tc_hash("pattern") { cat.part_builder.len() } else { 0u64 }
     let fixed = if group is .Some(g) { cat.builder_items[g].len() } else { 0u64 }
-    BuilderMenu { count: shapes + fixed, group, recovery: .None }
+    BuilderMenu { count: shapes + fixed, pinned: .None, group, recovery: .None }
 }
 
 @budget(max_heap_allocs: 0)
@@ -95,7 +110,15 @@ priv fn builder_choices(cat: TcCatalog, node: TcNode) -> BuilderMenu needs { mar
     let pat = node.items[0u64]
     if pat.item_hash == tc_hash("venom_bottle") {
         let r = recoverable_parts(cat, node.items[1u64])
-        return BuilderMenu { count: r.shapes, group: .None, recovery: .Some(r) }
+        return BuilderMenu { count: r.shapes, pinned: .None, group: .None, recovery: .Some(r) }
+    }
+    if pat.item_hash == tc_hash("pattern") && pat.meta_id != 0u32 {
+        let menu = BuilderMenu { count: 0u64, pinned: .None, group: .None, recovery: .None }
+        if builder_shape(cat, stencil_key(pat)) is .Some(idx) {
+            menu.pinned = .Some(idx.to_u64())
+            menu.count = 1u64
+        }
+        return menu
     }
     builder_menu(cat, pat)
 }
@@ -105,13 +128,17 @@ pub fn BuilderMenu.icon(menu: BuilderMenu, cat: TcCatalog, slot: u64) -> u64 {
     if slot >= menu.count { return 0u64 }
     if menu.recovery is .Some(r) { return r.parts[r.indices[slot]].item_hash }
     if menu.fixed(cat, slot) is .Some(r) { return r.result_hash }
-    cat.part_builder[slot].result_hash
+    cat.part_builder[menu.pinned ?? slot].result_hash
 }
 
 pub fn BuilderMenu.description(menu: BuilderMenu, cat: TcCatalog, slot: u64) -> str {
+    if slot >= menu.count { return "".clone() }
     if menu.recovery is .Some(r) {
         if r.parts[r.indices[slot]].detail is .Part { index, material, quality } {
             return "Recover ${cat.materials[material.to_u64()].name} ${cat.parts[index.to_u64()].name}"
+        }
+        if r.parts[r.indices[slot]].detail is .Bolt { index, shaft, shaft_grade, head, head_grade } {
+            return "Recover ${cat.materials[head.to_u64()].name} with ${cat.materials[shaft.to_u64()].name} shaft"
         }
         return "Recover ingredient".clone()
     }
@@ -119,7 +146,7 @@ pub fn BuilderMenu.description(menu: BuilderMenu, cat: TcCatalog, slot: u64) -> 
         if recipe.material != IDX_NONE_U16 { return "Needs ${recipe.units(cat)} ${cat.materials[recipe.material.to_u64()].name}" }
         return "Makes ${recipe.result_count}"
     }
-    "Cost: ${cat.part_builder[slot].cost}"
+    "Cost: ${cat.part_builder[menu.pinned ?? slot].cost}"
 }
 
 @budget(max_heap_allocs: 0)
@@ -200,12 +227,12 @@ priv fn collect_builder(mut st: TcLiveState, ni: u64, mut inv: [TcStack; 36], mu
     if out.item_hash != plan.output.item_hash || out.count != plan.output.count { return false }
     let spare = plan.leftover.stack(st.cat)
     if plan.leftover.item_hash != 0u64 && spare.is_empty() { return false }
+    if !admit_component(mut st, spare.meta_id) { return false }
     if !receive_result(mut inv, mut dirty, mut cursor, out, action) { return false }
     let pattern = st.world.nodes[ni].items[0u64]
     let stock = st.world.nodes[ni].items[1u64]
     let left = pattern.with_count(pattern.count - plan.cons_pattern)
     if pattern.item_hash == tc_hash("venom_bottle") {
-        let _ = rng_next(mut st.world.rng)
         let glass = TcStack.new(full_hash("minecraft:glass_bottle"), 0u32, 64u16, 1i32)
         if left.is_empty() { left = glass }
         else if !inv_insert(mut inv, glass, mut dirty).is_empty() { drops.push(glass) }
@@ -217,7 +244,10 @@ priv fn collect_builder(mut st: TcLiveState, ni: u64, mut inv: [TcStack; 36], mu
         if old.is_empty() { st.world.nodes[ni].items[2u64] = spare }
         else if old.same_kind(spare) && old.count + spare.count <= old.max_stack.to_i32() {
             st.world.nodes[ni].items[2u64] = old.with_count(old.count + spare.count)
-        } else { drops.push(spare) }
+        } else {
+            let overflow = inv_insert(mut inv, spare, mut dirty)
+            if !overflow.is_empty() { drops.push(overflow) }
+        }
     }
     true
 }

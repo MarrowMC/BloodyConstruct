@@ -16,6 +16,10 @@ pub struct SuitMaterial {
     pub ribcage: i32
     pub shell: i32
     pub laces: i32
+    /// A stat-specific trait replaces the ordinary armor traits for that part.
+    pub part_trait: Option<(u32, u16)>
+    /// An explicit empty armor trait list also suppresses tool trait fallback.
+    pub armor_override: bool
 }
 
 // Compile the material roles once, before providers inherit and override them.
@@ -61,7 +65,7 @@ priv fn suit_material(id: str, mut roles: u32) -> SuitMaterial {
     if skull > 0i32 || (roles & (SLIME_ROLE | RIBCAGE_ROLE | SHELL_ROLE | LACES_ROLE | CUIRASS_ROLE)) != 0u32 {
         roles |= REPAIR_ROLE
     }
-    SuitMaterial { slime, skull, ribcage, shell, laces }
+    SuitMaterial { slime, skull, ribcage, shell, laces, part_trait: .None, armor_override: false }
 }
 
 @budget(max_heap_allocs: 0)
@@ -70,6 +74,42 @@ priv fn suit_part_role(id: str, inherited: u32) -> u32 {
         "laces" => LACES_ROLE, "ribcage" => RIBCAGE_ROLE,
         "shell" => SHELL_ROLE, _ => inherited,
     }
+}
+
+// A loose part and the same part worn in armor must expose the same trait.
+// A lining or trim made from that material can still use its ordinary traits.
+@budget(max_heap_allocs: 0)
+priv fn material_traits_for_role(mat: MaterialSpec, armor: bool, role: u32) -> ([ModEntry; 4], u8) {
+    if armor {
+        if mat.suit.part_trait is .Some((specific, index)) && role == specific && index != IDX_NONE_U16 {
+            let entry = ModEntry { mod_idx: index, level: 1u8, flags: 0u8, progress: 0u16, needed: 0u16 }
+            return ([entry; 4], 1u8)
+        }
+        if mat.armor_trait_count > 0u8 || mat.suit.armor_override { return (mat.armor_traits, mat.armor_trait_count) }
+    }
+    (mat.traits, mat.trait_count)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn installed_material_traits(cat: TcCatalog, ti: u64, td: ToolData, slot: u64) -> ([ModEntry; 4], u8) {
+    let armor = (cat.tools[ti].flags & 2u32) != 0u32
+    // Slime trim repeats the trait of the core at its current rank and role.
+    // Changing the core also changes the trim bonus. Color, grade and recovery
+    // still belong to the physical piece installed in position 2.
+    let source = if armor && slot == 2u64 && slime_suit(cat.tools[ti].behavior) { 0u64 } else { slot }
+    let mu = td.mats[source].to_u64()
+    if mu >= cat.materials.len() {
+        return (cat.tools[ti].traits, 0u8)
+    }
+    let role = 0u32
+    if armor && cat.materials[mu].suit.part_trait.is_some() && slime_suit(cat.tools[ti].behavior) {
+        if source == 1u64 || cat.tools[ti].behavior == "slime_wings" {
+            role = SLIME_ROLE
+        } else if station_part(cat, ti, source) is .Some(pi) && pi.to_u64() < cat.parts.len() {
+            role = cat.parts[pi.to_u64()].stat_bit
+        }
+    }
+    material_traits_for_role(cat.materials[mu], armor, role)
 }
 
 @budget(max_heap_allocs: 0)
@@ -249,7 +289,7 @@ priv fn repair_quote(cat: TcCatalog, ti: u64, td: ToolData, max_dur: i32, mat: u
 // Traveler armor uses raw lining material. A lining has no detachable item,
 // so swapping one cannot mint a free plate or a repair kit.
 priv fn traveler_relining(cat: TcCatalog, cfg: TcConfig, ti: u16, td: ToolData, input: TcStack, slot: u64, target: u8, rename: str) -> Option<StationEval> {
-    if td.mat_count != 2u8 || td.damage > 0i32 || td.broken { return .None }
+    if td.mat_count < 2u8 || td.damage > 0i32 || td.broken { return .None }
     let .Some(row) = cat.mat_item_by_hash.lookup(input.item_hash) else { return .None }
     let recipe = cat.mat_items[row.to_u64()]
     if recipe.needed <= 0i32 || recipe.value <= 0i32 || recipe.mat_idx.to_u64() >= cat.materials.len() { return .None }
@@ -261,9 +301,7 @@ priv fn traveler_relining(cat: TcCatalog, cfg: TcConfig, ti: u16, td: ToolData, 
     let part = if core && (target == 0u8 || !lining) { 0u64 } else { 1u64 }
     if target != 255u8 && target.to_u64() != part { return .None }
     if td.mats[part] == recipe.mat_idx { return .None }
-    let units = match cat.tools[ti.to_u64()].armor_slot {
-        1u8 => 3i64, 2u8 => 6i64, 3u8 => 4i64, _ => 2i64,
-    }
+    let units = traveler_units(cat.tools[ti.to_u64()].behavior, part).to_i64()
     let numerator = units * recipe.needed.to_i64()
     if numerator % recipe.value.to_i64() != 0i64 { return .None }
     let count = numerator / recipe.value.to_i64()

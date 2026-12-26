@@ -27,6 +27,139 @@ test "Blade actions use unique station recipes, layered previews, repair, marks 
     }
 }
 
+priv fn hit_creature(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, target: str, flags: u32) -> f32 needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Data } {
+    let mob = marrow.sim_add_entity(sim, target, 0i32, marrow.Vec3d { x: 8.5, y: 64.0, z: 6.5 }, 1.0f32, 2.0f32, 20.0f32)
+    let details = marrow.entity_details_empty()
+    details.flags = marrow.ED_FLAG_LIVING
+    details.type_hash = full_hash(target)
+    details.health = 20.0f32
+    marrow.sim_set_entity_details(sim, mob, .Some(details))
+    let ci = marrow.combat_event_info_empty()
+    ci.attacker_id = 1u64
+    ci.target_id = mob.bits
+    ci.flags = flags
+    ci.weapon_hash = marrow.WorldRead.player_slot_get(1u32, 0u16).key.bits
+    ci.damage_in = 5.0f32
+    marrow.sim_set_combat_info(sim, ci)
+    marrow.sim_set_damage_out(sim, ci.damage_in)
+    on_combat_damage()
+    marrow.sim_damage_out(sim)
+}
+
+test "Longsword sprint damage follows the server flag, scales the strike once and leaves Smite separate" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    marrow.sim_add_named_tag(sim, marrow.TAG_KIND_ENTITY_TYPE, "minecraft:sensitive_to_smite", [full_hash("minecraft:zombie")])
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        on_init()
+        defer reset_live_state()
+        let cat = TcCatalog.build()
+        let ti = mining_equip(cat, "longsword", 0i32)
+        let direct = marrow.COMBAT_FLAG_DIRECT
+        let source = marrow.CombatDamageExtra {
+            damage_type_hash: full_hash("minecraft:player_attack"), direct_entity: ai.EntityId { bits: 1u64 },
+        }
+        marrow.sim_set_combat_damage_extra(sim, .Some(source))
+        let .Some(current) = marrow.WorldRead.player_vitals(1u32) else { assert false; return }
+        let actor = current
+        actor.vz = 0.925f64
+        marrow.sim_set_player_vitals(sim, 1u32, .Some(actor))
+        assert hit_creature(sim, "minecraft:cow", direct) == 5.0f32
+        actor.vz = 0.0f64
+        actor.flags = marrow.PLAYER_FLAG_SPRINTING
+        marrow.sim_set_player_vitals(sim, 1u32, .Some(actor))
+        assert hit_creature(sim, "minecraft:cow", direct) == 7.5f32
+        let held = marrow.WorldRead.player_slot_get(1u32, 0u16)
+        let td = read_tool_meta(cat, ti, held.aux_val.to_u32())
+        assert td.xp == 2u32 && td.damage == 2i32
+        // If DamageSource omitted the weapon, Marrow reports its type hash.
+        let swing = marrow.Core.combat_info()
+        swing.weapon_hash = source.damage_type_hash
+        assert sprint_bonus(cat.tools[ti.to_u64()], actor, swing) == 2.5f32
+        swing.weapon_hash = tc_hash("rapier")
+        assert sprint_bonus(cat.tools[ti.to_u64()], actor, swing) == 0.0f32
+        assert tool_add_mod(mut td, cat.m_smite, 1u8)
+        held.aux_val = intern_tool_meta(cat, ti, td).to_u64()
+        assert marrow.WorldWrite.set_player_slot(1u32, 0u16, held)
+        assert hit_creature(sim, "minecraft:zombie", direct | marrow.COMBAT_FLAG_FULL_STRENGTH) == 14.5f32
+        assert hit_creature(sim, "minecraft:cow", direct | marrow.COMBAT_FLAG_PROJECTILE) == 5.0f32
+        source.damage_type_hash = full_hash("minecraft:thorns")
+        marrow.sim_set_combat_damage_extra(sim, .Some(source))
+        assert hit_creature(sim, "minecraft:cow", direct) == 5.0f32
+        source.damage_type_hash = full_hash("minecraft:player_attack")
+        marrow.sim_set_combat_damage_extra(sim, .Some(source))
+        let _ = mining_equip(cat, "rapier", 0i32)
+        assert hit_creature(sim, "minecraft:cow", direct) == 5.0f32
+    }
+}
+
+test "Creature damage applies innate Smite once to direct attacks against tagged creatures" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    marrow.sim_add_named_tag(sim, marrow.TAG_KIND_ENTITY_TYPE, "minecraft:sensitive_to_smite",
+        [full_hash("minecraft:zombie"), full_hash("arc:wraith")])
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        on_init()
+        defer reset_live_state()
+        let cat = TcCatalog.build()
+        let ti = mining_equip(cat, "sledge_hammer", 0i32)
+        let td = ToolData.default_for(cat, ti)
+        assert tool_mod_level(cat, ti, td, cat.m_smite) == 2u8
+        let item = build_tool_snbt(cat, ti, td, compute_tool_stats(cat, ti, td))
+        assert !item.contains("minecraft:smite")
+        let direct = marrow.COMBAT_FLAG_DIRECT
+        assert hit_creature(sim, "minecraft:zombie", direct) == 19.0f32
+        assert hit_creature(sim, "arc:wraith", direct) == 19.0f32
+        assert hit_creature(sim, "minecraft:cow", direct) == 5.0f32
+        assert hit_creature(sim, "minecraft:zombie", direct | marrow.COMBAT_FLAG_PROJECTILE) == 5.0f32
+        let _ = mining_equip(cat, "mace", 0i32)
+        assert hit_creature(sim, "minecraft:zombie", direct) == 12.0f32
+    }
+}
+
+test "Creature damage preserves paid fractions, ignores disabled ranks and keeps Bane off other targets" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    marrow.sim_add_named_tag(sim, marrow.TAG_KIND_ENTITY_TYPE, "minecraft:sensitive_to_smite", [full_hash("minecraft:skeleton")])
+    marrow.sim_add_named_tag(sim, marrow.TAG_KIND_ENTITY_TYPE, "minecraft:sensitive_to_bane_of_arthropods", [full_hash("minecraft:spider")])
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        on_init()
+        defer reset_live_state()
+        let cat = TcCatalog.build()
+        let .Some(ti) = cat.tool_by_hash.lookup(tc_hash("pickaxe")) else { assert false; return }
+        let cfg = TcConfig.defaults()
+        let smite = offer_payment(cat, cfg, ToolData.default_for(cat, ti), "minecraft:glistering_melon_slice", 2i32)
+        assert smite.ok && smite.tool_data.mods[0u64].mod_idx == cat.m_smite
+        let bane = offer_payment(cat, cfg, smite.tool_data, "minecraft:fermented_spider_eye", 15i32)
+        assert bane.ok && bane.tool_data.mods[1u64].mod_idx == cat.m_bane
+        let td = ToolData.clone_of(bane.tool_data)
+        let item = build_tool_snbt(cat, ti, td, compute_tool_stats(cat, ti, td))
+        assert !item.contains("minecraft:bane_of_arthropods") && !item.contains("minecraft:smite")
+        let held = TcStack.new(tc_hash("pickaxe"), intern_tool_meta(cat, ti, td), 1u16, 1i32)
+        assert marrow.WorldWrite.set_player_slot(1u32, 0u16, stack_to_sh(held))
+        let direct = marrow.COMBAT_FLAG_DIRECT
+        let amount = hit_creature(sim, "minecraft:skeleton", direct)
+        assert amount > 7.79f32 && amount < 7.81f32
+        assert hit_creature(sim, "minecraft:spider", direct) == 12.0f32
+        assert hit_creature(sim, "minecraft:creeper", direct) == 12.0f32
+        assert hit_creature(sim, "minecraft:cow", direct) == 5.0f32
+        let saved = marrow.WorldRead.player_slot_get(1u32, 0u16)
+        let after = read_tool_meta(cat, ti, saved.aux_val.to_u32())
+        assert after.mods[0u64].progress == 2u16 && after.mods[0u64].needed == 5u16
+        after.disabled_mask = 3u32
+        held.meta_id = intern_tool_meta(cat, ti, after)
+        assert marrow.WorldWrite.set_player_slot(1u32, 0u16, stack_to_sh(held))
+        assert hit_creature(sim, "minecraft:spider", direct) == 5.0f32
+        assert hit_creature(sim, "minecraft:skeleton", direct) == 5.0f32
+    }
+}
+
 test "Blade actions require firm ground and only the rapier retreats immediately" {
     let vit = marrow.player_vitals_empty()
     vit.health = 20.0f32

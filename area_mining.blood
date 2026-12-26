@@ -4,6 +4,41 @@ namespace tinkersconstruct
 /// The recorded parent prevents a changed or protected link from being crossed.
 priv const AREA_LIMIT: u64 = 32u64
 
+// Half-width of each row, from the center out. A negative width omits
+// that row. Mirror both axes so the 32-cut ceiling never clips one side.
+// A native face starts one step ahead. Tree cutting has its own selector.
+@budget(max_heap_allocs: 0)
+priv fn mining_face(kind: u8, expanded: u8) -> [i32; 4] {
+    let step = expanded.to_u16() + (if kind == 1u8 || kind == 2u8 { 1u16 } else { 0u16 })
+    match step {
+        0u16 => [0i32, -1i32, -1i32, -1i32],
+        1u16 => [1i32, 1i32, -1i32, -1i32],
+        2u16 => [2i32, 2i32, -1i32, -1i32],
+        3u16 => [2i32, 2i32, 2i32, -1i32],
+        4u16 => [3i32, 2i32, 2i32, -1i32],
+        5u16 => [3i32, 2i32, 2i32, 0i32],
+        _ => [3i32, 3i32, 2i32, 0i32],
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn vein_limit(expanded: u8) -> u64 {
+    std.num.min(AREA_LIMIT, 8u64 + 4u64 * expanded.to_u64())
+}
+
+priv fn mining_extent_line(kind: u8, expanded: u8) -> str {
+    let rows = mining_face(kind, expanded)
+    let count = 1i32 + 2i32 * rows[0u64]
+    let i = 1u64
+    while i < rows.len() && rows[i] >= 0i32 {
+        count += 2i32 * (1i32 + 2i32 * rows[i])
+        i += 1u64
+    }
+    if kind == 3u8 { return "Non-log face up to ${count} matching blocks" }
+    if kind == 2u8 { return "Face up to ${count} blocks, veins up to ${vein_limit(expanded) + 1u64}" }
+    "Face up to ${count} blocks"
+}
+
 @derive(Copy)
 priv struct MiningCut {
     pos: BlockCoord
@@ -110,18 +145,24 @@ priv fn mining_candidate(w: TcWorld, strike: MiningStrike, p: BlockCoord, state:
 }
 
 priv fn mining_tag(hash: u64, family: str) -> bool needs { marrow.Data } {
+    mining_membership(hash, family) ?? false
+}
+
+// A missing or truncated tag listing cannot prove a broad axe is clear of logs.
+priv fn mining_membership(hash: u64, family: str) -> Option<bool> needs { marrow.Data } {
     let names = [0u8; 4096]
     let n = marrow.Data.entry_tags(marrow.TAG_KIND_BLOCK, hash, mut names)
-    if n <= 0i64 || n > names.len().to_i64() { return false }
-    let text = try { std.text.from_utf8_slice(names[0u64..n.to_u64()])? } catch { std.Malformed { .. } => return false }
+    if n < 0i64 || n > names.len().to_i64() { return .None }
+    if n == 0i64 { return .Some(false) }
+    let text = try { std.text.from_utf8_slice(names[0u64..n.to_u64()])? } catch { std.Malformed { .. } => return .None }
     let tags = text.lines()
     for tag in tags {
-        if tag == family { return true }
+        if tag == family { return .Some(true) }
         if family == "c:ores" && (tag.starts_with("c:ores/") || (tag.starts_with("minecraft:") && tag.ends_with("_ores"))) {
-            return true
+            return .Some(true)
         }
     }
-    false
+    .Some(false)
 }
 
 priv fn tree_crown(top: BlockCoord) -> bool needs { marrow.WorldRead, marrow.Data } {
@@ -143,7 +184,7 @@ priv fn tree_crown(top: BlockCoord) -> bool needs { marrow.WorldRead, marrow.Dat
     false
 }
 
-priv fn extend_mining_area(mut area: MiningArea, w: TcWorld, p: BlockCoord, parent: u64, connected: bool, trunk: u64) needs { marrow.WorldRead } {
+priv fn extend_mining_area(mut area: MiningArea, w: TcWorld, p: BlockCoord, parent: u64, connected: bool, same_block: u64) needs { marrow.WorldRead } {
     if area.count > AREA_LIMIT || !mining_loaded(p) { return }
     let state = marrow.WorldRead.get_block(p.dim, p.x, p.y, p.z)
     if state == 0u32 || state == marrow.BLOCK_UNLOADED { return }
@@ -153,9 +194,11 @@ priv fn extend_mining_area(mut area: MiningArea, w: TcWorld, p: BlockCoord, pare
             if area.cuts[i].pos == p { return }
             i += 1u64
         }
-        // Ore grades are exact states. A branch may have a different log axis.
-        if state != area.cuts[0u64].state && (trunk == 0u64 || state_block_hash(state) != trunk) { return }
     }
+    // Veins require the exact ore grade. Axes accept different orientations
+    // of one block type, so a plank face cannot include a neighboring log.
+    if state != area.cuts[0u64].state && (connected || same_block != 0u64)
+        && (same_block == 0u64 || state_block_hash(state) != same_block) { return }
     if mining_candidate(w, area.strike, p, state, area.cuts[0u64].hardness, parent) is .Some(cut) {
         area.cuts[area.count] = cut
         area.count += 1u64
@@ -167,14 +210,13 @@ priv fn select_mining_area(w: TcWorld, strike: MiningStrike, pos: BlockCoord, st
     if marrow.WorldRead.get_block(pos.dim, pos.x, pos.y, pos.z) != state { return .None }
     let .Some(seed) = mining_candidate(w, strike, pos, state, -1.0f32, 0u64) else { return .None }
     let area = MiningArea { strike, cuts: [seed; 33], count: 1u64, hardest: seed.hardness }
-    let tree = strike.kind == 3u8
+    let axe = if strike.kind == 3u8 { state_block_hash(state) } else { 0u64 }
+    let tree = if axe != 0u64 { mining_membership(axe, "minecraft:logs")? } else { false }
     let vein = strike.kind == 2u8 && mining_tag(state_block_hash(state), "c:ores")
     if tree || vein {
-        let trunk = if tree { state_block_hash(state) } else { 0u64 }
-        if tree && !mining_tag(trunk, "minecraft:logs") { return .None }
         // Prove the canopy before applying the wear cap. A worn axe can still
         // cut the next log without being able to reach the crown in one swing.
-        let limit = if tree { AREA_LIMIT } else { std.num.min(strike.limit, 8u64 + 4u64 * strike.expanded.to_u64()) }
+        let limit = if tree { AREA_LIMIT } else { std.num.min(strike.limit, vein_limit(strike.expanded)) }
         let top = pos
         let parent = 0u64
         while parent < area.count && area.count <= limit {
@@ -183,7 +225,7 @@ priv fn select_mining_area(w: TcWorld, strike: MiningStrike, pos: BlockCoord, st
             while dir < 6u8 && area.count <= limit {
                 let p = at.step(dir)
                 let before = area.count
-                extend_mining_area(mut area, w, p, parent, true, trunk)
+                extend_mining_area(mut area, w, p, parent, true, axe)
                 if area.count > before && p.y > top.y { top = p }
                 dir += 1u8
             }
@@ -193,18 +235,29 @@ priv fn select_mining_area(w: TcWorld, strike: MiningStrike, pos: BlockCoord, st
         area.count = std.num.min(area.count, strike.limit + 1u64)
     } else {
         if face > 5u8 { return .None }
-        let radius = if strike.kind != 0u8 && strike.expanded >= 2u8 { 2i32 } else { 1i32 }
+        let rows = mining_face(strike.kind, strike.expanded)
+        let radius = rows[0u64]
+        if radius == 0i32 { return .None }
+        // On the floor or ceiling the wide axis lies across the player's view.
+        let rotate = false
+        if face <= 1u8 && rows[radius.to_u64()] != radius {
+            let .Some((_, yaw, _)) = marrow.WorldRead.player_pose(strike.player) else { return .None }
+            if !std.f32.is_finite(yaw) { return .None }
+            rotate = (floor_f64_i32(yaw.to_f64() / 90.0f64 + 0.5f64) & 1i32) != 0i32
+        }
         let ring = 1i32
         while ring <= radius && area.count <= strike.limit {
             let a = -ring
             while a <= ring && area.count <= strike.limit {
                 let b = -ring
                 while b <= ring && area.count <= strike.limit {
-                    if a == -ring || a == ring || b == -ring || b == ring {
-                        let p = if face <= 1u8 { pos.offset(a, 0i32, b) }
+                    let width = rows[(if b < 0i32 { -b } else { b }).to_u64()]
+                    if a >= -width && a <= width && (a == -ring || a == ring || b == -ring || b == ring) {
+                        let p = if rotate { pos.offset(b, 0i32, a) }
+                            else if face <= 1u8 { pos.offset(a, 0i32, b) }
                             else if face <= 3u8 { pos.offset(a, b, 0i32) }
                             else { pos.offset(0i32, b, a) }
-                        extend_mining_area(mut area, w, p, 0u64, false, 0u64)
+                        extend_mining_area(mut area, w, p, 0u64, false, axe)
                     }
                     b += 1i32
                 }
