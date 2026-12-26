@@ -1,5 +1,119 @@
 namespace tinkersconstruct
 
+/// One active item use per player. Each tick comes from Marrow's server-side
+/// use lifecycle and names the actual hand and item, including its components.
+@derive(Copy, Eq)
+pub struct WeaponUse {
+    pub item: u64
+    pub meta: u32
+    pub hand: u8
+    pub tick: u64
+    pub remaining: u32
+    pub elapsed: u32
+}
+
+priv const WEAPON_USE_TICKS: u32 = 72_000u32
+
+/// The host may stop delivering use ticks on a slot switch. A new sequence
+/// cannot inherit elapsed time from a different hand, stack or earlier session.
+@budget(max_heap_allocs: 0)
+priv fn current_weapon_use(previous: WeaponUse, ev: marrow.EventContext, now: u64) -> bool {
+    previous.item == ev.item_hash && previous.meta == ev.meta_id && previous.hand == ev.hand
+        && now >= previous.tick && now - previous.tick <= 1u64
+}
+
+@budget(max_heap_allocs: 0)
+priv fn next_weapon_use(previous: Option<WeaponUse>, ev: marrow.EventContext, now: u64) -> WeaponUse {
+    let elapsed = 1u32
+    if previous is .Some(last) && current_weapon_use(last, ev, now) {
+        if last.remaining == ev.block_state_id && last.tick == now { return last }
+        if last.remaining > 0u32 && last.remaining - 1u32 == ev.block_state_id && last.tick < now {
+            elapsed = std.num.min(last.elapsed + 1u32, WEAPON_USE_TICKS)
+        }
+    }
+    WeaponUse {
+        item: ev.item_hash, meta: ev.meta_id, hand: ev.hand, tick: now,
+        remaining: ev.block_state_id, elapsed,
+    }
+}
+
+priv fn still_wielded(cat: TcCatalog, pid: u32, ti: u16, active: WeaponUse) -> bool needs { marrow.WorldRead } {
+    let slot = if active.hand == 1u8 { HK_OFFHAND_SLOT } else {
+        let selected = marrow.WorldRead.player_selected_slot(pid.to_u64())
+        if selected > 8u32 { return false }
+        selected.to_u16()
+    }
+    let held = marrow.WorldRead.player_slot_get(pid, slot)
+    if held.amount != 1i64 || held.key.bits != active.item || held.aux_val != active.meta.to_u64() { return false }
+    let td = read_tool_meta(cat, ti, active.meta)
+    !td.broken && !td.unreadable && !tool_has_missing_ids(td)
+}
+
+/// The charge count is observed, never reconstructed from a client duration.
+/// A release consumes the record before effects are issued, even on refusal.
+priv fn weapon_use_event(ev: marrow.EventContext) needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Data } {
+    let pid = ev.player_id
+    if pid == 0u32 || ev.hand > 1u8 { return }
+    let .Some(lease) = hk_claim() else { return }
+    defer marrow.state_release<std.Box<TcLiveState>>(move lease)
+    let sl = std.Box.view_of_mut<TcLiveState>(mut lease.value)
+    let last = sl[0u64].weapon_use.lookup(pid)
+    let stage = ev.flags & marrow.EV_FLAG_ITEM_SUBEVENT_MASK
+    let tool = sl[0u64].cat.tool_by_hash.lookup(ev.item_hash)
+    if stage == marrow.EV_FLAG_ITEM_USE_TICK && tool is .Some(ti) {
+        let t = ti.to_u64()
+        if sl[0u64].cat.tools[t].charge_limit > 0u32 || sl[0u64].cat.tools[t].guard_ticks > 0u16
+            || sl[0u64].cat.tools[t].dash.direction > 0i32 || sl[0u64].cat.tools[t].behavior == "throwing_knife"
+            || bow_family(sl[0u64].cat.tools[t].behavior) {
+            let next = next_weapon_use(last, ev, sl[0u64].server_tick)
+            sl[0u64].weapon_use.insert(pid, next)
+            return
+        }
+    }
+    if last.is_some() { let _ = sl[0u64].weapon_use.remove(pid) }
+    if stage != marrow.EV_FLAG_ITEM_RELEASE_USE { return }
+    let .Some(ti) = tool else { return }
+    let t = ti.to_u64()
+    let elapsed = 0u32
+    if last is .Some(drawing) && current_weapon_use(drawing, ev, sl[0u64].server_tick)
+        && drawing.remaining > 0u32 && drawing.remaining - 1u32 == ev.block_state_id {
+        elapsed = drawing.elapsed
+    }
+    if bow_family(sl[0u64].cat.tools[t].behavior) {
+        // A stale release still needs the bow's veto before vanilla can fire.
+        bow_action(mut sl[0u64], ev, ti, elapsed, true)
+        return
+    }
+    if elapsed == 0u32 { return }
+    let .Some(active) = last else { return }
+    let dash = sl[0u64].cat.tools[t].dash
+    if dash.direction > 0i32 {
+        if still_wielded(sl[0u64].cat, pid, ti, active) && longsword_release(mut sl[0u64], pid, active, dash) {
+            marrow.Core.cancel_event()
+        }
+        return
+    }
+    let knife = sl[0u64].cat.tools[t].behavior == "throwing_knife"
+    let ticks = std.num.min(elapsed, sl[0u64].cat.tools[t].charge_limit)
+    if !knife && (ticks == 0u32 || !still_wielded(sl[0u64].cat, pid, ti, active)) { return }
+    let .Some(vit) = marrow.WorldRead.player_vitals(pid) else { return }
+    if vit.health <= 0.0f32 || vit.game_mode == marrow.GAME_MODE_SPECTATOR || (vit.flags & marrow.PLAYER_FLAG_DEAD) != 0u32 { return }
+    if knife {
+        let selected = marrow.WorldRead.player_selected_slot(pid.to_u64())
+        if ev.hand == 0u8 && selected > 8u32 { return }
+        let slot = if ev.hand == 1u8 { HK_OFFHAND_SLOT } else { selected.to_u16() }
+        let raw = marrow.WorldRead.player_slot_get(pid, slot)
+        if raw.key.bits != active.item || raw.aux_val != active.meta.to_u64() || active.meta == META_INVALID
+            || raw.amount <= 0i64 || raw.amount > sl[0u64].cat.max_stack_of(active.item).to_i64() { return }
+        let held = sh_to_stack(sl[0u64].cat, raw)
+        let creative = vit.game_mode == marrow.GAME_MODE_CREATIVE || (ev.flags & HK_CREATIVE) != 0u32
+        if try_throw_tool(mut sl[0u64], pid, slot, held, creative, elapsed) { marrow.Core.cancel_event() }
+        return
+    }
+    battleaxe_release(pid, vit, ticks, sl[0u64].cat.tools[t].boost_interval)
+    marrow.Core.cancel_event()
+}
+
 /// Grounded movement belongs to the equipment family. Pack derivatives inherit
 /// the direction, internal speed in thousandths of a block per tick and recovery time.
 @derive(Copy, Eq)
