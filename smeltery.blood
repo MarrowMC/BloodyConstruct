@@ -379,6 +379,7 @@ pub enum MeltInput {
     Empty
     Part { item: u64, meta: u32, material: u16, cost: i32, time: i32 }
     Fixed { item: u64, meta: u32, amount: i64, byproduct: i64 }
+    Mold { item: u64, meta: u32, fluid: u64, amount: i64, heat: i32, time: i32 }
 }
 
 /// One stateful Tinkers' Construct block entity.
@@ -832,6 +833,13 @@ priv fn match_pour(cat: TcCatalog, is_basin: bool, is_scorched: bool, cast: TcSt
     let fixed = if is_basin { cat.cast_basin.lookup(key) } else { cat.cast_table.lookup(key) }
     if fixed is .Some(recipe) {
         if ch != 0u64 && (cast.count != 1i32 || cast.meta_id == META_INVALID) { return CastJob.empty() }
+        if recipe.kind == COPY_CAST && !recipe.consume_cast && cat.cast_items.contains(ch) { return CastJob.empty() }
+        if !is_basin && model_cast(cat, recipe) {
+            if !cat.fluid_by_hash.contains(fluid_hash) { return CastJob.empty() }
+            if cat.metallurgy.cast_metals.lookup(fluid_hash) is .Some(price) {
+                return metal_cast(recipe, fluid_hash, price)
+            }
+        }
         let job = recipe
         job.fluid_hash = fluid_hash
         return job
@@ -895,6 +903,9 @@ priv fn match_pour(cat: TcCatalog, is_basin: bool, is_scorched: bool, cast: TcSt
         }
     }
 
+    if !is_basin && ch != 0u64 && cast.count == 1i32 && cast.meta_id != META_INVALID {
+        return alternative_cast(cat, ch, fluid_hash)
+    }
     CastJob.empty()
 }
 
@@ -944,7 +955,9 @@ priv fn resolve_melt_input(cat: TcCatalog, it: TcStack, cached: MeltInput) -> Op
         return .Some(.Part { item: it.item_hash, meta: it.meta_id, material, cost, time })
     }
     if cached is .Fixed { item, meta, .. } && item == it.item_hash && meta == it.meta_id { return .None }
+    if cached is .Mold { item, meta, .. } && item == it.item_hash && meta == it.meta_id { return .None }
     let recipe = cat.find_melting(it.item_hash)?
+    if permanent_cast(cat, recipe) { return .Some(resolve_mold_stock(cat, it, recipe)) }
     let amount = recipe.amount
     let byproduct = recipe.bp_amount
     if recipe.wear_unit != 0u8 {
@@ -1001,7 +1014,18 @@ priv fn melt_recipe(n: TcNode, cat: TcCatalog, slot: u64) -> Option<MeltingRecip
         })
     }
     let recipe = cat.find_melting(it.item_hash)?
-    if it.meta_id == 0u32 || (recipe.wear_unit == 0u8 && !melt_container(cat, it.item_hash)) { return .Some(recipe) }
+    if it.meta_id == 0u32 { return .Some(recipe) }
+    if permanent_cast(cat, recipe) {
+        if slot >= n.melt_inputs.len() { return .None }
+        let .Mold { item, meta, fluid, amount, heat, time } = n.melt_inputs[slot] else { return .None }
+        if item != it.item_hash || meta != it.meta_id || amount <= 0i64 { return .None }
+        recipe.fluid_hash = fluid
+        recipe.amount = amount
+        recipe.temp_c = heat
+        recipe.time = time
+        return .Some(recipe)
+    }
+    if recipe.wear_unit == 0u8 && !melt_container(cat, it.item_hash) { return .Some(recipe) }
     if slot >= n.melt_inputs.len() { return .None }
     let .Fixed { item, meta, amount, byproduct } = n.melt_inputs[slot] else { return .None }
     if item != it.item_hash || meta != it.meta_id || amount <= 0i64 { return .None }
@@ -1067,6 +1091,7 @@ priv fn fill_from_source(mut w: TcWorld, cat: TcCatalog, pos: BlockCoord, fluid_
             if (job.kind >= 2u8 && job.kind <= 4u8) || recasting(job.kind) { job.quality = grade }
             begin_cast(mut w.nodes[ni], job)
         } else if w.nodes[ni].cast.fluid_hash != fluid_hash
+            || (w.nodes[ni].cast.kind == 1u8 && cat.cast_items.contains(w.nodes[ni].cast.result_hash) && !fixed_cast_matches(w.nodes[ni], cat))
             || (recasting(w.nodes[ni].cast.kind) && !recast_matches(w.nodes[ni])) { return 0i64 }
     }
     let got = w.nodes[ni].tank.fill(fluid_hash, amount, simulate)
@@ -1236,6 +1261,9 @@ pub fn tick_smeltery_world(mut w: TcWorld, cat: TcCatalog, cfg: TcConfig, tick: 
                     if job.kind == 1u8 && controller_mold(w.nodes[ni].items[0u64].item_hash, job.result_hash) {
                         w.nodes[ni].pending_cast_meta = 5u8 // controller casing
                         ev.has_pending_meta = true
+                    } else if job.kind == 1u8 && stamp_mold(cat, job) {
+                        w.nodes[ni].pending_cast_meta = 7u8 // metal paid for the mold
+                        ev.has_pending_meta = true
                     } else if job.kind == 2u8 || job.kind == 3u8 {
                         w.nodes[ni].pending_cast_meta = 1u8 // part
                         w.nodes[ni].pending_cast_mat = result_mat
@@ -1336,6 +1364,7 @@ priv fn cast_metadata(n: TcNode, cat: TcCatalog) -> u32 needs { marrow.WorldRead
     if n.pending_cast_meta == 3u8 { return finish_container_cast(n, cat) }
     if n.pending_cast_meta == 4u8 { return finish_tip(n, cat) }
     if n.pending_cast_meta == 6u8 { return finish_recast(n, cat) }
+    if n.pending_cast_meta == 7u8 { return intern_mold_stock(cat, n.cast) }
     0u32
 }
 

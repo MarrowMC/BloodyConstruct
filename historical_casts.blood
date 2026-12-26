@@ -1,0 +1,138 @@
+namespace tinkersconstruct
+
+/// One rule per metal. The embedded gold pattern defines the eligible
+/// shapes. The alternate liquid supplies only the price and model behavior.
+@derive(Copy, Eq)
+pub struct CastMetal {
+    pub amount: i64
+    pub cooling: i32
+    pub consume_pattern: bool
+}
+
+priv fn bind_cast_metal(mut cat: TcCatalog, id: str, root: std.json.DocNode) -> Option<str> {
+    let .Some(units) = root.get("amount") else { return .Some("missing cast metal amount") }
+    let .Some(amount) = units.as_i64() else { return .Some("expected integer cast metal amount") }
+    if amount < 0i64 || amount > MAX_ITEM_FLUID_MB { return .Some("cast metal amount outside saved tank range") }
+    let price = CastMetal { amount, cooling: 0i32, consume_pattern: false }
+    if amount > 0i64 {
+        let cooling = alloy_number(root, "cooling")
+        if cooling < 1i64 || cooling >= 2147483647i64 { return .Some("invalid cast metal cooling") }
+        let .Some(node) = root.get("consume_pattern") else { return .Some("missing consume_pattern") }
+        let .Some(consume) = node.as_bool() else { return .Some("expected boolean consume_pattern") }
+        price.cooling = cooling.to_i32()
+        price.consume_pattern = consume
+    } else if root.get("cooling").is_some() || root.get("consume_pattern").is_some() {
+        return .Some("a disabled cast metal takes only amount zero")
+    }
+    if !cat.fluid_by_hash.contains(full_hash(id)) {
+        cat.bindings.warnings.push("Skipping unavailable cast metal ${id}")
+        return .None
+    }
+    let .Some(fluid) = alloy_metal(cat, id) else { return .Some("expected a metal for cast making") }
+    cat.metallurgy.cast_metals.insert(fluid, price)
+    .None
+}
+
+@budget(max_heap_allocs: 0)
+priv fn permanent_cast(cat: TcCatalog, melt: MeltingRecipe) -> bool {
+    melt.fluid_hash == tc_hash("molten_gold") && melt.amount == MB_INGOT && melt.bp_amount == 0i64
+        && melt.rate == 0u8 && melt.wear_unit == 0u8 && cat.cast_items.contains(melt.item_hash)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn model_cast(cat: TcCatalog, job: CastJob) -> bool {
+    if job.kind != 1u8 || !job.consume_cast || job.fluid_hash != tc_hash("molten_gold") { return false }
+    let .Some(melt) = cat.find_melting(job.result_hash) else { return false }
+    permanent_cast(cat, melt)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn metal_cast(template: CastJob, fluid: u64, price: CastMetal) -> CastJob {
+    if price.amount == 0i64 { return CastJob.empty() }
+    let job = template
+    job.fluid_hash = fluid
+    job.target_mb = price.amount
+    job.cool_total = price.cooling
+    job.consume_cast = price.consume_pattern
+    job.switch_slots = template.switch_slots && price.consume_pattern
+    job
+}
+
+// Dedicated pours, including composites, have already had first choice.
+// Aluminum Brass is the name used by the workshop for its Duralumin alloy.
+@budget(max_heap_allocs: 0)
+priv fn alternative_cast(cat: TcCatalog, item: u64, fluid: u64) -> CastJob {
+    let brass = fluid == tc_hash("molten_duralumin")
+    let custom = cat.metallurgy.cast_metals.lookup(fluid)
+    if (!brass && custom.is_none()) || !cat.fluid_by_hash.contains(fluid) { return CastJob.empty() }
+    let key = CastKey { mold: item, fluid: tc_hash("molten_gold") }
+    let .Some(job) = cat.cast_table.lookup(key) else { return CastJob.empty() }
+    if !model_cast(cat, job) { return CastJob.empty() }
+    let ticks = if job.result_hash == tc_hash("gem_cast") { 80i32 } else { 50i32 }
+    let default_price = CastMetal { amount: MB_INGOT, cooling: ticks, consume_pattern: false }
+    metal_cast(job, fluid, custom ?? default_price)
+}
+
+// This is solid stock. The normal tank component would let a pipe drain it.
+priv const CAST_STOCK: str = "tconstruct:cast_stock"
+
+@budget(max_heap_allocs: 0)
+priv fn stamp_mold(cat: TcCatalog, job: CastJob) -> bool {
+    if job.fluid_hash == tc_hash("molten_gold") && job.target_mb == MB_INGOT { return false }
+    if !cat.cast_items.contains(job.result_hash) { return false }
+    let .Some(melt) = cat.find_melting(job.result_hash) else { return false }
+    permanent_cast(cat, melt)
+}
+
+// An absent component is an ordinary gold cast. A malformed one has no
+// yield. Include the shape so an unrelated stack cannot reuse the payment.
+priv fn mold_stock(item: u64, meta: u32) -> Option<FluidStack> needs { marrow.WorldRead } {
+    let bytes = [0u8; 24]
+    let n = marrow.WorldRead.component_read(meta, component.component_key_hash(CAST_STOCK), mut bytes)
+    if n == -1i64 { return .Some(FluidStack.new(tc_hash("molten_gold"), MB_INGOT)) }
+    if n != 24i64 || wire.get_u64_le(bytes, 0u64) != item { return .None }
+    let fluid = wire.get_u64_le(bytes, 8u64)
+    let amount = wire.get_u64_le(bytes, 16u64)
+    if fluid == 0u64 || amount == 0u64 || amount > MAX_ITEM_FLUID_MB.to_u64() { return .None }
+    .Some(FluidStack.new(fluid, amount.to_i64()))
+}
+
+priv fn intern_mold_stock(cat: TcCatalog, job: CastJob) -> u32 needs { marrow.WorldRead, marrow.WorldWrite } {
+    let .Some(fi) = cat.fluid_by_hash.lookup(job.fluid_hash) else { return 0u32 }
+    let .Some(label) = cat.item_name_by_hash.get_cloned(job.result_hash) else { return 0u32 }
+    let metal = cat.fluids[fi.to_u64()].name.clone()
+    if job.fluid_hash == tc_hash("molten_duralumin") { metal = "Aluminum Brass".clone() }
+    else if metal.starts_with("Molten ") { metal = metal[7u64..metal.len()].clone() }
+    let shape = if label.ends_with(" Gold Cast") { label[0u64..label.len() - 10u64].clone() } else { label.clone() }
+    let title = escape_snbt_str("${shape} ${metal} Cast")
+    let snbt = "{\"minecraft:item_name\":{\"text\":\"${title}\"}}"
+    let base = marrow.WorldWrite.component_intern_snbt(0u32, marrow.SNBT_ITEM_COMPONENTS, snbt)
+    if base == META_INVALID || base == 0u32 { return 0u32 }
+    let raw = [0u8; 24]
+    wire.put_u64_le(mut raw, 0u64, job.result_hash)
+    wire.put_u64_le(mut raw, 8u64, job.fluid_hash)
+    wire.put_u64_le(mut raw, 16u64, job.target_mb.to_u64())
+    let patch = component.ComponentPatch.new()
+    component.ComponentPatch.set_key(mut patch, CAST_STOCK, raw)
+    let bytes = component.encode_patch(patch)
+    let mid = marrow.WorldWrite.component_merge(base, bytes.view_of())
+    if mid == META_INVALID || mid == 0u32 || mid == base { return 0u32 }
+    if mold_stock(job.result_hash, mid) != .Some(FluidStack.new(job.fluid_hash, job.target_mb)) { return 0u32 }
+    mid
+}
+
+priv fn resolve_mold_stock(cat: TcCatalog, input: TcStack, base: MeltingRecipe) -> MeltInput needs { marrow.WorldRead } {
+    let item = input.item_hash
+    let meta = input.meta_id
+    let refused = MeltInput.Mold { item, meta, fluid: 0u64, amount: 0i64, heat: 0i32, time: 0i32 }
+    let .Some(stock) = mold_stock(item, meta) else { return refused }
+    let fluid = stock.fluid_hash
+    let .Some(fi) = cat.fluid_by_hash.lookup(fluid) else { return refused }
+    if cat.fluids[fi.to_u64()].unit_kind != UNIT_METAL { return refused }
+    let amount = stock.amount
+    let heat = cat.fluids[fi.to_u64()].temp_k - 300i32
+    if fluid == base.fluid_hash { heat = base.temp_c }
+    else if cat.find_mat_fluid(fluid, IDX_NONE_U16) is .Some(profile) { heat = profile.temp_c }
+    if heat < 1i32 { return refused }
+    .Mold { item, meta, fluid, amount, heat, time: part_heating_time(heat, amount) }
+}
