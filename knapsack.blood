@@ -18,6 +18,15 @@ priv struct StorageLayout {
 priv const BULK_START: u64 = 15u64
 priv const STRAP_START: u64 = 36u64
 priv const SMELTING_START: u64 = STRAP_START + 5u64
+// Existing leggings keep their slot identities. The nine extra pockets
+// follow all previous compartments on disk, before the strap in the UI.
+priv const EXTRA_POCKETS: u64 = SMELTING_START + 8u64
+priv const GEAR_ROWS: u64 = STRAP_START + 9u64 + 5u64
+
+@budget(max_heap_allocs: 0)
+priv fn empty_gear_rows() -> [marrow.ContainerSlot; 50] {
+    [marrow.container_slot_empty(); 50]
+}
 
 @budget(max_heap_allocs: 0)
 priv fn reserve_start(layout: StorageLayout) -> u64 {
@@ -31,20 +40,28 @@ priv fn bag_layout(slots: u64) -> StorageLayout {
 
 @budget(max_heap_allocs: 0)
 priv fn StorageLayout.slot(layout: StorageLayout, index: u64) -> u64 {
-    if index < layout.main { index } else { reserve_start(layout) + index - layout.main }
+    if index >= layout.main { return reserve_start(layout) + index - layout.main }
+    if index >= STRAP_START { EXTRA_POCKETS + index - STRAP_START } else { index }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn storage_primary(layout: StorageLayout, slot: u64) -> bool {
+    if slot < STRAP_START { return slot < layout.main }
+    slot >= EXTRA_POCKETS && slot - EXTRA_POCKETS + STRAP_START < layout.main
 }
 
 @budget(max_heap_allocs: 0)
 priv fn StorageLayout.contains(layout: StorageLayout, slot: u64) -> bool {
     let start = reserve_start(layout)
-    slot < layout.main || slot >= start && slot < start + layout.reserve
+    storage_primary(layout, slot) || slot >= start && slot < start + layout.reserve
 }
 
 // A structural upgrade keeps its space when disabled or damaged. Otherwise
 // toggling an effect or breaking the gear would strand its contents.
 @budget(max_heap_allocs: 0)
 priv fn gear_storage(cat: TcCatalog, ti: u16, td: ToolData) -> StorageLayout {
-    if td.mod_count == 0u8 || td.unreadable || tool_has_missing_ids(td) { return bag_layout(0u64) }
+    if td.unreadable || ti.to_u64() >= cat.tools.len() || tool_has_missing_ids(td)
+        || (td.mod_count == 0u8 && cat.tools[ti.to_u64()].armor_slot != 3u8) { return bag_layout(0u64) }
     let layout = ordinary_storage(cat, ti, td)
     layout.smelting = std.num.min(4u8, tool_applied_level(td, cat.m_smelting))
     layout
@@ -65,6 +82,8 @@ priv fn ordinary_storage(cat: TcCatalog, ti: u16, td: ToolData) -> StorageLayout
     if tool.armor_slot == 3u8 {
         let mi = find_mod_or_none(cat.mod_by_hash, "pockets")
         let layout = bag_layout(std.num.min(2u8, tool_applied_level(td, mi)).to_u64() * 18u64)
+        let shell = find_mod_or_none(cat.mod_by_hash, "shell_storage")
+        if tool_mod_level(cat, ti, td, shell) != 0u8 || tool_applied_level(td, shell) != 0u8 { layout.main += 9u64 }
         let strap = find_mod_or_none(cat.mod_by_hash, "shield_strap")
         layout.reserve = std.num.min(5u8, tool_applied_level(td, strap)).to_u64()
         return layout
@@ -95,11 +114,11 @@ priv fn detach_modifier(cat: TcCatalog, ti: u16, mut td: ToolData, mi: u16, all:
     }
     if mi == cat.m_soulbound && tool_applied_level(td, find_mod_or_none(cat.mod_by_hash, "soul_belt")) > 0u8 { return false }
     if mi == cat.m_slimeball && tool_applied_level(td, cat.m_sliver) > 0u8 { return false }
-    if td.source_meta != 0u32 && (mi == cat.m_smelting || id == "pockets" || id == "sleeves" || id == "shield_strap"
+    if td.source_meta != 0u32 && (mi == cat.m_smelting || id == "shell_storage" || id == "pockets" || id == "sleeves" || id == "shield_strap"
         || id == "trick_quiver" || id == "bulk_quiver" || id == "item_frame" || id == "minimap" || mi == cat.m_sliver) {
         let next = ToolData.clone_of(td)
         if !tool_remove_mod(mut next, mi, all) { return false }
-        let rows = [marrow.container_slot_empty(); 41]
+        let rows = empty_gear_rows()
         if storage_read(td.source_meta, gear_storage(cat, ti, next), mut rows).is_none() { return false }
         td = move next
         return true
@@ -122,24 +141,36 @@ priv fn storage_read(meta: u32, layout: StorageLayout, mut rows: [marrow.Contain
     storage_open(meta, layout, mut rows, mut oven)
 }
 
-// Ordinary consumers see only their own compact rows. Smelting owns four
-// paired addresses above every pocket, strap, map and ammunition cell.
+// The host returns sparse rows in physical order. Expose primary cells
+// first, then the reserve queue, with furnace pairs kept separate.
 priv fn storage_open(meta: u32, layout: StorageLayout, mut rows: [marrow.ContainerSlot], mut oven: [marrow.ContainerSlot; 8])
     -> Option<u64> needs { marrow.WorldRead } {
     oven = [marrow.container_slot_empty(); 8]
-    if layout.smelting == 0u8 { return storage_rows(meta, layout, mut rows) }
-    let all = [marrow.container_slot_empty(); 49]
+    if layout.smelting == 0u8 && layout.main <= STRAP_START { return storage_rows(meta, layout, mut rows) }
+    let all = [marrow.container_slot_empty(); 58]
     let n = storage_rows(meta, layout, mut all)?
-    let first = n
-    while first > 0u64 && all[first - 1u64].slot.to_u64() >= SMELTING_START {
-        first -= 1u64
-        let i = all[first].slot.to_u64() - SMELTING_START
-        oven[i] = all[first]
-    }
-    if first > rows.len() { return .None }
+    let count = 0u64
+    let reserve = 0u64
     let i = 0u64
-    while i < first { rows[i] = all[i]; i += 1u64 }
-    .Some(first)
+    while i < n {
+        let row = all[i]
+        let slot = row.slot.to_u64()
+        if slot >= SMELTING_START && slot < EXTRA_POCKETS {
+            oven[slot - SMELTING_START] = row
+        } else if storage_primary(layout, slot) {
+            if count == rows.len() { return .None }
+            rows[count] = row
+            count += 1u64
+        } else {
+            all[reserve] = row
+            reserve += 1u64
+        }
+        i += 1u64
+    }
+    if count + reserve > rows.len() { return .None }
+    i = 0u64
+    while i < reserve { rows[count + i] = all[i]; i += 1u64 }
+    .Some(count + reserve)
 }
 
 priv fn storage_rows(meta: u32, layout: StorageLayout, mut rows: [marrow.ContainerSlot]) -> Option<u64> needs { marrow.WorldRead } {
@@ -165,8 +196,8 @@ priv fn storage_rows(meta: u32, layout: StorageLayout, mut rows: [marrow.Contain
             return .None
         }
         let slot = row.slot.to_u64()
-        if slot >= SMELTING_START {
-            if slot >= SMELTING_START + 8u64 || (slot - SMELTING_START) % 4u64 >= layout.smelting.to_u64() { return .None }
+        if slot >= SMELTING_START && slot < EXTRA_POCKETS {
+            if (slot - SMELTING_START) % 4u64 >= layout.smelting.to_u64() { return .None }
         } else if !layout.contains(slot) { return .None }
         else if layout.kind == .Helmet && (row.count != 1u32
             || row.slot.to_u64() >= reserve_start(layout) && (row.item_hash != full_hash("minecraft:filled_map") || row.meta_id == 0u32)) { return .None }
@@ -176,8 +207,8 @@ priv fn storage_rows(meta: u32, layout: StorageLayout, mut rows: [marrow.Contain
 }
 
 priv fn storage_write(after: u32, rows: [marrow.ContainerSlot], oven: [marrow.ContainerSlot; 8]) -> u32 needs { marrow.WorldWrite } {
-    if rows.len() > SMELTING_START { return META_INVALID }
-    let all = [marrow.container_slot_empty(); 49]
+    if rows.len() > GEAR_ROWS { return META_INVALID }
+    let all = [marrow.container_slot_empty(); 58]
     let n = rows.len()
     let i = 0u64
     while i < oven.len() {
@@ -238,6 +269,24 @@ priv fn storage_fits(c: marrow.ItemStackClickContext, count: u32) -> bool needs 
     count == 1u32 || (slot.flags_ex.to_u16() & marrow.MENU_SLOT_EX_SINGLE_ITEM) == 0u16
 }
 
+// Validated item storage addresses occupy bits 0 through 57.
+@budget(max_heap_allocs: 0)
+priv fn storage_space(layout: StorageLayout, rows: [marrow.ContainerSlot], start: u64, end: u64) -> Option<u16> {
+    let occupied = 0u64
+    let r = 0u64
+    while r < rows.len() {
+        occupied |= 1u64 << rows[r].slot.to_u64()
+        r += 1u64
+    }
+    let i = start
+    while i < end {
+        let slot = layout.slot(i)
+        if (occupied & (1u64 << slot)) == 0u64 { return .Some(slot.to_u16()) }
+        i += 1u64
+    }
+    .None
+}
+
 priv fn storage_exchange(cat: TcCatalog, ev: marrow.EventContext, layout: StorageLayout) -> bool needs { marrow.WorldRead, marrow.WorldWrite, marrow.Data } {
     let .Some(c) = marrow.WorldWrite.item_stack_click_context() else { return false }
     let in_slot = c.kind == marrow.STACK_CLICK_ON_ME
@@ -249,7 +298,7 @@ priv fn storage_exchange(cat: TcCatalog, ev: marrow.EventContext, layout: Storag
         || c.self_count != 1u32 || c.self_meta_id != ev.meta_id || c.self_meta_id == META_INVALID
         || !marrow.is_valid_stack_click_tuple(c.other_item_hash, c.other_meta_id, c.other_count) { return false }
 
-    let rows = [marrow.container_slot_empty(); 41]
+    let rows = empty_gear_rows()
     let capacity = layout.main + layout.reserve
     if capacity > rows.len() { return false }
     let oven = [marrow.container_slot_empty(); 8]
@@ -282,15 +331,8 @@ priv fn storage_exchange(cat: TcCatalog, ev: marrow.EventContext, layout: Storag
                 index = layout.main
             } else { end = layout.main }
         }
-        let r = 0u64
-        while index < end {
-            let slot = layout.slot(index)
-            while r < n && rows[r].slot.to_u64() < slot { r += 1u64 }
-            if r == n || rows[r].slot.to_u64() != slot { break }
-            index += 1u64
-        }
-        if index == end { return false }
-        rows[n].slot = layout.slot(index).to_u16()
+        let .Some(free) = storage_space(layout, rows[0u64..n], index, end) else { return false }
+        rows[n].slot = free
         rows[n].item_hash = c.other_item_hash
         rows[n].meta_id = c.other_meta_id
         rows[n].count = c.other_count
@@ -329,7 +371,7 @@ priv fn storage_action(ev: marrow.EventContext) needs { marrow.Core, marrow.Worl
 
 priv fn storage_tooltip(ctx: marrow.TooltipContext, layout: StorageLayout) needs { marrow.WorldRead, marrow.Ui } {
     if ctx.kind != marrow.TOOLTIP_KIND_LINES || (ctx.flags & marrow.TOOLTIP_FLAG_HIDE_TOOLTIP) != 0u32 { return }
-    let rows = [marrow.container_slot_empty(); 41]
+    let rows = empty_gear_rows()
     let capacity = layout.main + layout.reserve
     if capacity > rows.len() { return }
     let oven = [marrow.container_slot_empty(); 8]

@@ -63,9 +63,24 @@ priv fn active_gear(st: TcLiveState, pid: u32, slot: u16) -> Option<(u16, TcStac
     .Some((ti, gear, move td, (vit.flags & marrow.PLAYER_FLAG_SNEAKING) != 0u32))
 }
 
+priv fn gear_inventory_menu(pid: u32) -> Option<marrow.ServerMenuInfo> needs { marrow.WorldRead } {
+    let menu = marrow.WorldRead.player_menu_info(pid, -1i32)?
+    let required = marrow.SERVER_MENU_FLAG_IS_INV_MENU | marrow.SERVER_MENU_FLAG_STILL_VALID
+    if (menu.flags & required) != required { return .None }
+    .Some(menu)
+}
+
 priv fn swap_travel_belt(mut st: TcLiveState, pid: u32) needs { marrow.WorldRead, marrow.WorldWrite } {
     let .Some((ti, legs, td, sneaking)) = active_gear(st, pid, 37u16) else { return }
     let width = belt_columns(st.cat, ti, td)
+    // Keep the belt's existing sneak action when fitted. A shell without
+    // a belt uses that gesture for the main hand, leaving tap for the strap.
+    if width == 0u8 && sneaking && tool_mod_level(st.cat, ti, td, find_mod_or_none(st.cat.mod_by_hash, "shell_storage")) > 0u8 {
+        if gear_inventory_menu(pid).is_some() {
+            exchange_pocket(mut st, pid, legs, gear_storage(st.cat, ti, td), true)
+        }
+        return
+    }
     if width == 0u8 || !sneaking {
         let strap = find_mod_or_none(st.cat.mod_by_hash, "shield_strap")
         if tool_mod_level(st.cat, ti, td, strap) > 0u8 {
@@ -81,9 +96,8 @@ priv fn swap_travel_belt(mut st: TcLiveState, pid: u32) needs { marrow.WorldRead
         if p.pid == pid && p.expire >= st.server_tick && (p.slot < width || p.slot >= 27u8 && p.slot < 27u8 + width) { return }
         i += 1u64
     }
-    let .Some(menu) = marrow.WorldRead.player_menu_info(pid, -1i32) else { return }
-    let required = marrow.SERVER_MENU_FLAG_IS_INV_MENU | marrow.SERVER_MENU_FLAG_STILL_VALID
-    if (menu.flags & required) != required || menu.slot_count > 128u32 { return }
+    let .Some(menu) = gear_inventory_menu(pid) else { return }
+    if menu.slot_count > 128u32 { return }
     let slots = [marrow.server_menu_slot_empty(); 128]
     let count = marrow.WorldRead.player_menu_slots(pid, menu.container_id, mut slots)
     if count != menu.slot_count { return }
@@ -116,26 +130,71 @@ priv fn glove_attributes(mut out: str, p: u32, first: bool) {
     out.push(",{type:\"minecraft:block_break_speed\",id:\"tconstruct:glove_speed\",amount:${fmt_f_x100((p / 10u32).to_i32())}${p % 10u32}d,operation:\"add_multiplied_total\",slot:\"chest\"}")
 }
 
+priv fn storage_hand(st: TcLiveState, pid: u32, slot: u16, gear: TcStack) -> Option<TcStack> needs { marrow.WorldRead } {
+    let raw = marrow.WorldRead.player_slot_get(pid, slot)
+    if raw.amount < 0i64 || raw.amount > 64i64 || raw.aux_val >= META_INVALID.to_u64()
+        || (raw.key.bits == 0u64) != (raw.amount == 0i64) { return .None }
+    let hand = sh_to_stack(st.cat, raw)
+    if !current_hand(st, pid, slot, hand) { return .None }
+    if !hand.is_empty() {
+        if !storage_accepts(gear.item_hash, hand.item_hash, hand.meta_id, hand.count.to_u32()) { return .None }
+    }
+    .Some(hand)
+}
+
+// The highest occupied pocket is the next ingredient. Portable crafting
+// can withdraw into an empty hand. Shell Storage also permits deposits.
+priv fn exchange_pocket(mut st: TcLiveState, pid: u32, legs: TcStack, layout: StorageLayout, deposit: bool)
+    needs { marrow.WorldRead, marrow.WorldWrite } {
+    if layout.main == 0u64 || st.save_blocked || st.pending_inv.len() > 126u64
+        || st.world.pending_drops.len() >= TC_SAVE_MAX_DROPS.to_u64() { return }
+    let selected = marrow.WorldRead.player_selected_slot(pid.to_u64())
+    if selected >= 9u32 { return }
+    let slot = selected.to_u16()
+    let .Some(hand) = storage_hand(st, pid, slot, legs) else { return }
+    if !deposit && !hand.is_empty() { return }
+    let rows = empty_gear_rows()
+    let oven = [marrow.container_slot_empty(); 8]
+    let .Some(n) = storage_open(legs.meta_id, layout, mut rows, mut oven) else { return }
+    let outgoing = TcStack.empty()
+    let len = n
+    if hand.is_empty() {
+        let end = n
+        while end > 0u64 && !storage_primary(layout, rows[end - 1u64].slot.to_u64()) { end -= 1u64 }
+        if end == 0u64 { return }
+        let item = rows[end - 1u64]
+        if !storage_accepts(legs.item_hash, item.item_hash, item.meta_id, item.count) { return }
+        outgoing = TcStack.new(item.item_hash, item.meta_id, st.cat.max_stack_of(item.item_hash), item.count.to_i32())
+        while end < n {
+            rows[end - 1u64] = rows[end]
+            end += 1u64
+        }
+        len -= 1u64
+    } else {
+        let .Some(free) = storage_space(layout, rows[0u64..n], 0u64, layout.main) else { return }
+        rows[n].slot = free
+        rows[n].item_hash = hand.item_hash
+        rows[n].meta_id = hand.meta_id
+        rows[n].count = hand.count.to_u32()
+        len += 1u64
+    }
+    let mid = storage_write(legs.meta_id, rows[0u64..len], oven)
+    exchange_with_gear(mut st, pid, 37u16, legs, mid, slot, hand, outgoing)
+}
+
 // Shield Strap and Minimap share the reserve queue. Lower addresses
 // belong to pockets or display items and never rotate with the offhand.
 priv fn swap_reserve(mut st: TcLiveState, pid: u32, slot: u16, gear: TcStack, layout: StorageLayout) needs { marrow.WorldRead, marrow.WorldWrite } {
     if st.save_blocked || layout.reserve == 0u64 || st.world.pending_drops.len() >= TC_SAVE_MAX_DROPS.to_u64()
         || st.pending_inv.len() > 126u64 { return }
-    let raw = marrow.WorldRead.player_slot_get(pid, HK_OFFHAND_SLOT)
-    if raw.amount < 0i64 || raw.amount > 64i64 || raw.aux_val >= META_INVALID.to_u64()
-        || (raw.key.bits == 0u64) != (raw.amount == 0i64) { return }
-    let hand = sh_to_stack(st.cat, raw)
-    if !current_hand(st, pid, HK_OFFHAND_SLOT, hand) { return }
-    if !hand.is_empty() {
-        if layout.kind == .Helmet && !map_cell(hand.item_hash, hand.meta_id, hand.count.to_u32()) { return }
-        if !storage_accepts(gear.item_hash, hand.item_hash, hand.meta_id, hand.count.to_u32()) { return }
-    }
-    let rows = [marrow.container_slot_empty(); 41]
+    let .Some(hand) = storage_hand(st, pid, HK_OFFHAND_SLOT, gear) else { return }
+    if layout.kind == .Helmet && !hand.is_empty() && !map_cell(hand.item_hash, hand.meta_id, hand.count.to_u32()) { return }
+    let rows = empty_gear_rows()
     let oven = [marrow.container_slot_empty(); 8]
     let .Some(n) = storage_open(gear.meta_id, layout, mut rows, mut oven) else { return }
     let base = reserve_start(layout)
     let start = 0u64
-    while start < n && rows[start].slot.to_u64() < base { start += 1u64 }
+    while start < n && storage_primary(layout, rows[start].slot.to_u64()) { start += 1u64 }
     if n == start && hand.is_empty() { return }
     let take = hand.is_empty() || n - start == layout.reserve
     let outgoing = TcStack.empty()
