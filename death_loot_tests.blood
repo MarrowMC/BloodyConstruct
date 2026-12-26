@@ -1,0 +1,122 @@
+namespace tinkersconstruct
+
+priv fn beef_drop_fixture(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, pos: marrow.Vec3d) -> ai.EntityId {
+    mining_fixture(sim)
+    let cow = marrow.sim_add_entity(sim, "minecraft:cow", 0i32, pos, 0.9f32, 1.4f32, 10.0f32)
+    let details = marrow.entity_details_empty()
+    details.flags = marrow.ED_FLAG_LIVING
+    details.health = 0.0f32
+    marrow.sim_set_entity_details(sim, cow, .Some(details))
+    marrow.sim_add_cooking_recipe(sim, marrow.COOKING_SMELTING, full_hash("minecraft:beef"), marrow.CookingMatch {
+        result: stack_to_sh(TcStack.new(full_hash("minecraft:cooked_beef"), 0u32, 64u16, 1i32)),
+        experience: 0.35f32, cooking_time: 200u32,
+    })
+    cow
+}
+
+priv fn beef_roll(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, victim: ai.EntityId, attacker: ai.EntityId)
+    -> bool needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Data } {
+    let info = marrow.loot_context_info_empty()
+    info.table_hash = full_hash("minecraft:entities/cow")
+    info.entity_type_hash = full_hash("minecraft:cow")
+    info.flags = marrow.LOOT_FLAG_HAS_ENTITY | marrow.LOOT_FLAG_KILLER_IS_PLAYER
+    let beef = marrow.LootStack { item_hash: full_hash("minecraft:beef"), count: 3u32, meta_id: 0u32 }
+    let leather = marrow.LootStack { item_hash: full_hash("minecraft:leather"), count: 2u32, meta_id: 0u32 }
+    marrow.sim_begin_loot_modify(sim, info, [beef, leather])
+    marrow.sim_set_loot_actors(sim, .Some(marrow.LootActors { this_entity: victim, attacker_entity: attacker }))
+    on_loot_modify()
+    let result = marrow.sim_finish_loot_modify(sim)
+    let cooked = ore_count(result, full_hash("minecraft:cooked_beef"))
+    assert ore_count(result, leather.item_hash) == 2u32
+    assert ore_count(result, beef.item_hash) + cooked == 3u32
+    cooked == 3u32
+}
+
+test "Death loot a direct kill smelts one matching cow roll and preserves its leather" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let pos = marrow.Vec3d { x: 8.5, y: 64.0, z: 7.0 }
+    let cow = beef_drop_fixture(sim, pos)
+    let other = marrow.sim_add_entity(sim, "minecraft:cow", 0i32, pos, 0.9f32, 1.4f32, 10.0f32)
+    let player = marrow.player_entity(1u32)
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        on_init()
+        on_world_load()
+        defer reset_live_state()
+        let cat = TcCatalog.build()
+        let .Some(ti) = cat.tool_by_hash.lookup(tc_hash("longsword")) else { assert false; return }
+        let td = ToolData.default_for(cat, ti)
+        assert tool_add_mod(mut td, cat.m_autosmelt, 1u8)
+        armor_trait_slot(cat, ti, td, 0u16)
+        let death = marrow.LivingDeathEvent {
+            kind: marrow.LIVING_DEATH_EV_DEATH, flags: marrow.LIVING_DEATH_FLAG_DIRECT,
+            dim: 0i32, from_dim: 0i32, entity_id: cow, player_id: 0u32, old_player_id: 0u32,
+            attacker_id: player, direct_id: player, damage_type_hash: full_hash("minecraft:player_attack"),
+            entity_type_hash: full_hash("minecraft:cow"), pos,
+        }
+        marrow.sim_set_living_death_event(sim, .Some(death))
+        assert !beef_roll(sim, cow, player)
+        on_living_death()
+        assert beef_roll(sim, cow, player)
+        assert !beef_roll(sim, cow, player)
+        on_living_death()
+        assert !beef_roll(sim, other, player)
+        assert !beef_roll(sim, cow, player)
+        on_living_death()
+        assert !beef_roll(sim, cow, marrow.player_entity(2u32))
+        assert !beef_roll(sim, cow, player)
+        on_living_death()
+        on_server_tick()
+        assert !beef_roll(sim, cow, player)
+        death.damage_type_hash = full_hash("minecraft:thorns")
+        marrow.sim_set_living_death_event(sim, .Some(death))
+        on_living_death()
+        assert !beef_roll(sim, cow, player)
+    }
+}
+
+test "Death loot projectile Autosmelt follows the fired ammunition through a weapon switch and rejects stale hits" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let pos = marrow.Vec3d { x: 8.5, y: 64.0, z: 7.0 }
+    let cow = beef_drop_fixture(sim, pos)
+    let player = marrow.player_entity(1u32)
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        on_init()
+        on_world_load()
+        defer reset_live_state()
+        let cat = TcCatalog.build()
+        let .Some(ti) = cat.tool_by_hash.lookup(tc_hash("arrow")) else { assert false; return }
+        let td = ToolData.default_for(cat, ti)
+        assert tool_add_mod(mut td, cat.m_autosmelt, 1u8)
+        let spec = marrow.projectile_spawn_spec_default()
+        spec.owner_eid = player.bits
+        spec.entity_type_hash = tc_hash("arrow")
+        spec.item_hash = tc_hash("arrow")
+        spec.meta_id = intern_tool_meta(cat, ti, td)
+        spec.weapon_hash = tc_hash("longbow")
+        let hit = shot_hit(spec, cow, pos)
+        assert hit.projectile.bits != 0u64
+        let death = shot_death(hit)
+        death.entity_type_hash = full_hash("minecraft:cow")
+        marrow.sim_set_living_death_event(sim, .Some(death))
+        on_projectile_event(hit)
+        on_living_death()
+        assert !beef_roll(sim, cow, player)
+        on_projectile_event(hit)
+        let damaged = shot_damage(hit)
+        damaged.health_before += 1.0f32
+        on_living_damaged(damaged)
+        on_living_death()
+        assert !beef_roll(sim, cow, player)
+        on_projectile_event(hit)
+        let _ = mining_equip(cat, "longsword", 0i32)
+        on_living_damaged(shot_damage(hit))
+        on_living_death()
+        assert beef_roll(sim, cow, player)
+        on_living_death()
+        assert !beef_roll(sim, cow, player)
+    }
+}

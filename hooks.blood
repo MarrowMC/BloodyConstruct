@@ -118,6 +118,7 @@ pub struct TcLiveState {
     pub braces: Vec<u32>
     pub helmet_key: Option<u64>
     pub impact: Option<WeaponImpact>
+    pub death_roll: Option<DeathRoll>
     /// Accepted effect writes that have not reached Marrow's next tick snapshot.
     pub effect_writes: Map<u32, EffectWrites>
     pub kinetic: Vec<Kinetic>
@@ -191,7 +192,7 @@ pub fn TcLiveState.new_boxed() -> std.Box<TcLiveState> {
         weapon_use: Map.new<u32, WeaponUse>(),
         helmets: Vec.new<HelmetUse>(), helmet_key: .None,
         braces: Vec.new<u32>(),
-        impact: .None,
+        impact: .None, death_roll: .None,
         effect_writes: Map.new<u32, EffectWrites>(),
         kinetic: Vec.new<Kinetic>(),
         local_c2s: Vec.new<(u32, TcC2s)>(),
@@ -1634,6 +1635,7 @@ pub fn on_server_tick() needs { marrow.Net, marrow.Core, marrow.WorldRead, marro
     clear_braces(mut sl[0u64])
     finish_exchanges(mut sl[0u64])
     sl[0u64].impact = .None
+    sl[0u64].death_roll = .None
     sl[0u64].effect_writes.clear()
     tick_kinetic(mut sl[0u64])
     if sl[0u64].server_tick % 20u64 == 1u64 && marrow.Data.data_revision() != sl[0u64].catalog_revision {
@@ -2592,6 +2594,7 @@ pub fn on_living_death() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrit
     let .Some(lease) = hk_claim() else { return }
     defer marrow.state_release<std.Box<TcLiveState>>(move lease)
     let sl: [TcLiveState] = std.Box.view_of_mut<TcLiveState>(mut lease.value)
+    sl[0u64].death_roll = .None
     if ev.kind == marrow.LIVING_DEATH_EV_RESPAWN {
         refresh_respawned_player(mut sl[0u64], ev.old_player_id, ev.player_id)
         return
@@ -2614,7 +2617,13 @@ pub fn on_living_death() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrit
     else if ev.entity_type_hash == full_hash("minecraft:wither_skeleton") && sl[0u64].cfg.wither_bone_drop {
         if rng_next(mut rng) % 2u64 == 0u64 { drop_vec(ev.dim, ev.pos, tc_hash("necrotic_bone"), 1i32) }
     }
-    let sev = death_severing(mut sl[0u64], ev)
+    let kills = death_traits(mut sl[0u64], ev)
+    if kills.autosmelt > 0u8 && ev.entity_id.bits != 0u64 {
+        sl[0u64].death_roll = .Some(DeathRoll {
+            dim: ev.dim, target: ev.entity_id.bits, kind: ev.entity_type_hash, owner: ev.attacker_id.bits, rank: kills.autosmelt,
+        })
+    }
+    let sev = kills.severing
     if sev > 0u8 && (rng_next(mut rng) % 100u64) < (sev.to_u64() * 10u64) {
         if sl[0u64].cat.find_severing(ev.entity_type_hash) is .Some(sr) {
             drop_vec(ev.dim, ev.pos, sr.result_hash, sr.count)
@@ -2649,7 +2658,8 @@ pub fn on_loot_modify() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite
         if info.table_hash != 0u64 {
             let .Some(lease) = hk_claim() else { return }
             defer marrow.state_release<std.Box<TcLiveState>>(move lease)
-            let data = std.Box.view_of<TcLiveState>(lease.value)
+            let data = std.Box.view_of_mut<TcLiveState>(mut lease.value)
+            smelt_death_drops(mut data[0u64], info)
             if supply_ancient_trade(data[0u64].cat, info) { return }
             add_discoveries(data[0u64].cat, info.table_hash)
             add_workshop_loot(data[0u64].cat, info)
@@ -2756,6 +2766,7 @@ pub fn on_world_load() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite,
     sl[0u64].offhand_ready.clear()
     sl[0u64].weapon_use.clear()
     sl[0u64].impact = .None
+    sl[0u64].death_roll = .None
     sl[0u64].effect_writes.clear()
     while !sl[0u64].kinetic.is_empty() { clear_kinetic(mut sl[0u64], 0u64) }
     sl[0u64].draw_timing = .None
@@ -3723,12 +3734,10 @@ pub fn on_projectile_event(ev: marrow.ProjectileEvent) needs { marrow.Core, marr
             let wh: u64 = if ev.weapon_hash != 0u64 { ev.weapon_hash } else { ev.item_hash }
             let wm: u32 = if ev.weapon_hash != 0u64 { ev.weapon_meta_id } else { ev.item_meta_id }
             let bonus = ammo_bonus(sl[0u64].cat, ev)
-            let severing = 0u8
             if sl[0u64].cat.tool_by_hash.lookup(wh) is .Some(ti) {
                 let td: ToolData = read_tool_meta(sl[0u64].cat, ti, wm)
                 if !td.broken && !td.unreadable && !tool_has_missing_ids(td) {
                     bonus.damage += projectile_power(sl[0u64].cat, ti, td, compute_tool_stats(sl[0u64].cat, ti, td), ev)
-                    severing = tool_mod_level(sl[0u64].cat, ti, td, sl[0u64].cat.m_severing)
                     collect_shot_traits(sl[0u64].cat, ti, td, mut bonus)
                 }
             }
@@ -3741,7 +3750,7 @@ pub fn on_projectile_event(ev: marrow.ProjectileEvent) needs { marrow.Core, marr
                 bonus.damage += bonus.dragonshot.to_f32()
             }
             if bonus.valiant > 0u16 { bonus.damage += 0.8f32 * bonus.valiant.to_f32() * armor_coverage(ev.target) }
-            bonus.damage += projectile_impact(mut sl[0u64], ev, severing, bonus.insatiable)
+            bonus.damage += projectile_impact(mut sl[0u64], ev, bonus.kills, bonus.insatiable)
             if slime && slime_shot(ev.item_hash) == .Some(.Ender) { bonus.clearance += 1u16 }
             if bonus.clearance > 0u16 && marrow.entity_player_id(ev.owner) is .Some(pid) {
                 enderclearance(pid, ev.target, bonus.clearance, mut sl[0u64].world.rng)
