@@ -81,3 +81,122 @@ test "Village workshop overrides preserve component groups, supply chests and un
         assert disabled.len() == 1u64 && disabled[0u64] == plank
     }
 }
+
+test "Village trader rolls one usable ancient tool per price tier without a mob spawn rule" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let pick = tc_hash("war_pick")
+    marrow.sim_add_named_tag(sim, marrow.TAG_KIND_ITEM, "tconstruct:modifiable/wandering_trader",
+        [tc_hash("pickaxe"), full_hash("field:unknown"), pick])
+    marrow.sim_push_data_resource(sim, marrow.DATA_DOMAIN_SERVER, "field:bloodyconstruct/equipment/war_pick.json",
+        "{\"id\":\"tconstruct:war_pick\",\"mob_chance\":0}")
+    let info = marrow.loot_context_info_empty()
+    info.flags = marrow.LOOT_FLAG_HAS_ENTITY | marrow.LOOT_FLAG_HAS_ORIGIN
+    info.entity_type_hash = full_hash("minecraft:wandering_trader")
+    info.origin_x = 120.5f64
+    info.origin_z = -84.5f64
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        defer reset_live_state()
+        on_init()
+        on_world_load()
+        let .Ok(cat) = load_material_catalog() else { assert false; return }
+        let .Some(ti) = cat.tool_by_hash.lookup(pick) else { assert false; return }
+        assert cat.spawn_equipment.rules.is_empty() && cat.spawn_equipment.stock.len() == 4u64
+        for tier in [1u8, 2u8, 3u8, 4u8] {
+            info.table_hash = tc_hash("trades/ancient_${tier}")
+            marrow.sim_begin_loot_modify(sim, info, [])
+            on_loot_modify()
+            let loot = marrow.sim_finish_loot_modify(sim)
+            assert loot.len() == 1u64
+            let item = loot[0u64]
+            assert item.item_hash == pick && item.count == 1u32 && item.meta_id != 0u32
+            let td = read_tool_meta(cat, ti, item.meta_id)
+            assert td.mat_count == 3u8 && !td.unreadable && !td.broken && !tool_has_missing_ids(td)
+            assert compute_tool_stats(cat, ti, td).max_dur > 0i32
+            assert recoverable_parts(cat, TcStack.new(pick, item.meta_id, 1u16, 1i32)).shapes == 3u64
+            let sum = 0u8
+            for slot in [0u64, 1u64, 2u64] {
+                let mat = cat.materials[td.mats[slot].to_u64()]
+                sum += mat.tier
+                assert (mat.flags & MATERIAL_NO_LOOT) == 0u32
+                assert (mat.stat_mask & ancient_slot("war_pick", slot).0) != 0u32
+            }
+            assert sum == tier * td.mat_count
+        }
+        let authored = marrow.LootStack { item_hash: full_hash("field:pack_tool"), count: 1u32, meta_id: 42u32 }
+        marrow.sim_begin_loot_modify(sim, info, [authored])
+        on_loot_modify()
+        let kept = marrow.sim_finish_loot_modify(sim)
+        assert kept.len() == 1u64 && kept[0u64] == authored
+        info.entity_type_hash = full_hash("minecraft:villager")
+        marrow.sim_begin_loot_modify(sim, info, [])
+        on_loot_modify()
+        assert marrow.sim_finish_loot_modify(sim).is_empty()
+    }
+}
+
+test "Village trader leaves missing tags and tiers with no compatible material out of stock" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    provide { marrow.SimHost(sim) } {
+        let .Ok(bare) = load_material_catalog() else { assert false; return }
+        assert bare.spawn_equipment.stock.is_empty()
+        marrow.sim_add_named_tag(sim, marrow.TAG_KIND_ITEM, "tconstruct:modifiable/wandering_trader", [tc_hash("war_pick")])
+        for name in ["string", "vine", "leather"] {
+            marrow.sim_push_data_resource(sim, marrow.DATA_DOMAIN_SERVER, "field:bloodyconstruct/materials/${name}.json",
+                "{\"id\":\"tconstruct:${name}\",\"loot\":false}")
+        }
+        let .Ok(filtered) = load_material_catalog() else { assert false; return }
+        assert filtered.spawn_equipment.stock[0u64].items.is_empty()
+        assert filtered.spawn_equipment.stock[1u64].items.len() == 1u64
+        let info = marrow.loot_context_info_empty()
+        info.entity_type_hash = full_hash("minecraft:wandering_trader")
+        info.table_hash = tc_hash("trades/ancient_1")
+        marrow.sim_begin_loot_modify(sim, info, [])
+        assert supply_ancient_trade(filtered, info)
+        assert marrow.sim_finish_loot_modify(sim).is_empty()
+    }
+}
+
+test "Village trader mixed tiers preserve the mean and weight each material combination equally" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    marrow.sim_add_named_tag(sim, marrow.TAG_KIND_ITEM, "tconstruct:modifiable/wandering_trader",
+        [tc_hash("battlesign"), tc_hash("melting_pan"), tc_hash("swasher"), tc_hash("war_pick")])
+    provide { marrow.SimHost(sim) } {
+        let .Ok(cat) = load_material_catalog() else { assert false; return }
+        let items = cat.spawn_equipment.stock[1u64].items.view_of()
+        assert items.len() == 4u64
+        let i = 0u64
+        while i < items.len() {
+            let gear = cat.spawn_equipment.wares[items[i].gear]
+            let mixes = items[i].mixes.view_of()
+            assert mixes.len() > 1u64
+            let total = 0u64
+            let j = 0u64
+            while j < mixes.len() {
+                let sum = 0u64
+                let weight = 1u64
+                let slot = 0u64
+                while slot < gear.choices.len() {
+                    let part = mixes[j].slots[slot]
+                    let mat = gear.choices[slot][part.start]
+                    let tier = cat.materials[mat.to_u64()].tier
+                    sum += tier.to_u64()
+                    weight *= part.count
+                    let k = part.start
+                    while k < part.start + part.count {
+                        assert cat.materials[gear.choices[slot][k].to_u64()].tier == tier
+                        k += 1u64
+                    }
+                    slot += 1u64
+                }
+                total += weight
+                assert sum == 2u64 * gear.choices.len() && weight > 0u64 && total == mixes[j].cumulative
+                j += 1u64
+            }
+            i += 1u64
+        }
+    }
+}
