@@ -9,13 +9,16 @@ pub fn load_material_catalog() -> Result<TcCatalog, str> needs { marrow.Core, ma
     if read_material_registry("minecraft:item", mut items) is .Some(err) { return .Err(err) }
     bind_native_ingots(mut cat, items, false)
     if apply_material_resources(mut cat, items) is .Some(err) { return .Err(err) }
-    if bind_tagged_ingots(mut cat, items) is .Some(err) { return .Err(err) }
+    let claims = new_melt_claims()
+    let ingots = Set.new<u64>()
+    if collect_metal_forms(cat, items, mut claims, mut ingots) is .Some(err) { return .Err(err) }
+    bind_tagged_ingots(mut cat, items, claims, mut ingots)
     // Select the milk identity before applying fluid exclusions.
     if bind_entity_melting(mut cat) is .Some(err) { return .Err(err) }
     if bind_spill_providers(mut cat) is .Some(err) { return .Err(err) }
-    if finish_material_discovery(mut cat, items) is .Some(err) { return .Err(err) }
+    finish_material_discovery(mut cat, items, mut ingots)
     if load_alloy_rules(mut cat, items) is .Some(err) { return .Err(err) }
-    if bind_melting_tags(mut cat, items) is .Some(err) { return .Err(err) }
+    if bind_melting_tags(mut cat, items, mut claims) is .Some(err) { return .Err(err) }
     if bind_ore_loot(mut cat, items) is .Some(err) { return .Err(err) }
     if load_spawn_equipment(mut cat) is .Some(err) { return .Err(err) }
     if load_slime_surfaces(mut cat) is .Some(err) { return .Err(err) }
@@ -45,9 +48,8 @@ pub fn load_material_catalog() -> Result<TcCatalog, str> needs { marrow.Core, ma
 // The offline catalog lists compatibility materials before their providers
 // exist. Only a bound, registered form or an explicit pack choice can put one
 // into loot. Excluding the last ingot also removes its automatic eligibility.
-priv fn finish_material_discovery(mut cat: TcCatalog, items: Map<u64, str>) -> Option<str> needs { marrow.Core, marrow.Data } {
+priv fn finish_material_discovery(mut cat: TcCatalog, items: Map<u64, str>, mut ingots: Set<u64>) needs { marrow.Core } {
     let active = Set.new<u16>()
-    let forms = Set.new<u16>()
     let lead = cat.material_index("lead") ?? IDX_NONE_U16
     let invar = cat.material_index("invar") ?? IDX_NONE_U16
     let tungsten = "iron"
@@ -58,15 +60,22 @@ priv fn finish_material_discovery(mut cat: TcCatalog, items: Map<u64, str>) -> O
             && cat.mat_item_by_hash.lookup(row.item_hash) == .Some(i.to_u32()) {
             let _ = active.insert(row.mat_idx)
             if row.value == row.needed && !cat.bindings.disabled.contains(row.mat_idx) {
-                let _ = forms.insert(row.mat_idx)
+                let name = cat.materials[row.mat_idx.to_u64()].id.clone()
+                let fluid = if name == "fiery" { tc_hash("fiery_liquid") } else { tc_hash("molten_${name}") }
+                let _ = ingots.insert(fluid)
+                // Explicit provider and pack bindings can supply an ingot
+                // without publishing a common tag.
+                if cat.bindings.origins.contains(row.item_hash) && cat.find_melting(row.item_hash) is .Some(melt)
+                    && melt.amount == MB_INGOT && cat.fluid_by_hash.lookup(melt.fluid_hash) is .Some(fi)
+                    && cat.fluids[fi.to_u64()].unit_kind == UNIT_METAL {
+                    solid_cast(mut cat, melt, .Ingot)
+                }
                 if row.mat_idx == lead { tungsten = "lead" }
                 else if row.mat_idx == invar && tungsten == "iron" { tungsten = "invar" }
             }
         }
         i += 1u64
     }
-    let ingots = Set.new<u64>()
-    if registered_ingots(cat, items, forms, mut ingots) is .Some(err) { return .Some(err.clone()) }
     // Nickel has no material row of its own. A registered ingot still
     // enables the upstream invar fallback when the pack lacks lead.
     if tungsten == "iron" && invar != IDX_NONE_U16 && !cat.bindings.disabled.contains(invar)
@@ -83,7 +92,6 @@ priv fn finish_material_discovery(mut cat: TcCatalog, items: Map<u64, str>) -> O
         }
         i += 1u64
     }
-    .None
 }
 
 // Keep the registry order for parallel host tables. Material lookup can index it afterward.
@@ -144,63 +152,6 @@ priv fn read_material_registry(key: str, mut ids: Map<u64, str>) -> Option<str> 
             ids.insert(h, lines[i].clone())
         }
         i += 1u64
-    }
-    .None
-}
-
-// A tag may propose aliases only for an authored metal with a known thermal profile.
-// Gather every claim before binding, so tag traversal order cannot choose a winner.
-priv fn bind_tagged_ingots(mut cat: TcCatalog, items: Map<u64, str>) -> Option<str> needs { marrow.Data } {
-    let claims = Map.new<u64, u16>()
-    let candidates = Vec.new<u64>()
-    let members: [u64; 512] = [0u64; 512]
-    let i = 0u64
-    while i < cat.materials.len() {
-        let name = cat.materials[i].id.clone()
-        let mi = i.to_u16()
-        i += 1u64
-        let .Some(fi) = cat.fluid_by_hash.lookup(tc_hash("molten_${name}")) else { continue }
-        if cat.fluids[fi.to_u64()].unit_kind != UNIT_METAL { continue }
-        let tag = "c:ingots/${name}"
-        let n = marrow.Data.tag_entries(marrow.TAG_KIND_ITEM, full_hash(tag), mut members)
-        if n < 0i64 || n > members.len().to_i64() { return .Some("invalid or oversized tag ${tag}") }
-        let j = 0u64
-        while j < n.to_u64() {
-            let h = members[j]
-            j += 1u64
-            if !items.contains(h) || cat.bindings.origins.contains(h) || cat.bindings.excluded.contains(h) { continue }
-            if claims.lookup(h) is .Some(prev) {
-                if prev != IDX_NONE_U16 && prev != mi {
-                    claims.insert(h, IDX_NONE_U16)
-                    let id = items.get_cloned(h) ?? "".clone()
-                    cat.bindings.warnings.push("${id} claims both ${cat.material_key(prev)} and ${name}")
-                }
-            } else {
-                candidates.push(h)
-                claims.insert(h, mi)
-            }
-        }
-    }
-    i = 0u64
-    while i < candidates.len() {
-        let item = candidates[i]
-        i += 1u64
-        let mi = claims.lookup(item) ?? IDX_NONE_U16
-        if mi == IDX_NONE_U16 { continue }
-        let name = cat.materials[mi.to_u64()].id.clone()
-        let fluid = tc_hash("molten_${name}")
-        let .Some(fi) = cat.fluid_by_hash.lookup(fluid) else { continue }
-        // Tagged ingots inherit the same processing recipe as the native form,
-        // including pack overrides. The fluid's ambient value is only a fallback.
-        let temp = if cat.find_mat_melting(mi) is .Some(profile) {
-            profile.temp_c
-        } else { cat.fluids[fi.to_u64()].temp_k - 300i32 }
-        let id = items.get_cloned(item) ?? "".clone()
-        if bind_metal(mut cat, mi, fluid, temp, item, "c:ingots/${name}") {
-            cat.item_id_by_hash.insert(item, id)
-        } else {
-            cat.bindings.warnings.push("${id} conflicts with an authored recipe for ${name}")
-        }
     }
     .None
 }
