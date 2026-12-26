@@ -1,0 +1,191 @@
+namespace tinkersconstruct
+
+priv fn armed_use(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, cat: TcCatalog, family: str) -> marrow.EventContext needs { marrow.WorldRead, marrow.WorldWrite } {
+    let vit = marrow.player_vitals_empty()
+    vit.health = 20.0f32
+    vit.game_mode = marrow.GAME_MODE_SURVIVAL
+    vit.flags = marrow.PLAYER_FLAG_ON_GROUND | marrow.PLAYER_FLAG_USING_ITEM
+    marrow.sim_set_player_vitals(sim, 1u32, .Some(vit))
+    let _ = mining_equip(cat, family, 0i32)
+    let ev = marrow.event_context_empty()
+    ev.player_id = 1u32
+    ev.item_hash = tc_hash(family)
+    ev.meta_id = marrow.WorldRead.player_slot_get(1u32, 0u16).aux_val.to_u32()
+    ev.flags = marrow.EV_FLAG_ITEM_USE_TICK
+    ev.block_state_id = BATTLEAXE_USE_TICKS
+    ev
+}
+
+priv fn hold_weapon(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, mut ev: marrow.EventContext, ticks: u32) needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Data, marrow.Net } {
+    let i = 0u32
+    while i < ticks {
+        let .Some(lease) = hk_claim() else { assert false; return }
+        let sl = std.Box.view_of_mut<TcLiveState>(mut lease.value)
+        sl[0u64].server_tick += 1u64
+        marrow.state_release<std.Box<TcLiveState>>(move lease)
+        marrow.sim_set_event_context(sim, ev)
+        on_item_action()
+        ev.block_state_id -= 1u32
+        i += 1u32
+    }
+}
+
+test "Battleaxe requires two separate blades on the anvil and declares a continuous bow draw" {
+    let cat = TcCatalog.build()
+    let .Some(ti) = cat.tool_by_hash.lookup(tc_hash("battleaxe")) else { assert false; return }
+    let tool = cat.tools[ti.to_u64()]
+    assert tool.parts[0u64] == tool.parts[2u64] && tool.def_mats[0u64] != tool.def_mats[2u64]
+    assert tool.eff_mask == 2u8 && tool.aoe_kind == 1u8
+    let .Ok(quote) = quote_guide(cat, TcConfig.defaults(), ti, tool.def_mats, false) else { assert false; return }
+    assert quote.anvil && quote.plan.row_count() == 4u64 && quote.layers.len() >= 4u64
+    let .Some(front) = quote.plan.row(0u64) else { assert false; return }
+    let .Some(rear) = quote.plan.row(2u64) else { assert false; return }
+    assert front.name != rear.name && front.quantity == rear.quantity
+    let large = build_tool_item_layers(cat, ti, ToolData.default_for(cat, ti), true)
+    assert large.len() >= 4u64
+    let raw = build_content_defs()
+    let .Ok(view) = content.ContentPackView.open(raw.view_of()) else { assert false; return }
+    let start = view.tab_off[content.TBL_ITEM].to_u64()
+    let step = view.tab_stride[content.TBL_ITEM].to_u64()
+    let i = 0u32
+    while i < view.count(content.TBL_ITEM) {
+        if wire.get_u64_le(raw.view_of(), start + i.to_u64() * step) == tool.item_hash {
+            let .Some(ex) = view.item_extras(raw.view_of(), i) else { assert false; return }
+            assert ex.continuous_use_ticks == BATTLEAXE_USE_TICKS && ex.use_anim == content.USE_ANIM_BOW
+            return
+        }
+        i += 1u32
+    }
+    assert false
+}
+
+test "Battleaxe boost takes the observed duration and one release consumes the charge" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        on_init()
+        defer reset_live_state()
+        let cat = TcCatalog.build()
+        let ev = armed_use(sim, cat, "battleaxe")
+        hold_weapon(sim, mut ev, 101u32)
+        let speed = full_hash("minecraft:speed")
+        assert marrow.sim_player_effect_get(sim, 1u64, speed) is .None
+        ev.flags = marrow.EV_FLAG_ITEM_RELEASE_USE
+        marrow.sim_set_event_context(sim, ev)
+        on_item_action()
+        let .Some(run) = marrow.sim_player_effect_get(sim, 1u64, speed) else { assert false; return }
+        let .Some(jump) = marrow.sim_player_effect_get(sim, 1u64, full_hash("minecraft:jump_boost")) else { assert false; return }
+        let .Some(hit) = marrow.sim_player_effect_get(sim, 1u64, full_hash("minecraft:strength")) else { assert false; return }
+        let .Some(cost) = marrow.sim_player_effect_get(sim, 1u64, full_hash("minecraft:hunger")) else { assert false; return }
+        assert run.amplifier == 1u8 && run.duration_ticks == 404i32
+        assert jump.amplifier == 1u8 && jump.duration_ticks == 404i32
+        assert hit.amplifier == 0u8 && hit.duration_ticks == 404i32
+        assert cost.amplifier == 0u8 && cost.duration_ticks == 202i32
+        on_item_action()
+        assert marrow.WorldRead.player_exhaustion(1u32) == .Some(0.2f32)
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut st: marrow.SimState| {
+            let p = st.players[0u64]
+            assert p.move_flags == marrow.MOVE_ADD_IMPULSE
+            assert p.thrust_y == 0.56f32 && p.thrust_z == 0.925f32
+        })
+    }
+}
+
+test "Battleaxe refuses stale releases and a different tool in the original hand" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        on_init()
+        defer reset_live_state()
+        let cat = TcCatalog.build()
+        let ev = armed_use(sim, cat, "battleaxe")
+        hold_weapon(sim, mut ev, 6u32)
+        ev.flags = marrow.EV_FLAG_ITEM_RELEASE_USE
+        ev.block_state_id -= 1u32
+        marrow.sim_set_event_context(sim, ev)
+        on_item_action()
+        assert marrow.sim_player_effect_get(sim, 1u64, full_hash("minecraft:speed")) is .None
+        ev.flags = marrow.EV_FLAG_ITEM_USE_TICK
+        hold_weapon(sim, mut ev, 8u32)
+        let _ = mining_equip(cat, "broad_axe", 0i32)
+        ev.flags = marrow.EV_FLAG_ITEM_RELEASE_USE
+        marrow.sim_set_event_context(sim, ev)
+        on_item_action()
+        assert marrow.sim_player_effect_get(sim, 1u64, full_hash("minecraft:strength")) is .None
+    }
+}
+
+test "Battleaxe leap stays grounded through tick five and follows player pitch without granting flight" {
+    let vit = marrow.player_vitals_empty()
+    vit.health = 20.0f32
+    vit.flags = marrow.PLAYER_FLAG_ON_GROUND
+    vit.game_mode = marrow.GAME_MODE_SURVIVAL
+    assert battleaxe_leap(5u32, vit, 0.0f32, 0.0f32) is .None
+    let .Some((x, y, z)) = battleaxe_leap(6u32, vit, 90.0f32, 60.0f32) else { assert false; return }
+    assert x < -0.074f32 && x > -0.076f32 && y > 0.31f32 && y < 0.33f32
+    assert z > -0.001f32 && z < 0.001f32
+    vit.flags = 0u32
+    assert battleaxe_leap(40u32, vit, 0.0f32, 0.0f32) is .None
+    vit.flags = marrow.PLAYER_FLAG_ON_GROUND | marrow.PLAYER_FLAG_FLYING
+    assert battleaxe_leap(40u32, vit, 0.0f32, 0.0f32) is .None
+}
+
+test "Battleaxe settings are inherited only by the matching family and zero disables the charge" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    marrow.sim_push_data_resource(sim, marrow.DATA_DOMAIN_SERVER, "forge:bloodyconstruct/equipment/axe.json",
+        "{\"id\":\"tconstruct:battleaxe\",\"charge_limit\":0,\"boost_interval\":50}")
+    marrow.sim_push_data_resource(sim, marrow.DATA_DOMAIN_SERVER, "forge:bloodyconstruct/equipment/guard.json",
+        "{\"id\":\"tconstruct:cutlass\",\"guard_ticks\":0}")
+    provide { marrow.SimHost(sim) } {
+        let .Ok(cat) = load_material_catalog() else { assert false; return }
+        let .Some(ti) = cat.tool_by_hash.lookup(tc_hash("battleaxe")) else { assert false; return }
+        let .Some(ci) = cat.tool_by_hash.lookup(tc_hash("cutlass")) else { assert false; return }
+        let copy = tool_from_template(cat.tools[ti.to_u64()], "provider:axe", "Field Axe")
+        assert copy.charge_limit == 0u32 && copy.boost_interval == 50u16
+        assert cat.tools[ci.to_u64()].guard_ticks == 0u16
+        marrow.sim_push_data_resource(sim, marrow.DATA_DOMAIN_SERVER, "forge:bloodyconstruct/equipment/bad.json",
+            "{\"id\":\"tconstruct:sword\",\"charge_limit\":1}")
+        let .Err(reason) = load_material_catalog() else { assert false; return }
+        assert reason.contains("charge_limit")
+    }
+}
+
+test "Cutlass reaction distinguishes the guarding hand from food in the other hand" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        on_init()
+        defer reset_live_state()
+        let cat = TcCatalog.build()
+        let ev = armed_use(sim, cat, "cutlass")
+        let damage = marrow.LivingDamagedEvent {
+            flags: 0u32, dim: 0i32, victim: ai.EntityId { bits: 1u64 }, attacker: ai.EntityId.null(),
+            direct_entity: ai.EntityId.null(), damage_type_hash: full_hash("minecraft:generic"),
+            weapon_hash: 0u64, damage: 1.0f32, post_mitigation: 1.0f32, health_before: 20.0f32,
+        }
+        let speed = full_hash("minecraft:speed")
+        let other = ev
+        other.item_hash = full_hash("minecraft:bread")
+        other.hand = 1u8
+        hold_weapon(sim, mut other, 1u32)
+        on_living_damaged(damage)
+        assert marrow.sim_player_effect_get(sim, 1u64, speed) is .None
+        hold_weapon(sim, mut ev, 2u32)
+        on_living_damaged(damage)
+        let .Some(effect) = marrow.sim_player_effect_get(sim, 1u64, speed) else { assert false; return }
+        assert effect.duration_ticks == 60i32 && effect.amplifier == 1u8
+        ev.flags = marrow.EV_FLAG_ITEM_RELEASE_USE
+        marrow.sim_set_event_context(sim, ev)
+        on_item_action()
+        let _ = marrow.WorldWrite.player_clear_effects(1u32)
+        on_living_damaged(damage)
+        assert marrow.sim_player_effect_get(sim, 1u64, speed) is .None
+    }
+}

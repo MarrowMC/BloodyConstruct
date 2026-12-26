@@ -1,0 +1,225 @@
+namespace tinkersconstruct
+
+// Slot zero owns the equipped tool, slot one holds a single fuel or its
+// remainder. Each of the eight food slots cooks one portion in place.
+priv const SKILLET_READY: i32 = 2_147_483_647i32
+
+priv fn register_skillet_shape(mut b: content.ContentPackBuilder) {
+    let boxes = [
+        qb(2i16, 0i16, 1i16, 14i16, 3i16, 12i16),
+        qb(7i16, 1i16, 12i16, 9i16, 3i16, 16i16),
+    ]
+    set_shape_solid(mut b, "skillet", boxes)
+}
+
+priv fn valid_skillet(n: TcNode) -> bool {
+    if n.block_hash != tc_hash("skillet") || n.tank.capacity != 0i64 || n.tank.count != 0u8
+        || n.items.len() != 10u64 || n.melt_prog.len() != 10u64 || n.melt_need.len() != 10u64 { return false }
+    if n.items[0u64].is_empty() || n.items[0u64].count != 1i32 || n.items[1u64].count > 1i32 { return false }
+    if n.fuel_ticks > n.fuel_total || (n.fuel_ticks > 0i32 && (n.fuel_rate <= 0i32 || n.fuel_rate > 10000i32)) { return false }
+    let i = 0u64
+    while i < 10u64 {
+        let progress = n.melt_prog[i]
+        let stack = n.items[i]
+        if progress < 0i32 || (progress != 0i32 && (i == 0u64 || stack.is_empty())) { return false }
+        if i == 1u64 && progress != 0i32 && progress != SKILLET_READY { return false }
+        if stack.count > stack.max_stack.to_i32() || (stack.count > 1i32 && progress != SKILLET_READY) { return false }
+        i += 1u64
+    }
+    true
+}
+
+@budget(max_heap_allocs: 0)
+priv fn skillet_comparator(n: TcNode) -> u8 {
+    let ready = 0i64
+    let i = 2u64
+    while i < n.melt_prog.len() {
+        if n.melt_prog[i] == SKILLET_READY { ready += 1i64 }
+        i += 1u64
+    }
+    comparator_from_ratio(ready, 8i64)
+}
+
+priv fn skillet_access(st: TcLiveState, ev: marrow.EventContext, slot: u16, held: TcStack, p: BlockCoord) -> bool needs { marrow.WorldRead } {
+    if st.save_blocked || slot > 8u16 || !mining_loaded(p) || !in_reach(ev.player_id, p) { return false }
+    if ev.item_hash != 0u64 && ev.item_hash != held.item_hash { return false }
+    let .Some(v) = marrow.WorldRead.player_vitals(ev.player_id) else { return false }
+    if v.game_mode != marrow.GAME_MODE_SURVIVAL && v.game_mode != marrow.GAME_MODE_CREATIVE { return false }
+    if !marrow.WorldRead.player_may_interact(ev.player_id, p.dim, p.x, p.y, p.z) { return false }
+    // Do not process a second copy of the same use while the host inventory
+    // mirror still contains the item the previous command just consumed.
+    let i = 0u64
+    while i < st.pending_inv.len() {
+        let pending = st.pending_inv[i]
+        if pending.pid == ev.player_id && pending.slot == slot.to_u8() && pending.expire >= st.server_tick {
+            return held == pending.stack
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn try_place_skillet(mut st: TcLiveState, ev: marrow.EventContext, base: BlockCoord, slot: u16, held: TcStack, ti: u16) -> bool needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Save } {
+    if st.cat.tools[ti.to_u64()].behavior != "frying_pan" || ev.face != 1u8 || (ev.flags & HK_SNEAK) == 0u32 { return false }
+    let p = base.step(1u8)
+    if held.count != 1i32 || !skillet_access(st, ev, slot, held, p) || st.world.find(p).is_some() { return false }
+    if st.world.nodes.len() >= TC_SAVE_MAX_NODES.to_u64() || st.world.pending_drops.len() >= TC_SAVE_MAX_DROPS.to_u64() { return false }
+    if marrow.WorldRead.get_block(p.dim, p.x, p.y, p.z) != 0u32 { return false }
+    let support = marrow.WorldRead.get_block(base.dim, base.x, base.y, base.z)
+    let facts = [marrow.block_facts_empty()]
+    if marrow.WorldRead.block_facts([support], mut facts) != 1u32 || (facts[0u64].flags & marrow.BLOCK_FULL_CUBE) == 0u32 { return false }
+    let .Some(sid) = marrow.WorldRead.block_state_id("tconstruct:skillet") else { return false }
+    if sid == 0u32 || sid == marrow.BLOCK_UNLOADED { return false }
+    if !try_write_slot(mut st, ev.player_id, slot, TcStack.empty()) { return false }
+    if !marrow.WorldWrite.set_block_flags(p.dim, p.x, p.y, p.z, sid, marrow.SET_BLOCK_UPDATE_CLIENTS | marrow.SET_BLOCK_UPDATE_NEIGHBORS) {
+        if !try_write_slot(mut st, ev.player_id, slot, held) { drop_at_player_q(mut st, ev.player_id, held) }
+        return false
+    }
+    let node = TcNode.new(p, tc_hash("skillet"), .Skillet, 1u8, 0i64, false, false)
+    node.items[0u64] = held
+    let _ = st.world.put(move node)
+    invalidate_vessels(mut st.world, p)
+    marrow.Save.mark_dirty()
+    play_snd(p, "minecraft:block.anvil.place", 0.5f32, 1.3f32)
+    msg_player(ev.player_id, "Add fuel and up to eight food items. Use an empty hand to collect.", true)
+    true
+}
+
+/// Match the live furnace table, then verify that its actual output is food.
+/// Reserve one slot for the whole result, including its component patch.
+priv fn skillet_recipe(cat: TcCatalog, dim: i32, stack: TcStack) -> Option<(TcStack, i32)> needs { marrow.WorldRead } {
+    let match_food = marrow.WorldRead.match_cooking(dim, marrow.COOKING_SMELTING, stack.item_hash, stack.meta_id)?
+    let raw = match_food.result
+    if raw.amount < 1i64 || raw.amount > 99i64 || raw.aux_val >= META_INVALID.to_u64() { return .None }
+    let result = sh_to_stack(cat, raw)
+    if result.is_empty() || result.count > result.max_stack.to_i32() || result.same_kind(stack) { return .None }
+    let food = marrow.WorldRead.item_food(result.item_hash, result.meta_id)?
+    if (food.flags & marrow.FOOD_FLAG_HAS_FOOD) == 0u32 { return .None }
+    // Five furnace durations per batch. Progress is in hundredths of a tick.
+    let time = match_food.cooking_time.to_i64() * 500i64
+    if time <= 0i64 || time >= TC_I32_MAX { return .None }
+    .Some((result, time.to_i32()))
+}
+
+priv fn skillet_fuel(dim: i32, stack: TcStack) -> Option<marrow.FuelInfo> needs { marrow.WorldRead } {
+    if stack.is_empty() { return .None }
+    let f = marrow.WorldRead.item_fuel_info(dim, stack.item_hash, stack.meta_id)?
+    if f.burn_ticks <= 0i32 || !std.f32.is_finite(f.speed_mult) || f.speed_mult <= 0.0f32
+        || f.remainder_meta_id == META_INVALID { return .None }
+    .Some(f)
+}
+
+priv fn skillet_take_slot(n: TcNode, take_raw: bool) -> u64 {
+    let i = 2u64
+    while i < n.items.len() {
+        if n.melt_prog[i] == SKILLET_READY { return i }
+        i += 1u64
+    }
+    if !n.items[1u64].is_empty() && (take_raw || n.melt_prog[1u64] == SKILLET_READY) { return 1u64 }
+    if take_raw {
+        i = 2u64
+        while i < n.items.len() {
+            if !n.items[i].is_empty() { return i }
+            i += 1u64
+        }
+        return 0u64
+    }
+    n.items.len()
+}
+
+priv fn use_skillet(mut st: TcLiveState, ni: u64, ev: marrow.EventContext, slot: u16, held: TcStack) needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Save } {
+    let p = st.world.nodes[ni].pos
+    if !skillet_access(st, ev, slot, held, p) || !valid_skillet(st.world.nodes[ni]) { return }
+    if state_block_hash(marrow.WorldRead.get_block(p.dim, p.x, p.y, p.z)) != tc_hash("skillet") { return }
+    let pid = ev.player_id
+    if held.is_empty() {
+        let take = skillet_take_slot(st.world.nodes[ni], (ev.flags & HK_SNEAK) != 0u32)
+        if take >= 10u64 {
+            msg_player(pid, "No cooked food. Sneak with an empty hand to unload the pan.", true)
+            return
+        }
+        let stack = st.world.nodes[ni].items[take]
+        if take == 0u64 {
+            if st.world.pending_drops.len() >= TC_SAVE_MAX_DROPS.to_u64() { return }
+            if !marrow.WorldWrite.set_block_flags(p.dim, p.x, p.y, p.z, 0u32, marrow.SET_BLOCK_UPDATE_CLIENTS | marrow.SET_BLOCK_UPDATE_NEIGHBORS) { return }
+            let _ = st.world.remove(p)
+            invalidate_vessels(mut st.world, p)
+            if !try_write_slot(mut st, pid, slot, stack) { drop_at_player_q(mut st, pid, stack) }
+            marrow.WorldWrite.comparator_set(p.dim, p.x, p.y, p.z, 0u8)
+            marrow.Save.mark_dirty()
+            return
+        }
+        if !try_write_slot(mut st, pid, slot, stack) { return }
+        st.world.nodes[ni].items[take] = TcStack.empty()
+        st.world.nodes[ni].melt_prog[take] = 0i32
+        st.world.nodes[ni].melt_need[take] = 0i32
+    } else {
+        let put = 1u64
+        let duration = 0i32
+        if skillet_recipe(st.cat, p.dim, held) is .Some(recipe) {
+            duration = recipe.1
+            put = 2u64
+            while put < 10u64 && !st.world.nodes[ni].items[put].is_empty() { put += 1u64 }
+            if put == 10u64 { msg_player(pid, "All eight positions are full.", true); return }
+        } else if !st.world.nodes[ni].items[1u64].is_empty() || skillet_fuel(p.dim, held).is_none() {
+            msg_player(pid, "Add food or a single piece of fuel.", true)
+            return
+        }
+        if !try_write_slot(mut st, pid, slot, held.with_count(held.count - 1i32)) { return }
+        st.world.nodes[ni].items[put] = held.with_count(1i32)
+        st.world.nodes[ni].melt_need[put] = duration
+    }
+    st.world.nodes[ni].state_dirty = true
+    st.world.revision += 1u64
+    marrow.Save.mark_dirty()
+}
+
+priv fn cook_skillet(mut n: TcNode, cat: TcCatalog) -> bool needs { marrow.WorldRead } {
+    if n.fuel_ticks <= 0i32 && (n.items[1u64].is_empty() || n.melt_prog[1u64] == SKILLET_READY) { return false }
+    let useful = false
+    let i = 2u64
+    while i < 10u64 {
+        if !n.items[i].is_empty() && n.melt_prog[i] != SKILLET_READY {
+            if n.melt_need[i] == 0i32 {
+                if skillet_recipe(cat, n.pos.dim, n.items[i]) is .Some(recipe) { n.melt_need[i] = recipe.1 }
+                else { n.melt_need[i] = -1i32 }
+            }
+            if n.melt_need[i] > 0i32 { useful = true }
+        }
+        i += 1u64
+    }
+    if !useful { return false }
+    if n.fuel_ticks <= 0i32 {
+        let .Some(f) = skillet_fuel(n.pos.dim, n.items[1u64]) else { return false }
+        n.fuel_total = std.num.min(TC_I32_MAX, f.burn_ticks.to_i64() * 5i64 / 2i64).to_i32()
+        n.fuel_ticks = n.fuel_total
+        n.fuel_rate = (std.num.clamp(f.speed_mult, 0.01f32, 100.0f32) * 100.0f32).to_i32()
+        n.items[1u64] = TcStack.new(f.remainder_hash, f.remainder_meta_id, cat.max_stack_of(f.remainder_hash), 1i32)
+        if f.remainder_hash != 0u64 { n.melt_prog[1u64] = SKILLET_READY }
+    }
+    n.fuel_ticks -= 1i32
+    i = 2u64
+    while i < 10u64 {
+        if n.items[i].is_empty() || n.melt_prog[i] == SKILLET_READY || n.melt_need[i] <= 0i32 { i += 1u64; continue }
+        let progress = n.melt_prog[i].to_i64() + n.fuel_rate.to_i64()
+        if progress >= n.melt_need[i].to_i64() {
+            if skillet_recipe(cat, n.pos.dim, n.items[i]) is .Some(recipe) {
+                n.melt_need[i] = recipe.1
+                if progress >= recipe.1.to_i64() {
+                    n.items[i] = recipe.0
+                    n.melt_prog[i] = SKILLET_READY
+                    n.state_dirty = true
+                } else { n.melt_prog[i] = progress.to_i32() }
+            } else { n.melt_need[i] = -1i32 }
+        } else { n.melt_prog[i] = progress.to_i32() }
+        i += 1u64
+    }
+    true
+}
+
+priv fn tick_skillet(mut st: TcLiveState, ni: u64) needs { marrow.WorldRead, marrow.Save } {
+    if !mining_loaded(st.world.nodes[ni].pos) { return }
+    if cook_skillet(mut st.world.nodes[ni], st.cat) {
+        st.world.revision += 1u64
+    }
+}

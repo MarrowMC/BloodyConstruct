@@ -1,0 +1,202 @@
+namespace tinkersconstruct
+
+test "Ranged equipment shares timing between the reticle and the native bow" {
+    let cat = TcCatalog.build()
+    let .Some(ti) = cat.tool_by_hash.lookup(tc_hash("shortbow")) else { assert false; return }
+    let .Ok(plan) = quote_guide(cat, TcConfig.defaults(), ti, cat.tools[ti.to_u64()].def_mats, false) else { assert false; return }
+    assert !plan.anvil && plan.layers.len() == 4u64
+    assert draw_ticks(cat, tc_hash("shortbow")) < draw_ticks(cat, tc_hash("longbow"))
+    let raw = build_content_defs()
+    let .Ok(view) = content.ContentPackView.open(raw.view_of()) else { assert false; return }
+    let found = 0u8
+    let i = 0u32
+    while i < view.item_ext2_count() {
+        let .Some(item) = view.item_ext2_at(raw.view_of(), i) else { assert false; return }
+        if item.item_hash == tc_hash("shortbow") {
+            assert item.item_base == content.ITEM_BASE_BOW
+            assert item.draw_ticks.to_f32() == draw_ticks(cat, item.item_hash)
+            assert item.velocity_mult == 0.9f32
+            found |= 1u8
+        } else if item.item_hash == tc_hash("bolt") || item.item_hash == tc_hash("crossbow") {
+            let reference = try { std.text.from_utf8_slice(view.read_str(raw.view_of(), item.ref_off, item.ref_len))? } catch { std.Malformed { .. } => "" }
+            if item.item_hash == tc_hash("bolt") {
+                assert item.item_base == content.ITEM_BASE_ARROW && reference == "tconstruct:bolt"
+                assert item.armor_pierce_pct == 0.2f32
+                found |= 2u8
+            } else {
+                assert reference == "tconstruct:crossbow_ammo"
+                assert (item.flags & content.MIT2_FLAG_ALLOW_FIREWORKS) != 0u8
+                found |= 4u8
+            }
+        }
+        i += 1u32
+    }
+    assert found == 7u8
+}
+
+test "Ranged knives leave the stack one at a time and carry the original item in flight" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let _ = marrow.sim_add_player(sim, 1u32, 0i32, marrow.Vec3d { x: 0.5, y: 64.0, z: 0.5 })
+    provide { marrow.SimHost(sim) } {
+        let state = TcLiveState.new_boxed()
+        let v = std.Box.view_of_mut<TcLiveState>(mut state)
+        let item = tc_hash("throwing_knife")
+        let .Some(ti) = v[0u64].cat.tool_by_hash.lookup(item) else { assert false; return }
+        let td = ToolData.default_for(v[0u64].cat, ti)
+        let .Ok(plan) = quote_guide(v[0u64].cat, v[0u64].cfg, ti, td.mats, false) else { assert false; return }
+        assert plan.layers.len() == 3u64
+        let mid = intern_tool_meta(v[0u64].cat, ti, td)
+        assert mid != 0u32 && mid != META_INVALID
+        let stack = TcStack.new(item, mid, 64u16, 4i32)
+        assert marrow.WorldWrite.set_player_slot(1u32, 0u16, stack_to_sh(stack))
+        assert try_throw_tool(mut v[0u64], 1u32, 0u16, stack, false)
+        let left = marrow.WorldRead.player_slot_get(1u32, 0u16)
+        assert left.amount == 3i64 && left.aux_val == mid.to_u64()
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut st: marrow.SimState| -> () {
+            assert st.entity_combat.projectiles.len() == 1u64
+            let shot = st.entity_combat.projectiles[0u64].spec
+            assert shot.item_hash == item && shot.meta_id == mid
+            assert shot.pickup_mode == marrow.PROJ_PICKUP_ALLOWED
+            assert shot.entity_type_hash == tc_hash("thrown_tool") && shot.vel.z == 2.2f64
+            assert shot.base_damage == (plan.stats.atk_x100 + 100i32).to_f32() * 0.01f32
+        })
+    }
+}
+
+priv fn pour_bolt_batch(mut st: TcLiveState, table: u64, pos: BlockCoord, fluid: u64) needs { marrow.WorldRead, marrow.WorldWrite } {
+    assert fill_from_source(mut st.world, st.cat, pos, fluid, 181i64, true, 2u8) == 180i64
+    assert st.world.nodes[table].tank.total_mb() == 0i64
+    assert fill_from_source(mut st.world, st.cat, pos, fluid, 181i64, false, 2u8) == 180i64
+    let ticks = 0u64
+    while ticks < 300u64 && st.world.nodes[table].items[1u64].is_empty() {
+        ticks += 1u64
+        let events = tick_smeltery_world(mut st.world, st.cat, st.cfg, ticks)
+        complete_casts(mut st.world, st.cat, mut events)
+    }
+}
+
+test "Ranged bolts preserve both grades through casting, assembly and a saved equipment record" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let _ = marrow.sim_add_player(sim, 1u32, 0i32, marrow.Vec3d { x: 0.5, y: 64.0, z: 0.5 })
+    provide { marrow.SimHost(sim) } {
+        let state = TcLiveState.new_boxed()
+        let v = std.Box.view_of_mut<TcLiveState>(mut state)
+        let .Some(shaft) = v[0u64].cat.part_by_hash.lookup(tc_hash("arrow_shaft")) else { assert false; return }
+        let .Some(core) = v[0u64].cat.part_by_hash.lookup(tc_hash("bolt_core")) else { assert false; return }
+        let .Some(tail) = v[0u64].cat.part_by_hash.lookup(tc_hash("fletching")) else { assert false; return }
+        let .Some(ti) = v[0u64].cat.tool_by_hash.lookup(tc_hash("bolt")) else { assert false; return }
+        let .Some(wood) = v[0u64].cat.material_index("wood") else { assert false; return }
+        let .Some(iron) = v[0u64].cat.material_index("iron") else { assert false; return }
+        let .Some(feather) = v[0u64].cat.material_index("feather") else { assert false; return }
+        let blank = intern_part_meta_quality(v[0u64].cat, shaft, wood, 1u8)
+        let stick = TcStack.new(tc_hash("arrow_shaft"), blank, 64u16, 1i32)
+        let fluid = tc_hash("molten_iron")
+        assert match_casting_job(v[0u64].cat, false, false, stick, IDX_NONE_U16, fluid).kind == 0u8
+        assert match_casting_job(v[0u64].cat, true, false, stick, wood, fluid).kind == 0u8
+        assert !valid_bolt_cast(v[0u64].cat, feather, iron)
+        let pos = BlockCoord.new(0i32, 0i32, 64i32, 0i32)
+        let table = v[0u64].world.put(TcNode.new(pos, tc_hash("seared_table"), .CastingTable, 2u8, 0i64, false, false))
+        v[0u64].world.nodes[table].items[0u64] = stick
+        v[0u64].world.nodes[table].pending_cast_base_mat = wood
+        pour_bolt_batch(mut v[0u64], table, pos, fluid)
+        let cast = v[0u64].world.nodes[table].items[1u64]
+        assert cast.item_hash == tc_hash("bolt_core") && cast.count == 1i32
+        assert v[0u64].world.nodes[table].tank.total_mb() == 0i64 && v[0u64].world.nodes[table].items[0u64].is_empty()
+        assert part_details(v[0u64].cat, core, cast.meta_id) == (iron, 2u8)
+        let at = pos.step(5u8)
+        let bench = v[0u64].world.put(TcNode.new(at, tc_hash("tinker_station"), .TinkerStation, 2u8, 0i64, false, false))
+        let fletch = intern_part_meta(v[0u64].cat, tail, feather)
+        v[0u64].world.nodes[bench].items[1u64] = TcStack.new(tc_hash("fletching"), fletch, 64u16, 1i32)
+        let partial = intern_part_meta_quality(v[0u64].cat, core, iron, 2u8)
+        v[0u64].world.nodes[bench].items[3u64] = TcStack.new(tc_hash("bolt_core"), partial, 64u16, 1i32)
+        assert !eval_station_live(v[0u64], bench).ok
+        v[0u64].world.nodes[bench].items[3u64] = cast
+        v[0u64].world.nodes[table].items[1u64] = TcStack.empty()
+        let batch = collect_workshop_result(mut v[0u64], at, "")
+        assert batch.item_hash == tc_hash("bolt") && batch.count == 4i32
+        assert v[0u64].world.nodes[bench].items[1u64].is_empty() && v[0u64].world.nodes[bench].items[3u64].is_empty()
+        let td = read_tool_meta(v[0u64].cat, ti, batch.meta_id)
+        assert td.mat_count == 3u8 && td.mats[0u64] == iron && td.mats[1u64] == feather && td.mats[2u64] == wood
+        assert td.qualities[0u64] == 2u8 && td.qualities[2u64] == 1u8
+        assert build_tool_item_layers(v[0u64].cat, ti, td, false).len() == 4u64
+        v[0u64].world.nodes[bench].items[0u64] = batch
+        v[0u64].world.nodes[bench].items[1u64] = cast
+        assert !eval_station_live(v[0u64], bench).ok
+    }
+}
+
+test "Ranged impact reads the fired bolt and adds its head damage to launcher power once" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        on_init()
+        defer reset_live_state()
+        let cat = TcCatalog.build()
+        let .Some(ti) = cat.tool_by_hash.lookup(tc_hash("bolt")) else { assert false; return }
+        let .Some(ci) = cat.tool_by_hash.lookup(tc_hash("crossbow")) else { assert false; return }
+        let bolt = ToolData.default_for(cat, ti)
+        let bow = ToolData.default_for(cat, ci)
+        assert tool_add_mod(mut bow, cat.m_power, 2u8)
+        let shot = marrow.ProjectileEvent {
+            kind: marrow.PROJ_EV_HIT_ENTITY, face: 255u8, flags: 0u32, dim: 0i32,
+            projectile: ai.EntityId { bits: 17u64 }, damage: 5.0f32, owner: ai.EntityId { bits: 1u64 },
+            target: ai.EntityId { bits: 18u64 }, entity_type_hash: tc_hash("bolt"),
+            item_hash: tc_hash("bolt"), item_meta_id: intern_tool_meta(cat, ti, bolt), def_id: 0u32,
+            pos: marrow.Vec3d { x: 0.5, y: 64.0, z: 0.5 }, bx: 0i32, by: 0i32, bz: 0i32,
+            block_state_id: 0u32, age_ticks: 5u32, weapon_hash: tc_hash("crossbow"),
+            weapon_meta_id: intern_tool_meta(cat, ci, bow),
+        }
+        let bonus = compute_tool_stats(cat, ti, bolt).atk_x100.to_f32() / 400.0f32
+        assert bonus > 0.0f32
+        on_projectile_event(shot)
+        assert marrow.sim_damage_out(sim) == 7.0f32 + bonus
+        shot.weapon_hash = full_hash("minecraft:crossbow")
+        on_projectile_event(shot)
+        assert marrow.sim_damage_out(sim) == 5.0f32 + bonus
+        shot.weapon_hash = tc_hash("crossbow")
+        shot.item_meta_id = 0u32
+        on_projectile_event(shot)
+        assert marrow.sim_damage_out(sim) == 7.0f32
+        shot.entity_type_hash = tc_hash("arrow")
+        shot.item_meta_id = intern_tool_meta(cat, ti, bolt)
+        assert bolt_bonus(cat, shot) == 0.0f32
+    }
+}
+
+test "Ranged glass arrows shatter after damage or when they strike a block" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    provide { marrow.SimHost(sim) } {
+        let spec = marrow.projectile_spawn_spec_default()
+        spec.item_hash = tc_hash("glass_arrow")
+        spec.entity_type_hash = spec.item_hash
+        let first = marrow.WorldWrite.spawn_projectile_ex(spec)
+        let next = marrow.WorldWrite.spawn_projectile_ex(spec)
+        assert first != 0u64 && next != first
+        let hit = marrow.ProjectileEvent {
+            kind: marrow.PROJ_EV_HIT_ENTITY, face: 255u8, flags: 0u32, dim: 0i32,
+            projectile: ai.EntityId { bits: first }, damage: 10.0f32, owner: ai.EntityId { bits: 1u64 },
+            target: ai.EntityId { bits: 18u64 }, entity_type_hash: spec.entity_type_hash,
+            item_hash: spec.item_hash, item_meta_id: 0u32, def_id: 0u32, pos: spec.pos,
+            bx: 0i32, by: 0i32, bz: 0i32, block_state_id: 0u32, age_ticks: 5u32,
+            weapon_hash: tc_hash("shortbow"), weapon_meta_id: 0u32,
+        }
+        on_projectile_event(hit)
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut st: marrow.SimState| -> () {
+            assert !st.entity_combat.projectiles[0u64].discarded
+        })
+        hit.kind = marrow.PROJ_EV_POST_HURT
+        on_projectile_event(hit)
+        hit.projectile = ai.EntityId { bits: next }
+        hit.kind = marrow.PROJ_EV_HIT_BLOCK
+        hit.face = 1u8
+        on_projectile_event(hit)
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut st: marrow.SimState| -> () {
+            assert st.entity_combat.projectiles[0u64].discarded
+            assert st.entity_combat.projectiles[1u64].discarded
+        })
+    }
+}

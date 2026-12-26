@@ -1,0 +1,123 @@
+namespace tinkersconstruct
+
+/// One active item use per player. Each tick comes from Marrow's server-side
+/// use lifecycle and names the actual hand and item, including its components.
+@derive(Copy, Eq)
+pub struct WeaponUse {
+    pub item: u64
+    pub meta: u32
+    pub hand: u8
+    pub tick: u64
+    pub remaining: u32
+    pub elapsed: u32
+}
+
+priv const BATTLEAXE_USE_TICKS: u32 = 72_000u32
+
+/// The host may stop delivering use ticks on a slot switch. A new sequence
+/// cannot inherit elapsed time from a different hand, stack or earlier session.
+@budget(max_heap_allocs: 0)
+priv fn current_weapon_use(previous: WeaponUse, ev: marrow.EventContext, now: u64) -> bool {
+    previous.item == ev.item_hash && previous.meta == ev.meta_id && previous.hand == ev.hand
+        && now >= previous.tick && now - previous.tick <= 1u64
+}
+
+@budget(max_heap_allocs: 0)
+priv fn next_weapon_use(previous: Option<WeaponUse>, ev: marrow.EventContext, now: u64) -> WeaponUse {
+    let elapsed = 1u32
+    if previous is .Some(last) && current_weapon_use(last, ev, now) {
+        if last.remaining == ev.block_state_id && last.tick == now { return last }
+        if last.remaining > 0u32 && last.remaining - 1u32 == ev.block_state_id && last.tick < now {
+            elapsed = std.num.min(last.elapsed + 1u32, BATTLEAXE_USE_TICKS)
+        }
+    }
+    WeaponUse {
+        item: ev.item_hash, meta: ev.meta_id, hand: ev.hand, tick: now,
+        remaining: ev.block_state_id, elapsed,
+    }
+}
+
+priv fn still_wielded(cat: TcCatalog, pid: u32, ti: u16, active: WeaponUse) -> bool needs { marrow.WorldRead } {
+    let slot = if active.hand == 1u8 { HK_OFFHAND_SLOT } else {
+        let selected = marrow.WorldRead.player_selected_slot(pid.to_u64())
+        if selected > 8u32 { return false }
+        selected.to_u16()
+    }
+    let held = marrow.WorldRead.player_slot_get(pid, slot)
+    if held.amount != 1i64 || held.key.bits != active.item || held.aux_val != active.meta.to_u64() { return false }
+    let td = read_tool_meta(cat, ti, active.meta)
+    !td.broken && !td.unreadable && !tool_has_missing_ids(td)
+}
+
+/// The charge count is observed, never reconstructed from a client duration.
+/// A release consumes the record before effects are issued, even on refusal.
+priv fn weapon_use_event(ev: marrow.EventContext) needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite } {
+    let pid = ev.player_id
+    if pid == 0u32 || ev.hand > 1u8 { return }
+    let .Some(lease) = hk_claim() else { return }
+    defer marrow.state_release<std.Box<TcLiveState>>(move lease)
+    let sl = std.Box.view_of_mut<TcLiveState>(mut lease.value)
+    let last = sl[0u64].weapon_use.lookup(pid)
+    let stage = ev.flags & marrow.EV_FLAG_ITEM_SUBEVENT_MASK
+    if stage == marrow.EV_FLAG_ITEM_USE_TICK {
+        if sl[0u64].cat.tool_by_hash.lookup(ev.item_hash) is .Some(ti) {
+            let t = ti.to_u64()
+            if sl[0u64].cat.tools[t].charge_limit > 0u32 || sl[0u64].cat.tools[t].guard_ticks > 0u16 {
+                let next = next_weapon_use(last, ev, sl[0u64].server_tick)
+                sl[0u64].weapon_use.insert(pid, next)
+                return
+            }
+        }
+    }
+    let .Some(active) = last else { return }
+    let _ = sl[0u64].weapon_use.remove(pid)
+    if stage != marrow.EV_FLAG_ITEM_RELEASE_USE || !current_weapon_use(active, ev, sl[0u64].server_tick) { return }
+    if active.remaining == 0u32 || active.remaining - 1u32 != ev.block_state_id { return }
+    let .Some(ti) = sl[0u64].cat.tool_by_hash.lookup(active.item) else { return }
+    let ticks = std.num.min(active.elapsed, sl[0u64].cat.tools[ti.to_u64()].charge_limit)
+    if ticks == 0u32 || !still_wielded(sl[0u64].cat, pid, ti, active) { return }
+    let .Some(vit) = marrow.WorldRead.player_vitals(pid) else { return }
+    if vit.health <= 0.0f32 || vit.game_mode == marrow.GAME_MODE_SPECTATOR || (vit.flags & marrow.PLAYER_FLAG_DEAD) != 0u32 { return }
+    let interval = sl[0u64].cat.tools[ti.to_u64()].boost_interval
+    battleaxe_release(pid, vit, ticks, interval)
+    marrow.Core.cancel_event()
+}
+
+/// GTNH's independent horizontal and vertical caps. Pitch scales horizontal
+/// reach but never turns the upward kick into a dive.
+@budget(max_heap_allocs: 0)
+priv fn battleaxe_leap(ticks: u32, vit: marrow.PlayerVitals, yaw: f32, pitch: f32) -> Option<(f32, f32, f32)> {
+    if ticks <= 5u32 || !std.f32.is_finite(pitch) || !can_launch(vit, yaw) { return .None }
+    let heading = yaw.to_f64() * 0.017453292519943295f64
+    let angle = std.num.clamp(pitch, -90.0f32, 90.0f32).to_f64() * 0.017453292519943295f64
+    let speed = std.num.min(0.925f64, 0.025f64 * ticks.to_f64()) * std.f64.cos(angle)
+    let rise = std.num.min(0.56f32, 0.2f32 + 0.02f32 * ticks.to_f32())
+    .Some(((-std.f64.sin(heading) * speed).to_f32(), rise, (std.f64.cos(heading) * speed).to_f32()))
+}
+
+priv fn battleaxe_release(pid: u32, vit: marrow.PlayerVitals, ticks: u32, interval: u16) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let duration = ticks.to_i32() * 4i32
+    let boost = std.num.min(2u32, ticks / interval.to_u32()).to_u8()
+    let player = pid.to_u64()
+    let _ = marrow.WorldWrite.player_effect(player, full_hash("minecraft:hunger"), duration / 2i32, 0u8, false, true)
+    let _ = marrow.WorldWrite.player_effect(player, full_hash("minecraft:speed"), duration, boost, false, true)
+    let _ = marrow.WorldWrite.player_effect(player, full_hash("minecraft:jump_boost"), duration, boost, false, true)
+    let _ = marrow.WorldWrite.player_effect(player, full_hash("minecraft:strength"), duration, 0u8, false, true)
+    let .Some((_, yaw, pitch)) = marrow.WorldRead.player_pose(pid) else { return }
+    let .Some((x, y, z)) = battleaxe_leap(ticks, vit, yaw, pitch) else { return }
+    if marrow.player_add_impulse(pid, x, y, z) {
+        let _ = marrow.WorldWrite.player_add_exhaustion(pid, 0.2f32)
+    }
+}
+
+/// Taking a hit while actually guarding grants Speed II. Merely holding a
+/// cutlass while consuming food in the other hand never satisfies this test.
+priv fn cutlass_reaction(st: TcLiveState, pid: u32, vit: marrow.PlayerVitals) needs { marrow.WorldRead, marrow.WorldWrite } {
+    if (vit.flags & (marrow.PLAYER_FLAG_USING_ITEM | marrow.PLAYER_FLAG_DEAD)) != marrow.PLAYER_FLAG_USING_ITEM { return }
+    let .Some(active) = st.weapon_use.lookup(pid) else { return }
+    if st.server_tick < active.tick || st.server_tick - active.tick > 1u64 { return }
+    let .Some(ti) = st.cat.tool_by_hash.lookup(active.item) else { return }
+    let duration = st.cat.tools[ti.to_u64()].guard_ticks
+    if duration == 0u16 || !still_wielded(st.cat, pid, ti, active) { return }
+    let _ = marrow.WorldWrite.player_effect(pid.to_u64(), full_hash("minecraft:speed"), duration.to_i32(), 1u8, false, true)
+}
