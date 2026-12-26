@@ -1,0 +1,150 @@
+namespace tinkersconstruct
+
+// Keep progress beside the parent. A child can leave this tool without
+// carrying heat into a furnace or changing its stacking identity.
+priv const SMELT_TIME: str = "tconstruct:smelting_time"
+
+priv fn smelt_time(meta: u32) -> Option<[u8; 16]> needs { marrow.WorldRead } {
+    let data = [0u8; 16]
+    let bytes = marrow.WorldRead.component_read(meta, component.component_key_hash(SMELT_TIME), mut data)
+    if bytes != -1i64 && bytes != 16i64 { return .None }
+    .Some(data)
+}
+
+priv fn set_smelt_time(meta: u32, data: [u8; 16]) -> u32 needs { marrow.WorldWrite } {
+    let patch = component.ComponentPatch.new()
+    patch.set_key(SMELT_TIME, data)
+    marrow.WorldWrite.component_merge(meta, component.encode_patch(patch).view_of())
+}
+
+// Holding the equipment on the cursor selects its furnace even if it
+// also has pockets or a quiver. Completed outputs come out first.
+priv fn smelting_exchange(cat: TcCatalog, c: marrow.ItemStackClickContext, ranks: u8, rows: [marrow.ContainerSlot],
+    mut oven: [marrow.ContainerSlot; 8]) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    let .Some(time) = smelt_time(c.self_meta_id) else { return false }
+    let mid = c.self_meta_id
+    let out = marrow.container_slot_empty()
+    let i = 0u64
+    if c.other_count == 0u32 {
+        i = oven.len()
+        while i > 0u64 && oven[i - 1u64].count == 0u32 { i -= 1u64 }
+        if i == 0u64 { return false }
+        i -= 1u64
+        out = oven[i]
+        if !storage_fits(c, out.count) { return false }
+        oven[i] = marrow.container_slot_empty()
+    } else {
+        while i < ranks.to_u64() && oven[i].count != 0u32 { i += 1u64 }
+        if i == ranks.to_u64() || !storage_accepts(c.self_item_hash, c.other_item_hash, c.other_meta_id, c.other_count) { return false }
+        let input = TcStack.new(c.other_item_hash, c.other_meta_id, cat.max_stack_of(c.other_item_hash), c.other_count.to_i32())
+        let .Some((result, _, _)) = furnace_recipe(cat, marrow.WorldRead.player_dim(c.player_id), input) else { return false }
+        let ready = oven[4u64 + i]
+        if ready.count > 0u32 && (ready.item_hash != result.item_hash || ready.meta_id != result.meta_id) { return false }
+        oven[i].item_hash = c.other_item_hash
+        oven[i].meta_id = c.other_meta_id
+        oven[i].count = c.other_count
+    }
+    if i < 4u64 && wire.get_u32_le(time, 4u64 * i) != 0u32 {
+        wire.put_u32_le(mut time, 4u64 * i, 0u32)
+        mid = set_smelt_time(mid, time)
+        if mid == 0u32 || mid == META_INVALID { return false }
+    }
+    mid = storage_write(mid, rows, oven)
+    if mid == 0u32 || mid == META_INVALID { return false }
+    marrow.WorldWrite.item_stack_click_set_result(c.self_item_hash, mid, 1u32, out.item_hash, out.meta_id, out.count)
+}
+
+// All occupied pairs advance together. Each use can finish at most one
+// item per pair, even when a heavy blow supplies more than a full cook.
+priv fn smelt_tool(cat: TcCatalog, ti: u16, td: ToolData, pid: u32, mut mid: u32, heat: f32, mut rng: u64)
+    -> Option<u32> needs { marrow.WorldRead, marrow.WorldWrite } {
+    if mid == 0u32 || mid == META_INVALID || !std.f32.is_finite(heat) || heat <= 0.0f32
+        || td.mod_count == 0u8 || enabled_rank(td, cat.m_smelting) == 0i32 { return .None }
+    let layout = gear_storage(cat, ti, td)
+    let rows = [marrow.container_slot_empty(); 41]
+    let oven = [marrow.container_slot_empty(); 8]
+    let n = storage_open(mid, layout, mut rows, mut oven)?
+    let time = smelt_time(mid)?
+    let dim = marrow.WorldRead.player_dim(pid)
+    let power = std.num.min(std.f64.ceil(heat.to_f64() * 10.0f64), 4294967295.0f64).to_u32()
+    let changed = false
+    let cooked = false
+    let xp = 0u32
+    let lane = 0u64
+    while lane < layout.smelting.to_u64() {
+        let i = lane
+        lane += 1u64
+        let input = oven[i]
+        if input.count == 0u32 { continue }
+        let stack = TcStack.new(input.item_hash, input.meta_id, cat.max_stack_of(input.item_hash), input.count.to_i32())
+        let .Some((result, duration, reward)) = furnace_recipe(cat, dim, stack) else { continue }
+        let remaining = wire.get_u32_le(time, i * 4u64)
+        let left = if remaining == 0u32 { duration } else { std.num.min(duration, remaining) }
+        let next = 1u32
+        if power < left {
+            next = left - power
+        } else {
+            let output = oven[4u64 + i]
+            let count = output.count + result.count.to_u32()
+            if (output.count == 0u32 || (output.item_hash == result.item_hash && output.meta_id == result.meta_id))
+                && storage_accepts(cat.tools[ti.to_u64()].item_hash, result.item_hash, result.meta_id, count) {
+                oven[4u64 + i].item_hash = result.item_hash
+                oven[4u64 + i].meta_id = result.meta_id
+                oven[4u64 + i].count = count
+                oven[i].count -= 1u32
+                next = 0u32
+                cooked = true
+                if std.f32.is_finite(reward) && reward > 0.0f32 {
+                    let whole = std.num.min(reward.to_f64(), TC_I32_MAX.to_f64()).to_u32()
+                    let fraction = reward - whole.to_f32()
+                    xp = std.num.min(TC_I32_MAX.to_u32(), xp + whole)
+                    if xp < TC_I32_MAX.to_u32() && fraction > 0.0f32 && rng_fraction(mut rng) < fraction { xp += 1u32 }
+                }
+            }
+        }
+        if next != remaining {
+            wire.put_u32_le(mut time, 4u64 * i, next)
+            changed = true
+        }
+    }
+    let after = if changed { set_smelt_time(mid, time) } else { mid }
+    if after == 0u32 || after == META_INVALID { return .None }
+    if cooked {
+        after = storage_write(after, rows[0u64..n], oven)
+        if after == 0u32 || after == META_INVALID { return .None }
+    }
+    mid = after
+    if cooked { .Some(xp) } else { .None }
+}
+
+// Emit feedback only after the write and any associated world action
+// succeed. A refused shot or replant cannot leave a free experience orb.
+priv fn award_smelt(pid: u32, xp: Option<u32>) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let .Some(points) = xp else { return }
+    let dim = marrow.WorldRead.player_dim(pid)
+    let pos = marrow.WorldRead.player_pos(pid)
+    if points > 0u32 { let _ = marrow.WorldWrite.spawn_xp_orb(dim, pos, points.to_i32()) }
+    marrow.WorldWrite.play_sound(full_hash("minecraft:entity.generic.extinguish_fire"), 0u64, dim, pos, 1.0f32, 1.0f32, 0u16)
+}
+
+priv fn smelting_tooltip(meta: u32, ranks: u8, oven: [marrow.ContainerSlot; 8]) needs { marrow.WorldRead, marrow.Ui } {
+    let .Some(time) = smelt_time(meta) else { return }
+    let _ = marrow.Ui.tooltip_add_line("modifier.tconstruct.smelting.controls", 0xE6B878FFu32, marrow.TOOLTIP_STYLE_TRANSLATABLE)
+    let cmds = marrow.tooltip_cmd_builder_new()
+    let i = 0u64
+    while i < ranks.to_u64() {
+        let x = i.to_i32() * 18i32
+        let active = wire.get_u32_le(time, 4u64 * i) != 0u32
+        for offset in [0u64, 4u64] {
+            let y = if offset == 0u64 { 0i32 } else { 18i32 }
+            let color = if offset != 0u64 { 0x384C58FFu32 } else if active { 0xAB5733FFu32 } else { 0x38343DFFu32 }
+            if !marrow.tooltip_cmd_fill(mut cmds, x, y, 17u16, 17u16, color) { return }
+            let row = oven[offset + i]
+            if row.count > 0u32 && !marrow.tooltip_cmd_item(mut cmds, x + 1i32, y + 1i32, row.item_hash, row.meta_id, row.count) { return }
+        }
+        i += 1u64
+    }
+    if marrow.Ui.tooltip_add_component(ranks.to_u16() * 18u16, 36u16, cmds.buf.view_of()) != 0u32 {
+        let _ = marrow.Ui.tooltip_suppress(marrow.TOOLTIP_SUPPRESS_CONTAINER)
+    }
+}

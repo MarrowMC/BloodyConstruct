@@ -1,0 +1,189 @@
+namespace tinkersconstruct
+
+test "Dual Wielding checks the same families for payment and crystals and scales both weapon attributes" {
+    let cat = TcCatalog.build()
+    let cfg = TcConfig.defaults()
+    let mi = find_mod_or_none(cat.mod_by_hash, "dual_wielding")
+    let slots = [TcStack.empty(); 6]
+    slots[1u64] = TcStack.new(tc_hash("slimesteel_ingot"), 0u32, 64u16, 1i32)
+    slots[2u64] = TcStack.new(full_hash("minecraft:nautilus_shell"), 0u32, 64u16, 1i32)
+    slots[3u64] = slots[1u64]
+    let blank = [IDX_NONE_U16; 6]
+    for family in ["sword", "cleaver", "dagger", "plate_shield", "war_pick", "longbow", "sky_staff"] {
+        let .Some(ti) = cat.tool_by_hash.lookup(tc_hash(family)) else { assert false; return }
+        let td = ToolData.default_for(cat, ti)
+        slots[0u64] = TcStack.new(tc_hash(family), 1u32, 1u16, 1i32)
+        let offer = eval_tinker_station(cat, cfg, true, slots, td, blank, blank, "")
+        let valid = family == "sword" || family == "cleaver"
+        assert offer.ok == valid
+        assert crystal_cost(cat, cfg.progression, ti, td, mi).is_some() == valid
+        if valid {
+            let plain = compute_tool_stats(cat, ti, td)
+            let paid = offer.tool_data
+            assert paid.used_abl == 1i16 && tool_applied_level(paid, mi) == 1u8
+            let stats = compute_tool_stats(cat, ti, paid)
+            let broad = family == "cleaver"
+            assert stats.atk_x100 == plain.atk_x100 * (if broad { 7i32 } else { 8i32 }) / 10i32
+            assert stats.aspd_x100 == plain.aspd_x100 * (if broad { 9i32 } else { 8i32 }) / 10i32
+            assert offhand_weapon(cat, ti, paid)
+            paid.disabled_mask = 1u32
+            assert !offhand_weapon(cat, ti, paid)
+            assert compute_tool_stats(cat, ti, paid).atk_x100 == plain.atk_x100
+        }
+    }
+}
+
+test "Offhanded defers stripping to occupied hands and rank two disables interaction without spending a slot" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    field_tool_fixture(sim)
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        on_init()
+        on_world_load()
+        defer reset_live_state()
+        let cat = TcCatalog.build()
+        let cfg = TcConfig.defaults()
+        let .Some(ti) = cat.tool_by_hash.lookup(tc_hash("hand_axe")) else { assert false; return }
+        let slots = [TcStack.empty(); 6]
+        slots[0u64] = TcStack.new(tc_hash("hand_axe"), 1u32, 1u16, 1i32)
+        slots[1u64] = TcStack.new(full_hash("minecraft:leather"), 0u32, 64u16, 1i32)
+        slots[2u64] = TcStack.new(full_hash("minecraft:fire_charge"), 0u32, 64u16, 1i32)
+        slots[3u64] = TcStack.new(tc_hash("ichor_slime_ball"), 0u32, 64u16, 1i32)
+        let blank = [IDX_NONE_U16; 6]
+        let first = eval_tinker_station(cat, cfg, true, slots, ToolData.default_for(cat, ti), blank, blank, "")
+        assert first.ok && first.tool_data.used_abl == 0i16 && first.tool_data.used_upg == 0i16
+        let second = eval_tinker_station(cat, cfg, true, slots, first.tool_data, blank, blank, "")
+        assert second.ok && !eval_tinker_station(cat, cfg, true, slots, second.tool_data, blank, blank, "").ok
+        let patch = build_tool_snbt(cat, ti, first.tool_data, compute_tool_stats(cat, ti, first.tool_data))
+        assert patch.contains("\"!minecraft:block_transformer\":{}")
+        marrow.WorldWrite.set_block(0i32, 8i32, 64i32, 8i32, 720u32)
+        mine_event(sim, 720u32, 0u32)
+        armor_trait_slot(cat, ti, second.tool_data, 0u16)
+        on_block_interact()
+        assert marrow.WorldRead.get_block(0i32, 8i32, 64i32, 8i32) == 720u32
+        armor_trait_slot(cat, ti, first.tool_data, 0u16)
+        let before = marrow.WorldRead.player_slot_get(1u32, 0u16)
+        assert marrow.WorldWrite.set_player_slot(1u32, HK_OFFHAND_SLOT, stack_to_sh(slots[1u64]))
+        on_block_interact()
+        assert marrow.WorldRead.get_block(0i32, 8i32, 64i32, 8i32) == 720u32
+        assert marrow.WorldRead.player_slot_get(1u32, 0u16) == before
+        assert marrow.WorldWrite.set_player_slot(1u32, HK_OFFHAND_SLOT, stack_to_sh(TcStack.empty()))
+        on_block_interact()
+        assert marrow.WorldRead.get_block(0i32, 8i32, 64i32, 8i32) == 721u32
+    }
+}
+
+test "Dual Wielding strikes with the actual offhand, applies target bonuses and reserves wear once" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let ev = offhand_zombie(sim)
+    marrow.sim_add_named_tag(sim, marrow.TAG_KIND_ENTITY_TYPE, "minecraft:sensitive_to_smite", [full_hash("minecraft:zombie")])
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        on_init()
+        on_world_load()
+        defer reset_live_state()
+        let cat = TcCatalog.build()
+        let _ = mining_equip(cat, "sword", 0i32)
+        let main = marrow.WorldRead.player_slot_get(1u32, 0u16)
+        let .Some(ti) = cat.tool_by_hash.lookup(tc_hash("pickaxe")) else { assert false; return }
+        let td = ToolData.default_for(cat, ti)
+        assert tool_add_mod(mut td, find_mod_or_none(cat.mod_by_hash, "dual_wielding"), 1u8)
+        assert tool_add_mod(mut td, cat.m_smite, 1u8)
+        assert tool_add_mod(mut td, cat.m_fiery, 1u8)
+        armor_trait_slot(cat, ti, td, HK_OFFHAND_SLOT)
+        let raw = marrow.WorldRead.player_slot_get(1u32, HK_OFFHAND_SLOT)
+        ev.item_hash = raw.key.bits
+        ev.item_count = 1i32
+        assert !try_offhand_use(sim, ev)
+        ev.item_meta_id = raw.aux_val.to_u32()
+        assert try_offhand_use(sim, ev)
+        let after = marrow.WorldRead.player_slot_get(1u32, HK_OFFHAND_SLOT)
+        assert after.aux_val != raw.aux_val && marrow.WorldRead.player_slot_get(1u32, 0u16) == main
+        let paid = read_tool_meta(cat, ti, after.aux_val.to_u32())
+        assert paid.damage == 2i32 && paid.xp == 1u32
+        ev.item_meta_id = after.aux_val.to_u32()
+        assert !try_offhand_use(sim, ev)
+        let stats = compute_tool_stats(cat, ti, td)
+        let expected = 1.0f32 + stats.atk_x100.to_f32() / 100.0f32 + 7.0f32
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut host: marrow.SimState| {
+            assert host.automation.damage_ex_calls.len() == 1u64
+            assert host.automation.damage_ex_calls[0u64].amount == expected
+            assert host.ei.fire_ticks.lookup(ev.target_id.bits) == .Some(100i32)
+        })
+        let .Some(lease) = hk_claim() else { assert false; return }
+        defer marrow.state_release<std.Box<TcLiveState>>(move lease)
+        let sl = std.Box.view_of_mut<TcLiveState>(mut lease.value)
+        let ready = sl[0u64].server_tick + ((2000i32 + stats.aspd_x100 - 1i32) / stats.aspd_x100).to_u64()
+        assert sl[0u64].offhand_ready.lookup(1u32) == .Some(ready)
+    }
+}
+
+test "Dual Wielding lets daggers parry on a missed swing and keeps recovery across a swap" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let ev = offhand_zombie(sim)
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        on_init()
+        on_world_load()
+        defer reset_live_state()
+        let cat = TcCatalog.build()
+        let .Some(ti) = cat.tool_by_hash.lookup(tc_hash("dagger")) else { assert false; return }
+        let td = ToolData.default_for(cat, ti)
+        assert tool_add_mod(mut td, cat.m_parrying, 1u8)
+        assert tool_add_mod(mut td, find_mod_or_none(cat.mod_by_hash, "offhanded"), 1u8)
+        armor_trait_slot(cat, ti, td, HK_OFFHAND_SLOT)
+        let raw = marrow.WorldRead.player_slot_get(1u32, HK_OFFHAND_SLOT)
+        let miss = marrow.event_context_empty()
+        miss.player_id = 1u32
+        miss.hand = marrow.HAND_OFF
+        miss.item_hash = raw.key.bits
+        miss.meta_id = raw.aux_val.to_u32()
+        assert staff_use(sim, miss)
+        assert marrow.WorldRead.player_slot_get(1u32, HK_OFFHAND_SLOT) == raw
+        let .Some(chest) = cat.tool_by_hash.lookup(tc_hash("travelers_chestplate")) else { assert false; return }
+        let jacket = ToolData.default_for(cat, chest)
+        assert tool_add_mod(mut jacket, find_mod_or_none(cat.mod_by_hash, "ambidextrous"), 1u8)
+        armor_trait_slot(cat, chest, jacket, 38u16)
+        assert marrow.WorldWrite.set_player_slot(1u32, HK_OFFHAND_SLOT, stack_to_sh(TcStack.empty()))
+        assert !try_offhand_use(sim, ev)
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut host: marrow.SimState| {
+            assert host.automation.damage_ex_calls.is_empty()
+            assert host.entity_combat.last_use_hand == marrow.HAND_OFF
+        })
+    }
+}
+
+test "Dual Wielding ignores disabled right clicks and lets a blunted dagger squeak without damage" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let ev = offhand_zombie(sim)
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        on_init()
+        on_world_load()
+        defer reset_live_state()
+        let cat = TcCatalog.build()
+        let .Some(ti) = cat.tool_by_hash.lookup(tc_hash("dagger")) else { assert false; return }
+        let td = ToolData.default_for(cat, ti)
+        assert tool_add_mod(mut td, find_mod_or_none(cat.mod_by_hash, "offhanded"), 2u8)
+        armor_trait_slot(cat, ti, td, HK_OFFHAND_SLOT)
+        ev.item_hash = tc_hash("dagger")
+        ev.item_count = 1i32
+        ev.item_meta_id = marrow.WorldRead.player_slot_get(1u32, HK_OFFHAND_SLOT).aux_val.to_u32()
+        assert !try_offhand_use(sim, ev)
+        td.disabled_mask = 1u32
+        assert tool_add_mod(mut td, find_mod_or_none(cat.mod_by_hash, "blunted"), 1u8)
+        armor_trait_slot(cat, ti, td, HK_OFFHAND_SLOT)
+        let raw = marrow.WorldRead.player_slot_get(1u32, HK_OFFHAND_SLOT)
+        ev.item_meta_id = raw.aux_val.to_u32()
+        assert try_offhand_use(sim, ev)
+        assert marrow.WorldRead.player_slot_get(1u32, HK_OFFHAND_SLOT) == raw
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut host: marrow.SimState| {
+            assert host.automation.damage_ex_calls.is_empty()
+            assert host.sounds.len() == 1u64 && host.sounds[0u64].sound_hash == tc_hash("toy_squeak")
+        })
+    }
+}

@@ -3,7 +3,7 @@ namespace tinkersconstruct
 // The stack owns the inventory. Child component handles are valid only for
 // this interaction and must never enter a player record or a screen cache.
 @derive(Copy, Eq)
-priv enum StorageKind { Bag, Sleeves, Bow, Crossbow, Helmet }
+priv enum StorageKind { Bag, Sleeves, Bow, Crossbow, Helmet, Sliver }
 
 // Both compartments have stable addresses. Adding a rank must never
 // change a reserve arrow into a priority shot or a map into a display.
@@ -12,10 +12,12 @@ priv struct StorageLayout {
     pub kind: StorageKind
     pub main: u64
     pub reserve: u64
+    pub smelting: u8
 }
 
 priv const BULK_START: u64 = 15u64
 priv const STRAP_START: u64 = 36u64
+priv const SMELTING_START: u64 = STRAP_START + 5u64
 
 @budget(max_heap_allocs: 0)
 priv fn reserve_start(layout: StorageLayout) -> u64 {
@@ -24,7 +26,7 @@ priv fn reserve_start(layout: StorageLayout) -> u64 {
 
 @budget(max_heap_allocs: 0)
 priv fn bag_layout(slots: u64) -> StorageLayout {
-    StorageLayout { kind: .Bag, main: slots, reserve: 0u64 }
+    StorageLayout { kind: .Bag, main: slots, reserve: 0u64, smelting: 0u8 }
 }
 
 @budget(max_heap_allocs: 0)
@@ -43,15 +45,22 @@ priv fn StorageLayout.contains(layout: StorageLayout, slot: u64) -> bool {
 @budget(max_heap_allocs: 0)
 priv fn gear_storage(cat: TcCatalog, ti: u16, td: ToolData) -> StorageLayout {
     if td.mod_count == 0u8 || td.unreadable || tool_has_missing_ids(td) { return bag_layout(0u64) }
+    let layout = ordinary_storage(cat, ti, td)
+    layout.smelting = std.num.min(4u8, tool_applied_level(td, cat.m_smelting))
+    layout
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ordinary_storage(cat: TcCatalog, ti: u16, td: ToolData) -> StorageLayout {
     let tool = cat.tools[ti.to_u64()]
     if tool.armor_slot == 1u8 {
         let display = tool_applied_level(td, find_mod_or_none(cat.mod_by_hash, "item_frame"))
         let maps = tool_applied_level(td, find_mod_or_none(cat.mod_by_hash, "minimap"))
-        return StorageLayout { kind: .Helmet, main: std.num.min(5u8, display).to_u64() * 3u64, reserve: std.num.min(5u8, maps).to_u64() * 3u64 }
+        return StorageLayout { kind: .Helmet, main: std.num.min(5u8, display).to_u64() * 3u64, reserve: std.num.min(5u8, maps).to_u64() * 3u64, smelting: 0u8 }
     }
     if tool.armor_slot == 2u8 {
         let ranks = tool_applied_level(td, find_mod_or_none(cat.mod_by_hash, "sleeves"))
-        return StorageLayout { kind: .Sleeves, main: std.num.min(3u8, ranks).to_u64() * 3u64, reserve: 0u64 }
+        return StorageLayout { kind: .Sleeves, main: std.num.min(3u8, ranks).to_u64() * 3u64, reserve: 0u64, smelting: 0u8 }
     }
     if tool.armor_slot == 3u8 {
         let mi = find_mod_or_none(cat.mod_by_hash, "pockets")
@@ -60,6 +69,10 @@ priv fn gear_storage(cat: TcCatalog, ti: u16, td: ToolData) -> StorageLayout {
         layout.reserve = std.num.min(5u8, tool_applied_level(td, strap)).to_u64()
         return layout
     }
+    if slime_launcher(tool) {
+        let slots = std.num.min(5u8, tool_applied_level(td, cat.m_sliver)).to_u64() * 3u64
+        return StorageLayout { kind: .Sliver, main: slots, reserve: 0u64, smelting: 0u8 }
+    }
     if !bow_family(tool.behavior) { return bag_layout(0u64) }
     let trick = tool_applied_level(td, find_mod_or_none(cat.mod_by_hash, "trick_quiver"))
     let bulk = tool_applied_level(td, find_mod_or_none(cat.mod_by_hash, "bulk_quiver"))
@@ -67,6 +80,7 @@ priv fn gear_storage(cat: TcCatalog, ti: u16, td: ToolData) -> StorageLayout {
         kind: if tool.behavior == "crossbow" { .Crossbow } else { .Bow },
         main: std.num.min(5u8, trick).to_u64() * 3u64,
         reserve: std.num.min(5u8, bulk).to_u64() * 2u64,
+        smelting: 0u8,
     }
 }
 
@@ -80,8 +94,9 @@ priv fn detach_modifier(cat: TcCatalog, ti: u16, mut td: ToolData, mi: u16, all:
         return true
     }
     if mi == cat.m_soulbound && tool_applied_level(td, find_mod_or_none(cat.mod_by_hash, "soul_belt")) > 0u8 { return false }
-    if td.source_meta != 0u32 && (id == "pockets" || id == "sleeves" || id == "shield_strap"
-        || id == "trick_quiver" || id == "bulk_quiver" || id == "item_frame" || id == "minimap") {
+    if mi == cat.m_slimeball && tool_applied_level(td, cat.m_sliver) > 0u8 { return false }
+    if td.source_meta != 0u32 && (mi == cat.m_smelting || id == "pockets" || id == "sleeves" || id == "shield_strap"
+        || id == "trick_quiver" || id == "bulk_quiver" || id == "item_frame" || id == "minimap" || mi == cat.m_sliver) {
         let next = ToolData.clone_of(td)
         if !tool_remove_mod(mut next, mi, all) { return false }
         let rows = [marrow.container_slot_empty(); 41]
@@ -103,12 +118,36 @@ priv fn map_cell(item: u64, meta: u32, count: u32) -> bool needs { marrow.WorldR
 // mistake an unavailable patch, partial result or foreign inventory for an
 // empty bag. Slots come back in increasing index order from the host.
 priv fn storage_read(meta: u32, layout: StorageLayout, mut rows: [marrow.ContainerSlot]) -> Option<u64> needs { marrow.WorldRead } {
+    let oven = [marrow.container_slot_empty(); 8]
+    storage_open(meta, layout, mut rows, mut oven)
+}
+
+// Ordinary consumers see only their own compact rows. Smelting owns four
+// paired addresses above every pocket, strap, map and ammunition cell.
+priv fn storage_open(meta: u32, layout: StorageLayout, mut rows: [marrow.ContainerSlot], mut oven: [marrow.ContainerSlot; 8])
+    -> Option<u64> needs { marrow.WorldRead } {
+    if layout.smelting == 0u8 { return storage_rows(meta, layout, mut rows) }
+    let all = [marrow.container_slot_empty(); 49]
+    let n = storage_rows(meta, layout, mut all)?
+    let first = n
+    while first > 0u64 && all[first - 1u64].slot.to_u64() >= SMELTING_START {
+        first -= 1u64
+        let i = all[first].slot.to_u64() - SMELTING_START
+        oven[i] = all[first]
+    }
+    if first > rows.len() { return .None }
+    let i = 0u64
+    while i < first { rows[i] = all[i]; i += 1u64 }
+    .Some(first)
+}
+
+priv fn storage_rows(meta: u32, layout: StorageLayout, mut rows: [marrow.ContainerSlot]) -> Option<u64> needs { marrow.WorldRead } {
     if meta == 0u32 { return .Some(0u64) }
     let .Some(info) = marrow.WorldRead.item_container_info(meta) else { return .None }
     let foreign = marrow.CONTAINER_INFO_HAS_BUNDLE | marrow.CONTAINER_INFO_HAS_LOOT_TABLE
         | marrow.CONTAINER_INFO_HAS_BLOCK_ENTITY_DATA | marrow.CONTAINER_INFO_TRUNCATED
     if (info.flags & foreign) != 0u32 || info.slot_count.to_u64() > rows.len()
-        || info.non_empty_count.to_u64() > layout.main + layout.reserve
+        || info.non_empty_count.to_u64() > layout.main + layout.reserve + layout.smelting.to_u64() * 2u64
         || info.non_empty_count > info.slot_count { return .None }
     if (info.flags & marrow.CONTAINER_INFO_HAS_CONTAINER) == 0u32 {
         if info.slot_count != 0u32 { return .None }
@@ -119,19 +158,42 @@ priv fn storage_read(meta: u32, layout: StorageLayout, mut rows: [marrow.Contain
     let i = 0u64
     while i < count.to_u64() {
         let row = rows[i]
-        if !layout.contains(row.slot.to_u64()) || row.slot.to_u32() >= info.slot_count || (i > 0u64 && rows[i - 1u64].slot >= row.slot)
+        if row.slot.to_u32() >= info.slot_count || (i > 0u64 && rows[i - 1u64].slot >= row.slot)
             || row.item_hash == 0u64 || row.count == 0u32 || row.count > 99u32
             || row.meta_id == META_INVALID || (row.flags & marrow.CONTAINER_SLOT_FLAG_DEPTH_LIMITED) != 0u16 {
             return .None
         }
-        if layout.kind == .Helmet && (row.count != 1u32
+        let slot = row.slot.to_u64()
+        if slot >= SMELTING_START {
+            if slot >= SMELTING_START + 8u64 || (slot - SMELTING_START) % 4u64 >= layout.smelting.to_u64() { return .None }
+        } else if !layout.contains(slot) { return .None }
+        else if layout.kind == .Helmet && (row.count != 1u32
             || row.slot.to_u64() >= reserve_start(layout) && (row.item_hash != full_hash("minecraft:filled_map") || row.meta_id == 0u32)) { return .None }
         i += 1u64
     }
     .Some(i)
 }
 
-priv fn spend_stored(after: u32, mut rows: [marrow.ContainerSlot], n: u64, index: u64) -> u32 needs { marrow.WorldWrite } {
+priv fn storage_write(after: u32, rows: [marrow.ContainerSlot], oven: [marrow.ContainerSlot; 8]) -> u32 needs { marrow.WorldWrite } {
+    if rows.len() > SMELTING_START { return META_INVALID }
+    let all = [marrow.container_slot_empty(); 49]
+    let n = rows.len()
+    let i = 0u64
+    while i < oven.len() {
+        if oven[i].count > 0u32 {
+            all[n] = oven[i]
+            all[n].slot = (SMELTING_START + i).to_u16()
+            n += 1u64
+        }
+        i += 1u64
+    }
+    if n == rows.len() { return marrow.WorldWrite.component_set_container(after, rows) }
+    i = 0u64
+    while i < rows.len() { all[i] = rows[i]; i += 1u64 }
+    marrow.WorldWrite.component_set_container(after, all[0u64..n])
+}
+
+priv fn spend_stored(after: u32, mut rows: [marrow.ContainerSlot], n: u64, index: u64, oven: [marrow.ContainerSlot; 8]) -> u32 needs { marrow.WorldWrite } {
     let i = index
     rows[i].count -= 1u32
     let len = n
@@ -142,7 +204,7 @@ priv fn spend_stored(after: u32, mut rows: [marrow.ContainerSlot], n: u64, index
             i += 1u64
         }
     }
-    marrow.WorldWrite.component_set_container(after, rows[0u64..len])
+    storage_write(after, rows[0u64..len], oven)
 }
 
 // An item provider may forbid storage even on an otherwise ordinary stack.
@@ -175,7 +237,7 @@ priv fn storage_fits(c: marrow.ItemStackClickContext, count: u32) -> bool needs 
     count == 1u32 || (slot.flags_ex.to_u16() & marrow.MENU_SLOT_EX_SINGLE_ITEM) == 0u16
 }
 
-priv fn storage_exchange(cat: TcCatalog, ev: marrow.EventContext, layout: StorageLayout) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+priv fn storage_exchange(cat: TcCatalog, ev: marrow.EventContext, layout: StorageLayout) -> bool needs { marrow.WorldRead, marrow.WorldWrite, marrow.Data } {
     let .Some(c) = marrow.WorldWrite.item_stack_click_context() else { return false }
     let in_slot = c.kind == marrow.STACK_CLICK_ON_ME
     let expected = if in_slot { marrow.EV_FLAG_ITEM_STACK_ON_ME } else { marrow.EV_FLAG_ITEM_STACK_ON_OTHER }
@@ -188,8 +250,13 @@ priv fn storage_exchange(cat: TcCatalog, ev: marrow.EventContext, layout: Storag
 
     let rows = [marrow.container_slot_empty(); 41]
     let capacity = layout.main + layout.reserve
-    if capacity == 0u64 || capacity > rows.len() { return false }
-    let .Some(n) = storage_read(c.self_meta_id, layout, mut rows) else { return false }
+    if capacity > rows.len() { return false }
+    let oven = [marrow.container_slot_empty(); 8]
+    let .Some(n) = storage_open(c.self_meta_id, layout, mut rows, mut oven) else { return false }
+    if layout.smelting > 0u8 && (!in_slot || capacity == 0u64) {
+        return smelting_exchange(cat, c, layout.smelting, rows[0u64..n], mut oven)
+    }
+    if capacity == 0u64 { return false }
     let out = marrow.container_slot_empty()
     let len = n
     if c.other_count == 0u32 {
@@ -200,6 +267,7 @@ priv fn storage_exchange(cat: TcCatalog, ev: marrow.EventContext, layout: Storag
     } else {
         if n == capacity || !storage_accepts(c.self_item_hash, c.other_item_hash, c.other_meta_id, c.other_count) { return false }
         if layout.kind == .Sleeves && (c.other_count > 16u32 || !instant_throw(cat, c.other_item_hash)) { return false }
+        if layout.kind == .Sliver && (c.other_count > 32u32 || slime_shot(c.other_item_hash).is_none()) { return false }
         let quiver = layout.kind == .Bow || layout.kind == .Crossbow
         if quiver && arrow_entity(cat, c.other_item_hash, layout.kind == .Crossbow) == 0u64 { return false }
         // Prefer the next free space in the first compatible compartment.
@@ -230,12 +298,12 @@ priv fn storage_exchange(cat: TcCatalog, ev: marrow.EventContext, layout: Storag
 
     // Building a component only interns a candidate. The host installs the
     // two stacks together after validating both. No compensating drop exists.
-    let meta = marrow.WorldWrite.component_set_container(c.self_meta_id, rows[0u64..len])
+    let meta = storage_write(c.self_meta_id, rows[0u64..len], oven)
     if meta == META_INVALID || (len > 0u64 && meta == 0u32) { return false }
     marrow.WorldWrite.item_stack_click_set_result(c.self_item_hash, meta, 1u32, out.item_hash, out.meta_id, out.count)
 }
 
-priv fn storage_action(ev: marrow.EventContext) needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite } {
+priv fn storage_action(ev: marrow.EventContext) needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Data } {
     // Avoid racing a deferred workshop inventory write or a live node screen.
     let .Some(lease) = hk_claim() else { return }
     defer marrow.state_release<std.Box<TcLiveState>>(move lease)
@@ -247,7 +315,7 @@ priv fn storage_action(ev: marrow.EventContext) needs { marrow.Core, marrow.Worl
         let .Some(ti) = st[0u64].cat.tool_by_hash.lookup(ev.item_hash) else { return }
         if ev.meta_id == 0u32 || ev.meta_id == META_INVALID { return }
         layout = gear_storage(st[0u64].cat, ti, read_tool_meta(st[0u64].cat, ti, ev.meta_id))
-        if layout.main + layout.reserve == 0u64 { return }
+        if layout.main + layout.reserve == 0u64 && layout.smelting == 0u8 { return }
     }
     let i = 0u64
     while i < st[0u64].pending_inv.len() {
@@ -262,10 +330,16 @@ priv fn storage_tooltip(ctx: marrow.TooltipContext, layout: StorageLayout) needs
     if ctx.kind != marrow.TOOLTIP_KIND_LINES || (ctx.flags & marrow.TOOLTIP_FLAG_HIDE_TOOLTIP) != 0u32 { return }
     let rows = [marrow.container_slot_empty(); 41]
     let capacity = layout.main + layout.reserve
-    if capacity == 0u64 || capacity > rows.len() { return }
-    let .Some(n) = storage_read(ctx.meta_id, layout, mut rows) else {
+    if capacity > rows.len() { return }
+    let oven = [marrow.container_slot_empty(); 8]
+    let .Some(n) = storage_open(ctx.meta_id, layout, mut rows, mut oven) else {
         let _ = marrow.Ui.tooltip_add_line("item.tconstruct.knapsack.unavailable", 0xE7AD80FFu32, marrow.TOOLTIP_STYLE_TRANSLATABLE)
         return
+    }
+    if layout.smelting > 0u8 { smelting_tooltip(ctx.meta_id, layout.smelting, oven) }
+    if capacity == 0u64 { return }
+    if layout.kind == .Sliver {
+        let _ = marrow.Ui.tooltip_add_line("modifier.tconstruct.sliver.controls", 0x9DCBE3FFu32, marrow.TOOLTIP_STYLE_TRANSLATABLE)
     }
     if layout.kind == .Helmet {
         if layout.main > 0u64 {

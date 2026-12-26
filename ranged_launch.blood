@@ -156,6 +156,11 @@ priv fn held_ballista(cat: TcCatalog, pid: u32, hand: u16) -> Option<AmmoChoice>
 // Prefer the other hand, followed by the hotbar and main inventory. Stop
 // at the first compatible item even if the host must fire it itself.
 priv fn first_ammo(cat: TcCatalog, pid: u32, hand: u16, cross: bool) -> AmmoChoice needs { marrow.WorldRead, marrow.Data } {
+    first_supply(cat, pid, hand, if cross { .Crossbow } else { .Bow })
+}
+
+priv fn first_supply(cat: TcCatalog, pid: u32, hand: u16, kind: StorageKind) -> AmmoChoice needs { marrow.WorldRead, marrow.Data } {
+    let cross = kind == .Crossbow
     let tag = if cross { tc_hash("crossbow_ammo") } else { full_hash("minecraft:arrows") }
     let other = if hand == HK_OFFHAND_SLOT { marrow.WorldRead.player_selected_slot(pid.to_u64()).to_u16() } else { HK_OFFHAND_SLOT }
     let dry = false
@@ -167,6 +172,13 @@ priv fn first_ammo(cat: TcCatalog, pid: u32, hand: u16, cross: bool) -> AmmoChoi
         let raw = marrow.WorldRead.player_slot_get(pid, slot)
         if raw.amount <= 0i64 || raw.key.bits == 0u64 { continue }
         let item = raw.key.bits
+        if kind == .Sliver {
+            if slime_shot(item).is_none() { continue }
+            let limit = cat.max_stack_of(item)
+            if raw.aux_val >= META_INVALID.to_u64() || raw.amount > limit.to_i64() { return .Refuse }
+            let stack = TcStack.new(item, raw.aux_val.to_u32(), limit, raw.amount.to_i32())
+            return .Ready { ammo: RangedAmmo { quiver: false, slot, stack, entity: tc_hash("slimeball"), tool: IDX_NONE_U16, supply: .None } }
+        }
         if slot == other && cross && item == full_hash("minecraft:firework_rocket") { return .Native }
         let physical = bundle_projectile(item)
         let glass = item == tc_hash("glass_arrow_bundle")
@@ -474,10 +486,14 @@ priv fn bow_action(mut st: TcLiveState, ev: marrow.EventContext, ti: u16, draw: 
 }
 
 priv fn shoot_bow(mut st: TcLiveState, pid: u32, slot: u16, initial: TcStack, ti: u16, mut td: ToolData, stats: ToolStats,
-    mut ammo: RangedAmmo, power: f32, creative: bool) needs { marrow.WorldRead, marrow.WorldWrite } {
+    mut ammo: RangedAmmo, power: f32, creative: bool) needs { marrow.WorldRead, marrow.WorldWrite, marrow.Data } {
     let bow = initial
     let cross = st.cat.tools[ti.to_u64()].behavior == "crossbow"
-    let .Some(spec) = launch_spec(st.cat, pid, ti, bow, td, stats, ammo, power, creative) else { return }
+    let slime = ammo.entity == tc_hash("slimeball")
+    let seed = st.world.rng
+    let launch = if slime { slime_spec(pid, st.cat.tools[ti.to_u64()].behavior, bow, ammo, stats, mut seed) }
+        else { launch_spec(st.cat, pid, ti, bow, td, stats, ammo, power, creative) }
+    let .Some(spec) = launch else { return }
     let plan = quote_volley(st, pid, slot, ti, td, ammo, creative)
     let crystal = ammo.supply is .Some(.Crystal)
     let variant = if crystal { crystal_variant(st.cat, td) } else { 0u8 }
@@ -486,9 +502,9 @@ priv fn shoot_bow(mut st: TcLiveState, pid: u32, slot: u16, initial: TcStack, ti
     while index < plan.count && !td.broken {
         if index > 0u64 && !creative && !next_projectile(st, pid, plan.sources[index], mut ammo) { break }
         let next = bow.meta_id
-        let rng = st.world.rng
+        let rng = if index == 0u64 { seed } else { st.world.rng }
         if !creative {
-            if index == 0u64 && !rules.damage_xp { let _ = earn_use(mut td, rules, 1u32) }
+            if index == 0u64 && (!rules.damage_xp || slime) { let _ = earn_use(mut td, rules, 1u32) }
             let cost = if ammo.entity == tc_hash("thrown_tool") { 3i32 } else { 1i32 }
             let wear = cost + insatiable_wear(st, pid, ti, td)
             if crystal { let _ = damage_tool(st.cat, ti, mut td, CRYSTAL_WEAR, mut rng) }
@@ -504,17 +520,27 @@ priv fn shoot_bow(mut st: TcLiveState, pid: u32, slot: u16, initial: TcStack, ti
         let shot = spec
         if crystal && !crystal_projectile(variant, mut rng, mut shot) { break }
         shot.vel = volley_velocity(spec.vel, index, plan.count, cross)
-        if index + 1u64 == plan.count && rules.damage_xp && !creative && !td.broken && rules.base_xp > 0u32 && td.level < rules.max_level {
+        let xp: Option<u32> = if !creative { smelt_tool(st.cat, ti, td, pid, mut next, shot.base_damage, mut rng) } else { .None }
+        let train = rules.damage_xp && rules.base_xp > 0u32 && td.level < rules.max_level
+        if index + 1u64 == plan.count && !slime && !creative && !td.broken && (train || enabled_rank(td, st.cat.m_smelting) > 0i32) {
             record_draw(mut shot, next, pid, bow_ticks(st.cat.tools[ti.to_u64()].behavior, stats.draw_x100))
         }
         // Each commit can roll back only its own arrow. Earlier accepted
         // wear, quiver contents and the relaxed string are the new baseline.
         if !commit_shot(mut st, pid, slot, bow, next, ammo, shot, creative, rng) { break }
+        award_smelt(pid, xp)
         bow.meta_id = next
         td.source_meta = next
         index += 1u64
     }
     if index == 0u64 { return }
+    if slime {
+        let rate = std.num.max(10i32, stats.draw_x100)
+        let _ = marrow.WorldWrite.player_set_item_cooldown(pid, bow.item_hash, (2000i32 + rate - 1i32) / rate)
+        let pitch = 1.0f32 + 0.2f32 * (rng_fraction(mut st.world.rng) - rng_fraction(mut st.world.rng))
+        marrow.WorldWrite.play_sound(tc_hash("slimy_bounce"), 0u64, spec.dim, spec.pos, 2.0f32, pitch, 0u16)
+        return
+    }
     let sound = if cross { "minecraft:item.crossbow.shoot" } else if ammo.entity == tc_hash("thrown_tool") {
         "minecraft:item.trident.throw"
     } else { "minecraft:entity.arrow.shoot" }

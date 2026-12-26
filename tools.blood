@@ -98,7 +98,7 @@ pub fn ToolData.clone_of(td: ToolData) -> ToolData {
 
 /// Constructs a fresh `ToolData` from explicit part materials.
 pub fn ToolData.from_mats(mats: [u16; 5], mat_count: u8) -> ToolData {
-    let empty_m: ModEntry = ModEntry { mod_idx: IDX_NONE_U16, level: 0u8, flags: 0u8, progress: 0u16, needed: 0u16 }
+    let empty_m = empty_mod_entry()
     ToolData {
         qualities: [0u8; 5], xp: 0u32, pick_xp: 0u32, level: 0u16, mark: MakerMark.flat(0u64),
         missing: Vec.new<(u8, u64)>(), unreadable: false, source_meta: 0u32, wear_basis: 0i32,
@@ -181,36 +181,77 @@ pub struct ToolStats {
     pub vis_mask: u32
 }
 
-/// Returns the combined level of `mod_idx` (innate traits + material traits + enabled applied modifiers).
+// A part can change its traits with its position, trim or installed upgrades.
+// Keep only the current part. Consumers can see the source of each modifier
+// without building a per-item list or walking the parts again for every rank.
+priv struct TraitCursor {
+    innate: u8
+    part: u8
+    parts: u8
+    row: [ModEntry; 4]
+    index: u8
+    count: u8
+    applied: bool
+    include_disabled: bool
+}
+
 @budget(max_heap_allocs: 0)
-pub fn tool_mod_level(cat: TcCatalog, tool_idx: u16, td: ToolData, mod_idx: u16) -> u8 {
-    if mod_idx == IDX_NONE_U16 || td.unreadable || tool_has_missing_ids(td) { return 0u8 }
-    let total: i32 = 0i32
-    if tool_idx.to_u64() < cat.tools.len() {
-        let ti: u64 = tool_idx.to_u64()
-        let k: u64 = 0u64
-        while k < cat.tools[ti].trait_count.to_u64() {
-            if cat.tools[ti].traits[k].mod_idx == mod_idx {
-                total += installed_tool_trait(cat, ti, td, k).level.to_i32()
-            }
-            k += 1u64
+priv fn trait_cursor() -> TraitCursor {
+    TraitCursor { innate: 0u8, part: 0u8, parts: 255u8, row: [empty_mod_entry(); 4],
+        index: 0u8, count: 0u8, applied: false, include_disabled: false }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn next_trait(cat: TcCatalog, tool_idx: u16, td: ToolData, mut cursor: TraitCursor) -> Option<ModEntry> {
+    let ti = tool_idx.to_u64()
+    if cursor.parts == 255u8 {
+        if td.unreadable || tool_has_missing_ids(td) { return .None }
+        cursor.parts = if ti < cat.tools.len() { equipment_part_count(cat, ti, td).to_u8() } else { 0u8 }
+    }
+    if !cursor.applied {
+        if ti < cat.tools.len() && cursor.innate < cat.tools[ti].trait_count {
+            let i = cursor.innate
+            cursor.innate += 1u8
+            return .Some(installed_tool_trait(cat, ti, td, i.to_u64()))
         }
-        let pi: u64 = 0u64
-        let count = equipment_part_count(cat, ti, td)
-        while pi < count {
-            let mi: u16 = td.mats[pi]
-            if mi.to_u64() < cat.materials.len() {
-                let (traits, n) = installed_material_traits(cat, ti, td, pi)
-                let j = 0u64
-                while j < n.to_u64() {
-                    if traits[j].mod_idx == mod_idx { total += traits[j].level.to_i32() }
-                    j += 1u64
-                }
-            }
-            pi += 1u64
+        while cursor.index == cursor.count && cursor.part < cursor.parts {
+            let pi = cursor.part.to_u64()
+            cursor.part += 1u8
+            if td.mats[pi].to_u64() >= cat.materials.len() { continue }
+            let (row, count) = installed_material_traits(cat, ti, td, pi)
+            cursor.row = row
+            cursor.count = count
+            cursor.index = 0u8
+        }
+        if cursor.index < cursor.count {
+            let i = cursor.index
+            cursor.index += 1u8
+            return .Some(cursor.row[i.to_u64()])
+        }
+        cursor.applied = true
+        cursor.index = 0u8
+    }
+    while cursor.index < td.mod_count && cursor.index.to_u64() < MAX_TOOL_MODS {
+        let i = cursor.index
+        cursor.index += 1u8
+        if cursor.include_disabled || (td.disabled_mask & (1u32 << i.to_u32())) == 0u32 {
+            return .Some(td.mods[i.to_u64()])
         }
     }
-    std.num.clamp(total + enabled_rank(td, mod_idx), 0i32, 255i32).to_u8()
+    .None
+}
+
+/// Returns the combined level of innate, material and enabled applied modifiers.
+@budget(max_heap_allocs: 0)
+pub fn tool_mod_level(cat: TcCatalog, tool_idx: u16, td: ToolData, mod_idx: u16) -> u8 {
+    if mod_idx == IDX_NONE_U16 { return 0u8 }
+    let total = 0u32
+    let cursor = trait_cursor()
+    while true {
+        let .Some(entry) = next_trait(cat, tool_idx, td, mut cursor) else { break }
+        if entry.mod_idx == mod_idx { total += entry.level.to_u32() }
+    }
+    std.num.min(total, 255u32).to_u8()
 }
 
 // Material hooks can inspect installed modifiers without recursively
@@ -314,6 +355,44 @@ priv fn available_slots(free: i32, used: i16) -> i16 {
     std.num.clamp(free, -32768i32, room).to_i16()
 }
 
+// Collect effects that need the completed stat or the combined rank.
+// Each installed modifier visits the same pass as its ordinary stat boosts.
+priv struct StatEffects {
+    upgrades: i32
+    abilities: i32
+    defenses: i32
+    reach: i32
+    jagged: i32
+    stonebound: i32
+    maintained: i32
+    unbreakable: bool
+    fireproof: bool
+    dual: bool
+}
+
+@budget(max_heap_allocs: 0)
+priv fn apply_condition(fx: StatEffects, damage: i32, maximum: i32, armor: bool, mul: [i64; 12], mut fin: [i64; 12]) {
+    if fx.maintained > 0i32 && damage < maximum {
+        let remaining = std.num.max(0i64, maximum.to_i64() - 2i64 * damage.to_i64()) * fx.maintained.to_i64()
+        if armor {
+            fin[5u64] += 200i64 * remaining / maximum.to_i64()
+        } else {
+            fin[3u64] += 6i64 * mul[3u64] * remaining / maximum.to_i64()
+            fin[8u64] += 8i64 * mul[8u64] * remaining / (100i64 * maximum.to_i64())
+        }
+    }
+    if armor || damage <= 0i32 || (fx.jagged == 0i32 && fx.stonebound == 0i32) { return }
+    // Normalize wear by the durability multiplier. Resolve each percentage
+    // separately so a mixed head and handle retain both tradeoffs.
+    let wear = std.f64.sqrt(damage.to_f64() * 100.0f64 / std.num.max(1i64, mul[0u64]).to_f64())
+    let teeth = wear * fx.jagged.to_f64()
+    let stone = wear * fx.stonebound.to_f64()
+    let attack = (1.0f64 + teeth / 200.0f64) * std.num.max(0.0f64, 1.0f64 - stone / 200.0f64)
+    let speed = (1.0f64 + stone / 100.0f64) * std.num.max(0.0f64, 1.0f64 - teeth / 100.0f64)
+    fin[1u64] = (fin[1u64].to_f64() * attack).to_i64()
+    fin[3u64] = (fin[3u64].to_f64() * speed).to_i64()
+}
+
 priv fn apply_one_mod_boosts(
     cat: TcCatalog,
     mod_idx: u16,
@@ -324,21 +403,29 @@ priv fn apply_one_mod_boosts(
     mut pct: [i64; 12],
     mut mul: [i64; 12],
     mut tier: u8,
-    mut su: i32,
-    mut sa: i32,
-    mut sd: i32,
+    mut fx: StatEffects,
+    overlay: bool,
     mut vis: u32,
 ) {
     if mod_idx.to_u64() >= cat.modifiers.len() || eff_lvl_x100 <= 0i32 { return }
     let mu: u64 = mod_idx.to_u64()
     let vi: u8 = cat.modifiers[mu].vis_idx
-    if vi >= 1u8 && vi <= 16u8 {
+    if overlay && vi >= 1u8 && vi <= 16u8 {
         vis = vis | (1u32 << (vi - 1u8).to_u32())
     }
     if cat.modifiers[mu].tier_set > tier { tier = cat.modifiers[mu].tier_set }
-    su += cat.modifiers[mu].add_upg.to_i32() * whole_lvl
-    sa += cat.modifiers[mu].add_abl.to_i32() * whole_lvl
-    sd += cat.modifiers[mu].add_def.to_i32() * whole_lvl
+    if whole_lvl > 0i32 {
+        if mod_idx == cat.m_reach { fx.reach += whole_lvl }
+        else if mod_idx == cat.m_jagged { fx.jagged += whole_lvl }
+        else if mod_idx == cat.m_stonebound { fx.stonebound += whole_lvl }
+        else if mod_idx == cat.m_unbreakable { fx.unbreakable = true }
+        else if mod_idx == cat.m_netherite || mod_idx == cat.m_worldbound { fx.fireproof = true }
+        else if cat.modifiers[mu].id == "maintained" { fx.maintained += whole_lvl }
+        else if cat.modifiers[mu].id == "dual_wielding" { fx.dual = true }
+    }
+    fx.upgrades += cat.modifiers[mu].add_upg.to_i32() * whole_lvl
+    fx.abilities += cat.modifiers[mu].add_abl.to_i32() * whole_lvl
+    fx.defenses += cat.modifiers[mu].add_def.to_i32() * whole_lvl
     let off: u64 = cat.modifiers[mu].boost_off.to_u64()
     let len: u64 = cat.modifiers[mu].boost_len.to_u64()
     let k: u64 = 0u64
@@ -507,61 +594,32 @@ pub fn compute_tool_stats(cat: TcCatalog, tool_idx: u16, td: ToolData) -> ToolSt
     mul[2u64] = (mul[2u64] * cat.tools[ti].mul_aspd.to_i64()) / 100i64
     mul[3u64] = (mul[3u64] * cat.tools[ti].mul_mspd.to_i64()) / 100i64
 
-    let su = cat.tools[ti].slot_upg.to_i32() + td.bonus_upg.to_i32() - td.used_upg.to_i32()
-    let sa = cat.tools[ti].slot_abl.to_i32() + td.bonus_abl.to_i32() - td.used_abl.to_i32()
-    let sd = cat.tools[ti].slot_def.to_i32() + td.bonus_def.to_i32() - td.used_def.to_i32()
+    let fx = StatEffects {
+        upgrades: cat.tools[ti].slot_upg.to_i32() + td.bonus_upg.to_i32() - td.used_upg.to_i32(),
+        abilities: cat.tools[ti].slot_abl.to_i32() + td.bonus_abl.to_i32() - td.used_abl.to_i32(),
+        defenses: cat.tools[ti].slot_def.to_i32() + td.bonus_def.to_i32() - td.used_def.to_i32(),
+        reach: 0i32, jagged: 0i32, stonebound: 0i32, maintained: 0i32,
+        unbreakable: false, fireproof: false, dual: false,
+    }
     let ss = cat.tools[ti].slot_soul.to_i32() + td.bonus_soul.to_i32() - td.used_soul.to_i32()
     let vis: u32 = 0u32
 
-    // Innate tool traits
-    let k: u64 = 0u64
-    while k < cat.tools[ti].trait_count.to_u64() {
-        let me = installed_tool_trait(cat, ti, td, k)
-        apply_one_mod_boosts(cat, me.mod_idx, me.level.to_i32() * 100i32, me.level.to_i32(), scope, mut add, mut pct, mut mul, mut tier, mut su, mut sa, mut sd, mut vis)
-        k += 1u64
-    }
-    // Material traits (don't turn on visual modifier overlay for innate material traits except overslime)
-    pi = 0u64
-    while pi < part_count {
-        let mi: u16 = td.mats[pi]
-        if mi.to_u64() < cat.materials.len() {
-            let dummy_vis: u32 = 0u32
-            let (traits, n) = installed_material_traits(cat, ti, td, pi)
-            let j = 0u64
-            while j < n.to_u64() {
-                let me = traits[j]
-                apply_one_mod_boosts(cat, me.mod_idx, me.level.to_i32() * 100i32, me.level.to_i32(), scope, mut add, mut pct, mut mul, mut tier, mut su, mut sa, mut sd, mut dummy_vis)
-                j += 1u64
-            }
+    let cursor = trait_cursor()
+    while true {
+        let .Some(me) = next_trait(cat, tool_idx, td, mut cursor) else { break }
+        if cursor.applied && me.mod_idx == cat.m_rebalanced && me.level > 0u8 {
+            balance_slots(cat.tools[ti].behavior, me.flags, mut fx.upgrades, mut fx.abilities, mut fx.defenses)
         }
-        pi += 1u64
-    }
-    // Applied modifiers (including fractional incremental progress!)
-    let i: u64 = 0u64
-    while i < td.mod_count.to_u64() && i < MAX_TOOL_MODS {
-        if (td.disabled_mask & (1u32 << i.to_u32())) == 0u32 {
-            let me: ModEntry = td.mods[i]
-            if me.mod_idx == cat.m_rebalanced && me.level > 0u8 {
-                balance_slots(cat.tools[ti].behavior, me.flags, mut su, mut sa, mut sd)
-            }
-            let frac: i32 = if me.needed > 0u16 && me.progress > 0u16 {
-                (me.progress.to_i32() * 100i32) / me.needed.to_i32()
-            } else { 0i32 }
-            let eff: i32 = me.level.to_i32() * 100i32 + frac
-            apply_one_mod_boosts(cat, me.mod_idx, eff, me.level.to_i32(), scope, mut add, mut pct, mut mul, mut tier, mut su, mut sa, mut sd, mut vis)
-        }
-        i += 1u64
+        let frac = if me.needed > 0u16 { me.progress.to_i32() * 100i32 / me.needed.to_i32() } else { 0i32 }
+        let eff = me.level.to_i32() * 100i32 + frac
+        // The part texture already identifies material traits.
+        let overlay = cursor.applied || cursor.part == 0u8
+        apply_one_mod_boosts(cat, me.mod_idx, eff, me.level.to_i32(), scope, mut add, mut pct, mut mul, mut tier, mut fx, overlay, mut vis)
     }
 
-    // Special iconic modifier bonuses if not already expressed as stat_boost
-    let reach_l: i32 = tool_mod_level(cat, tool_idx, td, cat.m_reach).to_i32()
-    if reach_l > 0i32 && add[11u64] == 0i64 { add[11u64] = (reach_l * 100i32).to_i64() }
-    let neth_l: u8 = tool_mod_level(cat, tool_idx, td, cat.m_netherite)
-    if neth_l > 0u8 && tier < 4u8 { tier = 4u8 }
-    let dia_l: u8 = tool_mod_level(cat, tool_idx, td, cat.m_diamond)
-    if dia_l > 0u8 && tier < 3u8 { tier = 3u8 }
-    let em_l: u8 = tool_mod_level(cat, tool_idx, td, cat.m_emerald)
-    if em_l > 0u8 && tier < 2u8 { tier = 2u8 }
+    // Harvest tier already comes from each modifier's tier_set.
+    let resolved = !td.unreadable && !tool_has_missing_ids(td)
+    if resolved && fx.reach > 0i32 && add[11u64] == 0i64 { add[11u64] = fx.reach.to_i64() * 100i64 }
 
     let os_cap = overslime_capacity(cat, tool_idx, td, skin)
     if td.overslime > 0i32 { vis = vis | (1u32 << 9u32) } // overslime is VISUAL_MODS[9] (flag 10)
@@ -575,8 +633,10 @@ pub fn compute_tool_stats(cat: TcCatalog, tool_idx: u16, td: ToolData) -> ToolSt
         si += 1u64
     }
     let max_dur: i32 = std.num.clamp(fin[0u64] / 100i64, 1i64, 1_000_000i64).to_i32()
-    let unb: bool = tool_mod_level(cat, tool_idx, td, cat.m_unbreakable) > 0u8
-    let fp: bool = neth_l > 0u8 || tool_mod_level(cat, tool_idx, td, cat.m_worldbound) > 0u8
+    if resolved {
+        apply_condition(fx, scaled_damage(td, max_dur), max_dur, is_arm, mul, mut fin)
+        if fx.dual { dual_penalty(cat.tools[ti].behavior, mut fin) }
+    }
     ToolStats {
         max_dur,
         atk_x100: std.num.clamp(fin[1u64], 0i64, 100_000i64).to_i32(),
@@ -594,11 +654,11 @@ pub fn compute_tool_stats(cat: TcCatalog, tool_idx: u16, td: ToolData) -> ToolSt
         block_x100: guard_amount(cat, tool_idx, td),
         reach_x100: std.num.clamp(fin[11u64], 0i64, 1_600i64).to_i32(),
         overslime_cap: os_cap,
-        free_upg: available_slots(su, td.used_upg),
-        free_abl: available_slots(sa, td.used_abl),
-        free_def: available_slots(sd, td.used_def),
+        free_upg: available_slots(fx.upgrades, td.used_upg),
+        free_abl: available_slots(fx.abilities, td.used_abl),
+        free_def: available_slots(fx.defenses, td.used_def),
         free_soul: available_slots(ss, td.used_soul),
-        unbreakable: unb, fireproof: fp, vis_mask: vis,
+        unbreakable: resolved && fx.unbreakable, fireproof: resolved && fx.fireproof, vis_mask: vis,
     }
 }
 
@@ -716,6 +776,9 @@ pub fn build_tool_snbt(cat: TcCatalog, tool_idx: u16, td: ToolData, st: ToolStat
     // 3. minecraft:tool (damage_per_block: 0 so vanilla NEVER destroys the tool at 0 durability!)
     let eff: u8 = cat.tools[ti].eff_mask
     if !is_arm && eff != 0u8 {
+        // Terrain edits go through the field planner. A vanilla useOn
+        // fallback would skip Offhanded, permissions and tool payment.
+        if (eff & 14u8) != 0u8 { out.push(",\"!minecraft:block_transformer\":{}") }
         out.push(",\"minecraft:tool\":{default_mining_speed:1.0f,damage_per_block:0,rules:[")
         if !td.broken {
             let inc_tag: str = match st.harvest_tier {
@@ -888,7 +951,10 @@ pub fn build_tool_snbt(cat: TcCatalog, tool_idx: u16, td: ToolData, st: ToolStat
 
     // A constant reduction caps the blocked amount at the guard stat.
     // Minecraft clamps it to incoming damage and checks the attack angle.
-    if st.block_x100 > 0i32 && !td.broken {
+    if (st.block_x100 > 0i32 || cat.tools[ti].guard_ticks > 0u16 || (cat.tools[ti].flags & 4u32) != 0u32)
+        && (td.broken || tool_mod_level(cat, tool_idx, td, find_mod_or_none(cat.mod_by_hash, "offhanded")) >= 2u8) {
+        out.push(",\"!minecraft:blocks_attacks\":{}")
+    } else if st.block_x100 > 0i32 && !td.broken {
         let angle = guard_half_angle(cat.tools[ti])
         let amount = fmt_f_x100(st.block_x100)
         out.push(",\"minecraft:blocks_attacks\":{block_delay_seconds:0.25f,damage_reductions:[{horizontal_blocking_angle:${angle}.0f,factor:0.0f,base:${amount}f}],block_sound:\"minecraft:item.shield.block\",disabled_sound:\"minecraft:item.shield.break\"}")
@@ -1855,7 +1921,8 @@ priv fn station_recipe(
                 while s <= max_in {
                     if !used[s] && slots[s].count >= ing.count {
                         let h: u64 = slots[s].item_hash
-                        if h == ing.alts[0u64] || (ing.alts[1u64] != 0u64 && h == ing.alts[1u64]) || (ing.alts[2u64] != 0u64 && h == ing.alts[2u64]) {
+                        if h == ing.alts[0u64] || (ing.alts[1u64] != 0u64 && h == ing.alts[1u64]) || (ing.alts[2u64] != 0u64 && h == ing.alts[2u64])
+                            || mr.mod_idx == cat.m_slimeball && k >= 3u64 && slimy_log(h) {
                             found = s; break
                         }
                     }
@@ -2009,41 +2076,10 @@ pub fn build_tool_tooltip(cat: TcCatalog, tool_idx: u16, td: ToolData, show_deta
 
     // Collect combined traits + applied modifiers
     let seen: Vec<(u16, u8, u16, u16)> = Vec.new<(u16, u8, u16, u16)>()
-    let k: u64 = 0u64
-    while k < cat.tools[ti].trait_count.to_u64() {
-        let me = installed_tool_trait(cat, ti, td, k)
-        seen.push((me.mod_idx, me.level, 0u16, 0u16))
-        k += 1u64
-    }
-    let pi: u64 = 0u64
-    let part_count = equipment_part_count(cat, ti, td)
-    while pi < part_count {
-        let mi: u16 = td.mats[pi]
-        if mi.to_u64() < cat.materials.len() {
-            let (traits, cnt) = installed_material_traits(cat, ti, td, pi)
-            let j: u64 = 0u64
-            while j < cnt.to_u64() {
-                let me = traits[j]
-                let merged: bool = false
-                let s: u64 = 0u64
-                while s < seen.len() {
-                    if seen[s].0 == me.mod_idx {
-                        let nl: u8 = std.num.min(255i32, seen[s].1.to_i32() + me.level.to_i32()).to_u8()
-                        seen[s] = (me.mod_idx, nl, seen[s].2, seen[s].3)
-                        merged = true
-                        break
-                    }
-                    s += 1u64
-                }
-                if !merged { seen.push((me.mod_idx, me.level, 0u16, 0u16)) }
-                j += 1u64
-            }
-        }
-        pi += 1u64
-    }
-    let i: u64 = 0u64
-    while i < td.mod_count.to_u64() && i < MAX_TOOL_MODS {
-        let me: ModEntry = td.mods[i]
+    let cursor = trait_cursor()
+    cursor.include_disabled = true
+    while true {
+        let .Some(me) = next_trait(cat, tool_idx, td, mut cursor) else { break }
         let merged: bool = false
         let s: u64 = 0u64
         while s < seen.len() {
@@ -2056,9 +2092,8 @@ pub fn build_tool_tooltip(cat: TcCatalog, tool_idx: u16, td: ToolData, show_deta
             s += 1u64
         }
         if !merged { seen.push((me.mod_idx, me.level, me.progress, me.needed)) }
-        i += 1u64
     }
-    i = 0u64
+    let i = 0u64
     while i < seen.len() {
         let (mi, lv, pr, nd) = seen[i]
         if mi.to_u64() < cat.modifiers.len() {
@@ -2130,7 +2165,8 @@ pub fn build_tool_tooltip(cat: TcCatalog, tool_idx: u16, td: ToolData, show_deta
         if is_arm || st.free_def > 0i16 {
             out.push(("Defense: ${st.free_def}", 0xA8C8_FFFFu32))
         }
-        pi = 0u64
+        let pi = 0u64
+        let part_count = cursor.parts.to_u64()
         while pi < part_count {
             let mi: u16 = td.mats[pi]
             if mi.to_u64() < cat.materials.len() {

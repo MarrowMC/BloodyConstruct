@@ -2003,11 +2003,16 @@ pub fn on_block_break() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite
         let lucky = progress_luck(sl[0u64].cat, ti, mut td, sl[0u64].cfg.progression, 1u8, mut rng)
         let (ch, broke) = wear_mining_strike(sl[0u64].cat, ti, mut td, dmg_total, ev, mut rng)
         sl[0u64].world.rng = rng
-        if ch || earned || mined || lucky {
+        let cook = sl[0u64].cat.tools[ti.to_u64()].eff_mask != 0u8 && enabled_rank(td, sl[0u64].cat.m_smelting) > 0i32
+        if ch || earned || mined || lucky || cook {
             bump_momentum(mut sl[0u64], pid)
             let nmid: u32 = intern_tool_meta(sl[0u64].cat, ti, td)
             if nmid != 0u32 && nmid != META_INVALID {
-                let _ = try_write_slot(mut sl[0u64], pid, sel.to_u16(), TcStack.new(held.item_hash, nmid, 1u16, 1i32))
+                let xp: Option<u32> = if cook { smelt_tool(sl[0u64].cat, ti, td, pid, mut nmid, dmg_total.to_f32(), mut rng) } else { .None }
+                if commit_tool_edit(mut sl[0u64], pid, sel.to_u16(), held, nmid) {
+                    sl[0u64].world.rng = rng
+                    award_smelt(pid, xp)
+                }
             }
             if broke {
                 play_snd(pos, "minecraft:entity.item.break", 0.9f32, 0.9f32)
@@ -2270,7 +2275,7 @@ pub fn on_block_interact() needs { marrow.Core, marrow.WorldRead, marrow.WorldWr
     // Cultivation takes precedence over block placement on valid targets.
     if !held.is_empty() && (sl[0u64].cat.tool_by_hash.lookup(held.item_hash) is .Some(ti)) {
         let td: ToolData = read_tool_meta(sl[0u64].cat, ti, held.meta_id)
-        if !td.broken && !td.unreadable && !tool_has_missing_ids(td) {
+        if !td.broken && !td.unreadable && !tool_has_missing_ids(td) && !defer_use(sl[0u64], pid, ev.hand, ti, td) {
             if try_place_skillet(mut sl[0u64], ev, pos, sel, held, ti)
                 || try_chisel(mut sl[0u64], ev, pos, sel, held, ti, td, sid)
                 || try_cultivate(mut sl[0u64], ev, pos, sel, held, ti, td, nm)
@@ -2311,9 +2316,10 @@ pub fn on_item_action() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite
     }
     let sel: u16 = if ev.hand == 1u8 { HK_OFFHAND_SLOT } else { marrow.WorldRead.player_selected_slot(pid.to_u64()).to_u16() }
     let hand = marrow.WorldRead.player_slot_get(pid, sel)
-    if action_tool is .Some(ti) && (sl[0u64].cat.tools[ti.to_u64()].flags & 32u32) != 0u32 {
-        if try_staff_sling(mut sl[0u64], ev, ti, sel, hand) { marrow.Core.cancel_event() }
-        return
+    if action_tool is .Some(ti) && route_hand_use(mut sl[0u64], ev, ti, hand) { return }
+    if action_tool is .Some(ti) && slime_launcher(sl[0u64].cat.tools[ti.to_u64()]) {
+        if try_staff_sling(mut sl[0u64], ev, ti, sel, hand) { marrow.Core.cancel_event(); return }
+        if sl[0u64].cat.tools[ti.to_u64()].behavior != "melting_pan" { return }
     }
     let held: TcStack = sh_to_stack(sl[0u64].cat, hand)
     let ih: u64 = if !held.is_empty() { held.item_hash } else { ev.item_hash }
@@ -2444,7 +2450,7 @@ priv fn hk_on_block_event(mut st: TcLiveState, bev: marrow.BlockHookEvent) needs
     }
 }
 
-/// The offhand may punch a mob. The main hand can carry it with a backpack.
+/// The offhand may strike a mob. The main hand can carry it with a backpack.
 pub fn on_entity_interact() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Data } {
     let .Some(ev) = marrow.WorldRead.entity_interact_event() else { return }
     if ev.player_id == 0u32 || ev.hand > marrow.HAND_OFF { return }
@@ -2452,7 +2458,7 @@ pub fn on_entity_interact() needs { marrow.Core, marrow.WorldRead, marrow.WorldW
     defer marrow.state_release<std.Box<TcLiveState>>(move lease)
     let sl: [TcLiveState] = std.Box.view_of_mut<TcLiveState>(mut lease.value)
     if ev.hand == marrow.HAND_OFF {
-        if offhand_punch(mut sl[0u64], ev) { marrow.Core.cancel_event() }
+        if offhand_attack(mut sl[0u64], ev) { marrow.Core.cancel_event() }
         return
     }
     let sel: u16 = marrow.WorldRead.player_selected_slot(ev.player_id.to_u64()).to_u16()
@@ -2851,7 +2857,7 @@ pub fn on_item_tooltip() needs { marrow.Core, marrow.Ui, marrow.WorldRead } {
         }
         let td: ToolData = read_tool_meta(sl[0u64].cat, ti, ctx.meta_id)
         let layout = gear_storage(sl[0u64].cat, ti, td)
-        if layout.main + layout.reserve != 0u64 { storage_tooltip(ctx, layout) }
+        if layout.main + layout.reserve != 0u64 || layout.smelting > 0u8 { storage_tooltip(ctx, layout) }
         tool_tank_tooltip(sl[0u64].cat, ti, td)
         let lines: Vec<(str, u32)> = build_tool_tooltip(sl[0u64].cat, ti, td, shift, adv, sl[0u64].cfg.progression)
         let i: u64 = 0u64
@@ -3440,11 +3446,6 @@ priv fn refresh_player_traits(mut st: TcLiveState, pid: u32, now: u64, broken: [
                     let (bl, _sl) = marrow.WorldRead.light_at(dim, pp.x.to_i32(), pp.y.to_i32() + 1i32, pp.z.to_i32())
                     if bl >= 5u8 { mult += ((bl - 4u8).to_f32() / 11.0f32) * 0.35f32 * ls.to_f32() }
                 }
-                let sb: u8 = tool_mod_level(st.cat, ti, td, st.cat.m_stonebound)
-                if sb > 0u8 && td.damage > 0i32 && ts.max_dur > 0i32 {
-                    let frac: f32 = std.num.clamp(td.damage.to_f32() / ts.max_dur.to_f32(), 0.0f32, 1.0f32)
-                    mult += frac * 0.4f32 * sb.to_f32()
-                }
                 if tool_mod_level(st.cat, ti, td, st.cat.m_airborne) > 0u8 {
                     set_m = set_m | marrow.TRAIT_NO_AIR_MINE_PENALTY
                 }
@@ -3607,6 +3608,13 @@ pub fn on_projectile_event(ev: marrow.ProjectileEvent) needs { marrow.Core, marr
         return
     }
     let eh: u64 = ev.entity_type_hash
+    let slime = eh == tc_hash("slimeball")
+    if slime && ev.kind == marrow.PROJ_EV_TICK { slime_tick(ev); return }
+    if slime && ev.kind == marrow.PROJ_EV_HIT_ENTITY && ev.item_hash == full_hash("minecraft:magma_cream") {
+        slime_blast(ev)
+        marrow.Core.cancel_event()
+        return
+    }
     if eh == tc_hash("glass_arrow") { shatter_arrow(ev) }
     if eh == tc_hash("glow_ball") && ev.kind == marrow.PROJ_EV_HIT_BLOCK && ev.face <= 5u8 {
         let tp: BlockCoord = BlockCoord.new(ev.dim, ev.bx, ev.by, ev.bz).step(ev.face)
@@ -3627,7 +3635,7 @@ pub fn on_projectile_event(ev: marrow.ProjectileEvent) needs { marrow.Core, marr
     }
     if ev.kind == marrow.PROJ_EV_HIT_BLOCK || ((ev.kind == marrow.PROJ_EV_HIT_ENTITY || ev.kind == marrow.PROJ_EV_POST_HURT) && ev.target.bits != 0u64) {
         if eh == tc_hash("arrow") || eh == tc_hash("glass_arrow") || eh == tc_hash("bolt")
-            || eh == tc_hash("thrown_shuriken") || eh == tc_hash("thrown_tool") || crystal_entity(eh) {
+            || eh == tc_hash("thrown_shuriken") || eh == tc_hash("thrown_tool") || slime || crystal_entity(eh) {
             let .Some(lease) = hk_claim() else { return }
             defer marrow.state_release<std.Box<TcLiveState>>(move lease)
             let sl: [TcLiveState] = std.Box.view_of_mut<TcLiveState>(mut lease.value)
@@ -3662,7 +3670,8 @@ pub fn on_projectile_event(ev: marrow.ProjectileEvent) needs { marrow.Core, marr
                 }
             }
             bonus += projectile_impact(mut sl[0u64], ev, severing, insatiable)
-            if bonus != 0.0f32 { marrow.WorldWrite.set_damage_out(std.num.max(0.0f32, ev.damage + bonus)) }
+            if slime { marrow.WorldWrite.set_damage_out(slime_damage(ev, ev.damage + bonus)) }
+            else if bonus != 0.0f32 { marrow.WorldWrite.set_damage_out(std.num.max(0.0f32, ev.damage + bonus)) }
         }
     }
 }
