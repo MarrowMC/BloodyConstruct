@@ -163,17 +163,17 @@ priv fn restore_contact(mut st: TcLiveState, pid: u32, slot: u16, held: TcStack,
 
 // The synchronous hit bypasses our damage hooks. One pair of health
 // readings confirms the actual loss and whether this strike was lethal.
-priv fn offhand_damage(pid: u32, target: ai.EntityId, raw: f32, fx: MeleeTraits)
+priv fn offhand_damage(pid: u32, target: ai.EntityId, raw: f32, fx: MeleeTraits, training: bool)
     -> Option<(f32, bool)> needs { marrow.WorldRead, marrow.WorldWrite, marrow.Data } {
     let source = full_hash("minecraft:player_attack")
     let (damage, pierce) = exposed_damage(target, source, raw, true, fx.effects.pierce)
     let amount = pierced_damage(target, damage, pierce)
     let before = 0.0f32
-    if (fx.necrotic > 0u8 || fx.melting || fx.slimey != 0u8) && marrow.WorldRead.entity_details(target) is .Some(info) { before = info.health }
+    if (training || fx.necrotic > 0u8 || fx.melting || fx.slimey != 0u8) && marrow.WorldRead.entity_details(target) is .Some(info) { before = info.health }
     if !marrow.WorldWrite.apply_damage_ex(target, source, amount, marrow.player_entity(pid), 0u32, 0u8) { return .None }
     if before > 0.0f32 && std.f32.is_finite(before) && marrow.WorldRead.entity_details(target) is .Some(after)
         && std.f32.is_finite(after.health) {
-        let loss = before - std.num.max(0.0f32, after.health)
+        let loss = std.num.max(0.0f32, before - std.num.max(0.0f32, after.health))
         lifesteal(pid, fx.necrotic, loss)
         return .Some((loss, after.health <= 0.0f32))
     }
@@ -195,8 +195,10 @@ priv fn strike_offhand(mut st: TcLiveState, pid: u32, v: marrow.PlayerVitals, he
     let damage = melee_strike(st, ti, fx, pid, v, target, hit.base, mut rng) + hit.critical_bonus
     if !std.f32.is_finite(damage) || damage <= 0.0f32 { return false }
     let creative = v.game_mode == marrow.GAME_MODE_CREATIVE
+    let rules = st.cfg.progression
+    let training = !creative && rules.damage_xp && td.level < rules.max_level
     let next = held.meta_id
-    let broken = false
+    let paid = ToolData.clone_of(td)
     let gift: Option<BarkGift> = .None
     let xp: Option<u32> = .None
     if !creative {
@@ -204,9 +206,7 @@ priv fn strike_offhand(mut st: TcLiveState, pid: u32, v: marrow.PlayerVitals, he
         if fx.insatiable > 0u8 && st.cfg.reborn_insatiable {
             wear += std.num.min(10u8, insatiable_rank(st, pid, false) + 1u8).to_i32() / 3i32
         }
-        let rules = st.cfg.progression
-        let points = if rules.damage_xp { std.num.min(2147483647.0f64, damage.to_f64() + 0.5f64).to_u32() } else { 1u32 }
-        let paid = ToolData.clone_of(td)
+        let points = if rules.damage_xp { 0u32 } else { 1u32 }
         let .Some((mid, reserved)) = prepare_weapon_use(mut st, pid, HK_OFFHAND_SLOT, ti, mut paid, wear, points, luck_hit_rolls(rules, damage), mut rng)
             else { return false }
         let .Some(payment) = reserve_contact(mut st, pid, HK_OFFHAND_SLOT, held, ti, paid, mid, damage, mut rng)
@@ -214,9 +214,8 @@ priv fn strike_offhand(mut st: TcLiveState, pid: u32, v: marrow.PlayerVitals, he
         gift = reserved
         next = payment.0
         xp = payment.1
-        broken = paid.broken
     }
-    let .Some((lost, lethal)) = offhand_damage(pid, target, damage, fx) else {
+    let .Some((lost, lethal)) = offhand_damage(pid, target, damage, fx, training) else {
         restore_contact(mut st, pid, HK_OFFHAND_SLOT, held, next)
         restore_bark(mut st, pid, gift)
         return false
@@ -226,11 +225,11 @@ priv fn strike_offhand(mut st: TcLiveState, pid: u32, v: marrow.PlayerVitals, he
         practice_use(mut st, pid)
         if fx.insatiable > 0u8 { let _ = gain_insatiable(mut st, pid, false) }
         award_smelt(pid, xp)
-        if fx.melting {
-            let paid = TcStack.new(held.item_hash, next, held.max_stack, 1i32)
-            next = melt_after_hit(mut st, pid, HK_OFFHAND_SLOT, paid, ti, td, target, lost)
+        if fx.melting || training {
+            let reserved = TcStack.new(held.item_hash, next, held.max_stack, 1i32)
+            next = settle_contact(mut st, pid, HK_OFFHAND_SLOT, reserved, ti, mut paid, target, lost, training)
         }
-        if lethal && !broken && fx.slimey != 0u8 && marrow.WorldRead.entity_get(target) is .Some(mob)
+        if lethal && !paid.broken && fx.slimey != 0u8 && marrow.WorldRead.entity_get(target) is .Some(mob)
             && (mob.flags & marrow.ENTITY_FLAG_PLAYER) == 0u32 {
             release_slimey(mut st, pid, mob.dim, mob.pos, fx.slimey)
         }
@@ -240,14 +239,14 @@ priv fn strike_offhand(mut st: TcLiveState, pid: u32, v: marrow.PlayerVitals, he
         let level = tool_mod_level(st.cat, ti, td, st.cat.m_enderclearance)
         enderclearance(pid, target, level.to_u16(), mut st.world.rng)
     }
-    if !broken {
+    if !paid.broken {
         let after = TcStack.new(held.item_hash, next, held.max_stack, 1i32)
         magnetize_tool(st.cat, ti, td, pid)
         spill_on_hit(mut st, pid, HK_OFFHAND_SLOT, after, stack_to_sh(held), ti, td, target, creative)
     }
     manual_contact(mut st, fx, pid, target, .Some(v))
     let _ = marrow.WorldWrite.player_add_exhaustion(pid, 0.1f32)
-    swing_offhand(mut st, pid, hit.speed, parry && !broken)
+    swing_offhand(mut st, pid, hit.speed, parry && !paid.broken)
     true
 }
 
@@ -313,10 +312,10 @@ priv fn offhand_attack(mut st: TcLiveState, ev: marrow.EntityInteractEvent) -> b
     let damage = (hit.base + melee_bonus(st.cat, ti, fx, pid, v, target, hit.base)) * conducting_scale(pid, fx.conducting)
         + hit.critical_bonus
     if !std.f32.is_finite(damage) || damage <= 0.0f32 { return false }
-    let .Some((lost, _)) = offhand_damage(pid, target, damage, fx) else { return false }
+    let .Some((lost, _)) = offhand_damage(pid, target, damage, fx, false) else { return false }
     if fx.melting && v.game_mode != marrow.GAME_MODE_CREATIVE {
         let chest = TcStack.new(st.cat.tools[ti.to_u64()].item_hash, td.source_meta, 1u16, 1i32)
-        let _ = melt_after_hit(mut st, pid, 38u16, chest, ti, td, target, lost)
+        let _ = settle_contact(mut st, pid, 38u16, chest, ti, mut td, target, lost, false)
     }
     swing_offhand(mut st, pid, hit.speed, false)
     manual_contact(mut st, fx, pid, target, .Some(v))
