@@ -225,7 +225,7 @@ pub fn MultiTank.new(capacity: i64, max_layers: u8) -> MultiTank {
     MultiTank {
         layers: [FluidStack.empty(); 32],
         count: 0u8,
-        max_layers: if max_layers > 32u8 { 32u8 } else if max_layers == 0u8 { 1u8 } else { max_layers },
+        max_layers: std.num.clamp(max_layers, 1u8, MAX_TANK_FLUIDS),
         capacity: if capacity < 0i64 { 0i64 } else { capacity },
     }
 }
@@ -235,29 +235,27 @@ pub fn MultiTank.new(capacity: i64, max_layers: u8) -> MultiTank {
 pub fn MultiTank.total_mb(t: MultiTank) -> i64 {
     let sum: i64 = 0i64
     let i: u64 = 0u64
-    while i < t.count.to_u64() && i < 32u64 {
+    while i < t.count.to_u64() && i < t.layers.len() {
         sum += t.layers[i].amount
         i += 1u64
     }
     sum
 }
 
-/// Returns remaining free millibuckets (`0` when full or over-capacity after shrink).
 @budget(max_heap_allocs: 0)
-pub fn MultiTank.free_mb(t: MultiTank) -> i64 {
-    let tot: i64 = t.total_mb()
-    if tot >= t.capacity { 0i64 } else { t.capacity - tot }
+priv fn fluid_layer(t: MultiTank, fluid: u64) -> Option<u64> {
+    let i = 0u64
+    while i < t.count.to_u64() && i < t.layers.len() {
+        if t.layers[i].fluid_hash == fluid { return .Some(i) }
+        i += 1u64
+    }
+    .None
 }
 
 /// Returns the stored amount of `fluid_hash`.
 @budget(max_heap_allocs: 0)
 pub fn MultiTank.amount_of(t: MultiTank, fluid_hash: u64) -> i64 {
-    let i: u64 = 0u64
-    while i < t.count.to_u64() && i < 32u64 {
-        if t.layers[i].fluid_hash == fluid_hash { return t.layers[i].amount }
-        i += 1u64
-    }
-    0i64
+    if fluid_layer(t, fluid_hash) is .Some(i) { t.layers[i].amount } else { 0i64 }
 }
 
 /// Returns the bottom (drainable) fluid stack, or empty.
@@ -270,21 +268,28 @@ pub fn MultiTank.bottom(t: MultiTank) -> FluidStack {
 @budget(max_heap_allocs: 0)
 pub fn MultiTank.fill(mut t: MultiTank, fluid_hash: u64, amount: i64, simulate: bool) -> i64 {
     if fluid_hash == 0u64 || amount <= 0i64 { return 0i64 }
-    let free: i64 = t.free_mb()
-    if free <= 0i64 { return 0i64 }
-    let take: i64 = if amount < free { amount } else { free }
-    let i: u64 = 0u64
-    while i < t.count.to_u64() && i < 32u64 {
-        if t.layers[i].fluid_hash == fluid_hash {
-            if !simulate { t.layers[i].amount += take }
-            return take
-        }
+    // Locate a matching layer while counting free space. Even at the
+    // layer limit an existing fluid can still accept another pour.
+    let count = t.count.to_u64()
+    if t.capacity <= 0i64 || t.count > t.max_layers || t.max_layers > MAX_TANK_FLUIDS { return 0i64 }
+    let target = count
+    let free = t.capacity
+    let i = 0u64
+    while i < count {
+        free -= t.layers[i].amount
+        if free <= 0i64 { return 0i64 }
+        if t.layers[i].fluid_hash == fluid_hash { target = i }
         i += 1u64
     }
-    if t.count >= t.max_layers || t.count >= 32u8 { return 0i64 }
+    if target == count && t.count == t.max_layers { return 0i64 }
+    let take = std.num.min(amount, free)
     if !simulate {
-        t.layers[t.count.to_u64()] = FluidStack.new(fluid_hash, take)
-        t.count += 1u8
+        if target == count {
+            t.layers[target] = FluidStack.new(fluid_hash, take)
+            t.count += 1u8
+        } else {
+            t.layers[target].amount += take
+        }
     }
     take
 }
@@ -293,17 +298,10 @@ pub fn MultiTank.fill(mut t: MultiTank, fluid_hash: u64, amount: i64, simulate: 
 @budget(max_heap_allocs: 0)
 pub fn MultiTank.drain(mut t: MultiTank, fluid_hash: u64, max_amount: i64, simulate: bool) -> FluidStack {
     if max_amount <= 0i64 || t.count == 0u8 { return FluidStack.empty() }
-    let idx: u64 = 32u64
-    if fluid_hash == 0u64 {
-        idx = 0u64
-    } else {
-        let i: u64 = 0u64
-        while i < t.count.to_u64() && i < 32u64 {
-            if t.layers[i].fluid_hash == fluid_hash { idx = i; break }
-            i += 1u64
-        }
-    }
-    if idx >= t.count.to_u64() { return FluidStack.empty() }
+    if t.count > MAX_TANK_FLUIDS { return FluidStack.empty() }
+    let idx = if fluid_hash == 0u64 { 0u64 }
+        else if fluid_layer(t, fluid_hash) is .Some(i) { i }
+        else { return FluidStack.empty() }
     let cur: FluidStack = t.layers[idx]
     let take: i64 = if max_amount < cur.amount { max_amount } else { cur.amount }
     if !simulate {
@@ -327,7 +325,7 @@ pub fn MultiTank.drain(mut t: MultiTank, fluid_hash: u64, max_amount: i64, simul
 /// Moves layer `idx` to index `0` (bottom of the Smeltery/Foundry tank, matching click-to-reorder).
 @budget(max_heap_allocs: 0)
 pub fn MultiTank.move_to_bottom(mut t: MultiTank, idx: u8) -> bool {
-    if idx == 0u8 || idx >= t.count || idx >= 32u8 { return false }
+    if idx == 0u8 || idx >= t.count || idx >= MAX_TANK_FLUIDS { return false }
     let pick: FluidStack = t.layers[idx.to_u64()]
     let j: u64 = idx.to_u64()
     while j > 0u64 {
@@ -341,7 +339,7 @@ pub fn MultiTank.move_to_bottom(mut t: MultiTank, idx: u8) -> bool {
 /// Active pending casting recipe resolution stored on a `CastingTable` or `CastingBasin`.
 @derive(Copy, Eq)
 pub struct CastJob {
-    /// `0=none, 1=item, 2=material_part, 3=composite_part, 4=tool, 5=bucket_fill, 6=can_fill`.
+    /// `0=none, 1=item, 2=material_part, 3=composite_part, 4=tool, 5=bucket_fill, 6=container_fill`.
     pub kind: u8
     /// True if input cast is consumed on completion.
     pub consume_cast: bool
@@ -485,7 +483,7 @@ pub fn TcNode.new(pos: BlockCoord, block_hash: u64, kind: NodeKind, facing: u8, 
         _ => 0u64,
     }
     let max_layers: u8 = match kind {
-        .Smeltery | .Foundry | .TinkerTank => 32u8,
+        .Smeltery | .Foundry | .TinkerTank => MAX_TANK_FLUIDS,
         _ => 1u8,
     }
     let items: Vec<TcStack> = Vec.with_capacity<TcStack>(n_slots)
