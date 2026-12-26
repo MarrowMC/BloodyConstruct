@@ -1,13 +1,20 @@
 namespace tinkersconstruct
 
+priv fn living_attacker(hit: marrow.LivingDamagedEvent) -> bool needs { marrow.WorldRead } {
+    if hit.attacker.bits == 0u64 || hit.attacker.bits == hit.victim.bits { return false }
+    let .Some(attacker) = marrow.WorldRead.entity_get(hit.attacker) else { return false }
+    attacker.dim == hit.dim && (attacker.flags & (marrow.ENTITY_FLAG_LIVING | marrow.ENTITY_FLAG_PLAYER)) != 0u32
+        && (attacker.flags & (marrow.ENTITY_FLAG_DEAD | marrow.ENTITY_FLAG_SPECTATOR)) == 0u32
+}
+
 // A hit collects its consequences on a candidate copy of ArmorCounters.
 // Only successful equipment writes reach finish_defense_reactions.
-@budget(max_heap_allocs: 0)
 priv fn defense_reactions(cat: TcCatalog, ti: u16, td: ToolData, hit: marrow.LivingDamagedEvent,
-    mut counters: ArmorCounters, mut rng: u64) -> i32 {
+    mut counters: ArmorCounters, mut rng: u64) -> i32 needs { marrow.WorldRead } {
     if (hit.flags & marrow.COMBAT_FLAG_BYPASSES_INVULN) != 0u32 { return 0i32 }
-    let ranks = [0u8; 4]
-    protection_ranks(cat, ti, td, [cat.m_recurrent_protection, cat.m_restore, cat.m_rebuff, cat.m_piercing_guard], mut ranks)
+    let ranks = [0u8; 8]
+    protection_ranks(cat, ti, td, [cat.m_recurrent_protection, cat.m_restore, cat.m_rebuff, cat.m_piercing_guard,
+        cat.m_vengeful, cat.m_blessed, cat.m_steady, cat.m_rough], mut ranks)
     counters.recurrent += ranks[0u64].to_u16()
     let wear = 0i32
     let damage = std.num.min(4_000_000.0f32, hit.damage)
@@ -27,6 +34,22 @@ priv fn defense_reactions(cat: TcCatalog, ti: u16, td: ToolData, hit: marrow.Liv
         counters.pierce = std.num.max(counters.pierce, ranks[3u64])
         wear += 1i32
     }
+    // Armory counts worn pieces once, including a base and trim with the
+    // same trait. Vengeful can reach a shooter, other counters need contact.
+    if cat.tools[ti.to_u64()].armor_slot == 0u8 { return wear }
+    if ranks[4u64] > 0u8 && (counters.yaw.is_some() || living_attacker(hit)) && rng_fraction(mut rng) < 0.15f32 {
+        counters.vengeful |= 1u32 << (rng_next(mut rng) % 4u64).to_u32()
+        wear += 3i32
+    }
+    if counters.yaw.is_some() {
+        if ranks[5u64] > 0u8 { counters.blessed += 1u8 }
+        if ranks[6u64] > 0u8 { counters.steady += 1u8 }
+        if ranks[7u64] > 0u8 && td.damage > 0i32 {
+            let lost = scaled_damage(td, compute_tool_stats(cat, ti, td).max_dur)
+            let backlash = 2.0f64 * std.f64.ln(1.0f64 + lost.to_f64() / 72.0f64)
+            counters.thorns = std.num.max(counters.thorns, backlash.to_f32())
+        }
+    }
     wear
 }
 
@@ -36,11 +59,25 @@ priv fn recurrent_reduction(st: TcLiveState, pid: u32) -> u8 needs { marrow.Worl
 }
 
 priv fn finish_defense_reactions(mut st: TcLiveState, pid: u32, hit: marrow.LivingDamagedEvent,
-    counters: ArmorCounters) needs { marrow.WorldRead, marrow.WorldWrite } {
+    counters: ArmorCounters) needs { marrow.WorldRead, marrow.WorldWrite, marrow.Data } {
     if counters.regeneration > 0i32 {
         let _ = marrow.WorldWrite.player_effect(pid.to_u64(), full_hash("minecraft:regeneration"), counters.regeneration, 0u8, false, true)
     }
     if counters.pierce > 0u8 { status_target(hit.attacker, tc_hash("pierce"), 80i32, counters.pierce.to_u16()) }
+    if counters.vengeful != 0u32 {
+        let bit = 1u32
+        for effect in ["minecraft:poison", "minecraft:slowness", "minecraft:wither", "minecraft:weakness"] {
+            if (counters.vengeful & bit) != 0u32 { status_target(hit.attacker, full_hash(effect), 100i32, 1u16) }
+            bit *= 2u32
+        }
+    }
+    if counters.blessed > 0u8 && holy_target(hit.attacker) {
+        status_target(hit.attacker, full_hash("minecraft:weakness"), 100i32 * counters.blessed.to_i32(), counters.blessed.to_u16())
+    }
+    if counters.steady > 0u8 && marrow.WorldRead.player_pose(pid) is .Some((_, yaw, _)) && std.f32.is_finite(yaw) {
+        let angle = yaw.to_f64() * 0.017453292519943295f64
+        let _ = tool_knockback(st, hit.attacker, 0.2f32 * counters.steady.to_f32(), std.f64.sin(angle), -std.f64.cos(angle))
+    }
     if counters.recurrent == 0u16 || hit.damage < 2.0f32 { return }
     let level = std.num.min(255.0f32, hit.damage * 0.5f32).to_u8()
     let current = recurrent_reduction(st, pid)
