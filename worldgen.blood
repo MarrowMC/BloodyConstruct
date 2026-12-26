@@ -1,7 +1,7 @@
 namespace tinkersconstruct
 
 // Deterministic `HOOK_CHUNK_GEN` world generator for Tinkers' Construct:
-// - Nether cobalt and Ardite veins, replacing only netherrack in the current chunk.
+// - Tin and aluminum in stone, cobalt and Ardite in netherrack.
 // - Underground oreberry patches on exposed stone and deepslate.
 // - Shallow gravel ore deposits on natural Overworld terrain.
 // - Slime geodes (`earth` Overworld underground, `sky` Overworld high, `ichor` Nether, `ender` End)
@@ -18,6 +18,10 @@ pub struct TcWgCache {
     pub netherrack: u32
     /// `minecraft:stone`.
     pub stone: u32
+    pub tin_ore: u32
+    pub aluminum_ore: u32
+    pub tin_starts: u32
+    pub aluminum_starts: u32
     /// `minecraft:deepslate`.
     pub deepslate: u32
     /// `minecraft:end_stone`.
@@ -96,6 +100,7 @@ pub fn TcWgCache.empty() -> TcWgCache {
     TcWgCache {
         ready: false,
         netherrack: 0u32, stone: 0u32, deepslate: 0u32, end_stone: 0u32, calcite: 0u32,
+        tin_ore: 0u32, aluminum_ore: 0u32, tin_starts: 0u32, aluminum_starts: 0u32,
         cobalt_ore: 0u32, ardite_ore: 0u32,
         earth_crys: 0u32, earth_bud: 0u32, sky_crys: 0u32, sky_bud: 0u32,
         ichor_crys: 0u32, ichor_bud: 0u32, ender_crys: 0u32, ender_bud: 0u32,
@@ -119,11 +124,29 @@ priv fn wg_mc(name: str) -> u32 needs { marrow.WorldRead } {
     marrow.WorldRead.block_state_id(name) ?? 0u32
 }
 
-/// Populates `TcWgCache` once per world load.
+// Each local ore tag contains at most the stone and gravel forms. A third
+// entry or an unreadable snapshot is enough to defer to the pack.
+priv fn local_veins(metal: str, starts: u32) -> u32 needs { marrow.Data } {
+    let members = [0u64; 2]
+    let n = marrow.Data.tag_entries(marrow.TAG_KIND_BLOCK, full_hash("c:ores/${metal}"), mut members)
+    if n < 0i64 || n > members.len().to_i64() { return 0u32 }
+    let rock = tc_hash("${metal}_ore")
+    let gravel = tc_hash("${metal}_gravel_ore")
+    for item in members[0u64..n.to_u64()] {
+        if item != rock && item != gravel { return 0u32 }
+    }
+    starts
+}
+
+/// Populates `TcWgCache` once per world or accepted data revision.
 pub fn wg_ensure(mut c: TcWgCache) needs { marrow.WorldRead, marrow.Data } {
     if c.ready { return }
     c.netherrack = wg_mc("minecraft:netherrack")
     c.stone = wg_mc("minecraft:stone")
+    c.tin_ore = wg_mod("tin_ore")
+    c.aluminum_ore = wg_mod("aluminum_ore")
+    c.tin_starts = local_veins("tin", 3u32)
+    c.aluminum_starts = local_veins("aluminum", 4u32)
     c.deepslate = wg_mc("minecraft:deepslate[axis=y]")
     c.end_stone = wg_mc("minecraft:end_stone")
     c.calcite = wg_mc("minecraft:calcite")
@@ -262,21 +285,31 @@ priv fn place_slime_island(c: TcWgCache, dim: i32, cx: i32, cy: i32, cz: i32, di
     let _ = grow_slime_tree(c, dim, cx - 3i32, cy + 1i32, cz + 3i32, tree_kind, mut rng)
 }
 
-// Cobalt and Ardite share the same chunk-clipped random walk. One band
-// costs eight bounded attempts, even when the floor is entirely solid.
-priv fn nether_veins(rock: u32, ore: u32, bx: i32, bz: i32, floor: i32, range: u64, length: u32, mut rng: u64)
+@derive(Copy)
+priv struct VeinBand {
+    ore: u32
+    floor: i32
+    span: u64
+    starts: u32
+    length: u32
+}
+
+// Keep each walk inside its source chunk. A vein can cross its starting
+// height band, but only replaces the dimension's original host rock.
+priv fn ore_veins(dim: i32, rock: u32, bx: i32, bz: i32, band: VeinBand, mut rng: u64)
     needs { marrow.WorldRead, marrow.WorldWrite } {
+    let ore = band.ore
     if rock == 0u32 || ore == 0u32 || rock == marrow.BLOCK_UNLOADED || ore == marrow.BLOCK_UNLOADED { return }
     let v: u32 = 0u32
-    while v < 8u32 {
+    while v < band.starts {
         let px: i32 = bx + (rng_next(mut rng) % 16u64).to_i32()
-        let py: i32 = floor + (rng_next(mut rng) % range).to_i32()
+        let py: i32 = band.floor + (rng_next(mut rng) % band.span).to_i32()
         let pz: i32 = bz + (rng_next(mut rng) % 16u64).to_i32()
         let st: u32 = 0u32
-        while st < length {
+        while st < band.length {
             if px >= bx && px < bx + 16i32 && pz >= bz && pz < bz + 16i32 && py >= 0i32 && py < 128i32 {
-                if marrow.WorldRead.get_block(-1i32, px, py, pz) == rock {
-                    marrow.WorldWrite.set_block(-1i32, px, py, pz, ore)
+                if marrow.WorldRead.get_block(dim, px, py, pz) == rock {
+                    marrow.WorldWrite.set_block(dim, px, py, pz, ore)
                 }
             }
             let r: u64 = rng_next(mut rng) % 6u64
@@ -289,6 +322,27 @@ priv fn nether_veins(rock: u32, ore: u32, bx: i32, bz: i32, floor: i32, range: u
     }
 }
 
+priv fn stone_veins(c: TcWgCache, cfg: TcConfig, seed: u64, cx: i32, cz: i32)
+    needs { marrow.WorldRead, marrow.WorldWrite, marrow.Data } {
+    let tin = if cfg.tin_veins < 0i32 { c.tin_starts } else { cfg.tin_veins.to_u32() }
+    let aluminum = if cfg.aluminum_veins < 0i32 { c.aluminum_starts } else { cfg.aluminum_veins.to_u32() }
+    if (tin == 0u32 || c.tin_ore == 0u32) && (aluminum == 0u32 || c.aluminum_ore == 0u32) { return }
+    let bx = cx * 16i32
+    let bz = cz * 16i32
+    let sample = [marrow.gen_column_sample_empty()]
+    let count = marrow.WorldRead.sample_gen_columns(0i32, marrow.HEIGHTMAP_OCEAN_FLOOR_WG,
+        marrow.GEN_SAMPLE_FLAG_SKIP_HEIGHT, [bx, bz], mut sample)
+    if count == 1u32 && sample[0u64].biome_hash != 0u64
+        && marrow.Data.tag_has(full_hash("minecraft:is_hill"), resource.key_from_bits(sample[0u64].biome_hash)) {
+        tin *= 2u32
+        aluminum *= 2u32
+    }
+    let a = chunk_seed(seed, 0i32, cx, cz, tc_hash("tin_ore"))
+    let b = chunk_seed(seed, 0i32, cx, cz, tc_hash("aluminum_ore"))
+    ore_veins(0i32, c.stone, bx, bz, VeinBand { ore: c.tin_ore, floor: 0i32, span: 40u64, starts: tin, length: 8u32 }, mut a)
+    ore_veins(0i32, c.stone, bx, bz, VeinBand { ore: c.aluminum_ore, floor: 0i32, span: 64u64, starts: aluminum, length: 6u32 }, mut b)
+}
+
 /// Runs deterministic Tinkers' Construct generation for chunk `(dim, cx, cz)`.
 pub fn wg_generate_chunk(mut c: TcWgCache, cfg: TcConfig, world_seed: u64, dim: i32, cx: i32, cz: i32) needs { marrow.WorldRead, marrow.WorldWrite, marrow.Data } {
     wg_ensure(mut c)
@@ -298,13 +352,13 @@ pub fn wg_generate_chunk(mut c: TcWgCache, cfg: TcConfig, world_seed: u64, dim: 
 
     if dim == -1i32 {
         if cfg.gen_cobalt_ore {
-            nether_veins(c.netherrack, c.cobalt_ore, bx, bz, 8i32, 104u64, 5u32, mut rng)
+            ore_veins(dim, c.netherrack, bx, bz, VeinBand { ore: c.cobalt_ore, floor: 8i32, span: 104u64, starts: 8u32, length: 5u32 }, mut rng)
         }
         if cfg.gen_ardite_ore {
             // Independent seed keeps the preexisting geode and island rolls stable.
             let ore = chunk_seed(world_seed, dim, cx, cz, 0x6172_6469_7465u64)
-            nether_veins(c.netherrack, c.ardite_ore, bx, bz, 32i32, 64u64, 3u32, mut ore)
-            nether_veins(c.netherrack, c.ardite_ore, bx, bz, 0i32, 128u64, 3u32, mut ore)
+            ore_veins(dim, c.netherrack, bx, bz, VeinBand { ore: c.ardite_ore, floor: 32i32, span: 64u64, starts: 8u32, length: 3u32 }, mut ore)
+            ore_veins(dim, c.netherrack, bx, bz, VeinBand { ore: c.ardite_ore, floor: 0i32, span: 128u64, starts: 8u32, length: 3u32 }, mut ore)
         }
     }
 
@@ -362,4 +416,5 @@ pub fn wg_generate_chunk(mut c: TcWgCache, cfg: TcConfig, world_seed: u64, dim: 
         let gravel = chunk_seed(world_seed, dim, cx, cz, 0x6772_6176_656C_6F72u64)
         generate_gravel_ores(bx, bz, mut gravel)
     }
+    if dim == 0i32 { stone_veins(c, cfg, world_seed, cx, cz) }
 }
