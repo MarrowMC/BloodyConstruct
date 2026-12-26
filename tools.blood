@@ -184,6 +184,8 @@ pub struct ToolStats {
     pub harvest_tier: u8
     /// Effective harvests needed for the installed head materials.
     pub mining_goal: u32
+    /// Unrounded first level price for stat-dependent equipment, before tier adjustment.
+    pub scaled_level_xp: f64
     /// Armor points (`x100`).
     pub armor_x100: i32
     /// Armor toughness (`x100`).
@@ -594,7 +596,7 @@ pub fn compute_tool_stats(cat: TcCatalog, tool_idx: u16, td: ToolData) -> ToolSt
         return ToolStats {
             max_dur: 100i32, atk_x100: 100i32, aspd_x100: 100i32, mspd_x100: 100i32, searing_x100: 0i32,
             climate: plain_climate(), momentum: 0u8, crumbling_x100: 0i32, holy_x100: 0i32, crystalbound: 0u8, spiny: 0u8,
-            harvest_tier: 0u8, mining_goal: 0u32, armor_x100: 0i32, tough_x100: 0i32, kb_x100: 0i32,
+            harvest_tier: 0u8, mining_goal: 0u32, scaled_level_xp: 0.0, armor_x100: 0i32, tough_x100: 0i32, kb_x100: 0i32,
             draw_x100: 100i32, vel_x100: 100i32, acc_x100: 75i32, block_x100: 0i32,
             limb_damage_x100: 0i32, projectile_x100: 0i32, shooter: plain_shooter(),
             reach_x100: 0i32, overslime_cap: 0i32,
@@ -626,6 +628,7 @@ pub fn compute_tool_stats(cat: TcCatalog, tool_idx: u16, td: ToolData) -> ToolSt
     let gr_n: i64 = 0i64; let gr_dur: i64 = 0i64; let gr_acc: i64 = 0i64; let gr_atk: i64 = 0i64
     let pl_dur: i64 = 0i64; let pl_arm: i64 = 0i64; let pl_tgh: i64 = 0i64; let pl_kb: i64 = 0i64
     let tier: u8 = 0u8
+    let weights = LevelWeights { product: 1.0, count: 0u8 }
 
     let pi: u64 = 0u64
     while pi < part_count {
@@ -638,6 +641,7 @@ pub fn compute_tool_stats(cat: TcCatalog, tool_idx: u16, td: ToolData) -> ToolSt
             else if is_sh && pi == 1u64 { 64u32 }
             else { ancient_slot(cat.tools[ti].behavior, pi).0 }
 
+            weigh_level_part(mut weights, cat.tools[ti].level_base_xp, sbit, cat.materials[mu].level_xp_percent)
             if sbit == 1u32 || sbit == 512u32 {
                 hd_n += 1i64
                 hd_dur += cat.materials[mu].hd_dur.to_i64()
@@ -817,6 +821,7 @@ pub fn compute_tool_stats(cat: TcCatalog, tool_idx: u16, td: ToolData) -> ToolSt
         fin[si] = (vp * std.num.max(0i64, mul[si])) / 100i64
         si += 1u64
     }
+    let scaled_level_xp = scaled_level_price(cat.tools[ti], weights, tier, hd_n, hd_spd, fin)
     let max_dur: i32 = std.num.clamp(fin[0u64] / 100i64, 1i64, 1_000_000i64).to_i32()
     if resolved {
         apply_condition(fx, scaled_damage(td, max_dur), max_dur, is_arm, mul, mut fin)
@@ -837,7 +842,7 @@ pub fn compute_tool_stats(cat: TcCatalog, tool_idx: u16, td: ToolData) -> ToolSt
         spiny: if resolved { std.num.min(255i32, fx.spiny).to_u8() } else { 0u8 },
         climate: if resolved { climate_stats(fx, mul) } else { plain_climate() },
         momentum: if resolved { std.num.min(255i32, fx.momentum).to_u8() } else { 0u8 },
-        harvest_tier: tier, mining_goal,
+        harvest_tier: tier, mining_goal, scaled_level_xp,
         armor_x100: std.num.clamp(fin[4u64], 0i64, 5_000i64).to_i32(),
         tough_x100: std.num.clamp(fin[5u64], 0i64, 5_000i64).to_i32(),
         kb_x100: std.num.clamp(fin[6u64], 0i64, 100i64).to_i32(),
@@ -2047,14 +2052,27 @@ priv fn station_recipe(
             td.qualities[target] = choice.quality[si]
             td.mat_count = std.num.max(td.mat_count, (target + 1u64).to_u8())
             let after = compute_tool_stats(cat, tidx, td)
+            let changed_price = 0u32
             if old_mat != IDX_NONE_U16 {
-                td.xp = cfg.progression.xp_after_swap(center_td.xp)
                 let tool = cat.tools[tidx.to_u64()]
                 if cat.parts[pi.to_u64()].stat_bit == 1u32 && st.mining_goal > 0u32 {
                     td.pick_xp = if st.mining_goal == after.mining_goal {
                         remaining_xp(center_td.pick_xp, tool.pick_boost_penalty)
                     } else {
                         transfer_xp(center_td.pick_xp, st.mining_goal, after.mining_goal, tool.pick_boost_penalty)
+                    }
+                }
+                let rules = cfg.progression
+                td.xp = rules.xp_after_swap(center_td.xp)
+                if tool.level_base_xp is .Scaled { .. } && td.level < rules.max_level {
+                    if (center_td.pick_xp < after.mining_goal) != (td.pick_xp < after.mining_goal) {
+                        after = compute_tool_stats(cat, tidx, td)
+                    }
+                    let prior = equipment_cost(rules, tool, st, center_td.level)
+                    let goal = equipment_cost(rules, tool, after, td.level)
+                    if prior != goal {
+                        td.xp = transfer_xp(center_td.xp, prior, goal, rules.swap_xp_penalty)
+                        changed_price = goal
                     }
                 }
             }
@@ -2082,12 +2100,17 @@ priv fn station_recipe(
             } else {
                 "Durability ${st.max_dur} to ${after.max_dur}"
             }
+            if changed_price > 0u32 {
+                let ratio = "Level XP ${td.xp}/${changed_price}"
+                message = if ammo { "Swap ${cons[0u64]} for ${quantity}, ${ratio}" } else { ratio }
+            }
+            let quoted = changed_price > 0u32 || td.xp < center_td.xp
             if after.mining_goal != st.mining_goal && after.mining_goal > 0u32 {
                 let balance = "Mining XP ${td.pick_xp}/${after.mining_goal}"
-                message = if td.xp < center_td.xp { "${message} + ${balance}" } else { balance }
+                message = if quoted { "${message} + ${balance}" } else { balance }
             } else if td.pick_xp < center_td.pick_xp {
                 let loss = center_td.pick_xp - td.pick_xp
-                message = if td.xp < center_td.xp { "${message} + ${loss} mining XP" } else { "Costs ${loss} mining XP" }
+                message = if quoted { "${message} + ${loss} mining XP" } else { "Costs ${loss} mining XP" }
             }
             return StationEval {
                 ok: true, tool_idx: tidx, tool_data: td, out_count: quantity, output: .Tool, consume: cons,
@@ -2358,7 +2381,7 @@ pub fn build_tool_tooltip(cat: TcCatalog, tool_idx: u16, td: ToolData, show_deta
         out.push(("Missing equipment data".clone(), 0xFF55_55FFu32))
         return out
     }
-    let cost = rules.for_tool(cat.tools[ti]).level_cost(td.level)
+    let cost = equipment_cost(rules, cat.tools[ti], st, td.level)
     let status = if cost == 0u32 || td.level >= rules.max_level {
         "Level ${td.level}"
     } else {
