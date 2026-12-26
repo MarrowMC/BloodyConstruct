@@ -1,0 +1,91 @@
+namespace tinkersconstruct
+
+priv fn slime_transport(block: u64) -> bool {
+    block == tc_hash("slime_channel") || block == tc_hash("slime_pad")
+}
+
+// The first redstone_get only registers a watch. Query each neighbor's
+// inward-facing output on placement, then consume the host's neighbor signal.
+priv fn transport_has_power(p: BlockCoord) -> bool needs { marrow.WorldRead } {
+    let face = 0u8
+    while face < 6u8 {
+        let q = p.step(face)
+        let (signal, _) = marrow.WorldRead.redstone_signal(q.dim, q.x, q.y, q.z, dir_opposite(face))
+        if signal != 0u8 { return true }
+        face += 1u8
+    }
+    false
+}
+
+priv fn orient_transport(ev: marrow.EventContext, p: BlockCoord, state: u32) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    let .Some((_, yaw, _)) = marrow.WorldRead.player_pose(ev.player_id) else { return false }
+    if !std.f32.is_finite(yaw) || !slime_growth_allowed(ev.player_id, p) { return false }
+    let octant = floor_f64_i32(yaw.to_f64() / 45.0f64 + 0.5f64) & 7i32
+    if (ev.flags & HK_SNEAK) != 0u32 { octant = (octant + 4i32) & 7i32 }
+    let directions = ["south", "west", "north", "east"]
+    let facing = directions[octant.to_u64() >> 1u64]
+    let diagonal = (octant & 1i32) != 0i32
+    let name = if ev.item_hash == tc_hash("slime_pad") { "slime_pad" } else { "slime_channel" }
+    let powered = transport_has_power(p)
+    let .Some(placed) = marrow.WorldRead.block_state_id("tconstruct:${name}[diagonal=${diagonal},facing=${facing},powered=${powered}]") else { return false }
+    state == placed || grow_slime_block(ev.player_id, p, state, placed)
+}
+
+priv fn transport_power(ev: marrow.BlockHookEvent, p: BlockCoord) needs { marrow.WorldRead, marrow.WorldWrite } {
+    if ev.aux > 15u8 || state_block_hash(ev.state) != ev.block_hash { return }
+    let powered = if ev.aux > 0u8 { "true" } else { "false" }
+    let .Some(after) = marrow.WorldRead.block_state_with(ev.state, "powered", powered) else { return }
+    if after != ev.state && after != 0u32 && after != marrow.BLOCK_UNLOADED {
+        let _ = set_field(FieldEdit { pos: p, before: ev.state, after, seed: 0u64 }, false)
+    }
+}
+
+// Diagonal travel adds the full impulse on both axes. The facing names
+// the cardinal direction immediately before the clockwise 45-degree step.
+priv fn transport_motion(state: str, pad: bool) -> Option<marrow.Vec3d> {
+    if !state.contains("powered=false") { return .None }
+    let speed = if pad { 0.25f64 } else { 0.01f64 }
+    let side = if state.contains("diagonal=true") { speed } else { 0.0f64 }
+    let (x, z) = match state_facing_of(state, 255u8) {
+        2u8 => (side, -speed),
+        3u8 => (-side, speed),
+        4u8 => (-speed, -side),
+        5u8 => (speed, side),
+        _ => return .None,
+    }
+    .Some(marrow.Vec3d { x, y: if pad { 0.5f64 } else { 0.0f64 }, z })
+}
+
+// A loose item gets the extra one-block lift only when the whole move
+// fits in the pad and the empty cell above it. Never jump through a lid.
+priv fn lift_drop(id: ai.EntityId, e: marrow.EntityInfo, p: BlockCoord) -> ai.EntityId needs { marrow.WorldRead, marrow.WorldWrite } {
+    if e.bb_min.x < p.x.to_f64() || e.bb_max.x > p.x.to_f64() + 1.0f64
+        || e.bb_min.z < p.z.to_f64() || e.bb_max.z > p.z.to_f64() + 1.0f64
+        || e.bb_min.y < p.y.to_f64() || e.bb_max.y > p.y.to_f64() + 1.0f64
+        || marrow.WorldRead.get_block(p.dim, p.x, p.y + 1i32, p.z) != 0u32 { return id }
+    let to = marrow.Vec3d { x: e.pos.x, y: e.pos.y + 1.0f64, z: e.pos.z }
+    marrow.WorldWrite.entity_teleport(id, p.dim, to, e.yaw, e.pitch, marrow.ENTITY_TP_KEEP_VELOCITY)
+}
+
+priv fn transport_contact(ev: marrow.BlockHookEvent, p: BlockCoord) needs { marrow.WorldRead, marrow.WorldWrite } {
+    if ev.entity_id == 0u64 || ev.state == 0u32 || ev.state == marrow.BLOCK_UNLOADED
+        || marrow.WorldRead.get_block(p.dim, p.x, p.y, p.z) != ev.state { return }
+    let state = state_name_of(ev.state)
+    let pad = ev.block_hash == tc_hash("slime_pad")
+    if (pad && !state.starts_with("tconstruct:slime_pad[")) || (!pad && !state.starts_with("tconstruct:slime_channel[")) { return }
+    let .Some(delta) = transport_motion(state, pad) else { return }
+    let id = ai.EntityId { bits: ev.entity_id }
+    let .Some(e) = marrow.WorldRead.entity_get(id) else { return }
+    if e.dim != p.dim || (e.flags & (marrow.ENTITY_FLAG_DEAD | marrow.ENTITY_FLAG_SPECTATOR)) != 0u32
+        || e.bb_max.x <= p.x.to_f64() || e.bb_min.x >= p.x.to_f64() + 1.0f64
+        || e.bb_max.z <= p.z.to_f64() || e.bb_min.z >= p.z.to_f64() + 1.0f64
+        || e.bb_max.y <= p.y.to_f64() || e.bb_min.y >= p.y.to_f64() + 1.0f64 { return }
+    if pad && (e.flags & marrow.ENTITY_FLAG_PLAYER) != 0u32 {
+        let .Some(pid) = marrow.entity_network_id(id) else { return }
+        if !slime_impulse(pid, delta.x.to_f32(), delta.y.to_f32(), delta.z.to_f32()) { return }
+    } else {
+        if pad && e.type_hash == full_hash("minecraft:item") { id = lift_drop(id, e, p) }
+        if id.bits == 0u64 || !push_entity(id, e, delta) { return }
+    }
+    if pad { play_snd(p, "minecraft:block.slime_block.step", 0.5f32, 0.65f32) }
+}
