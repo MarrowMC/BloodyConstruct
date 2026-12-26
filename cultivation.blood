@@ -9,6 +9,12 @@ priv struct FieldEdit {
 }
 
 priv fn field_edit(st: TcLiveState, p: BlockCoord, pid: u32, action: FieldAction) -> Option<FieldEdit> needs { marrow.WorldRead } {
+    field_under(st, p, pid, action, 0u32)
+}
+
+// Hand actions require air. A walking tool may also clear a verified
+// replaceable plant in the cell immediately above its soil.
+priv fn field_under(st: TcLiveState, p: BlockCoord, pid: u32, action: FieldAction, cover: u32) -> Option<FieldEdit> needs { marrow.WorldRead } {
     if !mining_loaded(p) || st.world.find(p).is_some() { return .None }
     let state = marrow.WorldRead.get_block(p.dim, p.x, p.y, p.z)
     if state == 0u32 || state == marrow.BLOCK_UNLOADED { return .None }
@@ -29,7 +35,7 @@ priv fn field_edit(st: TcLiveState, p: BlockCoord, pid: u32, action: FieldAction
             seed = bush
         }
     } else {
-        if (action == .Till || action == .Path) && marrow.WorldRead.get_block(p.dim, p.x, p.y + 1i32, p.z) != 0u32 { return .None }
+        if (action == .Till || action == .Path) && marrow.WorldRead.get_block(p.dim, p.x, p.y + 1i32, p.z) != cover { return .None }
         after = field_target(action, state_name_of(state))?
         if after == 0u32 || after == state || after == marrow.BLOCK_UNLOADED { return .None }
     }
@@ -65,6 +71,13 @@ priv fn apply_field_edit(
     mut st: TcLiveState, edit: FieldEdit, pid: u32, slot: u16, ti: u16,
     mut held: TcStack, mut td: ToolData, wear: i32, first: bool, creative: bool
 ) -> bool needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite } {
+    apply_field_change(mut st, edit, pid, slot, ti, mut held, mut td, wear, first, creative, 0u32)
+}
+
+priv fn apply_field_change(
+    mut st: TcLiveState, edit: FieldEdit, pid: u32, slot: u16, ti: u16,
+    mut held: TcStack, mut td: ToolData, wear: i32, first: bool, creative: bool, cover: u32
+) -> bool needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite } {
     let p = edit.pos
     let rng = st.world.rng
     let mid = held.meta_id
@@ -86,10 +99,24 @@ priv fn apply_field_edit(
         }
         if edit.seed != 0u64 { xp = smelt_tool(st.cat, ti, td, pid, mut mid, 1.0f32, mut rng) }
     }
+    // Clear the upper cell before changing the support. Neighbor updates
+    // cannot then harvest the same plant a second time.
+    let top = FieldEdit { pos: p.step(1u8), before: cover, after: 0u32, seed: 0u64 }
+    if cover != 0u32 && !set_field(top, false) { return false }
+    defer {
+        if cover != 0u32 && !accepted && !set_field(top, true) {
+            marrow.Core.log(marrow.LogLevel.Error, "Could not restore ground cover above ${p.x},${p.y},${p.z}")
+        }
+    }
     if !set_field(edit, false) { return false }
     let changed = mid != held.meta_id
     let paid = !changed || commit_tool_edit(mut st, pid, slot, held, mid)
-    if !paid || (!creative && edit.seed != 0u64 && !field_loot(edit, pid, slot)) {
+    let delivered = if !paid || creative { paid }
+        else if cover != 0u32 {
+            marrow.WorldWrite.drop_block_loot(p.dim, p.x, top.pos.y, p.z, cover, pid, marrow.TOOL_SLOT_NONE,
+                0u64, 0u32, marrow.DROP_LOOT_CHECK_MAY_INTERACT)
+        } else { edit.seed == 0u64 || field_loot(edit, pid, slot) }
+    if !delivered {
         if !set_field(edit, true) {
             marrow.Core.log(marrow.LogLevel.Error, "Could not restore crop or soil at ${p.x},${p.y},${p.z}")
         }
@@ -104,6 +131,7 @@ priv fn apply_field_edit(
     award_smelt(pid, xp)
     st.world.rng = rng
     invalidate_vessels(mut st.world, p)
+    if cover != 0u32 { invalidate_vessels(mut st.world, top.pos) }
     if td.broken { play_snd(p, "minecraft:entity.item.break", 0.9f32, 0.9f32) }
     true
 }
@@ -126,19 +154,32 @@ priv fn next_field_cell(pos: BlockCoord, face: u8, rows: [i32; 4], mut cursor: i
     .None
 }
 
+// Only a soil target can claim an empty-hand interaction. Workshops,
+// containers, crop harvests and unrelated block activations keep priority.
+priv fn try_chest_soil(mut st: TcLiveState, ev: marrow.EventContext, pos: BlockCoord, sel: u16, name: str)
+    -> bool needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite } {
+    if ev.item_hash != 0u64 || sel > 8u16 || (ev.flags & HK_SNEAK) != 0u32 || ev.face == 0u8 { return false }
+    let buttons = soil_actions(state_block_id(name))
+    if buttons == 0u16 { return false }
+    let .Some((ti, td, chest)) = fist_equipment(st, ev.player_id, sel) else { return false }
+    if defer_use(st, ev.player_id, ev.hand, ti, td) { return false }
+    try_cultivate(mut st, ev, pos, 38u16, chest, ti, td, name, buttons)
+}
+
 /// Harvest the center first. A rejected or unripe center never authorizes a sweep.
 priv fn try_cultivate(
     mut st: TcLiveState, ev: marrow.EventContext, pos: BlockCoord, slot: u16,
     stack: TcStack, ti: u16, data: ToolData, name: str, buttons: u16
 ) -> bool needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite } {
-    if slot > 8u16 || stack.count != 1i32 || (ev.item_hash != 0u64 && ev.item_hash != stack.item_hash) { return false }
+    if st.save_blocked || (slot > 8u16 && slot != 38u16) || stack.count != 1i32
+        || (ev.item_hash != 0u64 && ev.item_hash != stack.item_hash) || !current_hand(st, ev.player_id, slot, stack) { return false }
     if ev.face > 5u8 { return false }
     let .Some(action) = field_action(st.cat, ti, data, state_block_id(name), buttons) else { return false }
     if ev.face == 0u8 && (action == .Till || action == .Path) { return false }
     let pid = ev.player_id
     let .Some(v) = marrow.WorldRead.player_vitals(pid) else { return false }
     let creative = v.game_mode == marrow.GAME_MODE_CREATIVE
-    if !creative && v.game_mode != marrow.GAME_MODE_SURVIVAL { return false }
+    if v.health <= 0.0f32 || (v.flags & marrow.PLAYER_FLAG_DEAD) != 0u32 || (!creative && v.game_mode != marrow.GAME_MODE_SURVIVAL) { return false }
     if creative != ((ev.flags & HK_CREATIVE) != 0u32) || !in_reach(pid, pos) { return false }
     let sneaking = (ev.flags & HK_SNEAK) != 0u32 || (v.flags & marrow.PLAYER_FLAG_SNEAKING) != 0u32
     if sneaking && action != .Harvest { return false }

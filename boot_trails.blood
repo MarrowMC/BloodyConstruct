@@ -19,7 +19,8 @@ priv fn boot_actions(cat: TcCatalog, ti: u16, td: ToolData) -> (bool, f32) {
         if e.mod_idx == cat.m_lightspeed { rank += paid_level(e) }
         else if !trail && e.level > 0u8 && e.mod_idx.to_u64() < cat.modifiers.len() {
             let id = cat.modifiers[e.mod_idx.to_u64()].id
-            trail = e.mod_idx == cat.m_glowing || id == "snowdrift" || id == "flamewake"
+            trail = e.mod_idx == cat.m_glowing || e.mod_idx == cat.m_tilling || e.mod_idx == cat.m_pathing
+                || id == "snowdrift" || id == "flamewake"
         }
     }
     (trail, rank)
@@ -98,7 +99,10 @@ priv fn leave_trail(mut st: TcLiveState, pid: u32, mut step: BootStep, at: marro
     let boots = sh_to_stack(st.cat, marrow.WorldRead.player_slot_get(pid, 36u16))
     let .Some(ti) = st.cat.tool_by_hash.lookup(boots.item_hash) else { step_speed(mut step, pid, 0.0f64); return }
     let td = read_tool_meta(st.cat, ti, boots.meta_id)
-    if boots.count != 1i32 || !active_armor_piece(st.cat, ti, td, 36u16) { step_speed(mut step, pid, 0.0f64); return }
+    if boots.count != 1i32 || !current_hand(st, pid, 36u16, boots) || !active_armor_piece(st.cat, ti, td, 36u16) {
+        step_speed(mut step, pid, 0.0f64)
+        return
+    }
     let center = step.cell
     let (trail, rank) = boot_actions(st.cat, ti, td)
     step.rank = rank
@@ -119,13 +123,29 @@ priv fn leave_trail(mut st: TcLiveState, pid: u32, mut step: BootStep, at: marro
     step_speed(mut step, pid, if td.broken { 0.0f64 } else { boost })
 }
 
+priv fn walking_soil(st: TcLiveState, pid: u32, feet: BlockCoord, cover: u32, till: bool, path: bool)
+    -> Option<(FieldAction, FieldEdit)> needs { marrow.WorldRead } {
+    if cover != 0u32 {
+        let (_, facts) = spill_break_target(st, pid, feet, cover)?
+        let flags = marrow.BLOCK_REPLACEABLE | marrow.BLOCK_CROP | marrow.BLOCK_NEEDS_TOOL
+        if (facts.flags & flags) != marrow.BLOCK_REPLACEABLE || facts.box_count != 0u32 { return .None }
+    }
+    let soil = feet.step(0u8)
+    if till && field_under(st, soil, pid, .Till, cover) is .Some(edit) { return .Some((.Till, edit)) }
+    if path && field_under(st, soil, pid, .Path, cover) is .Some(edit) { return .Some((.Path, edit)) }
+    .None
+}
+
 priv fn place_trail(mut st: TcLiveState, pid: u32, center: BlockCoord, at: marrow.Vec3d,
     ti: u16, mut boots: TcStack, mut td: ToolData, creative: bool) needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite } {
     let expanded = tool_mod_level(st.cat, ti, td, st.cat.m_expanded)
     let snow = trail_radius(tool_mod_level(st.cat, ti, td, find_mod_or_none(st.cat.mod_by_hash, "snowdrift")), expanded, 0.5f64)
     let fire = trail_radius(tool_mod_level(st.cat, ti, td, find_mod_or_none(st.cat.mod_by_hash, "flamewake")), expanded, 1.5f64)
     let glow = trail_radius(tool_mod_level(st.cat, ti, td, st.cat.m_glowing), expanded, 2.0f64)
-    let width = floor_f64_i32(std.num.max(snow, std.num.max(fire, glow)))
+    let till = trail_radius(tool_mod_level(st.cat, ti, td, st.cat.m_tilling), expanded, 0.5f64)
+    let path = trail_radius(tool_mod_level(st.cat, ti, td, st.cat.m_pathing), expanded, 0.5f64)
+    let soil = std.num.max(till, path)
+    let width = floor_f64_i32(std.num.max(soil, std.num.max(snow, std.num.max(fire, glow))))
     if width == 0i32 { return }
     let flakes = if snow > 0.0f64 { marrow.WorldRead.block_state_id("minecraft:snow[layers=1]") ?? 0u32 } else { 0u32 }
     let dy = center.y.to_f64() + 0.5f64 - at.y
@@ -138,9 +158,17 @@ priv fn place_trail(mut st: TcLiveState, pid: u32, center: BlockCoord, at: marro
             x += 1i32
             let dx = p.x.to_f64() + 0.5f64 - at.x
             let d = dx * dx + dy * dy + dz * dz
-            if d >= snow * snow && d >= fire * fire && d >= glow * glow { continue }
-            if !mining_loaded(p) || marrow.WorldRead.get_block(p.dim, p.x, p.y, p.z) != 0u32 || st.world.find(p).is_some() { continue }
+            if d >= soil * soil && d >= snow * snow && d >= fire * fire && d >= glow * glow { continue }
+            if !mining_loaded(p) || st.world.find(p).is_some() { continue }
+            let cover = marrow.WorldRead.get_block(p.dim, p.x, p.y, p.z)
+            if cover != 0u32 && d >= soil * soil { continue }
             if !marrow.WorldRead.player_may_interact(pid, p.dim, p.x, p.y, p.z) { continue }
+            if d < soil * soil && walking_soil(st, pid, p, cover, d < till * till, d < path * path) is .Some((action, ground)) {
+                if !apply_field_change(mut st, ground, pid, 36u16, ti, mut boots, mut td, 1i32, false, creative, cover) { return }
+                field_effect(ground.pos, action)
+                continue
+            }
+            if cover != 0u32 { continue }
             let edit = FieldEdit { pos: p, before: 0u32, after: flakes, seed: 0u64 }
             if d < snow * snow && supported_placement(p, flakes) {
                 if set_field(edit, false) { invalidate_vessels(mut st.world, p) }
@@ -163,7 +191,7 @@ priv fn place_trail(mut st: TcLiveState, pid: u32, center: BlockCoord, at: marro
                 play_snd(p, "minecraft:block.wool.place", 1.0f32, 1.0f32)
                 // Allow one light per step while the light engine catches up.
                 glow = 0.0f64
-                if snow == 0.0f64 && fire == 0.0f64 { return }
+                if soil == 0.0f64 && snow == 0.0f64 && fire == 0.0f64 { return }
             }
         }
         z += 1i32
