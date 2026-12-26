@@ -1,0 +1,87 @@
+namespace tinkersconstruct
+
+@derive(Copy, Eq)
+pub enum GhastDrops {
+    Bonus
+    Vanilla
+    Gold
+}
+
+// The death hook authenticates weapon effects before Marrow starts the roll.
+// Loot callbacks know who attacked, but cannot identify the projectile used.
+@derive(Copy)
+pub struct DeathRoll {
+    pub dim: i32
+    pub target: u64
+    pub kind: u64
+    pub owner: u64
+    pub kills: KillTraits
+}
+
+// The native operation matches by item. It cannot spare a named tear in a
+// mixed roll, so leave all tears intact if any carry custom components.
+priv fn convert_ghast_tears(mut drops: [marrow.LootStack]) needs { marrow.WorldWrite } {
+    let tear = full_hash("minecraft:ghast_tear")
+    let gold = full_hash("minecraft:gold_ingot")
+    let found = false
+    for drop in drops {
+        if drop.item_hash != tear { continue }
+        if drop.meta_id != 0u32 { return }
+        found = true
+    }
+    if !found || !marrow.loot_replace(tear, gold, 0u32) { return }
+    // Subsequent modifiers must see the same stacks as the queued edit.
+    let i = 0u64
+    while i < drops.len() {
+        if drops[i].item_hash == tear { drops[i].item_hash = gold }
+        i += 1u64
+    }
+}
+
+priv fn edit_death_drops(mut st: TcLiveState, info: marrow.LootContextInfo, kills: KillTraits, baby: bool, gold: bool)
+    needs { marrow.WorldRead, marrow.WorldWrite } {
+    if info.stack_count.to_u64() >= marrow.LOOT_MAX_STACKS { return }
+    let drops = [marrow.loot_stack_empty(); 256]
+    let n = info.stack_count.to_u64()
+    if n > 0u64 && marrow.WorldWrite.loot_stacks(mut drops[0u64..n]).to_u64() != n { return }
+    if gold { convert_ghast_tears(mut drops[0u64..n]) }
+    let rng = st.world.rng
+    if kills.severing > 0.0f32 { roll_severing(st.cat.severing, info, kills.severing, baby, drops[0u64..n], mut rng) }
+    if n > 0u64 && kills.autosmelt > 0u8 {
+        autosmelt_drops(st.cat.bindings.ore_loot, info.dim, kills.autosmelt, mut drops[0u64..n], mut rng)
+    }
+    st.world.rng = rng
+}
+
+priv fn apply_death_loot(mut st: TcLiveState, info: marrow.LootContextInfo)
+    needs { marrow.WorldRead, marrow.WorldWrite } {
+    let pending = st.death_roll
+    st.death_roll = .None
+    if info.entity_type_hash == 0u64 || (info.flags & marrow.LOOT_FLAG_HAS_ENTITY) == 0u32 { return }
+    let player = info.entity_type_hash == full_hash("minecraft:player")
+    if player && pending.is_none() { return }
+    let .Some(actors) = marrow.WorldWrite.loot_actors() else { return }
+    let .Some(target) = marrow.WorldRead.entity_details(actors.this_entity) else { return }
+    if (target.flags & marrow.ED_FLAG_LIVING) == 0u32 || !std.f32.is_finite(target.health) || target.health > 0.0f32 { return }
+
+    let kills = empty_kill_traits()
+    if pending is .Some(roll) {
+        if info.dim == roll.dim && info.entity_type_hash == roll.kind && (info.flags & marrow.LOOT_FLAG_KILLER_IS_PLAYER) != 0u32
+            && actors.this_entity.bits == roll.target && actors.attacker_entity.bits == roll.owner { kills = roll.kills }
+    }
+    let ghast = info.entity_type_hash == full_hash("minecraft:ghast") && info.table_hash == full_hash("minecraft:entities/ghast")
+    let gold = ghast && st.cfg.ghast_drops == .Gold && can_edit_loot(info)
+    if gold || kills.severing > 0.0f32 || kills.autosmelt > 0u8 {
+        edit_death_drops(mut st, info, kills, (target.flags & marrow.ED_FLAG_BABY) != 0u32, gold)
+    }
+    if player { return }
+    // Append independent rewards last so full-roll replacements cannot
+    // consume drops supplied by another reward table.
+    if ghast && st.cfg.ghast_drops == .Bonus && info.stack_count.to_u64() < marrow.LOOT_MAX_STACKS {
+        let _ = marrow.loot_add(full_hash("minecraft:ghast_tear"), 1u32, 0u32)
+    }
+    let _ = marrow.loot_add_table(tc_hash("gameplay/heart_canisters"))
+    if info.entity_type_hash == tc_hash("king_slime") && info.table_hash == tc_hash("entities/king_slime") {
+        add_king_slime_loot(st.cat, actors.this_entity)
+    }
+}
