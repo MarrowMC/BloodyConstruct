@@ -158,3 +158,121 @@ priv fn wear_equipped_armor(
     let (changed, _broke) = damage_tool(cat, ti, mut td, wear, mut rng)
     progress || changed
 }
+
+// Old Feather Falling traits grant two ranks of the material upgrade.
+priv const LONG_FALL_RANKS: u8 = 4u8
+
+@budget(max_heap_allocs: 0)
+priv fn feather_ranks(cat: TcCatalog, ti: u16, td: ToolData) -> u8 {
+    let id = find_mod_or_none(cat.mod_by_hash, "feather_fall")
+    let direct = tool_mod_level(cat, ti, td, id).to_u16()
+    let legacy = tool_mod_level(cat, ti, td, cat.m_feather_falling).to_u16()
+    std.num.min(255u16, direct + 2u16 * legacy).to_u8()
+}
+
+priv fn armor_upgrade_error(cat: TcCatalog, ti: u16, td: ToolData, mi: u16) -> Option<str> {
+    if !accessory_fits(cat, ti, mi) { return .Some("Accessory does not fit this armor slot") }
+    if mi == cat.m_long_fall && feather_ranks(cat, ti, td) < LONG_FALL_RANKS {
+        return .Some("Long Fall requires Feather Fall IV")
+    }
+    .None
+}
+
+@budget(max_heap_allocs: 0)
+priv fn variable_armor_cost(cat: TcCatalog, mi: u16) -> bool {
+    mi.to_u64() < cat.modifiers.len() && (mi == cat.m_leaping || cat.modifiers[mi.to_u64()].id == "feather_fall")
+}
+
+@budget(max_heap_allocs: 0)
+priv fn armor_rank_slot(cat: TcCatalog, mi: u16, rank: u8) -> u8 {
+    if mi == cat.m_leaping && rank == 2u8 { SLOT_ABILITY } else { SLOT_UPGRADE }
+}
+
+// The catalog retains both ingredient forms but flattens the level ranges.
+// Price the next rank once, for both ordinary ingredients and crystals.
+priv fn armor_rank_price(cat: TcCatalog, ti: u16, td: ToolData, recipe: IncModRecipe) -> IncModRecipe {
+    let r = recipe
+    if !variable_armor_cost(cat, r.mod_idx) { return r }
+    let level = tool_applied_level(td, r.mod_idx)
+    if pending_payment(td, r.mod_idx).is_some() {
+        // A pre-existing quote already reserved its slot, including older
+        // saves that accepted these materials without charging anything.
+        r.max_lvl = std.num.min(255u16, level.to_u16() + 1u16).to_u8()
+        return r
+    }
+    if r.mod_idx == cat.m_leaping {
+        r.max_lvl = 2u8
+    } else {
+        let current = std.num.max(level, feather_ranks(cat, ti, td))
+        if current >= LONG_FALL_RANKS { r.max_lvl = 0u8; return r }
+        r.max_lvl = LONG_FALL_RANKS - (current - level)
+        if current % 2u8 != 0u8 { r.slot_kind = SLOT_NONE; r.slot_cost = 0u8; return r }
+    }
+    if level < r.max_lvl {
+        r.slot_kind = armor_rank_slot(cat, r.mod_idx, level + 1u8)
+        r.slot_cost = 1u8
+    }
+    r
+}
+
+// The receipt travels with its modifier. Bits 1 to 4 mark the applied ranks
+// that spent a slot. Legacy ranks without a debit cannot refund another slot.
+priv fn record_armor_slot(cat: TcCatalog, mut td: ToolData, mi: u16, cost: u8) {
+    if !variable_armor_cost(cat, mi) { return }
+    let i = 0u64
+    while i < td.mod_count.to_u64() {
+        let m = td.mods[i]
+        if m.mod_idx == mi {
+            let rank = m.level + if m.progress == 0u16 { 0u8 } else { 1u8 }
+            if rank > 0u8 && rank <= 4u8 {
+                let bit = 1u8 << rank
+                td.mods[i].flags = if cost > 0u8 { m.flags | bit } else { m.flags & ~bit }
+            }
+            return
+        }
+        i += 1u64
+    }
+}
+
+// Fixed-point ranks keep partial payments useful without tick callbacks.
+@budget(max_heap_allocs: 0)
+priv fn armor_rank_x1000(cat: TcCatalog, ti: u16, td: ToolData, mi: u16) -> u32 {
+    let value = tool_mod_level(cat, ti, td, mi).to_u32() * 1000u32
+    if active_deposit(td, mi) is .Some(m) {
+        value += m.progress.to_u32() * 1000u32 / m.needed.to_u32()
+    }
+    value
+}
+
+priv fn worn_attribute(mut out: str, mut first: bool, slot: str, attr: str, id: str, amount: u32, op: str) {
+    if amount == 0u32 { return }
+    if !first { out.push(",") }
+    first = false
+    let whole = fmt_f_x100((amount / 10u32).to_i32())
+    out.push("{type:\"minecraft:${attr}\",id:\"tconstruct:${id}_${slot}\",amount:${whole}${amount % 10u32}d,operation:\"${op}\",slot:\"${slot}\"}")
+}
+
+priv fn worn_attributes(mut out: str, cat: TcCatalog, ti: u16, td: ToolData, slot: str, reach: i32, start: bool) {
+    let first = start
+    if reach > 0i32 {
+        worn_attribute(mut out, mut first, slot, "block_interaction_range", "reach_block", reach.to_u32() * 10u32, "add_value")
+        worn_attribute(mut out, mut first, slot, "entity_interaction_range", "reach_entity", reach.to_u32() * 10u32, "add_value")
+    }
+    // Laces can also supply Step Up or Leaping on boots.
+    let step = tool_mod_level(cat, ti, td, find_mod_or_none(cat.mod_by_hash, "step_up"))
+    let jump = armor_rank_x1000(cat, ti, td, cat.m_leaping)
+    let speed = armor_rank_x1000(cat, ti, td, find_mod_or_none(cat.mod_by_hash, "speedy"))
+    worn_attribute(mut out, mut first, slot, "step_height", "step_up", step.to_u32() * 500u32, "add_value")
+    worn_attribute(mut out, mut first, slot, "jump_strength", "leaping", jump / 10u32, "add_value")
+    worn_attribute(mut out, mut first, slot, "safe_fall_distance", "leaping_safe", jump, "add_value")
+    worn_attribute(mut out, mut first, slot, "movement_speed", "speedy", speed / 10u32, "add_multiplied_total")
+    if slot == "chest" {
+        let glove = glove_speed(cat, ti, td)
+        if glove > 0u32 {
+            glove_attributes(mut out, glove, first)
+        } else {
+            let haste = armor_rank_x1000(cat, ti, td, cat.m_haste)
+            worn_attribute(mut out, mut first, slot, "block_break_speed", "haste", haste / 10u32, "add_multiplied_total")
+        }
+    }
+}

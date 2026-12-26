@@ -109,18 +109,27 @@ priv fn lapis_recipe(cat: TcCatalog, item: u64, needed: u16, limit: u8) -> IncMo
 
 /// Resolve a single material payment, including pack policy, before the station spends anything.
 pub fn payment_recipe(cat: TcCatalog, rules: Progression, mask: u8, item: u64) -> Option<IncModRecipe> {
+    payment_for_slot(cat, rules, mask, 0u8, item)
+}
+
+// The armor mask alone cannot distinguish leggings from a chestplate.
+// Echo and the station resolve the same recipe for a given worn slot.
+priv fn payment_for_slot(cat: TcCatalog, rules: Progression, mask: u8, slot: u8, item: u64) -> Option<IncModRecipe> {
     if rules.lapis_per_rank > 0u16 && lapis_units(item) > 0u16 && (mask & 7u8) != 0u8 {
         if cat.m_luck == IDX_NONE_U16 { return .None }
         return .Some(lapis_recipe(cat, item, lapis_price(rules, 0u8), luck_limit(rules)))
     }
-    inherited_payment(cat, mask, item)
+    inherited_payment(cat, mask, slot, item)
 }
 
-priv fn inherited_payment(cat: TcCatalog, mask: u8, item: u64) -> Option<IncModRecipe> {
+priv fn inherited_payment(cat: TcCatalog, mask: u8, slot: u8, item: u64) -> Option<IncModRecipe> {
     let i = 0u64
     while i < cat.inc_mod_recipes.len() {
         let r = cat.inc_mod_recipes[i]
-        if r.ing_hash == item && (r.tool_mask & mask) != 0u8 { return .Some(r) }
+        if r.ing_hash == item && (r.tool_mask & mask) != 0u8 {
+            let required = accessory_slot(cat.modifiers[r.mod_idx.to_u64()].id)
+            if slot == 0u8 || required == 0u8 || required == slot { return .Some(r) }
+        }
         i += 1u64
     }
     .None
@@ -138,6 +147,7 @@ priv fn rank_unit(id: str, count: u16) -> str {
     if id == "bane_of_sssss" { return if count == 1u16 { "fermented spider eye" } else { "fermented spider eyes" } }
     if id == "hydraulic" { return if count == 1u16 { "prismarine shard" } else { "prismarine shards" } }
     if id == "leaping" { return if count == 1u16 { "sky slime crystal" } else { "sky slime crystals" } }
+    if id == "feather_fall" { return if count == 1u16 { "feather" } else { "feathers" } }
     if id == "swiftstrike" { return if count == 1u16 { "amethyst shard" } else { "amethyst shards" } }
     if count == 1u16 { "unit" } else { "units" }
 }
@@ -204,7 +214,19 @@ priv fn active_deposit(td: ToolData, mi: u16) -> Option<ModEntry> {
     .Some(td.mods[i])
 }
 
-priv fn station_payment(cat: TcCatalog, rules: Progression, mask: u8, item: u64, td: ToolData) -> Option<IncModRecipe> {
+priv fn station_payment(cat: TcCatalog, rules: Progression, ti: u16, item: u64, td: ToolData) -> Option<IncModRecipe> {
+    let mask = tool_cat_mask(cat, ti)
+    let slot = cat.tools[ti.to_u64()].armor_slot
+    if slot != 0u8 {
+        // Before armor recipes were slot-aware, redstone always paid Haste.
+        // Settle any old deposit before quoting a new Speedy rank.
+        if slot != 2u8 && pending_payment(td, cat.m_haste).is_some()
+            && inherited_payment(cat, mask, 2u8, item) is .Some(old) && old.mod_idx == cat.m_haste {
+            return .Some(old)
+        }
+        let .Some(r) = payment_for_slot(cat, rules, mask, slot, item) else { return .None }
+        return .Some(armor_rank_price(cat, ti, td, r))
+    }
     if td.mod_count != 0u8 && lapis_units(item) != 0u16 {
         if pending_payment(td, cat.m_luck) is .Some(i) {
             let m = td.mods[i]
@@ -213,7 +235,7 @@ priv fn station_payment(cat: TcCatalog, rules: Progression, mask: u8, item: u64,
         }
         // A pack switching back from the older recipes can leave a partly
         // paid Killager rank. Complete it before accepting fresh Luck.
-        if rules.lapis_per_rank > 0u16 && inherited_payment(cat, mask, item) is .Some(old) {
+        if rules.lapis_per_rank > 0u16 && inherited_payment(cat, mask, 0u8, item) is .Some(old) {
             if pending_payment(td, old.mod_idx).is_some() { return .Some(old) }
         }
     }
@@ -231,6 +253,12 @@ priv fn luck_flags(flags: u8, previous: u8, incremental: bool) -> u8 {
 }
 
 pub fn rank_receipt(cat: TcCatalog, me: ModEntry) -> Option<SalvageRecipe> {
+    if variable_armor_cost(cat, me.mod_idx) {
+        if me.level == 0u8 || me.progress != 0u16 { return .None }
+        let paid = me.level <= 4u8 && (me.flags & (1u8 << me.level)) != 0u8
+        let kind = if paid { armor_rank_slot(cat, me.mod_idx, me.level) } else { SLOT_NONE }
+        return .Some(SalvageRecipe { mod_idx: me.mod_idx, slot_kind: kind, slot_cost: if paid { 1u8 } else { 0u8 } })
+    }
     if is_tool_belt(cat, me.mod_idx) {
         if me.level == 0u8 || me.progress != 0u16 { return .None }
         // Older recipes could bypass the first-rank cost. Never refund
@@ -260,7 +288,7 @@ priv fn record_luck_rank(mut td: ToolData, mi: u16, incremental: bool) {
 
 /// A crystal substitutes for ingredients only. It cannot finish a deposit for free.
 pub fn crystal_cost(cat: TcCatalog, rules: Progression, ti: u16, td: ToolData, mi: u16) -> Option<SalvageRecipe> {
-    if !accessory_fits(cat, ti, mi) { return .None }
+    if armor_upgrade_error(cat, ti, td, mi).is_some() { return .None }
     let level = 0u8
     let i = 0u64
     while i < td.mod_count.to_u64() {
@@ -287,6 +315,7 @@ pub fn crystal_cost(cat: TcCatalog, rules: Progression, ti: u16, td: ToolData, m
     i = 0u64
     while i < cat.inc_mod_recipes.len() {
         let r = cat.inc_mod_recipes[i]
+        if r.mod_idx == mi && variable_armor_cost(cat, mi) { r = armor_rank_price(cat, ti, td, r) }
         if r.mod_idx == mi && (r.tool_mask & mask) != 0u8 && level < r.max_lvl && level.to_u16() + 1u16 >= r.min_lvl.to_u16() {
             return .Some(SalvageRecipe { mod_idx: mi, slot_kind: r.slot_kind, slot_cost: r.slot_cost })
         }
