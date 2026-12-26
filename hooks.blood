@@ -175,10 +175,6 @@ priv fn hk_tick_world(mut st: TcLiveState, now: u64) -> TickEvents needs { marro
     ev
 }
 
-priv fn hk_port_io(mut st: TcLiveState, req: marrow.PortIoRequest) -> bool needs { marrow.WorldWrite } {
-    handle_port_io(req, mut st.world, st.cat)
-}
-
 priv fn hk_render_world(mut st: TcLiveState, dim: i32, tick: u64, aoe: [BlockCoord]) needs { marrow.WorldRead, marrow.Gpu, marrow.Assets, marrow.Data } {
     render_tc_world(mut st.render, st.world, st.cat, st.cfg, dim, tick, aoe, st.slime_vis.view_of())
 }
@@ -545,7 +541,7 @@ priv fn sync_node_state(mut st: TcLiveState, ni: u64) needs { marrow.WorldRead, 
     let act: str = if st.world.nodes[ni].active { "true" } else { "false" }
     let id: str = st.cat.item_id_of(st.world.nodes[ni].block_hash)
     if !id.is_empty() {
-        if k == .Smeltery || k == .Foundry || k == .Melter || k == .Alloyer {
+        if k == .Furnace || k == .Smeltery || k == .Foundry || k == .Melter || k == .Alloyer {
             set_block_quiet(mut st, pos, "${id}[active=${act},facing=${fac},in_structure=${ins}]")
         } else if k == .Heater {
             set_block_quiet(mut st, pos, "${id}[active=${act},facing=${fac}]")
@@ -717,7 +713,8 @@ pub fn scan_multiblock(mut st: TcLiveState, ctrl_pos: BlockCoord) needs { marrow
                 tank_cnt += 1u8
                 if grade == 2u8 { gauge = true }
             }
-            if kind == .Drain || kind == .Duct || kind == .Chute { servants.push(p) }
+            let port = if kind == .Chute { !storage } else { k != .Furnace && (kind == .Drain || kind == .Duct) }
+            if port { servants.push(p) }
         } else {
             lining += 1u64
             if grade == 1u8 { premium += 1u64 }
@@ -747,14 +744,18 @@ pub fn scan_multiblock(mut st: TcLiveState, ctrl_pos: BlockCoord) needs { marrow
         i += 1u64
     }
     release_servants(mut st.world, ctrl_pos, bound)
-    let cap: i64 = if storage {
+    let cap: i64 = if k == .Furnace { 0i64 } else if storage {
         st.cat.metallurgy.tank_mb_per_cell * shape.volume.to_i64()
     } else if k == .Foundry {
         CAP_FOUNDRY_PER_BLOCK * (shape.volume.to_i64() + survey.shell.len().to_i64())
     } else {
         CAP_SMELTERY_PER_BLOCK * shape.volume.to_i64()
     }
-    let slots: u32 = if storage { 0u32 } else { std.num.min(shape.volume, MAX_SMELTERY_SLOTS) }
+    let slots = match k {
+        .TinkerTank => 0u32,
+        .Furnace => std.num.min(shape.volume * 3u32 + 9u32, MAX_SMELTERY_SLOTS),
+        _ => std.num.min(shape.volume, MAX_SMELTERY_SLOTS),
+    }
     let changed: bool = !st.world.nodes[ci].in_structure || st.world.nodes[ci].tank.capacity != cap
         || st.world.nodes[ci].mb_min != survey.lo || st.world.nodes[ci].mb_max != survey.hi
         || st.world.nodes[ci].fuel_tanks != tanks || st.world.nodes[ci].fuel_tank_count != tank_cnt
@@ -1198,13 +1199,14 @@ priv fn handle_active_packet(mut st: TcLiveState, sender: u32, pkt: TcC2s) needs
                     let src: TcStack = inv[si]
                     let rem: i32 = src.count
                     let slen: u64 = st.world.nodes[ni].items.len()
-                    let lim: i32 = node_slot_limit(k, src.max_stack)
+                    let lim = insertion_limit(st.cat, st.world.nodes[ni], src)
+                    if lim == 0i32 { return }
                     let i: u64 = 0u64
                     while i < slen && rem > 0i32 {
                         let ok_s: bool = node_accepts_item(st.cat, k, i, src.item_hash)
                             && !((k == .TinkerStation) && i > 3u64)
                             && !((k == .TinkerStation || k == .TinkersAnvil || k == .ScorchedAnvil) && i == 0u64 && !st.cat.tool_by_hash.contains(src.item_hash))
-                        if ok_s {
+                        if ok_s && (k != .Furnace || st.world.nodes[ni].melt_prog[i] != COOKED) {
                             let cur: TcStack = st.world.nodes[ni].items[i]
                             if cur.is_empty() {
                                 let take: i32 = std.num.min(rem, lim)
@@ -1248,8 +1250,9 @@ priv fn handle_active_packet(mut st: TcLiveState, sender: u32, pkt: TcC2s) needs
                             }
                         } else {
                             let sl: TcStack = st.world.nodes[tni].items[si]
-                            let can_p: bool = car.is_empty() || node_accepts_item(st.cat, tk, si, car.item_hash)
-                            let lim: i32 = node_slot_limit(tk, if car.is_empty() { 64u16 } else { car.max_stack })
+                            let lim = if car.is_empty() { 64i32 } else { insertion_limit(st.cat, st.world.nodes[tni], car) }
+                            let can_p = car.is_empty() || (lim > 0i32 && node_accepts_item(st.cat, tk, si, car.item_hash)
+                                && (tk != .Furnace || st.world.nodes[tni].melt_prog[si] != COOKED))
                             let (ch, dr) = apply_basic_slot_click(mut sl, mut car, action, arg, lim, can_p)
                             if ch { st.world.nodes[tni].items[si] = sl; changed = true }
                             if !dr.is_empty() { click_drops.push(dr) }
@@ -1299,6 +1302,13 @@ priv fn handle_active_packet(mut st: TcLiveState, sender: u32, pkt: TcC2s) needs
                         }
                     }
                     return
+                }
+                if k == .Furnace {
+                    let batch = 0u64
+                    while batch < orig_items.len() {
+                        batch_changed(mut st.world.nodes[ni], batch, orig_items[batch])
+                        batch += 1u64
+                    }
                 }
                 st.screen.carried = car
                 if !orig_items.is_empty() && !orig_items[0u64].same_kind(st.world.nodes[ni].items[0u64]) {
@@ -1790,7 +1800,7 @@ pub fn on_block_break() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite
                 return
             }
             sl[0u64].world.nodes[bni].items[i] = TcStack.empty()
-            if bk == .Skillet || bk == .DryingRack {
+            if bk == .Skillet || bk == .DryingRack || bk == .Furnace {
                 sl[0u64].world.nodes[bni].state_dirty = true
                 sl[0u64].world.nodes[bni].melt_prog[i] = 0i32
                 sl[0u64].world.nodes[bni].melt_need[i] = 0i32
@@ -2748,7 +2758,7 @@ pub fn on_port_io() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, ma
         let _ = marrow.port_io_reply_amount(0i64)
         return
     }
-    if hk_port_io(mut sl[0u64], req) {
+    if handle_port_io(req, mut sl[0u64].world, sl[0u64].cat) {
         marrow.Save.mark_dirty()
     }
 }
@@ -3286,7 +3296,9 @@ priv fn tick_workshop_cooking(mut st: TcLiveState) needs { marrow.WorldRead, mar
     let n: u64 = st.world.nodes.len()
     let i: u64 = 0u64
     while i < n {
-        if st.world.nodes[i].kind == .Skillet {
+        if st.world.nodes[i].kind == .Furnace {
+            tick_furnace(mut st.world, st.cat, i)
+        } else if st.world.nodes[i].kind == .Skillet {
             tick_skillet(mut st, i)
         } else if st.world.nodes[i].kind == .DryingRack {
             tick_drying_rack(mut st, i)

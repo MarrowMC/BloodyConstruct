@@ -1,0 +1,92 @@
+namespace tinkersconstruct
+
+// A cooked stack can itself have a furnace recipe. Its ready marker stays with
+// the remainder until extraction, even across a save or a partial transfer.
+priv const COOKED: i32 = 2_147_483_647i32
+
+/// The furnace works in batches. The skillet has eight single portions and
+/// accepts only food. Both preserve the host recipe's components and quantity.
+priv fn cooking_recipe(cat: TcCatalog, dim: i32, stack: TcStack, pan: bool) -> Option<(TcStack, i32)> needs { marrow.WorldRead } {
+    let recipe = marrow.WorldRead.match_cooking(dim, marrow.COOKING_SMELTING, stack.item_hash, stack.meta_id)?
+    let raw = recipe.result
+    if raw.amount < 1i64 || raw.amount > 99i64 || raw.aux_val >= META_INVALID.to_u64() { return .None }
+    let result = sh_to_stack(cat, raw)
+    if result.is_empty() || result.same_kind(stack) { return .None }
+    let count = if pan { 1i32 } else { stack.count }
+    if count < 1i32 || count > 16i32 || result.count * count > result.max_stack.to_i32() { return .None }
+    let food = if marrow.WorldRead.item_food(result.item_hash, result.meta_id) is .Some(info) {
+        (info.flags & marrow.FOOD_FLAG_HAS_FOOD) != 0u32
+    } else { false }
+    if pan && !food { return .None }
+    // Hundredths of a tick. Reborn heats four items per furnace duration.
+    let time = recipe.cooking_time.to_i64() * count.to_i64() * if pan { 500i64 } else if food { 20i64 } else { 25i64 }
+    if time <= 0i64 || time >= TC_I32_MAX { return .None }
+    .Some((result.with_count(result.count * count), time.to_i32()))
+}
+
+priv fn insertion_limit(cat: TcCatalog, n: TcNode, src: TcStack) -> i32 needs { marrow.WorldRead } {
+    let limit = node_slot_limit(n.kind, src.max_stack)
+    if n.kind != .Furnace { return limit }
+    if !n.in_structure { return 0i32 }
+    let .Some((result, _)) = cooking_recipe(cat, n.pos.dim, src.with_count(1i32), false) else { return 0i32 }
+    std.num.min(limit, result.max_stack.to_i32() / result.count)
+}
+
+priv fn batch_changed(mut n: TcNode, i: u64, old: TcStack) {
+    if n.kind != .Furnace || old == n.items[i] { return }
+    if n.melt_prog[i] == COOKED && !n.items[i].is_empty() && n.items[i].same_kind(old) && n.items[i].count < old.count { return }
+    n.melt_prog[i] = 0i32
+    n.melt_need[i] = 0i32
+}
+
+priv fn has_cooking_work(mut n: TcNode, cat: TcCatalog, start: u64) -> bool needs { marrow.WorldRead } {
+    let useful = false
+    let i = start
+    while i < n.items.len() {
+        if !n.items[i].is_empty() && n.melt_prog[i] != COOKED {
+            if n.melt_need[i] == 0i32 {
+                n.melt_need[i] = if cooking_recipe(cat, n.pos.dim, n.items[i], n.kind == .Skillet) is .Some(recipe) {
+                    recipe.1
+                } else { -1i32 }
+            }
+            if n.melt_need[i] > 0i32 { useful = true }
+        }
+        i += 1u64
+    }
+    useful
+}
+
+priv fn advance_cooking(mut n: TcNode, cat: TcCatalog, start: u64, rate: i64) needs { marrow.WorldRead } {
+    n.fuel_ticks -= 1i32
+    let i = start
+    while i < n.items.len() {
+        if n.items[i].is_empty() || n.melt_prog[i] == COOKED || n.melt_need[i] <= 0i32 { i += 1u64; continue }
+        let progress = n.melt_prog[i].to_i64() + rate
+        if progress >= n.melt_need[i].to_i64() {
+            // Resolve again before committing. A reload may have replaced the recipe.
+            if cooking_recipe(cat, n.pos.dim, n.items[i], n.kind == .Skillet) is .Some(recipe) {
+                n.melt_need[i] = recipe.1
+                if progress >= recipe.1.to_i64() {
+                    n.items[i] = recipe.0
+                    n.melt_prog[i] = COOKED
+                    n.state_dirty = true
+                } else { n.melt_prog[i] = progress.to_i32() }
+            } else { n.melt_need[i] = -1i32 }
+        } else { n.melt_prog[i] = progress.to_i32() }
+        i += 1u64
+    }
+}
+
+priv fn tick_furnace(mut w: TcWorld, cat: TcCatalog, i: u64) needs { marrow.WorldRead } {
+    if !w.nodes[i].in_structure || !mining_loaded(w.nodes[i].pos) { return }
+    let fired = has_cooking_work(mut w.nodes[i], cat, 0u64) && ensure_node_fuel(mut w, cat, i)
+    if fired {
+        let rate = std.num.max(1i64, w.nodes[i].fuel_rate.to_i64() * 10i64)
+        advance_cooking(mut w.nodes[i], cat, 0u64, rate)
+        w.revision += 1u64
+    }
+    if fired != w.nodes[i].active {
+        w.nodes[i].active = fired
+        w.nodes[i].state_dirty = true
+    }
+}
