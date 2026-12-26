@@ -158,3 +158,116 @@ test "Fluid cannon separates stock from the tank and fires once four ticks after
         assert returned.amount == 10i64 && has_container_mark(returned.aux_val.to_u32())
     }
 }
+
+priv fn cannon_impact(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, spec: marrow.ProjectileSpawnSpec)
+    -> marrow.ProjectileEvent needs { marrow.WorldWrite } {
+    let pos = marrow.Vec3d { x: 8.5, y: 65.0, z: 4.5 }
+    let hit = shot_hit(spec, ai.ENTITY_NULL, pos)
+    let live = marrow.sim_add_entity(sim, "tconstruct:fluid_spit", 0i32, pos, 0.25f32, 0.25f32, 1.0f32)
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut host: marrow.SimState| {
+        let i = host.entity_combat.projectiles.len() - 1u64
+        host.entity_combat.projectiles[i].entity_id = live.bits
+    })
+    hit.projectile = live
+    hit.kind = marrow.PROJ_EV_HIT_BLOCK
+    hit.face = 1u8
+    hit.bx = 8i32
+    hit.by = 64i32
+    hit.bz = 4i32
+    hit.block_state_id = 600u32
+    hit
+}
+
+test "Fluid cannon Ichor uses only live stock and checks synthetic permission before spending it once" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    exchange_fixture(sim)
+    marrow.sim_register_block_state(sim, 875u32, "tconstruct:seared_fluid_cannon[facing=north]", true, 0u32, 1.0f32, [])
+    provide { marrow.SimHost(sim) } {
+        let state = TcLiveState.new_boxed()
+        let v = std.Box.view_of_mut<TcLiveState>(mut state)
+        let cat = TcCatalog.build()
+        let p = BlockCoord.new(0i32, 8i32, 64i32, 8i32)
+        let stock = marked_container(full_hash("arc:timber"), 3i32)
+        let n = TcNode.new(p, tc_hash("seared_fluid_cannon"), .Tank, 2u8, CAP_FLUID_CANNON, false, false)
+        assert n.tank.fill(tc_hash("ichor"), 50i64, false) == 50i64
+        let ni = v[0u64].world.put(move n)
+        marrow.WorldWrite.set_block(p.dim, p.x, p.y, p.z, 875u32)
+        marrow.WorldWrite.set_block(0i32, 8i32, 64i32, 4i32, 600u32)
+        assert fire_cannon(mut v[0u64].world, cat, ni)
+        let spec = std.sync.Shared.with_mutex<marrow.SimState, marrow.ProjectileSpawnSpec>(sim, |mut host: marrow.SimState| -> marrow.ProjectileSpawnSpec {
+            host.entity_combat.projectiles[0u64].spec
+        })
+        assert spec.weapon_meta_id != 0u32 && spec.owner_eid == 0u64
+        v[0u64].world.nodes[ni].items[0u64] = stock
+        v[0u64].save_blocked = false
+        let reply = marrow.SyntheticActResult { status: marrow.SYNTH_STATUS_DENIED, main_hand: marrow.stack_handle_empty(),
+            overflow_count: 0u32, placed_state_id: 0u32 }
+        for code in [marrow.SYNTH_STATUS_DENIED, marrow.SYNTH_STATUS_INVALID, marrow.SYNTH_STATUS_PASS, marrow.SYNTH_STATUS_THREW] {
+            reply.status = code
+            marrow.sim_set_next_synth_reply(sim, reply, [])
+            let denied = cannon_impact(sim, spec)
+            spit_contact(mut v[0u64], denied)
+            assert v[0u64].world.nodes[ni].items[0u64] == stock
+        }
+        reply.status = marrow.SYNTH_STATUS_CONSUMED
+        reply.placed_state_id = 607u32
+        marrow.sim_set_next_synth_reply(sim, reply, [])
+        let hit = cannon_impact(sim, spec)
+        spit_contact(mut v[0u64], hit)
+        spit_contact(mut v[0u64], hit)
+        assert v[0u64].world.nodes[ni].items[0u64] == stock.with_count(2i32)
+        assert v[0u64].world.nodes[ni].tank.total_mb() == 0i64
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut host: marrow.SimState| {
+            assert host.automation.synth_calls.len() == 5u64
+            let req = host.automation.synth_calls[4u64]
+            assert req.kind == marrow.SYNTH_ACT_USE_ON_BLOCK && req.flags == marrow.SYNTH_FLAG_BLOCK_ITEM_ONLY
+            assert req.owner_uuid_hi == 0u64 && req.owner_uuid_lo == 0u64
+            assert req.held == stack_to_sh(stock.with_count(1i32))
+            assert req.hit_face == 1u8 && req.hit_z == 4i32 && req.actor_pos.z == 8.5f64
+        })
+    }
+}
+
+test "Fluid cannon Ichor cannot borrow a player identity or use changed targets, missing sources or partial fluid" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    exchange_fixture(sim)
+    marrow.sim_register_block_state(sim, 875u32, "tconstruct:seared_fluid_cannon[facing=north]", true, 0u32, 1.0f32, [])
+    provide { marrow.SimHost(sim) } {
+        let state = TcLiveState.new_boxed()
+        let v = std.Box.view_of_mut<TcLiveState>(mut state)
+        let p = BlockCoord.new(0i32, 8i32, 64i32, 8i32)
+        let stock = TcStack.new(full_hash("arc:timber"), 0u32, 64u16, 2i32)
+        let n = TcNode.new(p, tc_hash("seared_fluid_cannon"), .Tank, 2u8, CAP_FLUID_CANNON, false, false)
+        n.items[0u64] = stock
+        let ni = v[0u64].world.put(move n)
+        let spec = marrow.projectile_spawn_spec_default()
+        spec.entity_type_hash = tc_hash("fluid_spit")
+        spec.item_hash = tc_hash("glow_ball")
+        spec.weapon_hash = tc_hash("seared_fluid_cannon")
+        spec.weapon_meta_id = cannon_source_meta(p)
+        spec.meta_id = intern_fluid_item_meta(v[0u64].cat, FluidStack.new(tc_hash("ichor"), 50i64), 50i64, false)
+        marrow.WorldWrite.set_block(0i32, 8i32, 64i32, 4i32, 600u32)
+        v[0u64].save_blocked = false
+        let missing = cannon_impact(sim, spec)
+        spit_contact(mut v[0u64], missing)
+        marrow.WorldWrite.set_block(p.dim, p.x, p.y, p.z, 875u32)
+        let stale = cannon_impact(sim, spec)
+        stale.block_state_id = 601u32
+        spit_contact(mut v[0u64], stale)
+        let player = cannon_impact(sim, spec)
+        player.owner = marrow.player_entity(1u32)
+        spit_contact(mut v[0u64], player)
+        let lost = cannon_impact(sim, spec)
+        lost.weapon_meta_id = 0u32
+        spit_contact(mut v[0u64], lost)
+        let partial = cannon_impact(sim, spec)
+        partial.item_meta_id = intern_fluid_item_meta(v[0u64].cat, FluidStack.new(tc_hash("ichor"), 49i64), 50i64, false)
+        spit_contact(mut v[0u64], partial)
+        assert v[0u64].world.nodes[ni].items[0u64] == stock
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut host: marrow.SimState| {
+            assert host.automation.synth_calls.is_empty()
+        })
+    }
+}
