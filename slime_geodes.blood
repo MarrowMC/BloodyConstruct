@@ -1,0 +1,144 @@
+namespace tinkersconstruct
+
+priv fn geode_rock(c: TcWgCache, dim: i32, state: u32) -> bool {
+    if state == 0u32 || state == marrow.BLOCK_UNLOADED { return false }
+    if dim == 0i32 { return state == c.stone || state == c.deepslate }
+    if dim == -1i32 { return state == c.netherrack }
+    dim == 1i32 && state == c.end_stone
+}
+
+// The host merges item and block membership in tag_has. Resolve only
+// block entries so an item tag cannot disable a rock or grant placement.
+priv fn geode_host_rules(c: TcWgCache, dim: i32) -> Option<(u32, u32)> needs { marrow.Data } {
+    let primary = if dim == 0i32 { c.stone } else if dim == -1i32 { c.netherrack } else { c.end_stone }
+    let secondary = if dim == 0i32 { c.deepslate } else { 0u32 }
+    let key = if dim == 0i32 { full_hash("minecraft:stone") }
+        else if dim == -1i32 { full_hash("minecraft:netherrack") } else { full_hash("minecraft:end_stone") }
+    let members = [0u64; 512]
+    for tag in ["minecraft:features_cannot_replace", "minecraft:geode_invalid_blocks"] {
+        let n = marrow.Data.tag_entries(marrow.TAG_KIND_BLOCK, full_hash(tag), mut members)
+        if n < 0i64 || n > members.len().to_i64() { return .None }
+        for hash in members[0u64..n.to_u64()] {
+            if hash == key { primary = 0u32 }
+            if hash == full_hash("minecraft:deepslate") { secondary = 0u32 }
+        }
+    }
+    if primary == 0u32 && secondary == 0u32 { return .None }
+    .Some((primary, secondary))
+}
+
+priv fn geode_distance(p: BlockCoord) -> i32 {
+    p.x * p.x + p.y * p.y + p.z * p.z
+}
+
+priv fn geode_inner_index(p: BlockCoord) -> u64 {
+    ((p.y + 2i32) * 25i32 + (p.z + 2i32) * 5i32 + p.x + 2i32).to_u64()
+}
+
+priv fn geode_cluster(family: u8, pick: u8) -> str {
+    if pick < 4u8 { return crystal_path(family, pick) }
+    if family == 2u8 { "cobalt_cluster" } else if family == 3u8 { "knightmetal_cluster" } else { "steel_cluster" }
+}
+
+priv fn decorate_geode(mut inside: [u32], source: BlockCoord, family: u8, mut detail: u64) needs { marrow.WorldRead } {
+    if rng_fraction(mut detail) >= 0.335f32 { return }
+    let pick = (rng_next(mut detail) % 5u64).to_u8()
+    for face in [0u8, 1u8, 2u8, 3u8, 4u8, 5u8] {
+        let cell = source.step(face)
+        if geode_distance(cell) > 5i32 { continue }
+        let i = geode_inner_index(cell)
+        if inside[i] != 0u32 { continue }
+        inside[i] = attached_crystal(geode_cluster(family, pick), face) ?? 0u32
+        return
+    }
+}
+
+// Preserve the original shell traversal and one draw per inner wall
+// position, even if a protected block later rejects the entire site.
+priv fn geode_budding(mut walls: [bool], mut rng: u64) {
+    let i = 0u64
+    while i < walls.len() {
+        let x = (i / 49u64).to_i32() - 3i32
+        let y = ((i / 7u64) % 7u64).to_i32() - 3i32
+        let z = (i % 7u64).to_i32() - 3i32
+        let d = x * x + y * y + z * z
+        if d > 5i32 && d <= 11i32 { walls[i] = rng_fraction(mut rng) < 0.083f32 }
+        i += 1u64
+    }
+}
+
+priv fn place_geode(c: TcWgCache, center: BlockCoord, family: u8, mut rng: u64) -> bool
+    needs { marrow.WorldRead, marrow.WorldWrite, marrow.Data } {
+    let (crystal, bud) = match family {
+        0u8 => (c.earth_crys, c.earth_bud),
+        1u8 => (c.sky_crys, c.sky_bud),
+        2u8 => (c.ichor_crys, c.ichor_bud),
+        3u8 => (c.ender_crys, c.ender_bud),
+        _ => return false,
+    }
+    if crystal == 0u32 { return false }
+    let walls = [false; 343]
+    let detail = rng ^ 0x4745_4F44_4553_0101u64
+    if bud != 0u32 { geode_budding(mut walls, mut rng) }
+    let outer = match family {
+        0u8 => c.clay.gel, 1u8 => wg_mc("minecraft:mossy_cobblestone"),
+        2u8 => c.netherrack, _ => c.end_stone,
+    }
+    if outer == 0u32 || c.calcite == 0u32 || bud == 0u32 { return false }
+    let .Some((primary, secondary)) = geode_host_rules(c, center.dim) else { return false }
+    let cells = [0u32; 1331]
+    if marrow.WorldRead.get_blocks(center.dim, center.x - 5i32, center.y - 5i32, center.z - 5i32,
+        11u32, 11u32, 11u32, mut cells) != 1331u32 { return false }
+    let plan = terrain_batch()
+    let inside = [0u32; 125]
+    let i = 0u64
+    while i < cells.len() {
+        let source = BlockCoord.new(0i32, (i % 11u64).to_i32() - 5i32,
+            (i / 121u64).to_i32() - 5i32, ((i / 11u64) % 11u64).to_i32() - 5i32)
+        let original = cells[i]
+        i += 1u64
+        let distance = geode_distance(source)
+        if distance > 25i32 { continue }
+        if original == marrow.BLOCK_UNLOADED { return false }
+        if original == 0u32 || (original != primary && original != secondary) {
+            // Leave peripheral obstructions untouched. A gap or a foreign
+            // block in the cavity or crystal wall vetoes the entire geode.
+            if distance <= 11i32 { return false }
+            continue
+        }
+        if distance <= 5i32 { continue }
+        let state = if distance > 17i32 { outer }
+            else if distance > 11i32 { c.calcite }
+            else {
+                let index = ((source.x + 3i32) * 49i32 + (source.y + 3i32) * 7i32 + source.z + 3i32).to_u64()
+                if walls[index] {
+                    decorate_geode(mut inside, source, family, mut detail)
+                    bud
+                } else { crystal }
+            }
+        if original != state {
+            plan_terrain_block(mut plan, center.x + source.x, center.y + source.y, center.z + source.z, state)
+        }
+    }
+    // Every support is in the batch before its attached crystal. Each
+    // interior cell is written once, including the final air cavity.
+    i = 0u64
+    while i < inside.len() {
+        let cell = BlockCoord.new(0i32, (i % 5u64).to_i32() - 2i32, (i / 25u64).to_i32() - 2i32, ((i / 5u64) % 5u64).to_i32() - 2i32)
+        if geode_distance(cell) <= 5i32 {
+            plan_terrain_block(mut plan, center.x + cell.x, center.y + cell.y, center.z + cell.z, inside[i])
+        }
+        i += 1u64
+    }
+    submit_terrain(center.dim, plan)
+}
+
+priv fn generate_geode(c: TcWgCache, dim: i32, x: i32, z: i32, mut rng: u64) -> bool
+    needs { marrow.WorldRead, marrow.WorldWrite, marrow.Data } {
+    let y = if dim == 0i32 { -32i32 + (rng_next(mut rng) % 48u64).to_i32() }
+        else if dim == -1i32 { 24i32 + (rng_next(mut rng) % 64u64).to_i32() }
+        else { 28i32 + (rng_next(mut rng) % 24u64).to_i32() }
+    if !geode_rock(c, dim, marrow.WorldRead.get_block(dim, x, y, z)) { return false }
+    let family = if dim == 0i32 { (rng_next(mut rng) & 1u64).to_u8() } else if dim == -1i32 { 2u8 } else { 3u8 }
+    place_geode(c, BlockCoord.new(dim, x, y, z), family, mut rng)
+}
