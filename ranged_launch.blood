@@ -101,6 +101,7 @@ priv enum AmmoSupply {
 }
 
 priv struct RangedAmmo {
+    pub quiver: bool
     pub slot: u16
     pub stack: TcStack
     pub entity: u64
@@ -110,6 +111,7 @@ priv struct RangedAmmo {
 
 priv enum AmmoChoice {
     Native
+    Empty { exhausted: bool }
     Refuse
     Ready { ammo: RangedAmmo }
 }
@@ -138,27 +140,24 @@ priv fn first_ammo(cat: TcCatalog, pid: u32, hand: u16, cross: bool) -> AmmoChoi
             if glass {
                 let .Some(shots) = glass_shots(cat, stack) else { return .Refuse }
                 if shots == 0i32 { dry = true; continue }
-                return .Ready { ammo: RangedAmmo { slot, stack, entity: tc_hash("glass_arrow"),
+                return .Ready { ammo: RangedAmmo { quiver: false, slot, stack, entity: tc_hash("glass_arrow"),
                     tool: IDX_NONE_U16, supply: .Some(.Glass { shots }) } }
             }
             let .Some(bundle) = load_bundle(cat, stack) else { return .Refuse }
             if bundle.shots == 0i32 { dry = true; continue }
             let tool = bundle.ti
-            return .Ready { ammo: RangedAmmo { slot, stack, entity: physical, tool, supply: .Some(.Bound { bundle: move bundle }) } }
+            return .Ready { ammo: RangedAmmo { quiver: false, slot, stack, entity: physical, tool, supply: .Some(.Bound { bundle: move bundle }) } }
         }
         if !marrow.Data.tag_has(tag, raw.key) { continue }
         let ti = cat.tool_by_hash.lookup(item) ?? IDX_NONE_U16
-        let entity = if item == full_hash("minecraft:arrow") { tc_hash("arrow") }
-            else if item == tc_hash("glass_arrow") { item }
-            else if ti.to_u64() < cat.tools.len() && cat.tools[ti.to_u64()].behavior == "bolt" { tc_hash("bolt") }
-            else if ti.to_u64() < cat.tools.len() && cat.tools[ti.to_u64()].behavior == "arrow" { tc_hash("arrow") }
-            else { return .Native }
+        let entity = arrow_entity(cat, item, cross)
+        if entity == 0u64 { return .Native }
         let max_stack = cat.max_stack_of(item)
         if raw.aux_val >= META_INVALID.to_u64() || raw.amount > max_stack.to_i64() { return .Refuse }
         let stack = TcStack.new(item, raw.aux_val.to_u32(), max_stack, raw.amount.to_i32())
-        return .Ready { ammo: RangedAmmo { slot, stack, entity, tool: ti, supply: .None } }
+        return .Ready { ammo: RangedAmmo { quiver: false, slot, stack, entity, tool: ti, supply: .None } }
     }
-    if dry { .Refuse } else { .Native }
+    .Empty { exhausted: dry }
 }
 
 // BowCore quantizes the draw to twentieths and multiplies the usual bow
@@ -172,7 +171,7 @@ priv fn shot_power(elapsed: u32, required: u32) -> f32 {
 }
 
 priv fn launch_spec(
-    cat: TcCatalog, pid: u32, ti: u16, bow: TcStack, stats: ToolStats,
+    cat: TcCatalog, pid: u32, ti: u16, bow: TcStack, td: ToolData, stats: ToolStats,
     ammo: RangedAmmo, power: f32, creative: bool,
 ) -> Option<marrow.ProjectileSpawnSpec> needs { marrow.WorldRead, marrow.WorldWrite } {
     let .Some((p, yaw, pitch)) = marrow.WorldRead.player_pose(pid) else { return .None }
@@ -183,6 +182,7 @@ priv fn launch_spec(
     let velocity = nominal * power * stats.vel_x100.to_f32() / 100.0f32
     let precision = 100i32
     let glass = ammo.entity == tc_hash("glass_arrow")
+    let spec = marrow.projectile_spawn_spec_default()
     let shot = if glass && ammo.supply.is_some() {
         TcStack.new(ammo.entity, 0u32, cat.max_stack_of(ammo.entity), 1i32)
     } else { ammo.stack.with_count(1i32) }
@@ -191,10 +191,12 @@ priv fn launch_spec(
             let .Some((loose, resolved)) = bundle_shot(cat, bundle) else { return .None }
             if bundle_hash(loose.item_hash) != ammo.stack.item_hash { return .None }
             shot = loose
+            flight_modifiers(cat, ammo.tool, bundle.td, mut spec)
             resolved
         } else {
             let data = read_tool_meta(cat, ammo.tool, shot.meta_id)
             if data.unreadable || data.broken || tool_has_missing_ids(data) { return .None }
+            flight_modifiers(cat, ammo.tool, data, mut spec)
             compute_tool_stats(cat, ammo.tool, data)
         }
         velocity *= projectile.vel_x100.to_f32() / 100.0f32
@@ -204,7 +206,7 @@ priv fn launch_spec(
     let heading = yaw.to_f64() * 0.017453292519943295f64
     let angle = pitch.to_f64() * 0.017453292519943295f64
     let horizontal = std.f64.cos(angle) * speed.to_f64()
-    let spec = marrow.projectile_spawn_spec_default()
+    flight_modifiers(cat, ti, td, mut spec)
     spec.dim = marrow.WorldRead.player_dim(pid)
     spec.entity_type_hash = ammo.entity
     spec.owner_eid = marrow.player_entity(pid).bits
@@ -270,17 +272,20 @@ priv fn commit_shot(
     // writes the new balance even when it costs no whole projectile.
     let unchanged = creative || after == ammo.stack
     let paid = TcStack.new(shot.item_hash, shot.meta_id, st.cat.max_stack_of(shot.item_hash), refund)
-    if !reserve_stack_change(mut st, pid, ammo.slot, ammo.stack, after, unchanged) { return false }
+    if ammo.quiver {
+        if !creative && (updated == bow.meta_id || st.world.pending_drops.len() >= TC_SAVE_MAX_DROPS.to_u64()) { return false }
+    } else if !reserve_stack_change(mut st, pid, ammo.slot, ammo.stack, after, unchanged) { return false }
     let changed = updated != bow.meta_id
     if changed && !try_write_slot(mut st, pid, slot, TcStack.new(bow.item_hash, updated, 1u16, 1i32)) {
-        refund_stack_change(mut st, pid, ammo.slot, ammo.stack, paid, unchanged)
+        if !ammo.quiver { refund_stack_change(mut st, pid, ammo.slot, ammo.stack, paid, unchanged) }
         return false
     }
     if marrow.WorldWrite.spawn_projectile_ex(shot) == 0u64 {
         if changed && !try_write_slot(mut st, pid, slot, bow) {
+            if ammo.quiver && !creative { drop_at_player_q(mut st, pid, paid) }
             msg_player(pid, "Shot failed. Check your launcher.", true)
         }
-        refund_stack_change(mut st, pid, ammo.slot, ammo.stack, paid, unchanged)
+        if !ammo.quiver { refund_stack_change(mut st, pid, ammo.slot, ammo.stack, paid, unchanged) }
         return false
     }
     st.world.rng = rng
@@ -318,7 +323,7 @@ priv fn bow_action(
         }
         return
     }
-    let choice = first_ammo(st.cat, pid, slot, cross)
+    let choice = bow_ammo(st.cat, pid, slot, ti, td)
     let .Ready { ammo } = choice else {
         if drawn {
             marrow.Core.cancel_event()
@@ -326,9 +331,9 @@ priv fn bow_action(
         } else if choice is .Refuse { marrow.Core.cancel_event() }
         return
     }
-    if !current_hand(st, pid, ammo.slot, ammo.stack) { marrow.Core.cancel_event(); return }
+    if !ammo.quiver && !current_hand(st, pid, ammo.slot, ammo.stack) { marrow.Core.cancel_event(); return }
     if !release && !drawn {
-        if ammo.supply.is_some() {
+        if ammo.quiver || ammo.supply.is_some() {
             marrow.Core.cancel_event()
             let _ = marrow.WorldWrite.player_start_using_item(pid, ev.hand)
         }
@@ -353,7 +358,7 @@ priv fn bow_action(
     }
     let power = if drawn { 1.0f32 } else { shot_power(elapsed, required) }
     if power < 0.1f32 { return }
-    let .Some(spec) = launch_spec(st.cat, pid, ti, bow, stats, ammo, power, creative) else { return }
+    let .Some(spec) = launch_spec(st.cat, pid, ti, bow, td, stats, ammo, power, creative) else { return }
     let next = bow.meta_id
     let rng = st.world.rng
     let rules = st.cfg.progression.for_tool(st.cat.tools[ti.to_u64()])
@@ -365,6 +370,10 @@ priv fn bow_action(
         if next == 0u32 || next == META_INVALID { return }
     }
     if drawn { next = set_drawn(next, false) }
+    if ammo.quiver && !creative {
+        next = debit_quiver(bow.meta_id, next, ammo, gear_storage(st.cat, ti, td))
+        if next == 0u32 || next == META_INVALID { return }
+    }
     if rules.damage_xp && !creative && !td.broken && rules.base_xp > 0u32 && td.level < rules.max_level {
         record_draw(mut spec, next, pid, required)
     }
