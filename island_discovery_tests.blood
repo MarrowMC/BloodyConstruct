@@ -1,0 +1,167 @@
+namespace tinkersconstruct
+
+// Find one real site per family without constructing any terrain during
+// the search. All five use the live server seed and the same config.
+priv fn island_test_chunk(seed: u64, dim: i32, family: u8) -> i32 {
+    let cx = -5i32
+    while cx > -50000i32 {
+        let rng = chunk_seed(seed, dim, cx, 6i32, 0x7463_6F6E_5747u64)
+        let ordinary = rng_next(mut rng) % 256u64 == 0u64
+        if family == 0u8 || family == CLAY_ISLAND {
+            let roll = chunk_seed(seed, dim, cx, 6i32, 0x4953_4c41_4e44_5301u64) % 1024u64
+            if !ordinary && roll == (if family == CLAY_ISLAND { 0u64 } else { 1u64 }) { return cx }
+        } else if ordinary { return cx }
+        cx -= 1i32
+    }
+    0i32
+}
+
+priv fn island_test_cache() -> TcWgCache {
+    let c = TcWgCache.empty()
+    c.ready = true
+    c.lava = 700u32
+    c.earth = IslandBlocks { dirt: 701u32, grass: 702u32, gel: 703u32, fluid: 704u32, tuft: 0u32, fern: 0u32, vine: 0u32, tree: 0u8 }
+    c.sky = c.earth
+    c.sky.tree = 1u8
+    c.blood = c.earth
+    c.blood.tree = 2u8
+    c.ender = c.earth
+    c.ender.tree = 4u8
+    c.clay = c.earth
+    c.clay.fluid = 705u32
+    c.clay.gel = 706u32
+    c.clay.tree = CLAY_ISLAND
+    c
+}
+
+priv fn island_test_config() -> TcConfig {
+    let cfg = TcConfig.defaults()
+    cfg.gen_cobalt_ore = false
+    cfg.gen_ardite_ore = false
+    cfg.gen_slime_geodes = false
+    cfg.gen_oreberries = false
+    cfg.gen_gravel_ores = false
+    cfg
+}
+
+test "Island discovery records every generated family and uses position after world reload" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    let ocean = full_hash("minecraft:deep_ocean")
+    marrow.sim_add_named_tag(sim, marrow.TAG_KIND_BIOME, "minecraft:is_deep_ocean", [ocean])
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        on_init()
+        defer reset_live_state()
+        let c = island_test_cache()
+        let .Some(lease) = hk_claim() else { assert false; return }
+        let live = std.Box.view_of_mut<TcLiveState>(mut lease.value)
+        live[0u64].save_blocked = false
+        live[0u64].cfg = island_test_config()
+        live[0u64].wg = c
+        marrow.state_release<std.Box<TcLiveState>>(move lease)
+        let seed = marrow.Core.rng_seed()
+        let tags = ["earth", "sky", "blood", "ender", "clay"]
+        let families = [0u8, 1u8, 2u8, 4u8, 5u8]
+        let dimensions = [0i32, 0i32, -1i32, 1i32, 0i32]
+        let sites = [BlockCoord.new(0i32, 0i32, 0i32, 0i32); 5]
+        let i = 0u64
+        while i < tags.len() {
+            let family = families[i]
+            let dim = dimensions[i]
+            let cx = island_test_chunk(seed, dim, family)
+            assert cx < 0i32
+            let x = cx * 16i32 + 8i32
+            let z = 104i32
+            marrow.sim_set_chunk_loaded(sim, dim, cx, 6i32, true)
+            marrow.sim_set_gen_column(sim, dim, marrow.HEIGHTMAP_OCEAN_FLOOR_WG, x, z,
+                marrow.GenColumnSample { height: 32i32, sea_level: 63i32, biome_hash: ocean })
+            if family == 0u8 || family == 2u8 {
+                let sea = if family == 2u8 { 31i32 } else { 62i32 }
+                let fluid = if family == 2u8 { c.lava } else { c.clay.fluid }
+                for pair in [(0i32, 0i32), (1i32, 0i32), (-1i32, 0i32), (0i32, 1i32), (0i32, -1i32)] {
+                    marrow.WorldWrite.set_block(dim, x + pair.0, sea, z + pair.1, fluid)
+                }
+            }
+            let ev = marrow.event_context_empty()
+            ev.cx = cx
+            ev.cz = 6i32
+            ev.dim = dim
+            marrow.sim_set_event_context(sim, ev)
+            on_chunk_gen()
+            let raw = [0u8; 3]
+            assert marrow.Save.load_blob(island_key(dim, cx, 6i32), mut raw) == 3i64
+            assert raw[0u64] == 1u8 && raw[1u64] == family
+            let y = raw[2u64].to_i32()
+            assert marrow.WorldRead.get_block(dim, x, y - 5i32, z) == (if family == CLAY_ISLAND { c.clay.gel } else { c.earth.gel })
+            // Discovery belongs to the generated site even after players edit the pond.
+            marrow.WorldWrite.set_block(dim, x, y, z, 0u32)
+            sites[i] = BlockCoord.new(dim, x, y, z)
+            i += 1u64
+        }
+        reset_live_state()
+        on_init()
+        on_world_load()
+        let .Some(next) = hk_claim() else { assert false; return }
+        let st = std.Box.view_of_mut<TcLiveState>(mut next.value)
+        track_player(mut st[0u64], 1u32)
+        i = 0u64
+        while i < tags.len() {
+            let site = sites[i]
+            let pos = marrow.Vec3d { x: site.x.to_f64() + 0.5f64, y: site.y.to_f64() - 8.0f64, z: site.z.to_f64() + 0.5f64 }
+            assert marrow.WorldWrite.player_teleport(1u32, site.dim, pos, 0.0f32, 0.0f32)
+            tick_player_traits(mut st[0u64], 16u64)
+            assert criterion_count(sim, "island_discovered", tags[i]) == 0u64
+            pos.y += 9.0f64
+            pos.x += 7.0f64
+            assert marrow.WorldWrite.player_teleport(1u32, site.dim, pos, 0.0f32, 0.0f32)
+            tick_player_traits(mut st[0u64], 36u64)
+            assert criterion_count(sim, "island_discovered", tags[i]) == 0u64
+            pos.x -= 1.0f64
+            assert marrow.WorldWrite.player_teleport(1u32, site.dim, pos, 0.0f32, 0.0f32)
+            tick_player_traits(mut st[0u64], 56u64)
+            tick_player_traits(mut st[0u64], 76u64)
+            assert criterion_count(sim, "island_discovered", tags[i]) == 1u64
+            i += 1u64
+        }
+        marrow.state_release<std.Box<TcLiveState>>(move next)
+    }
+}
+
+test "Island discovery rejects copied blocks failed placements malformed records and disabled generation" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    provide { marrow.SimHost(sim) } {
+        let c = island_test_cache()
+        let cfg = island_test_config()
+        let seed = marrow.Core.rng_seed()
+        let cx = island_test_chunk(seed, 0i32, 1u8)
+        let x = cx * 16i32 + 8i32
+        let key = island_key(0i32, cx, 6i32)
+        let raw = [0u8; 3]
+        assert wg_generate_chunk(mut c, cfg, seed, 0i32, cx, 6i32).is_none()
+        marrow.sim_set_chunk_loaded(sim, 0i32, cx, 6i32, true)
+        cfg.gen_slime_islands = false
+        assert wg_generate_chunk(mut c, cfg, seed, 0i32, cx, 6i32).is_none()
+        cfg.gen_slime_islands = true
+        let .Some(site) = wg_generate_chunk(mut c, cfg, seed, 0i32, cx, 6i32) else { assert false; return }
+        // A direct generation probe can reproduce the whole island, never its authority.
+        assert marrow.Save.load_blob(key, mut raw) == -1i64
+        let player = OnlinePlayer { pid: 1u32, seen: [0u64; 41], island: empty_island_visit() }
+        let pos = marrow.Vec3d { x: x.to_f64(), y: site.surface.to_f64() + 1.0f64, z: 104.0f64 }
+        assert marrow.WorldWrite.player_teleport(1u32, 0i32, pos, 0.0f32, 0.0f32)
+        visit_island(mut player)
+        assert criterion_count(sim, "island_discovered", "sky") == 0u64
+        assert wg_generate_chunk(mut c, cfg, seed, 0i32, cx, 6i32).is_none()
+        assert marrow.Save.save_blob(key, [1u8, 2u8, 34u8])
+        player.island = empty_island_visit()
+        visit_island(mut player)
+        assert criterion_count(sim, "island_discovered", "blood") == 0u64
+        assert marrow.Save.save_blob(key, [2u8, 1u8, site.surface.to_u8()])
+        player.island = empty_island_visit()
+        visit_island(mut player)
+        assert criterion_count(sim, "island_discovered", "sky") == 0u64
+    }
+}

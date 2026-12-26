@@ -1,0 +1,86 @@
+namespace tinkersconstruct
+
+// The chunk is implicit in the key. Twenty-two bits per horizontal
+// coordinate cover the vanilla world border in both directions.
+@budget(max_heap_allocs: 0)
+priv fn island_key(dim: i32, cx: i32, cz: i32) -> u64 {
+    if dim < -1i32 || dim > 1i32 || cx < -1875000i32 || cx >= 1875000i32 || cz < -1875000i32 || cz >= 1875000i32 { return 0u64 }
+    0x4953_0000_0000_0000u64 | ((dim + 1i32).to_u64() << 44u64)
+        | ((cx + 2097152i32).to_u64() << 22u64) | (cz + 2097152i32).to_u64()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn valid_island(dim: i32, site: IslandSite) -> bool {
+    let y = site.surface
+    if dim == -1i32 { return y == 34i32 && site.family == 2u8 }
+    if dim == 1i32 { return y >= 88i32 && y <= 111i32 && site.family == 4u8 }
+    if dim != 0i32 || y < 6i32 || y > 159i32 { return false }
+    site.family == 0u8 || y >= 128i32 && (site.family == 1u8 || site.family == 4u8 || site.family == CLAY_ISLAND)
+}
+
+@derive(Copy)
+priv struct IslandVisit {
+    key: u64
+    site: Option<IslandSite>
+    entered: bool
+}
+
+@budget(max_heap_allocs: 0)
+priv fn empty_island_visit() -> IslandVisit {
+    IslandVisit { key: 0u64, site: .None, entered: false }
+}
+
+// Only a completed foundation in an authoritative generation hook can
+// create this record. A player can rebuild the island without losing it.
+priv fn record_island(mut st: TcLiveState, dim: i32, cx: i32, cz: i32, site: IslandSite)
+    needs { marrow.Core, marrow.Save } {
+    let key = island_key(dim, cx, cz)
+    if key == 0u64 || !valid_island(dim, site) { return }
+    if !marrow.Save.save_blob(key, [1u8, site.family, site.surface.to_u8()]) {
+        marrow.Core.log(marrow.LogLevel.Error, "Unable to record island at ${dim}/${cx}/${cz}")
+        return
+    }
+    // A player can arrive while the newly promoted chunk is being populated.
+    let i = 0u64
+    while i < st.players.len() {
+        if st.players[i].island.key == key { st.players[i].island = empty_island_visit() }
+        i += 1u64
+    }
+}
+
+// Run on the staggered inventory cadence. The save lookup is repeated
+// only after a change of chunk or dimension, or a transient read error.
+priv fn visit_island(mut player: OnlinePlayer) needs { marrow.WorldRead, marrow.WorldWrite, marrow.Save } {
+    let pos = marrow.WorldRead.player_pos(player.pid)
+    if !std.f64.is_finite(pos.x) || !std.f64.is_finite(pos.y) || !std.f64.is_finite(pos.z)
+        || pos.x < -30000000.0f64 || pos.x >= 30000000.0f64 || pos.z < -30000000.0f64 || pos.z >= 30000000.0f64
+        || pos.y < 1.0f64 || pos.y >= 169.0f64 { player.island.entered = false; return }
+    let cx = floor_f64_i32(pos.x / 16.0f64)
+    let cz = floor_f64_i32(pos.z / 16.0f64)
+    let dx = floor_f64_i32(pos.x) - (cx * 16i32 + 8i32)
+    let dz = floor_f64_i32(pos.z) - (cz * 16i32 + 8i32)
+    if dx * dx + dz * dz > 36i32 { player.island.entered = false; return }
+    let dim = marrow.WorldRead.player_dim(player.pid)
+    let key = island_key(dim, cx, cz)
+    if key == 0u64 { player.island.entered = false; return }
+    if key != player.island.key {
+        let bytes = [0u8; 3]
+        let size = marrow.Save.load_blob(key, mut bytes)
+        if size < -1i64 { return }
+        player.island = IslandVisit { key, site: .None, entered: false }
+        if size != 3i64 || bytes[0u64] != 1u8 { return }
+        let site = IslandSite { family: bytes[1u64], surface: bytes[2u64].to_i32() }
+        if !valid_island(dim, site) { return }
+        player.island.site = .Some(site)
+    }
+    let .Some(site) = player.island.site else { return }
+    let height = floor_f64_i32(pos.y) - site.surface
+    if height < -5i32 || height > 9i32 { player.island.entered = false; return }
+    if player.island.entered { return }
+    let .Some(vitals) = marrow.WorldRead.player_vitals(player.pid) else { return }
+    if vitals.health <= 0.0f32 || vitals.game_mode == marrow.GAME_MODE_SPECTATOR || (vitals.flags & marrow.PLAYER_FLAG_DEAD) != 0u32 { return }
+    let family = match site.family {
+        0u8 => "earth", 1u8 => "sky", 2u8 => "blood", 4u8 => "ender", 5u8 => "clay", _ => return,
+    }
+    player.island.entered = fire_criterion(player.pid, "island_discovered", TcStack.empty(), family)
+}

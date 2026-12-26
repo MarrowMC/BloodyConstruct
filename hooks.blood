@@ -43,6 +43,8 @@ priv struct EquipmentTraits {
     pub experience: f32
     pub night_vision: f32
     pub harmful_duration: f32
+    pub beneficial_duration: f32
+    pub gold_guard: u8
     pub swim_speed: f32
     pub use_speed: f32
     pub critical_damage: f32
@@ -292,6 +294,8 @@ pub fn load_tc_config() -> TcConfig needs { marrow.Save } {
     d.aluminum_veins = cfg_i32("tinkersconstruct.aluminum_veins", d.aluminum_veins)
     d.gen_slime_geodes = cfg_bool("tinkersconstruct.gen_slime_geodes", d.gen_slime_geodes)
     d.gen_slime_islands = cfg_bool("tinkersconstruct.gen_slime_islands", d.gen_slime_islands)
+    d.gen_earth_islands = cfg_bool("tinkersconstruct.gen_earth_islands", d.gen_earth_islands)
+    d.gen_clay_islands = cfg_bool("tinkersconstruct.gen_clay_islands", d.gen_clay_islands)
     d.mixed_slime_islands = cfg_bool("tinkersconstruct.mixed_slime_islands", d.mixed_slime_islands)
     d.temp_celsius = cfg_bool("tinkersconstruct.temp_celsius", d.temp_celsius)
     d.clamped()
@@ -315,6 +319,9 @@ pub fn save_tc_config(c: TcConfig) needs { marrow.Save } {
     marrow.Save.cfg_set("tinkersconstruct.king_slime_chance", "${b.king_slime_chance}")
     marrow.Save.cfg_set("tinkersconstruct.tin_veins", "${b.tin_veins}")
     marrow.Save.cfg_set("tinkersconstruct.aluminum_veins", "${b.aluminum_veins}")
+    marrow.Save.cfg_set("tinkersconstruct.gen_slime_islands", if b.gen_slime_islands { "true" } else { "false" })
+    marrow.Save.cfg_set("tinkersconstruct.gen_earth_islands", if b.gen_earth_islands { "true" } else { "false" })
+    marrow.Save.cfg_set("tinkersconstruct.gen_clay_islands", if b.gen_clay_islands { "true" } else { "false" })
     marrow.Save.cfg_set("tinkersconstruct.mixed_slime_islands", if b.mixed_slime_islands { "true" } else { "false" })
 }
 
@@ -591,7 +598,7 @@ priv fn track_player(mut st: TcLiveState, pid: u32) {
     if pid == 0u32 { return }
     let i: u64 = 0u64
     while i < st.players.len() { if st.players[i].pid == pid { return }; i += 1u64 }
-    if st.players.len() < 128u64 { st.players.push(OnlinePlayer { pid, seen: [0u64; 41] }) }
+    if st.players.len() < 128u64 { st.players.push(OnlinePlayer { pid, seen: [0u64; 41], island: empty_island_visit() }) }
 }
 
 priv fn untrack_player(mut st: TcLiveState, pid: u32) {
@@ -2713,14 +2720,17 @@ pub fn on_port_io() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, ma
 }
 
 /// Generate ore deposits, oreberries, slime geodes and islands from the chunk seed.
-pub fn on_chunk_gen() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Data } {
+pub fn on_chunk_gen() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Data, marrow.Save } {
     let ev: marrow.EventContext = marrow.Core.event_context()
     if ev.dim != 0i32 && ev.dim != -1i32 && ev.dim != 1i32 { return }
     let .Some(lease) = hk_claim() else { return }
     defer marrow.state_release<std.Box<TcLiveState>>(move lease)
     let sl: [TcLiveState] = std.Box.view_of_mut<TcLiveState>(mut lease.value)
     let wgc: TcWgCache = sl[0u64].wg
-    wg_generate_chunk(mut wgc, sl[0u64].cfg, marrow.Core.rng_seed(), ev.dim, ev.cx, ev.cz)
+    let site = wg_generate_chunk(mut wgc, sl[0u64].cfg, marrow.Core.rng_seed(), ev.dim, ev.cx, ev.cz)
+    if !sl[0u64].save_blocked && site is .Some(island) {
+        record_island(mut sl[0u64], ev.dim, ev.cx, ev.cz, island)
+    }
     sl[0u64].wg = wgc
 }
 
@@ -3331,6 +3341,13 @@ priv fn publish_equipment_traits(mut cache: Map<u32, EquipmentTraits>, pid: u32,
         let p = rate.pos
         if !marrow.WorldWrite.player_set_break_speed_mult(eid, p.dim, p.x, p.y, p.z, rate.mult) { ok = false }
     }
+    if full || old.gold_guard != next.gold_guard {
+        let health = full_hash("minecraft:max_health")
+        if next.gold_guard == 0u8 {
+            let _ = marrow.WorldWrite.entity_attr_modifier_remove(eid, health, "tconstruct:gold_guard")
+        } else if !marrow.WorldWrite.entity_attr_modifier_set(eid, health, "tconstruct:gold_guard",
+            next.gold_guard.to_f64(), marrow.ATTR_OP_ADD_VALUE, false) { ok = false }
+    }
     let scalars = [
         (marrow.TRAIT_STAT_BREAK_SPEED_MULT, old.break_speed, next.break_speed),
         (marrow.TRAIT_STAT_BOUNCY, old.bounce, next.bounce),
@@ -3338,6 +3355,7 @@ priv fn publish_equipment_traits(mut cache: Map<u32, EquipmentTraits>, pid: u32,
         (marrow.TRAIT_STAT_XP_DROP_MULT, old.experience, next.experience),
         (marrow.TRAIT_STAT_NIGHT_VISION_SCALE, old.night_vision, next.night_vision),
         (marrow.TRAIT_STAT_BAD_EFFECT_DURATION_MULT, old.harmful_duration, next.harmful_duration),
+        (marrow.TRAIT_STAT_GOOD_EFFECT_DURATION_MULT, old.beneficial_duration, next.beneficial_duration),
         (marrow.TRAIT_STAT_SWIM_SPEED_MULT, old.swim_speed, next.swim_speed),
         (marrow.TRAIT_STAT_USE_ITEM_SPEED_MULT, old.use_speed, next.use_speed),
         (marrow.TRAIT_STAT_CRITICAL_DAMAGE_MULT, old.critical_damage, next.critical_damage),
@@ -3357,13 +3375,16 @@ priv fn publish_equipment_traits(mut cache: Map<u32, EquipmentTraits>, pid: u32,
     else { let _ = cache.remove(pid) }
 }
 
-priv fn tick_player_traits(mut st: TcLiveState, now: u64) needs { marrow.WorldRead, marrow.WorldWrite, marrow.Data } {
+priv fn tick_player_traits(mut st: TcLiveState, now: u64) needs { marrow.WorldRead, marrow.WorldWrite, marrow.Data, marrow.Save } {
     st.has_magnets = false
     if st.local_pid != 0u32 { track_player(mut st, st.local_pid) }
     let pi: u64 = 0u64
     while pi < st.players.len() {
         let pid = st.players[pi].pid
-        if (now / 4u64 + pid.to_u64()) % 5u64 == 0u64 { tick_inventory(mut st, pi) }
+        if (now / 4u64 + pid.to_u64()) % 5u64 == 0u64 {
+            tick_inventory(mut st, pi)
+            visit_island(mut st.players[pi])
+        }
         pi += 1u64
         refresh_player_traits(mut st, pid, [false; 4])
     }
@@ -3392,6 +3413,8 @@ priv fn refresh_player_traits(mut st: TcLiveState, pid: u32, broken: [bool; 4]) 
     let magnetic = 0u16
     let entwined = [0u64; 5]
     let steps = (false, 0.0f32)
+    let skull = SkullBenefits { boon: 0.0f32, balm: 0.0f32, piglin_safe: false, guard: false }
+    let gold = 0u8
     let xp_mult: f32 = 1.0f32
 
     let as_i: u16 = 36u16
@@ -3409,7 +3432,10 @@ priv fn refresh_player_traits(mut st: TcLiveState, pid: u32, broken: [bool; 4]) 
                 entwined[index] = entwined_piece(st.cat, ati, atd)
             }
             if active_armor_piece(st.cat, ati, atd, as_i) {
-                if as_i == 39u16 { night = night_vision_active(st.cat, ati, atd) }
+                if as_i == 39u16 {
+                    night = night_vision_active(st.cat, ati, atd)
+                    skull = skull_benefits(st.cat, ati, atd)
+                }
                 if as_i == 36u16 {
                     steps = boot_actions(st.cat, ati, atd)
                     if tool_mod_level(st.cat, ati, atd, st.cat.m_snow_boots) > 0u8 || tool_mod_level(st.cat, ati, atd, st.cat.m_rugged) > 0u8 {
@@ -3431,14 +3457,17 @@ priv fn refresh_player_traits(mut st: TcLiveState, pid: u32, broken: [bool; 4]) 
                 if looter >= 2u8 { xp_mult += 0.25f32 }
                 include_worn_protections(mut wards, st.cat, ati, atd)
                 if tool_mod_level(st.cat, ati, atd, st.cat.m_aqua_affinity) > 0u8 { set_m = set_m | marrow.TRAIT_NO_WATER_MINE_PENALTY }
-                if tool_mod_level(st.cat, ati, atd, st.cat.m_golden) > 0u8 { set_m = set_m | marrow.TRAIT_PIGLIN_SAFE }
+                if skull.piglin_safe || tool_mod_level(st.cat, ati, atd, st.cat.m_golden) > 0u8 {
+                    set_m = set_m | marrow.TRAIT_PIGLIN_SAFE
+                    gold += 1u8
+                }
                 if tool_mod_level(st.cat, ati, atd, st.cat.m_enderman_disguise) > 0u8 { set_m = set_m | marrow.TRAIT_GAZE_DISGUISED }
                 if tool_mod_level(st.cat, ati, atd, st.cat.m_creeper_disguise) > 0u8 { set_m = set_m | marrow.TRAIT_REPEL_CREEPERS }
                 if tool_mod_level(st.cat, ati, atd, st.cat.m_insulated) > 0u8 { set_m = set_m | marrow.TRAIT_NO_FREEZE }
                 let exl: u8 = tool_mod_level(st.cat, ati, atd, st.cat.m_experienced)
                 if exl > 0u8 { xp_mult += 0.25f32 * exl.to_f32() }
             }
-        }
+        } else if arm.count == 1i32 && golden_armor(arm.item_hash, as_i) { gold += 1u8 }
         as_i += 1u16
     }
 
@@ -3485,7 +3514,9 @@ priv fn refresh_player_traits(mut st: TcLiveState, pid: u32, broken: [bool; 4]) 
         mask: set_m, fortune, looting, break_speed: mult, aimed, bounce: bouncy, jumps, experience: xp_mult,
         night_vision: if night { 1.0f32 } else { 0.0f32 },
         crystalstrike: wards.crystalstrike,
-        harmful_duration: std.num.min(16.0f32, wards.harmful * (1.0f32 - 0.05f32 * std.num.min(20u8, wards.magic).to_f32())),
+        harmful_duration: std.num.clamp(wards.harmful * (1.0f32 - 0.05f32 * wards.magic.to_f32() - skull.balm), 0.0f32, 16.0f32),
+        beneficial_duration: std.num.min(16.0f32, 1.0f32 + skull.boon),
+        gold_guard: if skull.guard { 4u8 + 4u8 * gold } else { 0u8 },
         swim_speed: std.num.min(16.0f32, wards.grace * (1.0f32 + 0.1f32 * wards.turtle.to_f32())),
         // Convert the source's additive bonuses at 0.2 use speed and
         // 1.5 critical damage into Marrow's relative multipliers.
