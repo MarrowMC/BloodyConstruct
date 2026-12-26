@@ -1,0 +1,102 @@
+namespace tinkersconstruct
+
+priv fn punji_mount(p: BlockCoord, clicked: u8) -> Option<u8> needs { marrow.WorldRead } {
+    if mount_supported(p, clicked) == .Some(true) { return .Some(dir_opposite(clicked)) }
+    let side = 0u8
+    while side < 6u8 {
+        let outward = dir_opposite(side)
+        if outward != clicked && mount_supported(p, outward) == .Some(true) { return .Some(side) }
+        side += 1u8
+    }
+    .None
+}
+
+priv fn punji_link(p: BlockCoord, side: u8, previous: bool) -> bool needs { marrow.WorldRead } {
+    let sid = marrow.WorldRead.get_block(p.dim, p.x, p.y, p.z)
+    if sid == 0u32 { return false }
+    if sid == marrow.BLOCK_UNLOADED { return previous }
+    let name = state_name_of(sid)
+    name.starts_with("tconstruct:punji[") && state_facing_of(name, 6u8) == side
+}
+
+// The model represents each joint once. On a wall, local north points up
+// and east is clockwise from the mounted side.
+priv fn connect_punji(p: BlockCoord, state: u32, name: str, side: u8) -> Option<u32> needs { marrow.WorldRead } {
+    if side > 5u8 { return .None }
+    let northward = [2u8, 3u8, 1u8, 1u8, 1u8, 1u8]
+    let eastward = [5u8, 5u8, 5u8, 4u8, 2u8, 3u8]
+    let n = p.step(northward[side.to_u64()])
+    let e = eastward[side.to_u64()]
+    let north = punji_link(n, side, name.contains("north=true"))
+    let east = punji_link(p.step(e), side, name.contains("east=true"))
+    let northeast = punji_link(n.step(e), side, name.contains("northeast=true"))
+    let northwest = punji_link(n.step(dir_opposite(e)), side, name.contains("northwest=true"))
+    let water = name.contains("waterlogged=true")
+    let face = dir_name(side)
+    let next = "tconstruct:punji[east=${east},facing=${face},north=${north},northeast=${northeast},northwest=${northwest},waterlogged=${water}]"
+    if name == next { return .Some(state) }
+    marrow.WorldRead.block_state_id(next)
+}
+
+priv fn place_punji(ev: marrow.EventContext, p: BlockCoord, state: u32, name: str) -> bool
+    needs { marrow.WorldRead, marrow.WorldWrite } {
+    if !slime_growth_allowed(ev.player_id, p) { return false }
+    let .Some(side) = punji_mount(p, ev.face) else { return false }
+    let .Some(after) = connect_punji(p, state, name, side) else { return false }
+    state == after || grow_slime_block(ev.player_id, p, state, after)
+}
+
+priv fn punji_distance(id: ai.EntityId, body: marrow.EntityInfo) -> f32 needs { marrow.WorldRead } {
+    if (body.flags & marrow.ENTITY_FLAG_PLAYER) != 0u32 {
+        let .Some(pid) = marrow.entity_network_id(id) else { return 0.0f32 }
+        return marrow.WorldRead.player_fall_distance(pid)
+    }
+    if (body.flags & marrow.ENTITY_FLAG_ON_GROUND) != 0u32 || body.vel.y >= 0.0f64 { return 0.0f32 }
+    let .Some(doc) = saved_mob(id, body.type_hash, 0u32) else { return 0.0f32 }
+    let .Some(key) = nbt.NbtDoc.get_field(doc, doc.root, "fall_distance") else { return 0.0f32 }
+    (nbt.NbtDoc.as_f64(doc, key) ?? 0.0f64).to_f32()
+}
+
+priv fn puncture(ev: marrow.BlockHookEvent, p: BlockCoord, side: u8) needs { marrow.WorldRead, marrow.WorldWrite } {
+    if (ev.flags & marrow.BEV_FLAG_LIVING) == 0u32 || ev.entity_id == 0u64 { return }
+    let id = ai.EntityId { bits: ev.entity_id }
+    let .Some(body) = touching_block(id, p) else { return }
+    let inside = match side {
+        0u8 => body.bb_min.y < p.y.to_f64() + 0.5f64,
+        1u8 => body.bb_max.y > p.y.to_f64() + 0.5f64,
+        2u8 => body.bb_min.z < p.z.to_f64() + 0.5f64,
+        3u8 => body.bb_max.z > p.z.to_f64() + 0.5f64,
+        4u8 => body.bb_min.x < p.x.to_f64() + 0.5f64,
+        5u8 => body.bb_max.x > p.x.to_f64() + 0.5f64,
+        _ => false,
+    }
+    if !inside { return }
+    let fall = punji_distance(id, body)
+    let damage = if std.f32.is_finite(fall) && fall > 0.0f32 { 2.0f32 + fall } else { 1.0f32 }
+    let _ = marrow.WorldWrite.apply_damage_ex(id, full_hash("minecraft:cactus"), damage, ai.ENTITY_NULL, 0u32, 0u8)
+}
+
+priv fn punji_event(ev: marrow.BlockHookEvent, p: BlockCoord) needs { marrow.WorldRead, marrow.WorldWrite } {
+    if ev.kind == marrow.BEV_PLACE_CHECK {
+        if growth_event_actor(ev, p).is_some() && punji_mount(p, ev.face).is_none() { reject_plant(ev) }
+        return
+    }
+    if ev.kind != marrow.BEV_ENTITY_INSIDE && ev.kind != marrow.BEV_NEIGHBOR_CHANGED { return }
+    if ev.state == 0u32 || ev.state == marrow.BLOCK_UNLOADED || marrow.WorldRead.get_block(p.dim, p.x, p.y, p.z) != ev.state { return }
+    let name = state_name_of(ev.state)
+    if !name.starts_with("tconstruct:punji[") { return }
+    let side = state_facing_of(name, 6u8)
+    if side > 5u8 { return }
+    if ev.kind == marrow.BEV_ENTITY_INSIDE { puncture(ev, p, side); return }
+    let .Some(supported) = mount_supported(p, dir_opposite(side)) else { return }
+    if !supported {
+        if name.contains("waterlogged=true") {
+            let .Some(water) = marrow.WorldRead.block_state_id("minecraft:water[level=0]") else { return }
+            detach_with_loot(p, ev.state, water)
+        } else { drop_unsupported_block(p, ev.state) }
+        return
+    }
+    if connect_punji(p, ev.state, name, side) is .Some(after) && after != ev.state {
+        let _ = set_field(FieldEdit { pos: p, before: ev.state, after, seed: 0u64 }, false)
+    }
+}
