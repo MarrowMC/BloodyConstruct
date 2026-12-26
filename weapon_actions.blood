@@ -10,6 +10,8 @@ pub struct WeaponUse {
     pub tick: u64
     pub remaining: u32
     pub elapsed: u32
+    /// Only a held Ballista tool is reserved by identity during a draw.
+    pub payload: Option<(u16, TcStack)>
 }
 
 priv const WEAPON_USE_TICKS: u32 = 72_000u32
@@ -25,15 +27,19 @@ priv fn current_weapon_use(previous: WeaponUse, ev: marrow.EventContext, now: u6
 @budget(max_heap_allocs: 0)
 priv fn next_weapon_use(previous: Option<WeaponUse>, ev: marrow.EventContext, now: u64) -> WeaponUse {
     let elapsed = 1u32
+    let payload: Option<(u16, TcStack)> = .None
     if previous is .Some(last) && current_weapon_use(last, ev, now) {
-        if last.remaining == ev.block_state_id && last.tick == now { return last }
-        if last.remaining > 0u32 && last.remaining - 1u32 == ev.block_state_id && last.tick < now {
+        if last.elapsed == 0u32 {
+            payload = last.payload
+        } else if last.remaining == ev.block_state_id && last.tick == now { return last }
+        else if last.remaining > 0u32 && last.remaining - 1u32 == ev.block_state_id && last.tick < now {
             elapsed = std.num.min(last.elapsed + 1u32, WEAPON_USE_TICKS)
+            payload = last.payload
         }
     }
     WeaponUse {
         item: ev.item_hash, meta: ev.meta_id, hand: ev.hand, tick: now,
-        remaining: ev.block_state_id, elapsed,
+        remaining: ev.block_state_id, elapsed, payload,
     }
 }
 
@@ -75,7 +81,7 @@ priv fn weapon_use_event(ev: marrow.EventContext) needs { marrow.Core, marrow.Wo
         }
         if sl[0u64].cat.tools[t].charge_limit > 0u32 || sl[0u64].cat.tools[t].guard_ticks > 0u16
             || sl[0u64].cat.tools[t].dash.direction > 0i32 || sl[0u64].cat.tools[t].behavior == "throwing_knife"
-            || bow_family(sl[0u64].cat.tools[t].behavior) {
+            || (sl[0u64].cat.tools[t].flags & 32u32) != 0u32 || bow_family(sl[0u64].cat.tools[t].behavior) {
             let next = next_weapon_use(last, ev, sl[0u64].server_tick)
             sl[0u64].weapon_use.insert(pid, next)
             return
@@ -92,11 +98,16 @@ priv fn weapon_use_event(ev: marrow.EventContext) needs { marrow.Core, marrow.Wo
     }
     if bow_family(sl[0u64].cat.tools[t].behavior) {
         // A stale release still needs the bow's veto before vanilla can fire.
-        bow_action(mut sl[0u64], ev, ti, elapsed, true)
+        if elapsed == 0u32 { marrow.Core.cancel_event(); return }
+        bow_action(mut sl[0u64], ev, ti, last)
         return
     }
     if elapsed == 0u32 { return }
     let .Some(active) = last else { return }
+    if (sl[0u64].cat.tools[t].flags & 32u32) != 0u32 {
+        if release_staff(mut sl[0u64], pid, ti, active) { marrow.Core.cancel_event() }
+        return
+    }
     let dash = sl[0u64].cat.tools[t].dash
     if dash.direction > 0i32 {
         if still_wielded(sl[0u64], pid, ti, active) && longsword_release(mut sl[0u64], pid, active, dash) {
@@ -155,21 +166,30 @@ pub fn WeaponDash.hint(dash: WeaponDash, requirement: str) -> str {
 
 priv const LONGSWORD_USE_TICKS: u32 = 200u32
 
-// A staff can sling in midair. The Earth family reverses the look vector
-// before the upward minimum is applied. Use the template for derived staves.
+priv fn sling_ready(pid: u32, item: u64) -> Option<marrow.PlayerVitals> needs { marrow.WorldRead } {
+    if marrow.WorldRead.player_item_cooldown(pid, item) > 0.0f32 { return .None }
+    let .Some(v) = marrow.WorldRead.player_vitals(pid) else { return .None }
+    if v.health <= 0.0f32 || v.game_mode == marrow.GAME_MODE_SPECTATOR
+        || (v.flags & (marrow.PLAYER_FLAG_DEAD | marrow.PLAYER_FLAG_SLEEPING)) != 0u32 { return .None }
+    .Some(v)
+}
+
+// Only an installed leap starts a draw. A plain staff keeps its instant
+// sling, including the Earth family's reversed look vector.
 priv fn try_staff_sling(mut st: TcLiveState, ev: marrow.EventContext, ti: u16, slot: u16,
     hand: marrow.StackHandle) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
     let pid = ev.player_id
     if ev.hand > 1u8 || (ev.hand == 0u8 && slot > 8u16)
         || hand.amount != 1i64 || hand.key.bits != ev.item_hash
         || ev.meta_id == META_INVALID || hand.aux_val != ev.meta_id.to_u64() { return false }
-    if !current_hand(st, pid, slot, sh_to_stack(st.cat, hand))
-        || marrow.WorldRead.player_item_cooldown(pid, ev.item_hash) > 0.0f32 { return false }
-    let .Some(v) = marrow.WorldRead.player_vitals(pid) else { return false }
-    if v.health <= 0.0f32 || v.game_mode == marrow.GAME_MODE_SPECTATOR
-        || (v.flags & (marrow.PLAYER_FLAG_DEAD | marrow.PLAYER_FLAG_SLEEPING)) != 0u32 { return false }
+    if !current_hand(st, pid, slot, sh_to_stack(st.cat, hand)) || sling_ready(pid, ev.item_hash).is_none() { return false }
     let td = read_tool_meta(st.cat, ti, ev.meta_id)
     if td.broken || td.unreadable || tool_has_missing_ids(td) { return false }
+    if tool_mod_level(st.cat, ti, td, st.cat.m_flinging) > 0u8 || tool_mod_level(st.cat, ti, td, st.cat.m_springing) > 0u8 {
+        if st.save_blocked || !marrow.WorldWrite.player_start_using_item(pid, ev.hand) { return false }
+        let _ = st.weapon_use.remove(pid)
+        return true
+    }
     let .Some((pos, yaw, pitch)) = marrow.WorldRead.player_pose(pid) else { return false }
     if !std.f32.is_finite(yaw) || !std.f32.is_finite(pitch) { return false }
     let heading = yaw.to_f64() * 0.017453292519943295f64
@@ -379,25 +399,13 @@ priv fn apply_weapon_use(mut st: TcLiveState, aid: u32, slot: u16, held: TcStack
 
 priv const CREATURE_DAMAGE_PER_RANK: u8 = 7u8
 
-/// Reborn scales damage as each ingredient is paid. Normalize by the stored
-/// rank cost so a partially funded tool keeps its value across price changes.
-@budget(max_heap_allocs: 0)
-priv fn funded_damage_rank(cat: TcCatalog, ti: u16, td: ToolData, mi: u16) -> f32 {
-    if mi == IDX_NONE_U16 { return 0.0f32 }
-    let rank = tool_mod_level(cat, ti, td, mi).to_f32()
-    if active_deposit(td, mi) is .Some(entry) {
-        return rank + entry.progress.to_f32() / entry.needed.to_f32()
-    }
-    rank
-}
-
 /// Resolve target traits once for the direct hit. Installed ranks and partial
 /// payments use the same predicate, including on pack-defined creatures.
 priv fn creature_damage(cat: TcCatalog, ti: u16, td: ToolData, hit: marrow.CombatEventInfo) -> f32 needs { marrow.WorldRead, marrow.Data } {
-    let smite = funded_damage_rank(cat, ti, td, cat.m_smite)
-    let bane = funded_damage_rank(cat, ti, td, cat.m_bane)
-    let cooling = funded_damage_rank(cat, ti, td, cat.m_cooling)
-    let aquatic = funded_damage_rank(cat, ti, td, cat.m_antiaquatic)
+    let smite = funded_rank(cat, ti, td, cat.m_smite)
+    let bane = funded_rank(cat, ti, td, cat.m_bane)
+    let cooling = funded_rank(cat, ti, td, cat.m_cooling)
+    let aquatic = funded_rank(cat, ti, td, cat.m_antiaquatic)
     if smite == 0.0f32 && bane == 0.0f32 && cooling == 0.0f32 && aquatic == 0.0f32 { return 0.0f32 }
     let .Some(target) = marrow.WorldRead.entity_details(ai.EntityId { bits: hit.target_id }) else { return 0.0f32 }
     if target.type_hash == 0u64 || (target.flags & marrow.ED_FLAG_LIVING) == 0u32 { return 0.0f32 }

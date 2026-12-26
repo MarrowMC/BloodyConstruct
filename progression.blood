@@ -255,6 +255,43 @@ priv fn active_deposit(td: ToolData, mi: u16) -> Option<ModEntry> {
     .Some(td.mods[i])
 }
 
+// A partial rank uses its saved price, even after a pack changes the cost.
+@budget(max_heap_allocs: 0)
+priv fn funded_rank(cat: TcCatalog, ti: u16, td: ToolData, mi: u16) -> f32 {
+    if mi == IDX_NONE_U16 { return 0.0f32 }
+    let rank = tool_mod_level(cat, ti, td, mi).to_f32()
+    if active_deposit(td, mi) is .Some(entry) {
+        return rank + entry.progress.to_f32() / entry.needed.to_f32()
+    }
+    rank
+}
+
+// The compact tool flags conflate longbows with crossbows and chargeable
+// tools with harvest tools. Respect the narrower source tags for both
+// ingredients and crystals. Existing installs remain usable and removable.
+@budget(max_heap_allocs: 0)
+priv fn modifier_recipe_fits(cat: TcCatalog, ti: u16, td: ToolData, recipe: ModifierRecipe, mask: u8) -> bool {
+    let id = cat.modifiers[recipe.mod_idx.to_u64()].id
+    if id == "soulbound" {
+        // The free sculk vein recipe is only for single-use projectiles.
+        return ((mask & 64u8) != 0u8) == (recipe.slot_kind == SLOT_NONE)
+    }
+    if id == "multishot" || id == "sinistral" { return cat.tools[ti.to_u64()].behavior == "crossbow" }
+    if id == "ballista" { return cat.tools[ti.to_u64()].behavior == "longbow" }
+    if id == "drill_attack" {
+        if (mask & 32u8) != 0u8 {
+            return tool_mod_level(cat, ti, td, cat.m_flinging) > 0u8 || tool_mod_level(cat, ti, td, cat.m_springing) > 0u8
+        }
+        return cat.tools[ti.to_u64()].behavior == "fishing_rod"
+            && tool_mod_level(cat, ti, td, find_mod_or_none(cat.mod_by_hash, "grapple")) > 0u8
+    }
+    if id == "scope" || id == "zoom" {
+        if id == "zoom" && cat.tools[ti.to_u64()].armor_slot == 1u8 { return true }
+        return (cat.tools[ti.to_u64()].flags & (2u32 | 64u32)) == 0u32
+    }
+    (recipe.tool_mask & mask) != 0u8
+}
+
 priv fn station_payment(cat: TcCatalog, rules: Progression, ti: u16, item: u64, td: ToolData) -> Option<IncModRecipe> {
     let mask = tool_cat_mask(cat, ti)
     let slot = cat.tools[ti.to_u64()].armor_slot
@@ -307,20 +344,42 @@ priv fn credit_payment(mut me: ModEntry, amount: u16, luck: bool) -> bool {
     true
 }
 
+@budget(max_heap_allocs: 0)
+priv fn tracks_rank_slots(cat: TcCatalog, mi: u16) -> bool {
+    variable_armor_cost(cat, mi) || is_tool_belt(cat, mi) || mi == cat.m_soulbound
+}
+
+@budget(max_heap_allocs: 0)
+priv fn rank_slot_kind(cat: TcCatalog, mi: u16, rank: u8) -> u8 {
+    if is_tool_belt(cat, mi) { return if rank == 1u8 { SLOT_ABILITY } else { SLOT_NONE } }
+    if (mi == cat.m_leaping && rank == 2u8) || (mi == cat.m_reflecting && rank == 1u8) { SLOT_ABILITY } else { SLOT_UPGRADE }
+}
+
+// The receipt travels with its modifier. Bits 1 to 4 mark the applied ranks
+// that spent a slot. Legacy ranks without a debit cannot refund another slot.
+priv fn record_rank_slot(cat: TcCatalog, mut td: ToolData, mi: u16, cost: u8) {
+    if !tracks_rank_slots(cat, mi) { return }
+    let i = 0u64
+    while i < td.mod_count.to_u64() {
+        let m = td.mods[i]
+        if m.mod_idx == mi {
+            let rank = m.level + if m.progress == 0u16 { 0u8 } else { 1u8 }
+            if rank > 0u8 && rank <= 4u8 {
+                let bit = 1u8 << rank
+                td.mods[i].flags = if cost > 0u8 { m.flags | bit } else { m.flags & ~bit }
+            }
+            return
+        }
+        i += 1u64
+    }
+}
+
 pub fn rank_receipt(cat: TcCatalog, me: ModEntry) -> Option<SalvageRecipe> {
-    if variable_armor_cost(cat, me.mod_idx) {
+    if tracks_rank_slots(cat, me.mod_idx) {
         if me.level == 0u8 || me.progress != 0u16 { return .None }
         let paid = me.level <= 4u8 && (me.flags & (1u8 << me.level)) != 0u8
-        let kind = if paid { armor_rank_slot(cat, me.mod_idx, me.level) } else { SLOT_NONE }
-        return .Some(SalvageRecipe { mod_idx: me.mod_idx, slot_kind: kind, slot_cost: if paid { 1u8 } else { 0u8 } })
-    }
-    if is_tool_belt(cat, me.mod_idx) {
-        if me.level == 0u8 || me.progress != 0u16 { return .None }
-        // Older recipes could bypass the first-rank cost. Never refund
-        // another modifier's ability slot from an unverified legacy belt.
-        if me.level > 1u8 || (me.flags & BELT_SLOT_PAID) == 0u8 {
-            return .Some(SalvageRecipe { mod_idx: me.mod_idx, slot_kind: SLOT_NONE, slot_cost: 0u8 })
-        }
+        let kind = if paid { rank_slot_kind(cat, me.mod_idx, me.level) } else { SLOT_NONE }
+        return .Some(SalvageRecipe { mod_idx: me.mod_idx, slot_kind: kind, slot_cost: if kind != SLOT_NONE { 1u8 } else { 0u8 } })
     }
     if me.mod_idx != cat.m_luck { return cat.find_salvage(me.mod_idx) }
     if me.level == 0u8 || me.progress > 0u16 { return .None }
@@ -367,7 +426,7 @@ pub fn crystal_cost(cat: TcCatalog, rules: Progression, ti: u16, td: ToolData, m
     while i < cat.mod_recipes.len() {
         if cat.mod_recipes[i].mod_idx != mi { i += 1u64; continue }
         let r = armor_recipe_price(cat, td, cat.mod_recipes[i])
-        if (r.tool_mask & mask) != 0u8 && level < r.max_lvl && level.to_u16() + 1u16 >= r.min_lvl.to_u16()
+        if modifier_recipe_fits(cat, ti, td, r, mask) && level < r.max_lvl && level.to_u16() + 1u16 >= r.min_lvl.to_u16()
             && (!is_tool_belt(cat, mi) || level + 1u8 == r.max_lvl) {
             return .Some(SalvageRecipe { mod_idx: mi, slot_kind: r.slot_kind, slot_cost: r.slot_cost })
         }

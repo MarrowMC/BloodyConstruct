@@ -1,0 +1,175 @@
+namespace tinkersconstruct
+
+// BCS1 stores only the slots this player still owns after a death. The
+// host's metadata IDs expire with the session, so keep canonical patches.
+priv const SOUL_MAGIC: u32 = 0x3153_4342u32
+priv const SOUL_HEADER: u64 = 28u64
+priv const SOUL_LIMIT: u64 = SOUL_HEADER + 41u64 * (14u64 + TC_SAVE_MAX_META_BYTES.to_u64())
+
+priv fn soul_belt(st: TcLiveState, pid: u32) -> bool needs { marrow.WorldRead } {
+    let stack = sh_to_stack(st.cat, marrow.WorldRead.player_slot_get(pid, 37u16))
+    if stack.count != 1i32 || !current_hand(st, pid, 37u16, stack) { return false }
+    let .Some(ti) = st.cat.tool_by_hash.lookup(stack.item_hash) else { return false }
+    let td = read_tool_meta(st.cat, ti, stack.meta_id)
+    active_armor_piece(st.cat, ti, td, 37u16)
+        && tool_mod_level(st.cat, ti, td, find_mod_or_none(st.cat.mod_by_hash, "soul_belt")) > 0u8
+}
+
+priv fn soul_item(st: TcLiveState, pid: u32, slot: u16, belt: bool) -> TcStack needs { marrow.WorldRead } {
+    let raw = marrow.WorldRead.player_slot_get(pid, slot)
+    if raw.key.bits == 0u64 || raw.amount <= 0i64 || raw.amount > 99i64 || raw.aux_val >= META_INVALID.to_u64() {
+        return TcStack.empty()
+    }
+    let stack = sh_to_stack(st.cat, raw)
+    if !current_hand(st, pid, slot, stack) { return TcStack.empty() }
+    if slot < 9u16 && belt { return stack }
+    let .Some(ti) = st.cat.tool_by_hash.lookup(stack.item_hash) else { return TcStack.empty() }
+    // A broken Soulbound tool is still the player's property.
+    let td = read_tool_meta(st.cat, ti, stack.meta_id)
+    if tool_mod_level(st.cat, ti, td, st.cat.m_soulbound) > 0u8 { stack } else { TcStack.empty() }
+}
+
+priv fn pack_souls(st: TcLiveState, pid: u32, hi: u64, lo: u64) -> Vec<u8> needs { marrow.WorldRead } {
+    let belt = soul_belt(st, pid)
+    let b = std.bytes.Bytes.with_capacity(256u64)
+    b.push_u32_le(SOUL_MAGIC)
+    b.push_u64_le(hi)
+    b.push_u64_le(lo)
+    b.push_u64_le(0u64)
+    let mask = 0u64
+    let slot = 0u16
+    while slot <= HK_OFFHAND_SLOT {
+        let s = slot
+        slot += 1u16
+        let item = soul_item(st, pid, s, belt)
+        if item.is_empty() { continue }
+        let patch = if item.meta_id == 0u32 { Vec.new<u8>() } else {
+            let .Some(data) = export_component(item.meta_id, 0u64, 0u64) else { continue }
+            move data
+        }
+        mask |= 1u64 << s.to_u64()
+        b.push_byte(s.to_u8())
+        b.push_byte(item.count.to_u8())
+        b.push_u64_le(item.item_hash)
+        b.push_u32_le(patch.len().to_u32())
+        b.push_bytes(patch.view_of())
+    }
+    let out = std.bytes.Bytes.into_vec(move b)
+    wire.put_u64_le(mut out.view_of_mut(), 20u64, mask)
+    move out
+}
+
+// Validate every row, including slots already returned, before releasing
+// any item. One bad length must never turn tail bytes into another stack.
+priv fn unpack_souls(raw: [u8], mut slots: [marrow.StackHandle]) -> bool needs { marrow.WorldWrite } {
+    if raw.len() < SOUL_HEADER || raw.len() > SOUL_LIMIT || slots.len() != 41u64 { return false }
+    let pending = wire.get_u64_le(raw, 20u64)
+    let seen = 0u64
+    let i = SOUL_HEADER
+    while i < raw.len() {
+        if i + 14u64 > raw.len() { return false }
+        let s = raw[i].to_u64()
+        let count = raw[i + 1u64]
+        let h = wire.get_u64_le(raw, i + 2u64)
+        let n = wire.get_u32_le(raw, i + 10u64).to_u64()
+        i += 14u64
+        if s >= slots.len() || count == 0u8 || count > 99u8 || h == 0u64 || n > TC_SAVE_MAX_META_BYTES.to_u64() || i + n > raw.len() { return false }
+        let bit = 1u64 << s
+        if (seen & bit) != 0u64 { return false }
+        seen |= bit
+        let patch = raw[i..i + n]
+        i += n
+        if (pending & bit) == 0u64 { continue }
+        let mid = 0u32
+        if n != 0u64 {
+            if !component.is_valid_canonical_patch(patch) { return false }
+            mid = marrow.WorldWrite.component_merge(0u32, patch)
+            if mid == 0u32 || mid == META_INVALID { return false }
+        }
+        slots[s] = marrow.StackHandle { key: resource.key_from_bits(h), amount: count.to_i64(), aux_val: mid.to_u64() }
+    }
+    (pending & ~seen) == 0u64
+}
+
+// The save service can be unavailable while a world changes. Preserve a
+// refused final update in memory and finish it before touching another slot.
+priv fn flush_souls(mut st: TcLiveState) -> bool needs { marrow.Save } {
+    if st.soul_retry.is_empty() { return true }
+    if !marrow.Save.save_blob(st.soul_key, st.soul_retry.view_of()) { return false }
+    st.soul_retry.clear()
+    true
+}
+
+// A clear accepted during PlayerDeath runs before vanilla drops. Never
+// suppress vanilla drops or XP. A restore can only target an empty slot.
+priv fn transfer_souls(mut st: TcLiveState, pid: u32, taking: bool) needs { marrow.WorldRead, marrow.WorldWrite, marrow.Save } {
+    if st.save_blocked || pid == 0u32 || !flush_souls(mut st) { return }
+    let .Some((hi, lo)) = marrow.WorldRead.player_uuid(pid) else { return }
+    if hi == 0u64 && lo == 0u64 { return }
+    let key = full_hash("tconstruct:soulbound/${hi}/${lo}")
+    let header = [0u8; 28]
+    let size = marrow.Save.load_blob(key, mut header)
+    if size != -1i64 && (size < SOUL_HEADER.to_i64() || size > SOUL_LIMIT.to_i64()
+        || wire.get_u32_le(header, 0u64) != SOUL_MAGIC || wire.get_u64_le(header, 4u64) != hi
+        || wire.get_u64_le(header, 12u64) != lo) { return }
+    let stored = wire.get_u64_le(header, 20u64)
+    if (taking && stored != 0u64) || (!taking && stored == 0u64) { return }
+    let slots = [marrow.stack_handle_empty(); 41]
+    let raw = if taking { pack_souls(st, pid, hi, lo) } else {
+        let .Some(vitals) = marrow.WorldRead.player_vitals(pid) else { return }
+        if (vitals.flags & marrow.PLAYER_FLAG_DEAD) != 0u32 { return }
+        let saved = Vec.filled<u8>(size.to_u64(), 0u8)
+        if marrow.Save.load_blob(key, mut saved.view_of_mut()) != size || !unpack_souls(saved.view_of(), mut slots) { return }
+        move saved
+    }
+    let mask = wire.get_u64_le(raw.view_of(), 20u64)
+    if mask == 0u64 { return }
+    // Reserve space before taking anything. In the reverse direction
+    // consume the claim before exposing an item to another callback.
+    wire.put_u64_le(mut raw.view_of_mut(), 20u64, 0u64)
+    if !marrow.Save.save_blob(key, raw.view_of()) { return }
+    let remaining = 0u64
+    let i = 0u64
+    while i < slots.len() {
+        let bit = 1u64 << i
+        if (mask & bit) != 0u64 {
+            let slot = i.to_u16()
+            if taking {
+                if marrow.WorldWrite.set_player_slot(pid, slot, marrow.stack_handle_empty()) { remaining |= bit }
+            } else {
+                // Join gifts run before deferred writes reach the inventory
+                // mirror. Reserve this slot in the usual inventory overlay.
+                let item = sh_to_stack(st.cat, slots[i])
+                if marrow.WorldRead.player_slot_get(pid, slot).key.bits != 0u64
+                    || !current_hand(st, pid, slot, TcStack.empty())
+                    || !try_write_slot(mut st, pid, slot, item) { remaining |= bit }
+            }
+        }
+        i += 1u64
+    }
+    if remaining == 0u64 { raw.truncate(SOUL_HEADER) }
+    wire.put_u64_le(mut raw.view_of_mut(), 20u64, remaining)
+    if !marrow.Save.save_blob(key, raw.view_of()) {
+        st.soul_key = key
+        st.soul_retry = move raw
+        marrow.Save.mark_dirty()
+    }
+}
+
+// Marrow republishes the player's inventory immediately before these
+// callbacks. The earlier LivingDeath event can still see the prior tick.
+pub fn on_player_death(ev: marrow.PlayerDeathEvent) needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Save } {
+    if ev.keep_inventory { return }
+    let .Some(lease) = hk_claim() else { return }
+    defer marrow.state_release<std.Box<TcLiveState>>(move lease)
+    let live = std.Box.view_of_mut<TcLiveState>(mut lease.value)
+    transfer_souls(mut live[0u64], ev.player_id, true)
+}
+
+pub fn on_player_respawn(ev: marrow.PlayerRespawnEvent) needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Save } {
+    if ev.alive { return }
+    let .Some(lease) = hk_claim() else { return }
+    defer marrow.state_release<std.Box<TcLiveState>>(move lease)
+    let live = std.Box.view_of_mut<TcLiveState>(mut lease.value)
+    transfer_souls(mut live[0u64], ev.player_id, false)
+}

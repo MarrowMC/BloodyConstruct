@@ -1,0 +1,86 @@
+namespace tinkersconstruct
+
+// Read six handles per client tick. A component decode happens only when
+// a stack changes or a reload changes the meaning of its material IDs.
+@derive(Copy)
+priv struct SightPiece {
+    stack: marrow.StackHandle
+    scale: f32
+    scope: bool
+    zoom: bool
+}
+
+pub struct Sights {
+    pieces: [SightPiece; 6]
+    revision: u64
+    applied: f32
+}
+
+pub fn Sights.new() -> Sights {
+    let empty = SightPiece { stack: marrow.stack_handle_empty(), scale: 1.0f32, scope: false, zoom: false }
+    Sights { pieces: [empty; 6], revision: 0u64, applied: 1.0f32 }
+}
+
+priv fn read_sight(cat: TcCatalog, slot: u16, stack: marrow.StackHandle) -> SightPiece needs { marrow.WorldRead } {
+    let piece = SightPiece { stack, scale: 1.0f32, scope: false, zoom: false }
+    if stack.amount != 1i64 || stack.aux_val >= META_INVALID.to_u64() { return piece }
+    let .Some(ti) = cat.tool_by_hash.lookup(stack.key.bits) else { return piece }
+    let td = read_tool_meta(cat, ti, stack.aux_val.to_u32())
+    if td.broken || td.unreadable || tool_has_missing_ids(td) { return piece }
+    if slot >= 36u16 && slot <= 39u16 && !active_armor_piece(cat, ti, td, slot) { return piece }
+    let near = funded_rank(cat, ti, td, find_mod_or_none(cat.mod_by_hash, "nearsighted"))
+    let far = funded_rank(cat, ti, td, find_mod_or_none(cat.mod_by_hash, "farsighted"))
+    piece.scale = (1.0f32 + 0.05f32 * near) / (1.0f32 + 0.05f32 * far)
+    piece.scope = tool_mod_level(cat, ti, td, find_mod_or_none(cat.mod_by_hash, "scope")) != 0u8
+    piece.zoom = tool_mod_level(cat, ti, td, find_mod_or_none(cat.mod_by_hash, "zoom")) != 0u8
+    piece
+}
+
+priv fn sight_scale(mut st: TcLiveState, use_state: marrow.PlayerUseState, helmet: bool) -> f32 needs { marrow.WorldRead } {
+    let pid = st.local_pid
+    let selected = marrow.WorldRead.player_selected_slot(pid.to_u64())
+    if selected > 8u32 { return 1.0f32 }
+    let slots = [selected.to_u16(), HK_OFFHAND_SLOT, 36u16, 37u16, 38u16, 39u16]
+    let scale = 1.0f32
+    let i = 0u64
+    while i < slots.len() {
+        let stack = marrow.WorldRead.player_slot_get(pid, slots[i])
+        if st.sights.revision != st.catalog_revision || st.sights.pieces[i].stack != stack {
+            st.sights.pieces[i] = read_sight(st.cat, slots[i], stack)
+        }
+        scale *= st.sights.pieces[i].scale
+        i += 1u64
+    }
+    st.sights.revision = st.catalog_revision
+    let zoom = helmet && st.sights.pieces[5u64].zoom
+    if use_state.is_using && use_state.hand <= 1u8 {
+        let hand = st.sights.pieces[use_state.hand.to_u64()]
+        if hand.stack.key.bits == use_state.item_hash {
+            zoom = zoom || hand.zoom
+            if hand.scope && use_state.ticks_using > 0.0f32 {
+                let draw = draw_duration(mut st, use_state)
+                let ticks = if draw > 0.0f32 { draw } else { 20.0f32 }
+                scale *= 1.0f32 - 0.6f32 * std.num.min(1.0f32, use_state.ticks_using / ticks)
+            }
+        }
+    }
+    if zoom { scale *= 0.1f32 }
+    if scale != 1.0f32 {
+        let .Some(v) = marrow.WorldRead.player_vitals(pid) else { return 1.0f32 }
+        if v.health <= 0.0f32 || v.game_mode == marrow.GAME_MODE_SPECTATOR || (v.flags & marrow.PLAYER_FLAG_DEAD) != 0u32 {
+            return 1.0f32
+        }
+    }
+    scale
+}
+
+priv fn update_sights(mut st: TcLiveState) needs { marrow.WorldRead, marrow.Input, marrow.Ui, marrow.Gpu } {
+    let scale = if st.screen.kind == .None && !marrow.Ui.gui_screen_open() {
+        let helmet = marrow.Input.keybind_down(st.equipment_keys[0u64])
+        sight_scale(mut st, marrow.WorldRead.local_player_use_state(0.0f32), helmet)
+    } else { 1.0f32 }
+    if scale != st.sights.applied {
+        marrow.Gpu.set_fov(scale)
+        st.sights.applied = scale
+    }
+}
