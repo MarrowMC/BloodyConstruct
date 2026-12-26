@@ -1,11 +1,19 @@
 namespace tinkersconstruct
 
-/// Only station repair prices vary. Firing and pickup always move whole shots.
+/// Packs choose station prices and shot consumption independently.
 @derive(Copy, Eq)
-pub enum AmmoRepair {
+pub enum AmmoRules {
     Standard
     Gtnh
     Reborn
+}
+
+priv fn ammo_rules(name: str) -> AmmoRules {
+    match name {
+        "gtnh" => .Gtnh,
+        "reborn" => .Reborn,
+        _ => .Standard,
+    }
 }
 
 // A crafted carrier and its tool record must agree on the projectile family.
@@ -111,7 +119,7 @@ priv fn write_bundle(meta: u32, mut patch: component.ComponentPatch, shots: i32,
     if mid == META_INVALID { 0u32 } else { mid }
 }
 
-// Firing and recovery replace only the primary bar.
+// Whole shots change only the primary bar.
 priv fn replace_shot_bar(meta: u32, count: i32, capacity: i32) -> u32 needs { marrow.WorldWrite } {
     let patch = component.ComponentPatch.new()
     write_bundle(meta, mut patch, count, capacity)
@@ -122,19 +130,73 @@ priv fn set_bundle_count(cat: TcCatalog, bundle: AmmoBundle, count: i32) -> u32 
     replace_shot_bar(bundle.td.source_meta, count, std.num.max(count, bundle.limit.shots))
 }
 
+priv fn write_carrier(cat: TcCatalog, ti: u16, td: ToolData, count: i32, capacity: i32,
+    mut patch: component.ComponentPatch) -> u32 needs { marrow.WorldWrite } {
+    let .Some((_, kind)) = bundle_identity(cat.tools[ti.to_u64()].item_hash) else { return 0u32 }
+    let raw = encode_bound_record(cat, ti, td, kind)
+    if raw.is_empty() { return 0u32 }
+    patch.set_key(KEY_TC_TOOL, raw.view_of())
+    write_bundle(td.source_meta, mut patch, count, capacity)
+}
+
 priv fn bind_bundle(cat: TcCatalog, ti: u16, td: ToolData, count: i32) -> u32 needs { marrow.WorldRead, marrow.WorldWrite } {
     let .Some(cap) = ammo_capacity(cat, ti.to_u64(), td) else { return 0u32 }
-    let .Some((_, kind)) = bundle_identity(cat.tools[ti.to_u64()].item_hash) else { return 0u32 }
     if td.broken || td.damage != 0i32 || count < 0i32 || count > cap.shots || !dry_projectile(cat, td.source_meta) {
         return 0u32
     }
-    let raw = encode_bound_record(cat, ti, td, kind)
-    if raw.is_empty() { return 0u32 }
     let patch = component.ComponentPatch.new()
-    patch.set_key(KEY_TC_TOOL, raw.view_of())
     patch.remove_key("minecraft:item_name")
     write_tool_layers(mut patch, cat, ti, td)
-    write_bundle(td.source_meta, mut patch, count, cap.shots)
+    write_carrier(cat, ti, td, count, cap.shots, mut patch)
+}
+
+// The source compares each chance with a 24-bit fraction in [0, 1).
+@budget(max_heap_allocs: 0)
+priv fn ammo_roll(mut rng: u64) -> f32 {
+    (rng_next(mut rng) >> 40u64).to_f32() / 16777216.0f32
+}
+
+// AmmoCore submits one ten-point damage event. Each trait sees the
+// original cost once, even if an earlier trait changed the amount due.
+@budget(max_heap_allocs: 0)
+priv fn bundle_wear(cat: TcCatalog, bundle: AmmoBundle, policy: AmmoRules, mut rng: u64) -> i32 {
+    if policy == .Standard { return AMMO_WEAR }
+    if tool_mod_level(cat, bundle.ti, bundle.td, cat.m_unbreakable) > 0u8 { return 0i32 }
+    let level = tool_mod_level(cat, bundle.ti, bundle.td, cat.m_reinforced).to_u64()
+    if policy == .Gtnh {
+        if level >= 10u64 || (level > 0u64 && rng_next(mut rng) % 10u64 >= 10u64 - level) { return 0i32 }
+        return AMMO_WEAR
+    }
+    if level >= 5u64 { return 0i32 }
+    let wear = AMMO_WEAR
+    if tool_mod_level(cat, bundle.ti, bundle.td, cat.m_duritos) > 0u8 {
+        wear = duritos_wear(AMMO_WEAR, mut rng)
+    }
+    if tool_mod_level(cat, bundle.ti, bundle.td, find_mod_or_none(cat.mod_by_hash, "dense")) > 0u8 {
+        let points = bundle.shots * AMMO_WEAR + bundle.td.ammo_credit.to_i32()
+        let chance = 0.75f32 * (1.0f32 - points.to_f32() / bundle.limit.durability.to_f32())
+        if ammo_roll(mut rng) < chance * chance * chance {
+            wear -= AMMO_WEAR / 2i32
+        }
+    }
+    if level > 0u64 && ammo_roll(mut rng) <= level.to_f32() * 0.2f32 { wear -= AMMO_WEAR }
+    std.num.max(0i32, wear)
+}
+
+// The delta in whole shots determines whether the projectile is recoverable.
+// A half-price shot can use credit without crossing a charge boundary.
+priv fn spend_bundle(cat: TcCatalog, bundle: AmmoBundle, cost: i32) -> (u32, i32) needs { marrow.WorldWrite } {
+    if cost == 0i32 { return (bundle.td.source_meta, 0i32) }
+    let points = std.num.max(0i32, bundle.shots * AMMO_WEAR + bundle.td.ammo_credit.to_i32() - cost)
+    let shots = points / AMMO_WEAR
+    let credit = (points % AMMO_WEAR).to_u8()
+    let paid = bundle.shots - shots
+    if credit == bundle.td.ammo_credit { return (set_bundle_count(cat, bundle, shots), paid) }
+    let td = ToolData.clone_of(bundle.td)
+    td.ammo_credit = credit
+    let patch = component.ComponentPatch.new()
+    let mid = write_carrier(cat, bundle.ti, td, shots, std.num.max(shots, bundle.limit.shots), mut patch)
+    (mid, paid)
 }
 
 // A loaded bundle has no wear to rescale. Serialize the loose projectile
@@ -193,7 +255,7 @@ priv fn reborn_restock(mut bundle: AmmoBundle, head: i32, stats: ToolStats, valu
 }
 
 @budget(max_heap_allocs: 0)
-priv fn repair_bundle(cat: TcCatalog, mut bundle: AmmoBundle, policy: AmmoRepair, mat: u16,
+priv fn repair_bundle(cat: TcCatalog, mut bundle: AmmoBundle, policy: AmmoRules, mat: u16,
     units: i32, cost: i32, count: i32, kit: bool, bonus: u8) -> (i32, i32) {
     if mat != bundle.limit.head || units <= 0i32 || cost <= 0i32 || count <= 0i32 || count > 99i32 { return (0i32, 0i32) }
     let room = bundle.limit.shots - bundle.shots
