@@ -164,3 +164,94 @@ test "Workshop claims apply to opening, tab selection and side transfers even af
         assert v[0u64].screen.kind == .None
     }
 }
+
+test "Workshop autosaves recover each held stack once and discard recovery after a normal close" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let at = BlockCoord.new(0i32, 0i32, 64i32, 0i32)
+    let _ = marrow.sim_add_player(sim, 1u32, 0i32, marrow.Vec3d { x: 0.5, y: 64.0, z: 0.5 })
+    let _ = marrow.sim_add_player(sim, 2u32, 0i32, marrow.Vec3d { x: 1.5, y: 64.0, z: 0.5 })
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        defer reset_live_state()
+        on_init()
+        on_world_load()
+        let .Some(begin) = hk_claim() else { assert false; return }
+        let v = std.Box.view_of_mut<TcLiveState>(mut begin.value)
+        let ni = v[0u64].world.put(TcNode.new(at, tc_hash("part_chest"), .PartChest, 2u8, 0i64, false, false))
+        let a = intern_stencil(tc_hash("pick_head"), "Pick Head")
+        let b = intern_stencil(tc_hash("hammer_head"), "Hammer Head")
+        v[0u64].world.nodes[ni].items[0u64] = TcStack.new(tc_hash("pattern"), a, 64u16, 1i32)
+        v[0u64].world.nodes[ni].items[1u64] = TcStack.new(tc_hash("pattern"), b, 64u16, 3i32)
+        let pid = 1u32
+        while pid <= 2u32 {
+            let sid = v[0u64].next_sid
+            open_node_screen(mut v[0u64], pid, at)
+            handle_c2s(mut v[0u64], pid, .Click { session_id: sid, zone: ZONE_NODE, slot: (pid - 1u32).to_u16(), action: CLICK_LEFT, arg: 0u8 })
+            pid += 1u32
+        }
+        marrow.state_release<std.Box<TcLiveState>>(move begin)
+        on_world_save()
+        let .Some(saved) = hk_claim() else { assert false; return }
+        let live = std.Box.view_of_mut<TcLiveState>(mut saved.value)
+        assert live[0u64].world.pending_drops.is_empty()
+        assert live[0u64].screen.carried.count == 1i32 && live[0u64].visitors[0u64].carried.count == 3i32
+        let copy = TcLiveState.new_boxed()
+        let view = std.Box.view_of_mut<TcLiveState>(mut copy)
+        assert restore_world(mut view[0u64])
+        assert view[0u64].world.pending_drops.len() == 2u64
+        assert view[0u64].world.pending_drops[0u64].pos == at && view[0u64].world.pending_drops[1u64].pos == at
+        assert stencil_key(view[0u64].world.pending_drops[0u64].stack) == tc_hash("pick_head")
+        assert stencil_key(view[0u64].world.pending_drops[1u64].stack) == tc_hash("hammer_head")
+        close_player_workshop(mut live[0u64], 1u32)
+        assert live[0u64].world.revision != live[0u64].saved_rev
+        marrow.state_release<std.Box<TcLiveState>>(move saved)
+        on_world_save()
+        marrow.sim_clear_interned_components(sim)
+        on_world_load()
+        let .Some(end) = hk_claim() else { assert false; return }
+        let after = std.Box.view_of_mut<TcLiveState>(mut end.value)
+        assert after[0u64].world.pending_drops.len() == 1u64
+        assert after[0u64].world.nodes[0u64].items[1u64].is_empty()
+        flush_pending_drops(mut after[0u64])
+        flush_pending_drops(mut after[0u64])
+        let drops = marrow.sim_dropped_items_ex(sim)
+        assert drops.len() == 1u64 && drops[0u64].stack.amount == 3i64
+        assert stencil_key(sh_to_stack(after[0u64].cat, drops[0u64].stack)) == tc_hash("hammer_head")
+        marrow.state_release<std.Box<TcLiveState>>(move end)
+    }
+}
+
+test "Workshop disconnect keeps a blocked refund separate from the next visitor and reused player ID" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let at = BlockCoord.new(0i32, 0i32, 64i32, 0i32)
+    let _ = marrow.sim_add_player(sim, 1u32, 0i32, marrow.Vec3d { x: 0.5, y: 64.0, z: 0.5 })
+    let _ = marrow.sim_add_player(sim, 2u32, 0i32, marrow.Vec3d { x: 1.5, y: 64.0, z: 0.5 })
+    provide { marrow.SimHost(sim) } {
+        let server = TcLiveState.new_boxed()
+        let v = std.Box.view_of_mut<TcLiveState>(mut server)
+        let _ = v[0u64].world.put(TcNode.new(at, tc_hash("part_chest"), .PartChest, 2u8, 0i64, false, false))
+        open_node_screen(mut v[0u64], 1u32, at)
+        open_node_screen(mut v[0u64], 2u32, at)
+        let gem = TcStack.new(full_hash("minecraft:diamond"), 0u32, 64u16, 2i32)
+        v[0u64].screen.carried = gem
+        let stone = TcStack.new(full_hash("minecraft:stone"), 0u32, 64u16, 1i32)
+        while v[0u64].world.pending_drops.len() < TC_SAVE_MAX_DROPS.to_u64() {
+            queue_pending_drop(mut v[0u64].world, at, stone)
+        }
+        assert !save_workshop_items(mut v[0u64])
+        marrow.sim_set_faults(sim, marrow.SimFaultConfig.fail_next(marrow.SIM_FAULT_DROP_ITEM, 16u16))
+        depart_workshop(mut v[0u64], 1u32)
+        assert v[0u64].local_pid == 2u32 && v[0u64].screen.carried.is_empty()
+        assert v[0u64].visitors.len() == 1u64 && v[0u64].visitors[0u64].close_req
+        assert visitor_index(v[0u64], 1u32).is_none()
+        flush_pending_drops(mut v[0u64])
+        retry_workshop_closes(mut v[0u64])
+        retry_workshop_closes(mut v[0u64])
+        assert v[0u64].visitors.is_empty()
+        let n = v[0u64].world.pending_drops.len()
+        assert n == TC_SAVE_MAX_DROPS.to_u64() - 15u64 && v[0u64].world.pending_drops[n - 1u64].stack == gem
+        assert marrow.stack_handle_is_empty(marrow.WorldRead.player_slot_get(1u32, 0u16))
+    }
+}

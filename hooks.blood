@@ -411,7 +411,8 @@ priv fn drop_at_player_q(mut st: TcLiveState, pid: u32, s: TcStack) needs { marr
 
 priv fn flush_pending_drops(mut st: TcLiveState) needs { marrow.WorldRead, marrow.WorldWrite } {
     if st.world.pending_drops.is_empty() { return }
-    let i: u64 = 0u64
+    // A blocked chunk must not starve drops waiting in another chunk.
+    let i = (st.server_tick * 16u64) % st.world.pending_drops.len()
     let tried: u32 = 0u32
     while i < st.world.pending_drops.len() && tried < 16u32 {
         tried += 1u32
@@ -993,7 +994,11 @@ priv fn return_cursor(mut st: TcLiveState) -> bool needs { marrow.WorldRead, mar
         if st.world.pending_drops.len() >= TC_SAVE_MAX_DROPS.to_u64() { return false }
     }
     let pid = st.screen.player_id
-    if live_stack(st.world.components, held) is .Some(item) && admit_component(mut st.world, item.meta_id) {
+    if pid == 0u32 {
+        // A disconnected owner cannot receive a slot write. Recover the item
+        // at its station, even if the entity ID is already in use again.
+        queue_pending_drop(mut st.world, st.screen.pos, held)
+    } else if live_stack(st.world.components, held) is .Some(item) && admit_component(mut st.world, item.meta_id) {
         give_or_drop(mut st, pid, item)
     } else {
         // The host can refuse to re-intern a cached item temporarily. Queue
@@ -1002,12 +1007,14 @@ priv fn return_cursor(mut st: TcLiveState) -> bool needs { marrow.WorldRead, mar
         queue_pending_drop(mut st.world, st.screen.pos, held)
     }
     st.screen.carried = TcStack.empty()
+    // A previous autosave may include this stack in its recovery queue.
+    st.world.revision += 1u64
     true
 }
 
 priv fn close_screen_server(mut st: TcLiveState) needs { marrow.WorldRead, marrow.WorldWrite } {
     if st.screen.kind == .None { return }
-    if !return_cursor(mut st) { return }
+    if !return_cursor(mut st) { st.screen.close_req = true; return }
     let pid: u32 = st.screen.player_id
     let was_node: bool = st.screen.kind == .Node
     st.screen = TcScreen.closed()
@@ -1516,16 +1523,8 @@ pub fn on_player_leave() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrit
     let _ = sl[0u64].weapon_use.remove(ev.player_id)
     let _ = sl[0u64].insatiable.remove(ev.player_id)
     let _ = sl[0u64].last_traits.remove(ev.player_id)
-    close_player_workshop(mut sl[0u64], ev.player_id)
+    depart_workshop(mut sl[0u64], ev.player_id)
     practice_leave(mut sl[0u64], ev.player_id)
-    if sl[0u64].local_pid == ev.player_id {
-        sl[0u64].local_pid = 0u32
-        if !sl[0u64].visitors.is_empty() {
-            let next = take_visitor(mut sl[0u64], 0u64)
-            sl[0u64].local_pid = next.player_id
-            sl[0u64].screen = move next
-        }
-    }
 }
 
 /// Server tick: drains queued C2S, ticks Smeltery/Foundry/Melter/Alloyer/Faucet/Channel/Casting,
@@ -1558,15 +1557,9 @@ pub fn on_server_tick() needs { marrow.Net, marrow.Core, marrow.WorldRead, marro
         }
     }
 
-    // Handle deferred screen close
-    if sl[0u64].screen.kind == .Node && sl[0u64].screen.close_req {
-        close_screen_server(mut sl[0u64])
-    }
-
     let _ = refresh_multiblocks(mut sl[0u64])
-
-    // Retry any transiently failed item drops (zero-void guarantee)
     flush_pending_drops(mut sl[0u64])
+    retry_workshop_closes(mut sl[0u64])
 
     // Lazily intern component-bearing CreativeModeTab variant stacks once per world (TOL-08)
     if !sl[0u64].ctab_ready && now >= 2u64 {
@@ -2696,16 +2689,8 @@ pub fn on_world_save() needs { marrow.Core, marrow.WorldRead, marrow.Save } {
         if !save_practice(mut sl[0u64].practice[player].1) { marrow.Core.log(marrow.LogLevel.Error, "Could not save Tinkers practice.") }
         player += 1u64
     }
-    let .Some(metas) = export_inventory(sl[0u64]) else {
-        marrow.Core.log(marrow.LogLevel.Error, "Could not export all Tinkers item metadata. The previous save was retained.")
-        return
-    }
-    let blob = encode_world_save(sl[0u64].world, metas)
-    if blob.is_empty() || blob.len() > TC_SAVE_MAX_BYTES - 12u64 || !marrow.Save.save_blob(TC_SAVE_BLOB_KEY, blob.view_of()) {
+    if !save_workshop_items(mut sl[0u64]) {
         marrow.Core.log(marrow.LogLevel.Error, "Could not store the complete Tinkers world. The previous save was retained.")
-    } else {
-        retain_saved_components(mut sl[0u64], mut metas)
-        sl[0u64].saved_rev = sl[0u64].world.revision
     }
 }
 
