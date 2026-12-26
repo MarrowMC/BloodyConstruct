@@ -49,6 +49,7 @@ pub fn portbus_publish(mut eps: Vec<TcPortEp>, pos: BlockCoord, kind: NodeKind) 
             pb_reg(mut eps, pos, marrow.PORT_DOMAIN_FLUID, false)
         },
         .Duct => {
+            pb_reg(mut eps, pos, marrow.PORT_DOMAIN_ITEM, true)
             pb_reg(mut eps, pos, marrow.PORT_DOMAIN_FLUID, true)
         },
         _ => {},
@@ -120,18 +121,21 @@ pub fn handle_port_io(req: marrow.PortIoRequest, mut w: TcWorld, cat: TcCatalog)
             let .Some(ni) = w.find(pos) else { pb_reply_empty(req.op); return false }
             let .Some(ti) = tank_owner(w, ni) else { pb_reply_empty(req.op); return false }
             let tk: MultiTank = w.nodes[ti].tank
-            let total: u64 = std.num.max(1u64, tk.count.to_u64())
+            // A Duct exposes the selected layer and the vacant segment only.
+            // All layers share the same remaining volume.
+            let duct = w.nodes[ni].kind == .Duct
+            let selected: Option<u64> = if duct { fluid_layer(tk, w.nodes[ni].filter_fluid) } else { .None }
+            let layers = if !duct { tk.count.to_u64() } else if selected.is_some() { 1u64 } else { 0u64 }
+            let free = std.num.max(0i64, tk.capacity - tk.total_mb())
+            let extra = if vessel_controller(w.nodes[ti].kind) { free > 0i64 && tk.count < tk.max_layers } else { layers == 0u64 }
+            let total = if extra { layers + 1u64 } else { layers }
             let start: u64 = req.slot_start.to_u64()
             let want: u64 = pb_page_cap(req.amount)
             let page: Vec<marrow.PortSlotView> = Vec.new<marrow.PortSlotView>()
             let i: u64 = start
             while i < total && page.len() < want {
-                if i < tk.count.to_u64() {
-                    let fs: FluidStack = tk.layers[i]
-                    page.push(marrow.PortSlotView { resource_hash: fs.fluid_hash, amount: fs.amount, capacity: tk.capacity, meta_id: 0u32, flags: 0u32 })
-                } else {
-                    page.push(marrow.PortSlotView { resource_hash: 0u64, amount: 0i64, capacity: tk.capacity, meta_id: 0u32, flags: 0u32 })
-                }
+                let fs = if i < layers { tk.layers[selected ?? i] } else { FluidStack.empty() }
+                page.push(marrow.PortSlotView { resource_hash: fs.fluid_hash, amount: fs.amount, capacity: fs.amount + free, meta_id: 0u32, flags: 0u32 })
                 i += 1u64
             }
             let _ = marrow.port_io_reply_slots(total.to_u32(), page.view_of())
@@ -158,9 +162,10 @@ pub fn handle_port_io(req: marrow.PortIoRequest, mut w: TcWorld, cat: TcCatalog)
 
     let .Some(raw_ni) = w.find(pos) else { pb_reply_empty(req.op); return false }
     let ni: u64 = if w.nodes[raw_ni].kind == .Chute {
-        if !w.nodes[raw_ni].has_master { pb_reply_empty(req.op); return false }
+        if !w.nodes[raw_ni].in_structure || !w.nodes[raw_ni].has_master { pb_reply_empty(req.op); return false }
         let .Some(mi) = w.find(w.nodes[raw_ni].master) else { pb_reply_empty(req.op); return false }
-        if !w.nodes[mi].in_structure { pb_reply_empty(req.op); return false }
+        let owner = w.nodes[mi].kind
+        if !w.nodes[mi].in_structure || (owner != .Smeltery && owner != .Foundry && owner != .Furnace) { pb_reply_empty(req.op); return false }
         mi
     } else { raw_ni }
     let kind: NodeKind = w.nodes[ni].kind
@@ -253,7 +258,7 @@ pub fn handle_port_io(req: marrow.PortIoRequest, mut w: TcWorld, cat: TcCatalog)
         let acc: i64 = req.amount - rem
         if acc > 0i64 && !req.simulate {
             remember_component(mut w, mid, move raw)
-            if kind == .CastingTable || kind == .CastingBasin { prepare_cast_input(mut w.nodes[ni], cat) }
+            prepare_port_input(mut w.nodes[ni], cat)
             w.nodes[ni].state_dirty = true
             w.revision += 1u64
         }
@@ -296,7 +301,11 @@ pub fn handle_port_io(req: marrow.PortIoRequest, mut w: TcWorld, cat: TcCatalog)
             i += 1u64
         }
         let got: i64 = req.amount - rem
-        if got > 0i64 && !req.simulate { w.nodes[ni].state_dirty = true; w.revision += 1u64 }
+        if got > 0i64 && !req.simulate {
+            if kind == .Duct { prepare_port_input(mut w.nodes[ni], cat) }
+            w.nodes[ni].state_dirty = true
+            w.revision += 1u64
+        }
         let _ = marrow.port_io_reply_amount(got)
         return got > 0i64 && !req.simulate
     }

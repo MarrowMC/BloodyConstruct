@@ -25,6 +25,42 @@ priv fn container_hand(st: TcLiveState, ev: marrow.EventContext, slot: u16, held
     checked_item_fluid(st.cat, held.meta_id)
 }
 
+// Fixed buckets carry their identity in the item. A potion bucket can
+// instead carry a specific brew. Never fall back after a malformed dose.
+priv fn bucket_fluid(cat: TcCatalog, item: u64, stored: FluidStack) -> Option<FluidStack> {
+    if !stored.is_empty() {
+        if item != tc_hash("potion_bucket") || stored.amount != MB_BUCKET || !cat.brew_by_fluid.contains(stored.fluid_hash) { return .None }
+        return .Some(stored)
+    }
+    if item == full_hash("minecraft:bucket") { return .Some(FluidStack.empty()) }
+    let .Some(fi) = cat.fluid_by_bucket.lookup(item) else { return .None }
+    .Some(FluidStack.new(cat.fluids[fi.to_u64()].hash, MB_BUCKET))
+}
+
+priv fn duct_filter(cat: TcCatalog, item: TcStack) -> u64 needs { marrow.WorldRead } {
+    if item.is_empty() { return 0u64 }
+    let bucket = cat.fluid_by_bucket.contains(item.item_hash)
+    if !cat.duct_containers.contains(item.item_hash)
+        && !(bucket && cat.duct_containers.contains(full_hash("minecraft:bucket"))) { return 0u64 }
+    let .Some(stored) = checked_item_fluid(cat, item.meta_id) else { return 0u64 }
+    if bucket {
+        let .Some(fluid) = bucket_fluid(cat, item.item_hash, stored) else { return 0u64 }
+        return fluid.fluid_hash
+    }
+    if stored.is_empty() || item.item_hash == full_hash("minecraft:bucket") || !cat.fluid_by_hash.contains(stored.fluid_hash) { return 0u64 }
+    if cat.container_fills.lookup(item.item_hash) is .Some(rule) && stored.amount > rule.capacity { return 0u64 }
+    stored.fluid_hash
+}
+
+// Rebuild derived identities only after a committed slot write or reload.
+priv fn prepare_port_input(mut node: TcNode, cat: TcCatalog) needs { marrow.WorldRead } {
+    if node.kind == .Duct {
+        node.filter_fluid = if node.items.len() == 1u64 { duct_filter(cat, node.items[0u64]) } else { 0u64 }
+    } else if (node.kind == .CastingTable || node.kind == .CastingBasin) && !node.items.is_empty() {
+        prepare_cast_input(mut node, cat)
+    }
+}
+
 // Return true for a refused transfer too. A stale hand or failed write must
 // never fall through to the casting table's pattern insertion path.
 priv fn try_fluid_container_interact(
@@ -32,25 +68,26 @@ priv fn try_fluid_container_interact(
 ) -> bool needs { marrow.WorldRead, marrow.WorldWrite, marrow.Save } {
     let can = held.item_hash == tc_hash("copper_can")
     let bucket = full_hash("minecraft:bucket")
-    let filled = st.cat.fluid_by_bucket.lookup(held.item_hash)
     let potion = full_hash("minecraft:potion")
     let form = brew_container(held.item_hash)
     let bottle = if form is .Some(vessel) { vessel.amount == TIP_BOTTLE } else { false }
-    if !can && !bottle && held.item_hash != bucket && filled.is_none() { return false }
+    if !can && !bottle && held.item_hash != bucket && !st.cat.fluid_by_bucket.contains(held.item_hash) { return false }
     if bottle && st.world.nodes[ni].kind == .CastingTable && held.item_hash == potion
         && st.cat.tool_by_hash.contains(st.world.nodes[ni].items[0u64].item_hash) { return false }
     let pid = ev.player_id
     let pos = st.world.nodes[ni].pos
     let .Some(stored) = container_hand(st, ev, slot, held, pos) else { return true }
     let brew_bucket = held.item_hash == tc_hash("potion_bucket") && !stored.is_empty()
-    if brew_bucket && (stored.amount != MB_BUCKET || !st.cat.brew_by_fluid.contains(stored.fluid_hash)) { return true }
-    if !can && !brew_bucket && !stored.is_empty() { return true }
     let capacity = if can { CAP_COPPER_CAN } else if bottle { TIP_BOTTLE } else { MB_BUCKET }
-    let current = if bottle {
+    let current = if can { stored } else if bottle {
+        if !stored.is_empty() { return true }
         let .Some(vessel) = form else { return true }
         let .Some(contents) = bottled_fluid(st.cat, held, vessel) else { return true }
         contents
-    } else if !brew_bucket && filled is .Some(fi) { FluidStack.new(st.cat.fluids[fi.to_u64()].hash, MB_BUCKET) } else { stored }
+    } else {
+        let .Some(contents) = bucket_fluid(st.cat, held.item_hash, stored) else { return true }
+        contents
+    }
     let pour = !current.is_empty()
     let fluid = if pour {
         if current.amount > capacity || !st.cat.fluid_by_hash.contains(current.fluid_hash) { return true }
