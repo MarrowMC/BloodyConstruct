@@ -271,8 +271,10 @@ pub struct ToolSpec {
     pub eff_mask: u8
     /// AoE kind: `0=none, 1=3x3, 2=vein, 3=tree, 4=disk, 5=half sphere`.
     pub aoe_kind: u8
-    /// Flags: `1=broad(anvil), 2=armor, 4=shield, 8=ranged, 16=melee, 32=staff, 64=ammo, 128=dyeable, 256=trim, 512=no pattern, 1024=banner, 2048=dual input, 4096=bonus slots, 8192=skull, 16384=golden armor`.
+    /// Flags: `1=broad(anvil), 2=armor, 4=shield, 8=ranged, 16=melee, 32=staff, 64=ammo, 128=dyeable, 256=trim, 512=no pattern, 1024=banner, 2048=dual input`.
     pub flags: u32
+    /// Membership in the loaded equipment tags for station recipes.
+    pub groups: u64
     /// Default showcase material indices (up to 5).
     pub def_mats: [u16; 5]
     /// Armor slot (`0=none, 1=head, 2=chest, 3=legs, 4=feet`).
@@ -578,13 +580,11 @@ pub struct ModifierRecipe {
     pub min_lvl: u8
     /// Maximum resulting level.
     pub max_lvl: u8
-    /// Tool category bitmask.
-    pub tool_mask: u8
+    pub target: ModifierTarget
+    /// Count innate and material traits against the level limit.
+    pub check_traits: bool
     /// Stable save code for the chosen result of a swappable recipe.
     pub variant: u8
-    /// Required and excluded design tags for this application route.
-    pub require_flags: u32
-    pub exclude_flags: u32
     /// Input ingredients (up to 5).
     pub inputs: [ModIng; 5]
     /// Number of inputs (`1..=5`).
@@ -604,8 +604,8 @@ pub struct IncModRecipe {
     pub min_lvl: u8
     /// Maximum level.
     pub max_lvl: u8
-    /// Tool category bitmask.
-    pub tool_mask: u8
+    /// Equipment membership at the active data revision.
+    pub target: ModifierTarget
     /// An accepted item for the guide. Zero when a pack empties the tag.
     pub ing_hash: u64
     pub tag: u64
@@ -810,6 +810,8 @@ pub struct TcCatalog {
     pub inc_mod_recipes: Vec<IncModRecipe>
     pub payments_by_item: Map<u64, Vec<u16>>
     pub guide_lapis: str
+    /// Lapis and the three standard Luck recipes share the same designs.
+    pub luck_target: ModifierTarget
     /// Compiled overslime recipes.
     pub overslime: Vec<OverslimeRecipe>
     /// Compiled modifier salvage recipes.
@@ -1737,17 +1739,15 @@ priv fn load_tinkering(mut cat: TcCatalog) {
                 else { 0u8 }
             let idx: u16 = cat.tools.len().to_u16()
             let flags = parse_u32_or(p[9u64], 0u32)
-            if (flags & 32u32) != 0u32 { flags |= WOOD_FINISH }
+            let groups = embedded_design_groups(id)
             if (flags & 34u32) != 0u32 || id == "arrow" || id == "bolt" || id == "travelers_shield" { flags |= DYEABLE }
             if (flags & 32u32) != 0u32 || id == "fishing_rod" || id == "melting_pan" { flags |= DUAL_INPUT }
-            if (flags & 64u32) == 0u32 { flags |= BONUS_SLOTS }
-            if id == "slime_helmet" { flags |= SKULL_DESIGN }
             if id == "travelers_shield" || id == "plate_shield" { flags |= CAN_BANNER }
             else if slime_suit(id) || (aslot != 0u8 && (id.starts_with("plate_") || id.starts_with("travelers_"))) {
                 flags |= CAN_TRIM
             }
             cat.tools.push(ToolSpec {
-                recyclable: (flags & 64u32) == 0u32, unbreakable_requirements: true,
+                groups, recyclable: (flags & 64u32) == 0u32, unbreakable_requirements: true,
                 mob_chance: if has_spawn_rule(id) { 5u8 } else { 0u8 },
                 pick_boost: .Fixed { xp: 0u32 }, pick_boost_items: Vec.new<(u64, u8)>(),
                 pick_boost_penalty: 0u8, level_base_xp: .World, level_growth_percent: .None,
@@ -2178,15 +2178,16 @@ priv fn load_recipes_tools_books(mut cat: TcCatalog) {
                 }
                 if ic > 0u64 {
                     let variant = if p.len() > 7u64 { parse_u32_or(p[7u64], 255u32).to_u8() } else { 0u8 }
-                    let (require_flags, exclude_flags) = modifier_targets(p[0u64], ic, variant)
+                    let target = modifier_target(p[5u64])
+                    if mi == cat.m_luck { cat.luck_target = target }
                     cat.mod_recipes.push(ModifierRecipe {
-                        variant, require_flags, exclude_flags,
+                        variant, target,
+                        check_traits: p.len() > 8u64 && p[8u64] == "1",
                         mod_idx: mi,
                         slot_kind: parse_u32_or(p[1u64], 0u32).to_u8(),
                         slot_cost: parse_u32_or(p[2u64], 0u32).to_u8(),
                         min_lvl: parse_u32_or(p[3u64], 1u32).to_u8(),
                         max_lvl: if mi == cat.m_redirected || swappable_modifier(cat, mi) { 1u8 } else { parse_u32_or(p[4u64], 5u32).to_u8() },
-                        tool_mask: parse_u32_or(p[5u64], 255u32).to_u8(),
                         inputs: ins, input_count: ic.to_u8(),
                     })
                 }
@@ -2211,7 +2212,7 @@ priv fn load_recipes_tools_books(mut cat: TcCatalog) {
                     slot_cost: parse_u32_or(p[2u64], 0u32).to_u8(),
                     min_lvl: parse_u32_or(p[3u64], 1u32).to_u8(),
                     max_lvl: parse_u32_or(p[4u64], 5u32).to_u8(),
-                    tool_mask: parse_u32_or(p[5u64], 255u32).to_u8(),
+                    target: modifier_target(p[5u64]),
                     ing_hash: if tagged { 0u64 } else { full_hash(ingredient) },
                     tag: if tagged { full_hash(ingredient[1u64..ingredient.len()]) } else { 0u64 },
                     amt_per: std.num.max(1u32, parse_u32_or(p[7u64], 1u32)).to_u16(),
@@ -2342,7 +2343,7 @@ priv fn empty_catalog() -> TcCatalog {
         builder_groups: Map.new<u64, u64>(), builder_items: Vec.new<Vec<ItemPartRecipe>>(),
         mod_recipes: Vec.new<ModifierRecipe>(), modifier_groups: Map.new<u64, Set<u64>>(),
         inc_mod_recipes: Vec.new<IncModRecipe>(), payments_by_item: Map.new<u64, Vec<u16>>(),
-        guide_lapis: "minecraft:lapis_lazuli".clone(),
+        guide_lapis: "minecraft:lapis_lazuli".clone(), luck_target: NO_DESIGNS,
         overslime: Vec.new<OverslimeRecipe>(),
         salvage: Vec.new<SalvageRecipe>(),
         severing: empty_severing(),

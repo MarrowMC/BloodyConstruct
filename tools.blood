@@ -308,9 +308,15 @@ priv fn next_trait(cat: TcCatalog, tool_idx: u16, td: ToolData, mut cursor: Trai
 /// Returns the combined level of innate, material and enabled applied modifiers.
 @budget(max_heap_allocs: 0)
 pub fn tool_mod_level(cat: TcCatalog, tool_idx: u16, td: ToolData, mod_idx: u16) -> u8 {
+    combined_rank(cat, tool_idx, td, mod_idx, false)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn combined_rank(cat: TcCatalog, tool_idx: u16, td: ToolData, mod_idx: u16, include_disabled: bool) -> u8 {
     if mod_idx == IDX_NONE_U16 { return 0u8 }
     let total = 0u32
     let cursor = trait_cursor()
+    cursor.include_disabled = include_disabled
     while true {
         let .Some(entry) = next_trait(cat, tool_idx, td, mut cursor) else { break }
         if entry.mod_idx == mod_idx { total += entry.level.to_u32() }
@@ -416,23 +422,6 @@ pub fn tool_remove_mod(mut td: ToolData, mod_idx: u16, all: bool) -> bool {
         i += 1u64
     }
     false
-}
-
-/// Computes the tool-category bitmask used to match `ModifierRecipe.tool_mask`.
-@budget(max_heap_allocs: 0)
-pub fn tool_cat_mask(cat: TcCatalog, tool_idx: u16) -> u8 {
-    if tool_idx.to_u64() >= cat.tools.len() { return 0u8 }
-    let ti: u64 = tool_idx.to_u64()
-    let fl: u32 = cat.tools[ti].flags
-    let m: u8 = 0u8
-    if cat.tools[ti].eff_mask != 0u8 { m = m | 1u8 }
-    if (fl & 16u32) != 0u32 || (fl & 2u32) == 0u32 { m = m | 2u8 }
-    if (fl & 8u32) != 0u32 { m = m | 4u8 }
-    if (fl & 2u32) != 0u32 { m = m | 8u8 }
-    if (fl & 4u32) != 0u32 { m = m | 16u8 }
-    if (fl & 32u32) != 0u32 { m = m | 32u8 }
-    if (fl & 64u32) != 0u32 { m = m | 64u8 }
-    m
 }
 
 // Keep enough room in the signed counter to record every slot that we offer.
@@ -2199,7 +2188,7 @@ priv fn station_recipe(
             if !has_free_slot(st, cost.slot_kind, cost.slot_cost) { return se_fail("No free modifier slot") }
             if install_recipe_mod(cat, mut td, mi, 0u8) {
                 spend_slot(mut td, cost.slot_kind, cost.slot_cost)
-                record_rank_slot(cat, mut td, mi, cost.slot_cost)
+                record_rank_slot(cat, mut td, mi, cost.slot_kind, cost.slot_cost)
                 if mi == cat.m_luck { record_luck_rank(mut td, mi, cost.slot_kind == SLOT_UPGRADE) }
                 cons[si] = 1i32
                 return StationEval {
@@ -2254,7 +2243,6 @@ priv fn station_recipe(
     }
 
     // B3: Standard modifier recipes
-    let tmask: u8 = tool_cat_mask(cat, tidx)
     let err_msg: str = "No matching modifier recipe".clone()
     let ri: u64 = 0u64
     while ri < cat.mod_recipes.len() {
@@ -2263,15 +2251,15 @@ priv fn station_recipe(
             ri += 1u64
             continue
         }
-        if mr.input_count.to_u64() == non_empty && modifier_recipe_fits(cat, tidx, center_td, mr, tmask) {
+        if mr.input_count.to_u64() == non_empty && modifier_recipe_fits(cat, tidx, center_td, mr) {
             if modifier_payment(cat, mr, slots, max_in, choice.empty_tank) is .Some(cons) {
                 if upgrade_error(cat, tidx, center_td, mr.mod_idx) is .Some(problem) { return se_fail(problem) }
-                mr = armor_recipe_price(cat, center_td, mr)
+                let cur_l = recipe_rank(cat, tidx, center_td, mr)
+                mr = station_rank_price(cat, cur_l, mr)
                 if cat.modifiers[mr.mod_idx.to_u64()].id == "night_vision" && !has_night_potion(slots, cons, choice) {
                     return se_fail("Use a standard Potion of Night Vision")
                 }
                 if modifier_conflict(cat, tidx, center_td, mr.mod_idx) { return se_fail("Luck conflicts with Silky") }
-                let cur_l: u8 = tool_applied_level(center_td, mr.mod_idx)
                 if is_tool_belt(cat, mr.mod_idx) && cur_l.to_u16() + 1u16 != mr.max_lvl.to_u16() {
                     return se_fail("Use the recipe for the next Tool Belt rank")
                 }
@@ -2285,7 +2273,9 @@ priv fn station_recipe(
                     if variant == modifier_choice(center_td, mr.mod_idx, false) { return se_fail("This choice is already installed") }
                     mr.slot_cost = 0u8
                 }
-                if cur_l >= mr.max_lvl && !exchange {
+                if cur_l.to_u16() + 1u16 < mr.min_lvl.to_u16() {
+                    err_msg = "Unlock the previous rank first".clone()
+                } else if cur_l >= mr.max_lvl && !exchange {
                     err_msg = "Max level reached".clone()
                 } else if !has_free_slot(st, mr.slot_kind, mr.slot_cost) {
                     err_msg = "Needs ${mr.slot_cost} ${slot_kind_name(mr.slot_kind)} slot"
@@ -2297,7 +2287,7 @@ priv fn station_recipe(
                         }
                         if mr.mod_idx == cat.m_luck { record_luck_rank(mut td, mr.mod_idx, false) }
                         spend_slot(mut td, mr.slot_kind, mr.slot_cost)
-                        record_rank_slot(cat, mut td, mr.mod_idx, mr.slot_cost)
+                        record_rank_slot(cat, mut td, mr.mod_idx, mr.slot_kind, mr.slot_cost)
                         if !rn.is_empty() { td.custom_name = rn }
                         return StationEval {
                             ok: true, tool_idx: tidx, tool_data: td, out_count: 1i32, output: .Tool, consume: cons,
@@ -2363,7 +2353,7 @@ priv fn station_recipe(
                     spend_slot(mut td, ir.slot_kind, ir.slot_cost)
                 }
                 if !credit_payment(mut td.mods[found_m], (use_n * per).to_u16(), luck) { return se_fail("Invalid modifier balance") }
-                if cur_p == 0u16 { record_rank_slot(cat, mut td, ir.mod_idx, ir.slot_cost) }
+                if cur_p == 0u16 { record_rank_slot(cat, mut td, ir.mod_idx, ir.slot_kind, ir.slot_cost) }
                 let rem_p = td.mods[found_m].progress
                 if !rn.is_empty() { td.custom_name = rn }
                 let cons: [i32; 6] = [0i32; 6]

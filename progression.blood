@@ -169,33 +169,23 @@ priv fn lapis_units(cat: TcCatalog, item: u64) -> u16 {
 priv fn lapis_recipe(cat: TcCatalog, item: u64, needed: u16, limit: u8) -> IncModRecipe {
     IncModRecipe {
         mod_idx: cat.m_luck, slot_kind: SLOT_UPGRADE, slot_cost: 1u8,
-        min_lvl: 1u8, max_lvl: limit, tool_mask: 7u8,
+        min_lvl: 1u8, max_lvl: limit, target: cat.luck_target,
         ing_hash: item, tag: 0u64, amt_per: lapis_units(cat, item), needed_per_lvl: needed,
     }
 }
 
-/// Resolve a single material payment, including pack policy, before the station spends anything.
-pub fn payment_recipe(cat: TcCatalog, rules: Progression, mask: u8, item: u64) -> Option<IncModRecipe> {
-    payment_for_slot(cat, rules, mask, 0u8, item)
-}
-
-// The armor mask alone cannot distinguish leggings from a chestplate.
-// Echo and the station resolve the same recipe for a given worn slot.
-priv fn payment_for_slot(cat: TcCatalog, rules: Progression, mask: u8, slot: u8, item: u64) -> Option<IncModRecipe> {
-    if rules.lapis_per_rank > 0u16 && lapis_units(cat, item) > 0u16 && (mask & 7u8) != 0u8 {
-        if cat.m_luck == IDX_NONE_U16 { return .None }
+/// The station and Echo use the actual equipment design. Several
+/// upgrades share an ingredient, including both uses of redstone.
+pub fn payment_recipe(cat: TcCatalog, rules: Progression, ti: u16, item: u64) -> Option<IncModRecipe> {
+    if ti.to_u64() >= cat.tools.len() { return .None }
+    let groups = cat.tools[ti.to_u64()].groups
+    if rules.lapis_per_rank > 0u16 && design_matches(cat.luck_target, groups) && lapis_units(cat, item) > 0u16 {
         return .Some(lapis_recipe(cat, item, lapis_price(rules, 0u8), luck_limit(rules)))
     }
-    inherited_payment(cat, mask, slot, item)
-}
-
-priv fn inherited_payment(cat: TcCatalog, mask: u8, slot: u8, item: u64) -> Option<IncModRecipe> {
     let .Some(candidates) = cat.payments_by_item.get_view(item) else { return .None }
     for index in candidates.view_of() {
         let r = cat.inc_mod_recipes[index.to_u64()]
-        if (r.tool_mask & mask) == 0u8 && !fist_payment(cat, slot, r.mod_idx) { continue }
-        let required = accessory_slot(cat.modifiers[r.mod_idx.to_u64()].id)
-        if slot == 0u8 || required == 0u8 || required == slot { return .Some(r) }
+        if design_matches(r.target, groups) { return .Some(r) }
     }
     .None
 }
@@ -359,138 +349,77 @@ priv fn funded_rank_milli(td: ToolData, mi: u16, rank: u8) -> u32 {
     value
 }
 
+// A disabled upgrade is still installed. Equipment and part traits
+// count only for recipes that explicitly include them in the price.
 @budget(max_heap_allocs: 0)
-priv fn incremental_fits(cat: TcCatalog, ti: u16, mi: u16) -> bool {
-    if ti.to_u64() >= cat.tools.len() || mi.to_u64() >= cat.modifiers.len() { return false }
-    if mi == cat.m_overforced { return (cat.tools[ti.to_u64()].flags & 64u32) == 0u32 }
-    if mi == cat.m_killager { return melee_equipment(cat.tools[ti.to_u64()]) }
-    if mi == cat.m_blasting { return (cat.tools[ti.to_u64()].eff_mask & 1u8) != 0u8 }
-    cat.modifiers[mi.to_u64()].id != "sweeping_edge" || sweep_weapon(cat.tools[ti.to_u64()].behavior)
+priv fn recipe_rank(cat: TcCatalog, ti: u16, td: ToolData, recipe: ModifierRecipe) -> u8 {
+    if recipe.check_traits { return combined_rank(cat, ti, td, recipe.mod_idx, true) }
+    tool_applied_level(td, recipe.mod_idx)
 }
 
-// The compact tool flags conflate longbows with crossbows and chargeable
-// tools with harvest tools. Respect the narrower source tags for both
-// ingredients and crystals. Existing installs remain usable and removable.
 @budget(max_heap_allocs: 0)
-priv fn modifier_recipe_fits(cat: TcCatalog, ti: u16, td: ToolData, recipe: ModifierRecipe, mask: u8) -> bool {
-    let flags = cat.tools[ti.to_u64()].flags
-    if (flags & (recipe.require_flags | recipe.exclude_flags)) != recipe.require_flags { return false }
+priv fn station_rank_price(cat: TcCatalog, level: u8, recipe: ModifierRecipe) -> ModifierRecipe {
+    if level == 0u8 || (recipe.mod_idx != cat.m_reflecting && recipe.mod_idx != cat.m_returning) { return recipe }
+    let r = recipe
+    r.slot_kind = SLOT_UPGRADE
+    r
+}
+
+// Ingredient quotes and crystals share the catalog's equipment filter.
+// Only requirements that depend on the installed tool remain dynamic.
+@budget(max_heap_allocs: 0)
+priv fn modifier_recipe_fits(cat: TcCatalog, ti: u16, td: ToolData, recipe: ModifierRecipe) -> bool {
+    let tool = cat.tools[ti.to_u64()]
+    if !design_matches(recipe.target, tool.groups) { return false }
     let id = cat.modifiers[recipe.mod_idx.to_u64()].id
-    if id == "embossed" && !modifier_group_available(cat, tc_hash("boss_trophies")) { return false }
-    if recipe.mod_idx == cat.m_golden && tool_mod_level(cat, ti, td, recipe.mod_idx) > 0u8 { return false }
-    let walker = recipe.mod_idx == cat.m_tilling || recipe.mod_idx == cat.m_pathing || recipe.mod_idx == cat.m_glowing
-    if walker || recipe.mod_idx == cat.m_stripping || recipe.mod_idx == cat.m_firestarter {
-        let tool = cat.tools[ti.to_u64()]
-        let usable = tool.armor_slot == 2u8 || (walker && tool.armor_slot == 4u8) || (mask & (16u8 | 32u8)) != 0u8
-            || right_click_tool(tool.behavior) || bow_family(tool.behavior)
-        return usable && (mask & 64u8) == 0u8 && tool_mod_level(cat, ti, td, recipe.mod_idx) < recipe.max_lvl
-    }
-    if recipe.mod_idx == cat.m_melting {
-        let tool = cat.tools[ti.to_u64()]
-        return (melee_equipment(tool) || tool.eff_mask != 0u8 || tool.behavior == "melting_pan")
-            && tool_mod_level(cat, ti, td, cat.m_melting) < recipe.max_lvl
-    }
-    if recipe.mod_idx == cat.m_smelting || recipe.mod_idx == cat.m_netherite
-        || recipe.mod_idx == cat.m_worldbound || recipe.mod_idx == cat.m_unbreakable { return (mask & 64u8) == 0u8 }
-    if id == "soulbound" {
-        // The free sculk vein recipe is only for single-use projectiles.
-        return ((mask & 64u8) != 0u8) == (recipe.slot_kind == SLOT_NONE)
-    }
-    if id == "multishot" || id == "sinistral" { return crossbow_family(cat.tools[ti.to_u64()].behavior) }
-    if recipe.mod_idx == cat.m_embellishment { return recipe.variant > 0u8 && recipe.variant <= EMBELLISHMENTS }
-    if recipe.mod_idx == cat.m_rebalanced {
-        return (mask & 64u8) == 0u8 && recipe.variant != 0u8
-    }
-    if id == "throwing" { return throwing_family(cat.tools[ti.to_u64()].behavior) }
-    if id == "slurping" {
-        let tool = cat.tools[ti.to_u64()]
-        return tool.armor_slot == 1u8 || (mask & (16u8 | 32u8)) != 0u8
-            || throwing_family(tool.behavior) || bow_family(tool.behavior)
-    }
-    if id == "bucketing" || id == "splashing" {
-        let family = cat.tools[ti.to_u64()].behavior
-        return (mask & (16u8 | 32u8)) != 0u8 || right_click_tool(family) || bow_family(family)
-    }
-    if id == "ballista" { return cat.tools[ti.to_u64()].behavior == "longbow" }
-    if recipe.mod_idx == cat.m_crystalshot { return bow_family(cat.tools[ti.to_u64()].behavior) }
+    // These actions need a free use control even when equipment tags overlap.
+    if id == "throwing" { return throwing_family(tool.behavior) }
+    if id == "dual_wielding" { return dual_weapon(tool.behavior) }
+    if id == "embossed" { return modifier_group_available(cat, tc_hash("boss_trophies")) }
     if recipe.mod_idx == cat.m_slimeball || recipe.mod_idx == cat.m_sliver {
-        if !slime_launcher(cat.tools[ti.to_u64()]) { return false }
         let installed = tool_mod_level(cat, ti, td, cat.m_slimeball) > 0u8
         return if recipe.mod_idx == cat.m_sliver { installed } else { !installed }
     }
-    if id == "ambidextrous" { return cat.tools[ti.to_u64()].armor_slot == 2u8 }
-    if id == "dual_wielding" { return dual_weapon(cat.tools[ti.to_u64()].behavior) }
-    if id == "brushing" {
-        return (mask & 64u8) == 0u8 && ((mask & 32u8) != 0u8 || right_click_tool(cat.tools[ti.to_u64()].behavior))
-    }
-    if id == "offhanded" {
-        return (mask & (16u8 | 32u8)) != 0u8 || right_click_tool(cat.tools[ti.to_u64()].behavior)
-    }
-    if recipe.mod_idx == cat.m_padded || recipe.mod_idx == cat.m_knockback {
-        return (mask & 2u8) != 0u8 || cat.tools[ti.to_u64()].armor_slot == 2u8
-    }
-    if id == "blunted" {
-        let family = cat.tools[ti.to_u64()].behavior
-        return (mask & (16u8 | 32u8)) != 0u8 || bow_family(family) || family == "fishing_rod" || family == "melting_pan"
-    }
     if id == "drill_attack" {
-        if (mask & 32u8) != 0u8 {
-            return tool_mod_level(cat, ti, td, cat.m_flinging) > 0u8 || tool_mod_level(cat, ti, td, cat.m_springing) > 0u8
+        if tool.behavior == "fishing_rod" {
+            return tool_mod_level(cat, ti, td, find_mod_or_none(cat.mod_by_hash, "grapple")) > 0u8
         }
-        return cat.tools[ti.to_u64()].behavior == "fishing_rod"
-            && tool_mod_level(cat, ti, td, find_mod_or_none(cat.mod_by_hash, "grapple")) > 0u8
+        return tool_mod_level(cat, ti, td, cat.m_flinging) > 0u8 || tool_mod_level(cat, ti, td, cat.m_springing) > 0u8
     }
-    if id == "lure" || id == "collecting" || id == "grapple" { return cat.tools[ti.to_u64()].behavior == "fishing_rod" }
-    if id == "scope" || id == "zoom" {
-        if id == "zoom" && cat.tools[ti.to_u64()].armor_slot == 1u8 { return true }
-        return (cat.tools[ti.to_u64()].flags & (2u32 | 64u32)) == 0u32
+    true
+}
+
+// Pay the existing debt before offering a new recipe. A pack can
+// replace the eligible equipment or the price without stranding a tool
+// or letting an old deposit purchase a second rank.
+priv fn reserved_payment(cat: TcCatalog, item: u64, td: ToolData) -> Option<IncModRecipe> {
+    if td.mod_count == 0u8 { return .None }
+    if lapis_units(cat, item) > 0u16 && pending_payment(td, cat.m_luck) is .Some(i) {
+        let m = td.mods[i]
+        if m.needed <= m.progress || m.level == 255u8 { return .None }
+        return .Some(lapis_recipe(cat, item, m.needed, m.level + 1u8))
     }
-    (recipe.tool_mask & mask) != 0u8
+    let .Some(candidates) = cat.payments_by_item.get_view(item) else { return .None }
+    for index in candidates.view_of() {
+        let r = cat.inc_mod_recipes[index.to_u64()]
+        let .Some(i) = pending_payment(td, r.mod_idx) else { continue }
+        let m = td.mods[i]
+        if m.needed <= m.progress || m.level == 255u8 { return .None }
+        r.max_lvl = m.level + 1u8
+        r.needed_per_lvl = m.needed
+        return .Some(r)
+    }
+    .None
 }
 
 priv fn station_payment(cat: TcCatalog, rules: Progression, ti: u16, item: u64, td: ToolData) -> Option<IncModRecipe> {
-    let mask = tool_cat_mask(cat, ti)
-    let slot = cat.tools[ti.to_u64()].armor_slot
-    if slot != 0u8 {
-        // Old saves could start an installment on any armor slot. Honor
-        // the same price and modifier before quoting a competing recipe.
-        let i = 0u64
-        while i < td.mod_count.to_u64() && i < MAX_TOOL_MODS {
-            let m = td.mods[i]
-            if m.progress > 0u16 && m.mod_idx.to_u64() < cat.modifiers.len() && !accessory_fits(cat, ti, m.mod_idx) {
-                let required = accessory_slot(cat.modifiers[m.mod_idx.to_u64()].id)
-                if inherited_payment(cat, mask, required, item) is .Some(old) && old.mod_idx == m.mod_idx {
-                    return .Some(armor_rank_price(cat, ti, td, old))
-                }
-            }
-            i += 1u64
-        }
-        let .Some(r) = payment_for_slot(cat, rules, mask, slot, item) else { return .None }
-        return .Some(armor_rank_price(cat, ti, td, r))
-    }
-    if td.mod_count != 0u8 && lapis_units(cat, item) != 0u16 {
-        if pending_payment(td, cat.m_luck) is .Some(i) {
-            let m = td.mods[i]
-            if m.needed <= m.progress || m.level == 255u8 { return .None }
-            return .Some(lapis_recipe(cat, item, m.needed, m.level + 1u8))
-        }
-        // A pack switching back from the older recipes can leave a partly
-        // paid Killager rank. Complete it before accepting fresh Luck.
-        if rules.lapis_per_rank > 0u16 && inherited_payment(cat, mask, 0u8, item) is .Some(old) {
-            if pending_payment(td, old.mod_idx).is_some() { return .Some(old) }
-        }
-    }
-    let .Some(recipe) = payment_recipe(cat, rules, mask, item) else { return .None }
-    // Older saves allowed Blasting on any harvesting tool and Killager on
-    // ammunition. Finish the reserved rank without accepting fresh deposits.
-    if !incremental_fits(cat, ti, recipe.mod_idx)
-        && ((recipe.mod_idx != cat.m_blasting && recipe.mod_idx != cat.m_killager)
-            || pending_payment(td, recipe.mod_idx).is_none()) { return .None }
+    if reserved_payment(cat, item, td) is .Some(existing) { return .Some(existing) }
+    let .Some(recipe) = payment_recipe(cat, rules, ti, item) else { return .None }
     if recipe.mod_idx == cat.m_luck && shares_luck_slot(cat, rules, td) {
         recipe.slot_kind = SLOT_NONE
         recipe.slot_cost = 0u8
     }
-    .Some(recipe)
+    .Some(armor_rank_price(cat, ti, td, recipe))
 }
 
 /// A station deposit and an earned lapis unit settle the same quoted rank.
@@ -507,18 +436,22 @@ priv fn credit_payment(mut me: ModEntry, amount: u16, luck: bool) -> bool {
 
 @budget(max_heap_allocs: 0)
 priv fn tracks_rank_slots(cat: TcCatalog, mi: u16) -> bool {
-    variable_armor_cost(cat, mi) || is_tool_belt(cat, mi) || mi == cat.m_soulbound
+    variable_armor_cost(cat, mi) || is_tool_belt(cat, mi) || mi == cat.m_soulbound || mi == cat.m_returning
 }
 
 @budget(max_heap_allocs: 0)
 priv fn rank_slot_kind(cat: TcCatalog, mi: u16, rank: u8) -> u8 {
     if is_tool_belt(cat, mi) { return if rank == 1u8 { SLOT_ABILITY } else { SLOT_NONE } }
-    if (mi == cat.m_leaping && rank == 2u8) || (mi == cat.m_reflecting && rank == 1u8) { SLOT_ABILITY } else { SLOT_UPGRADE }
+    if (mi == cat.m_leaping && rank == 2u8) || ((mi == cat.m_reflecting || mi == cat.m_returning) && rank == 1u8) { SLOT_ABILITY } else { SLOT_UPGRADE }
 }
 
 // The receipt travels with its modifier. Bits 1 to 4 mark the applied ranks
 // that spent a slot. Legacy ranks without a debit cannot refund another slot.
-priv fn record_rank_slot(cat: TcCatalog, mut td: ToolData, mi: u16, cost: u8) {
+// A tool can have Returning I before its first applied rank. Bit 5
+// records the upgrade cost even if that part is later replaced.
+priv const FIRST_RANK_UPGRADE: u8 = 32u8
+
+priv fn record_rank_slot(cat: TcCatalog, mut td: ToolData, mi: u16, kind: u8, cost: u8) {
     if !tracks_rank_slots(cat, mi) { return }
     let i = 0u64
     while i < td.mod_count.to_u64() {
@@ -527,7 +460,9 @@ priv fn record_rank_slot(cat: TcCatalog, mut td: ToolData, mi: u16, cost: u8) {
             let rank = m.level + if m.progress == 0u16 { 0u8 } else { 1u8 }
             if rank > 0u8 && rank <= 4u8 {
                 let bit = 1u8 << rank
-                td.mods[i].flags = if cost > 0u8 { m.flags | bit } else { m.flags & ~bit }
+                let flags = if cost > 0u8 { m.flags | bit } else { m.flags & ~bit }
+                if rank == 1u8 && mi == cat.m_returning && kind == SLOT_UPGRADE { flags |= FIRST_RANK_UPGRADE }
+                td.mods[i].flags = flags
             }
             return
         }
@@ -541,6 +476,9 @@ pub fn rank_receipt(cat: TcCatalog, me: ModEntry) -> Option<SalvageRecipe> {
         if me.level == 0u8 || me.progress != 0u16 { return .None }
         let paid = me.level <= 4u8 && (me.flags & (1u8 << me.level)) != 0u8
         let kind = if paid { rank_slot_kind(cat, me.mod_idx, me.level) } else { SLOT_NONE }
+        if paid && me.mod_idx == cat.m_returning && me.level == 1u8 && (me.flags & FIRST_RANK_UPGRADE) != 0u8 {
+            kind = SLOT_UPGRADE
+        }
         return .Some(SalvageRecipe { mod_idx: me.mod_idx, slot_kind: kind, slot_cost: if kind != SLOT_NONE { 1u8 } else { 0u8 } })
     }
     if me.mod_idx != cat.m_luck { return cat.find_salvage(me.mod_idx) }
@@ -577,7 +515,7 @@ priv fn upgrade_error(cat: TcCatalog, ti: u16, td: ToolData, mi: u16) -> Option<
 
 /// A crystal substitutes for ingredients only. It cannot finish a deposit for free.
 pub fn crystal_cost(cat: TcCatalog, rules: Progression, ti: u16, td: ToolData, mi: u16) -> Option<SalvageRecipe> {
-    if mi == cat.m_rebalanced || mi == cat.m_embellishment || finish_modifier(cat, mi) || upgrade_error(cat, ti, td, mi).is_some() || !incremental_fits(cat, ti, mi) { return .None }
+    if mi == cat.m_rebalanced || mi == cat.m_embellishment || finish_modifier(cat, mi) || upgrade_error(cat, ti, td, mi).is_some() { return .None }
     let level = 0u8
     let i = 0u64
     while i < td.mod_count.to_u64() {
@@ -587,14 +525,14 @@ pub fn crystal_cost(cat: TcCatalog, rules: Progression, ti: u16, td: ToolData, m
         }
         i += 1u64
     }
-    let mask = tool_cat_mask(cat, ti)
+    let groups = cat.tools[ti.to_u64()].groups
     if mi == cat.m_crystalshot && level > 0u8 {
         let previous = crystal_variant(cat, td)
         if !bow_family(cat.tools[ti.to_u64()].behavior) || previous == 0u8 || previous > CRYSTAL_COLORS { return .None }
         return .Some(SalvageRecipe { mod_idx: mi, slot_kind: SLOT_NONE, slot_cost: 0u8 })
     }
     if mi == cat.m_luck && rules.lapis_per_rank > 0u16 {
-        if level >= luck_limit(rules) || (mask & 7u8) == 0u8 { return .None }
+        if level >= luck_limit(rules) || !design_matches(cat.luck_target, groups) { return .None }
         if shares_luck_slot(cat, rules, td) {
             return .Some(SalvageRecipe { mod_idx: mi, slot_kind: SLOT_NONE, slot_cost: 0u8 })
         }
@@ -603,9 +541,10 @@ pub fn crystal_cost(cat: TcCatalog, rules: Progression, ti: u16, td: ToolData, m
     i = 0u64
     while i < cat.mod_recipes.len() {
         if cat.mod_recipes[i].mod_idx != mi { i += 1u64; continue }
-        let r = armor_recipe_price(cat, td, cat.mod_recipes[i])
-        if modifier_recipe_fits(cat, ti, td, r, mask) && level < r.max_lvl && level.to_u16() + 1u16 >= r.min_lvl.to_u16()
-            && (!is_tool_belt(cat, mi) || level + 1u8 == r.max_lvl) {
+        let recipe = cat.mod_recipes[i]
+        let rank = recipe_rank(cat, ti, td, recipe)
+        if rank < recipe.max_lvl && rank.to_u16() + 1u16 >= recipe.min_lvl.to_u16() && modifier_recipe_fits(cat, ti, td, recipe) {
+            let r = station_rank_price(cat, rank, recipe)
             return .Some(SalvageRecipe { mod_idx: mi, slot_kind: r.slot_kind, slot_cost: r.slot_cost })
         }
         i += 1u64
@@ -613,12 +552,12 @@ pub fn crystal_cost(cat: TcCatalog, rules: Progression, ti: u16, td: ToolData, m
     i = 0u64
     while i < cat.inc_mod_recipes.len() {
         let r = cat.inc_mod_recipes[i]
-        if r.mod_idx == mi && variable_armor_cost(cat, mi) { r = armor_rank_price(cat, ti, td, r) }
-        if r.mod_idx == mi && ((r.tool_mask & mask) != 0u8 || fist_payment(cat, cat.tools[ti.to_u64()].armor_slot, mi))
-            && level < r.max_lvl && level.to_u16() + 1u16 >= r.min_lvl.to_u16() {
+        i += 1u64
+        if r.mod_idx != mi || !design_matches(r.target, groups) { continue }
+        r = armor_rank_price(cat, ti, td, r)
+        if level < r.max_lvl && level.to_u16() + 1u16 >= r.min_lvl.to_u16() {
             return .Some(SalvageRecipe { mod_idx: mi, slot_kind: r.slot_kind, slot_cost: r.slot_cost })
         }
-        i += 1u64
     }
     .None
 }
