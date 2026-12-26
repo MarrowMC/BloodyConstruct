@@ -68,6 +68,8 @@ pub struct TcLiveState {
     pub screen: TcScreen
     /// Other players with an open station on this server.
     pub visitors: Vec<TcScreen>
+    /// A remote client never installs a screen projection in the saved world.
+    pub link: WorkshopLink
     /// Client-local Echo preview and the current player's project book.
     pub guide: GuideDesk
     /// Monotonic screen session token.
@@ -142,7 +144,7 @@ pub fn TcLiveState.new_boxed() -> std.Box<TcLiveState> {
         ports: Vec.new<TcPortEp>(),
         render: TcRenderCache.new(),
         wg: TcWgCache.empty(),
-        screen: TcScreen.closed(), visitors: Vec.new<TcScreen>(),
+        screen: TcScreen.closed(), visitors: Vec.new<TcScreen>(), link: WorkshopLink.new(),
         guide: GuideDesk.new(),
         next_sid: 1u32,
         server_tick: 0u64,
@@ -194,6 +196,9 @@ priv fn hk_render_world(mut st: TcLiveState, dim: i32, tick: u64, aoe: [BlockCoo
 }
 
 priv fn hk_render_gui(mut st: TcLiveState, inv: [TcStack; 36]) -> Option<TcC2s> needs { marrow.Ui, marrow.Input, marrow.WorldRead } {
+    if !st.has_server && st.screen.kind == .Node {
+        return render_tc_gui(mut st.screen, mut st.guide, st.link.view, st.cat, st.cfg, inv)
+    }
     render_tc_gui(mut st.screen, mut st.guide, st.world, st.cat, st.cfg, inv)
 }
 
@@ -404,7 +409,7 @@ priv fn flush_pending_drops(mut st: TcLiveState) needs { marrow.WorldRead, marro
 
 priv fn read_player_inv(st: TcLiveState, pid: u32) -> [TcStack; 36] needs { marrow.WorldRead } {
     let inv: [TcStack; 36] = [TcStack.empty(); 36]
-    if pid == 0u32 { return inv }
+    if pid == 0u32 && st.link.ticket == 0u32 { return inv }
     let i: u64 = 0u64
     while i < 36u64 {
         let live: TcStack = sh_to_stack(st.cat, marrow.WorldRead.player_slot_get(pid, i.to_u16()))
@@ -1066,6 +1071,12 @@ priv fn handle_active_packet(mut st: TcLiveState, sender: u32, pkt: TcC2s) needs
     if st.world.nodes[ni].kind == .MaterialBlock || st.world.nodes[ni].kind == .ProxyTank { close_screen_server(mut st); return }
 
     match pkt {
+        .View { ticket, known } => {
+            if sender == 0u32 { return }
+            if node_is_station_tab(st.world.nodes[ni].kind) && st.world.nodes[ni].items.len() <= 9u64
+                && !st.screen.quote.matches(st.world.nodes[ni]) { refresh_screen_preview(mut st) }
+            publish_workshop(mut st, ni, ticket, known)
+        },
         .SwitchTab { session_id, pos: tp } => {
             if session_id != st.screen.session_id { return }
             if !workshop_access(pid, tp) { return }
@@ -1668,6 +1679,7 @@ pub fn on_client_tick() needs { marrow.Core, marrow.Input, marrow.Ui, marrow.Sav
         save_tc_config(sl[0u64].cfg)
     }
 
+    if service_remote_workshop(mut sl[0u64]) { return }
     if sl[0u64].screen.kind == .Book || sl[0u64].screen.kind == .Config {
         if sl[0u64].screen.close_req {
             sl[0u64].screen = TcScreen.closed()
@@ -2614,6 +2626,8 @@ pub fn on_world_load() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite,
     sl[0u64].save_blocked = true
     sl[0u64].screen = TcScreen.closed()
     sl[0u64].visitors.clear()
+    sl[0u64].link = WorkshopLink.new()
+    sl[0u64].has_server = false
     sl[0u64].local_pid = 0u32
     sl[0u64].dash_ready.clear()
     sl[0u64].weapon_use.clear()
@@ -2730,10 +2744,13 @@ pub fn on_hud_2d() needs { marrow.Core, marrow.Ui, marrow.Input, marrow.WorldRea
     set_crosshair_hidden(mut sl[0u64].crosshair_suppressed, false)
     if !marrow.Ui.gui_screen_open() { return }
     let pid: u32 = if sl[0u64].screen.player_id != 0u32 { sl[0u64].screen.player_id } else { sl[0u64].local_pid }
-    let inv: [TcStack; 36] = read_player_inv(sl[0u64], pid)
+    let remote = !sl[0u64].has_server && sl[0u64].screen.kind == .Node
+    let inv = read_player_inv(sl[0u64], if remote { marrow.LOCAL_PLAYER_ID } else { pid })
     if hk_render_gui(mut sl[0u64], inv) is .Some(pkt) {
         let raw: Vec<u8> = encode_c2s(pkt)
-        if !marrow.Net.send_server(sl[0u64].net_ch, raw.view_of()) {
+        if marrow.Net.send_server(sl[0u64].net_ch, raw.view_of()) {
+            if remote { sl[0u64].link.next_poll = 0u64 }
+        } else if !remote {
             sl[0u64].local_c2s.push((pid, move pkt))
         }
     }
@@ -2796,15 +2813,29 @@ pub fn on_net_c2s() needs { marrow.Core, marrow.Net, marrow.WorldRead, marrow.Wo
     }
 }
 
-/// Processes client-bound `S2C` packets (open config / open book).
-pub fn on_net_s2c() needs { marrow.Core, marrow.Net, marrow.Ui } {
+/// Receives handbooks, training, config and the sender's workshop projection.
+pub fn on_net_s2c() needs { marrow.Core, marrow.Net, marrow.Ui, marrow.WorldRead } {
     let .Some(lease) = hk_claim() else { return }
     defer marrow.state_release<std.Box<TcLiveState>>(move lease)
     let sl: [TcLiveState] = std.Box.view_of_mut<TcLiveState>(mut lease.value)
     let buf: [u8; 64] = [0u8; 64]
     let n: u32 = 0u32
     while n < 16u32 {
-        let .Some((_s, len)) = marrow.Net.recv(sl[0u64].net_ch, mut buf) else { break }
+        let ch = sl[0u64].net_ch
+        let .Some(meta) = marrow.Net.peek(ch, mut buf) else { break }
+        let len = meta.payload_len
+        n += 1u32
+        if len > 64u32 {
+            if len.to_u64() <= wire.PACKET_MAX_PAYLOAD_BYTES && buf[0u64] == S2C_WORKSHOP && !sl[0u64].has_server
+                && sl[0u64].link.ticket != 0u32 && marrow.Ui.gui_screen_id() == TC_SCREEN_NODE.to_u32() {
+                let frame = Vec.filled<u8>(len.to_u64(), 0u8)
+                if marrow.Net.recv_seq(ch, meta.seq, mut frame.view_of_mut()) is .Some(_) {
+                    let _ = apply_workshop_frame(mut sl[0u64], frame.view_of())
+                }
+                continue
+            }
+        }
+        if marrow.Net.recv_seq(ch, meta.seq, mut buf).is_none() || len > 64u32 { continue }
         if len == 16u32 && buf[0u64] == S2C_PRACTICE && sl[0u64].screen.kind == .Book {
             if decode_practice_view(buf[0u64..16u64]) is .Some(page) { sl[0u64].screen.training = page }
         } else if len >= 1u32 && buf[0u64] == S2C_OPEN_CONFIG {
@@ -2816,7 +2847,6 @@ pub fn on_net_s2c() needs { marrow.Core, marrow.Net, marrow.Ui } {
             let page = if len == 6u32 { wire.get_u32_le(buf, 2u64) } else { 0u32 }
             open_book_screen(mut sl[0u64], buf[1u64], page)
         }
-        n += 1u32
     }
 }
 

@@ -1,0 +1,285 @@
+namespace tinkersconstruct
+
+// The server accepts only an interest token and the last visible digest.
+// Cursor, result, price and permissions always come from the sender's session.
+priv const S2C_WORKSHOP: u8 = 4u8
+priv const VIEW_CHANNEL: u32 = 0x5443_5631u32
+
+pub struct WorkshopLink {
+    pub view: TcWorld
+    pub ticket: u32
+    pub known: u64
+    pub next_poll: u64
+}
+
+pub fn WorkshopLink.new() -> WorkshopLink {
+    WorkshopLink { view: TcWorld.new(), ticket: 0u32, known: 0u64, next_poll: 0u64 }
+}
+
+// Only the open node and an authorized side chest expose slots. A neighboring
+// tab needs its identity, while a fuel source needs only its tank and burn time.
+priv fn project_node(mut view: TcWorld, node: TcNode, slots: bool, gauge: bool) {
+    let n = TcNode.new(node.pos, node.block_hash, node.kind, node.facing, 0i64, node.is_scorched, node.is_fuel_tank)
+    if slots {
+        n.items.clear()
+        let i = 0u64
+        while i < node.items.len() {
+            n.items.push(node.items[i])
+            i += 1u64
+        }
+        n.sel_idx = node.sel_idx
+        n.melt_prog.clear()
+        i = 0u64
+        while i < node.melt_prog.len() { n.melt_prog.push(node.melt_prog[i]); i += 1u64 }
+        n.fuel_tanks = node.fuel_tanks
+        n.fuel_tank_count = node.fuel_tank_count
+        n.in_structure = node.in_structure
+        n.filter_fluid = node.filter_fluid
+        n.tool_forge = node.tool_forge
+    }
+    if gauge {
+        n.tank = node.tank
+        n.fuel_ticks = node.fuel_ticks
+        n.fuel_total = node.fuel_total
+        n.fuel_fluid = node.fuel_fluid
+        n.fuel_temp = node.fuel_temp
+    }
+    let _ = view.put(move n)
+}
+
+priv fn project_gauge(mut view: TcWorld, w: TcWorld, pos: BlockCoord) {
+    if view.find(pos).is_some() { return }
+    let .Some(i) = w.find(pos) else { return }
+    if w.nodes[i].kind == .Tank || w.nodes[i].kind == .Heater || w.nodes[i].tank.capacity > 0i64 {
+        project_node(mut view, w.nodes[i], false, true)
+    }
+}
+
+priv fn workshop_projection(w: TcWorld, ni: u64, sc: TcScreen) -> TcWorld needs { marrow.WorldRead } {
+    let view = TcWorld.new()
+    project_node(mut view, w.nodes[ni], true, true)
+    let k = w.nodes[ni].kind
+    if node_is_station_tab(k) {
+        let tabs = find_connected_stations(w, sc.pos)
+        let t = 1u64
+        while t < tabs.len() {
+            let pos = tabs[t].0
+            if workshop_access(sc.player_id, pos) && w.find(pos) is .Some(i) {
+                let side = sc.has_side_chest && pos == sc.side_chest_pos && side_chest_index(w, pos).is_some()
+                project_node(mut view, w.nodes[i], side, false)
+            }
+            t += 1u64
+        }
+    } else if k == .Melter || k == .Alloyer {
+        project_gauge(mut view, w, sc.pos.offset(0i32, -1i32, 0i32))
+        if k == .Alloyer {
+            let d = 2u8
+            while d <= 5u8 { project_gauge(mut view, w, sc.pos.step(d)); d += 1u8 }
+        }
+    } else if vessel_controller(k) {
+        let t = 0u64
+        while t < w.nodes[ni].fuel_tank_count.to_u64() && t < 16u64 {
+            project_gauge(mut view, w, w.nodes[ni].fuel_tanks[t])
+            t += 1u64
+        }
+    }
+    view
+}
+
+priv fn put_view_stack(mut b: std.bytes.Bytes, item: TcStack) {
+    b.push_u64_le(item.item_hash)
+    b.push_u32_le(item.meta_id)
+    b.push_u16_le(item.max_stack)
+    put_i32(mut b, item.count)
+}
+
+priv fn get_view_stack(raw: [u8], at: u64) -> Option<TcStack> {
+    let key = wire.get_u64_le(raw, at)
+    let mid = wire.get_u32_le(raw, at + 8u64)
+    let limit = wire.get_u16_le(raw, at + 12u64)
+    let count = wire.get_u32_le(raw, at + 14u64)
+    if key == 0u64 && mid == 0u32 && count == 0u32 { return .Some(TcStack.empty()) }
+    if key == 0u64 || mid == META_INVALID || count == 0u32 || count > 99u32 || limit == 0u16 { return .None }
+    .Some(TcStack.new(key, mid, limit, count.to_i32()))
+}
+
+priv fn workshop_frame(st: TcLiveState, ni: u64, ticket: u32) -> Vec<u8> needs { marrow.WorldRead } {
+    let view = workshop_projection(st.world, ni, st.screen)
+    let preview = if view.nodes[0u64].kind == .CraftingStation { st.screen.craft_preview } else { st.screen.station_preview }
+    let extras = [st.screen.carried, preview]
+    let .Some(metas) = export_components(view, st.world.components, extras, marrow.BULK_MAX_S2C_BYTES.to_u64()) else { return Vec.new<u8>() }
+    let body = encode_world_save(view, metas)
+    let msg = st.screen.station_msg.len()
+    let need = st.world.nodes[ni].melt_need.len()
+    let size = 87u64 + msg + need * 4u64 + body.len()
+    if msg > 1024u64 || need > MAX_SMELTERY_SLOTS.to_u64() || body.is_empty() || size > marrow.BULK_MAX_S2C_BYTES.to_u64() { return Vec.new<u8>() }
+    let b = std.bytes.Bytes.with_capacity(size)
+    b.push_byte(S2C_WORKSHOP)
+    b.push_u32_le(ticket)
+    b.push_u32_le(st.screen.session_id)
+    b.push_u32_le(st.screen.player_id)
+    b.push_u16_le(st.screen.quote.id)
+    b.push_byte(st.screen.swap_target)
+    let mark = st.screen.stamp.proposed ?? MakerMark.flat(0u64)
+    let side = st.screen.has_side_chest && side_chest_index(view, st.screen.side_chest_pos).is_some()
+    b.push_byte((if side { 1u8 } else { 0u8 }) | (if st.screen.has_preview_stats { 2u8 } else { 0u8 })
+        | (if st.screen.stamp.proposed.is_some() { 4u8 } else { 0u8 }) | (if mark.raised { 8u8 } else { 0u8 }))
+    b.push_byte(st.world.nodes[ni].mb_error)
+    b.push_byte(st.world.nodes[ni].shape.quality)
+    b.push_u32_le(st.world.nodes[ni].shape.volume)
+    b.push_u64_le(mark.bits)
+    put_coord(mut b, if side { st.screen.side_chest_pos } else { st.screen.pos })
+    put_view_stack(mut b, st.screen.carried)
+    put_view_stack(mut b, preview)
+    b.push_u16_le(msg.to_u16())
+    b.push_u16_le(need.to_u16())
+    b.push_bytes(st.screen.station_msg)
+    let i = 0u64
+    while i < need { put_i32(mut b, st.world.nodes[ni].melt_need[i]); i += 1u64 }
+    b.push_bytes(body.view_of())
+    std.bytes.Bytes.into_vec(move b)
+}
+
+// Decode into a temporary world. A partial frame or a refused client patch
+// leaves the previous view, result and local editor together.
+priv fn apply_workshop_frame(mut st: TcLiveState, raw: [u8]) -> bool needs { marrow.Ui, marrow.WorldRead } {
+    if st.has_server || st.link.ticket == 0u32 || raw.len() < 87u64 || raw.len() > marrow.BULK_MAX_S2C_BYTES.to_u64()
+        || raw[0u64] != S2C_WORKSHOP || wire.get_u32_le(raw, 1u64) != st.link.ticket { return false }
+    let sid = wire.get_u32_le(raw, 5u64)
+    let pid = wire.get_u32_le(raw, 9u64)
+    let flags = raw[16u64]
+    let msg = wire.get_u16_le(raw, 83u64).to_u64()
+    let needs_len = wire.get_u16_le(raw, 85u64).to_u64()
+    let start = 87u64 + msg + 4u64 * needs_len
+    if sid == 0u32 || pid == 0u32 || flags > 15u8 || msg > 1024u64 || start >= raw.len()
+        || needs_len > MAX_SMELTERY_SLOTS.to_u64() { return false }
+    let .Some(carried) = get_view_stack(raw, 47u64) else { return false }
+    let .Some(preview) = get_view_stack(raw, 65u64) else { return false }
+    let text = try { std.text.from_utf8_slice(raw[87u64..(87u64 + msg)])? } catch { std.Malformed { .. } => return false }
+    let .Some(dec) = decode_nodes(raw[start..raw.len()], 17u32) else { return false }
+    if dec.world.nodes.is_empty() || !dec.world.pending_drops.is_empty() || !dec.world.book_given.is_empty()
+        || dec.world.nodes[0u64].melt_need.len() != needs_len { return false }
+    let pos = dec.world.nodes[0u64].pos
+    let side = get_coord(raw, 31u64)
+    let k = dec.world.nodes[0u64].kind
+    if (flags & 1u8) != 0u8 && (k != .CraftingStation || side_chest_index(dec.world, side).is_none()) { return false }
+    dec.world.nodes[0u64].mb_error = raw[17u64]
+    dec.world.nodes[0u64].shape.quality = raw[18u64]
+    dec.world.nodes[0u64].shape.volume = wire.get_u32_le(raw, 19u64)
+    let i = 0u64
+    while i < needs_len {
+        dec.world.nodes[0u64].melt_need[i] = u32_to_i32_bits(wire.get_u32_le(raw, 87u64 + msg + 4u64 * i))
+        i += 1u64
+    }
+    let remap = Map.new<u32, u32>()
+    i = 0u64
+    while i < dec.metas.len() {
+        let mid = marrow.Ui.component_intern_client(dec.metas[i].1.view_of())
+        if mid == META_INVALID { return false }
+        let _ = remap.insert(dec.metas[i].0, mid)
+        i += 1u64
+    }
+    if !remap_inventory(mut dec.world, remap) || !remap_stack(mut carried, remap) || !remap_stack(mut preview, remap) { return false }
+    if st.screen.session_id != sid || st.screen.pos != pos { st.screen = TcScreen.closed() }
+    st.screen.kind = .Node
+    st.screen.saw_open = true
+    st.screen.player_id = pid
+    st.screen.session_id = sid
+    st.screen.pos = pos
+    st.screen.quote.id = wire.get_u16_le(raw, 13u64)
+    st.screen.swap_target = raw[15u64]
+    st.screen.carried = carried
+    st.screen.has_side_chest = (flags & 1u8) != 0u8
+    st.screen.side_chest_pos = side
+    st.screen.stamp.proposed = if (flags & 4u8) != 0u8 {
+        .Some(MakerMark { bits: wire.get_u64_le(raw, 23u64), raised: (flags & 8u8) != 0u8 })
+    } else { .None }
+    st.screen.station_msg = text
+    if k == .CraftingStation { st.screen.craft_preview = preview }
+    else { st.screen.station_preview = preview }
+    st.screen.has_preview_stats = false
+    if (flags & 2u8) != 0u8 && !dec.world.nodes[0u64].items.is_empty() {
+        let item = if preview.is_empty() { dec.world.nodes[0u64].items[0u64] } else { preview }
+        if st.cat.tool_by_hash.lookup(item.item_hash) is .Some(ti) {
+            st.screen.preview_td = read_tool_meta(st.cat, ti, item.meta_id)
+            st.screen.preview_tool_idx = ti
+            st.screen.has_preview_stats = true
+        }
+    }
+    st.link.view = dec.world
+    st.link.known = workshop_digest(raw)
+    advance_ticket(mut st)
+    true
+}
+
+// Ticket bytes change on acknowledgement, even if the visible contents do not.
+priv fn workshop_digest(raw: [u8]) -> u64 {
+    std.hash.xxh64(raw[5u64..raw.len()], 0u64)
+}
+
+priv fn advance_ticket(mut st: TcLiveState) {
+    st.link.ticket = st.next_sid
+    st.next_sid += 1u32
+    if st.next_sid == 0u32 { st.next_sid = 1u32 }
+}
+
+// Marrow's packet arena is smaller than the full network envelope. Let the
+// host pace large component tables instead of splitting item definitions.
+priv fn publish_workshop(mut st: TcLiveState, ni: u64, ticket: u32, known: u64) needs { marrow.Net, marrow.WorldRead } {
+    if st.screen.bulk_ticket == ticket && st.server_tick < st.screen.bulk_retry { return }
+    let frame = workshop_frame(st, ni, ticket)
+    if frame.is_empty() || (known != 0u64 && known == workshop_digest(frame.view_of())) { return }
+    let pid = st.screen.player_id
+    if frame.len() <= wire.PACKET_MAX_PAYLOAD_BYTES {
+        let _ = marrow.Net.send_player(pid, st.net_ch, frame.view_of())
+    } else if marrow.Net.bulk_send_player(pid, VIEW_CHANNEL, 0u8, marrow.BULK_FLAG_CANCEL_ON_DIM, frame.view_of()) != 0u64 {
+        st.screen.bulk_ticket = ticket
+        st.screen.bulk_retry = st.server_tick + 200u64
+    }
+}
+
+priv fn receive_large_workshop(mut st: TcLiveState) needs { marrow.Ui, marrow.Net, marrow.WorldRead } {
+    let events = [marrow.bulk_event_empty(); 4]
+    let count = marrow.Net.bulk_poll(mut events)
+    let i = 0u64
+    while i < count.to_u64() {
+        let ev = events[i]
+        if ev.kind == marrow.BULK_EVENT_RX_READY && ev.channel == VIEW_CHANNEL && ev.peer_id == 0u32
+            && ev.len <= marrow.BULK_MAX_S2C_BYTES {
+            let frame = Vec.filled<u8>(ev.len.to_u64(), 0u8)
+            if marrow.Net.bulk_take(ev.id, mut frame.view_of_mut()) == ev.len.to_i64() {
+                let _ = apply_workshop_frame(mut st, frame.view_of())
+            }
+        }
+        i += 1u64
+    }
+}
+
+// A late packet cannot reopen the window or replace an integrated server's state.
+priv fn service_remote_workshop(mut st: TcLiveState) -> bool needs { marrow.Ui, marrow.Net, marrow.WorldRead } {
+    if st.has_server { return false }
+    let open = marrow.Ui.gui_screen_open() && marrow.Ui.gui_screen_id() == TC_SCREEN_NODE.to_u32()
+    if !open || (st.screen.kind == .Node && st.screen.close_req) {
+        if st.screen.kind == .Node {
+            let close = encode_c2s(.Close { session_id: st.screen.session_id })
+            if !marrow.Net.send_server(st.net_ch, close.view_of()) { return true }
+            st.screen = TcScreen.closed()
+            if open { let _ = marrow.Ui.close_local_screen() }
+        }
+        if st.link.ticket != 0u32 {
+            let _ = marrow.Net.bulk_subscribe(VIEW_CHANNEL, false)
+            st.link = WorkshopLink.new()
+        }
+        return false
+    }
+    if st.link.ticket == 0u32 {
+        advance_ticket(mut st)
+        let _ = marrow.Net.bulk_subscribe(VIEW_CHANNEL, true)
+    }
+    receive_large_workshop(mut st)
+    if st.client_tick >= st.link.next_poll {
+        let query = encode_c2s(.View { ticket: st.link.ticket, known: st.link.known })
+        if marrow.Net.send_server(st.net_ch, query.view_of()) { st.link.next_poll = st.client_tick + 5u64 }
+    }
+    true
+}
