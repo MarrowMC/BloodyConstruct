@@ -11,6 +11,23 @@ priv fn arrow_entity(cat: TcCatalog, item: u64, cross: bool) -> u64 {
     if family == "arrow" { tc_hash("arrow") } else if cross && family == "bolt" { tc_hash("bolt") } else { 0u64 }
 }
 
+priv fn ballista_active(cat: TcCatalog, ti: u16, td: ToolData) -> bool {
+    cat.tools[ti.to_u64()].behavior == "longbow"
+        && tool_mod_level(cat, ti, td, find_mod_or_none(cat.mod_by_hash, "ballista")) != 0u8
+}
+
+// The ordinary gear exchange has already checked the item's nesting rules.
+// An inactive Ballista must still permit extraction of previously stored tools.
+priv fn ballista_deposit(cat: TcCatalog, c: marrow.ItemStackClickContext) -> bool needs { marrow.WorldRead } {
+    if c.other_count != 1u32 || !empty_projectile_storage(c.other_meta_id) { return false }
+    let .Some(ti) = cat.tool_by_hash.lookup(c.self_item_hash) else { return false }
+    let .Some(tool) = ballista_tool(cat, c.other_item_hash) else { return false }
+    let td = read_tool_meta(cat, ti, c.self_meta_id)
+    if td.broken || td.unreadable || tool_has_missing_ids(td) || !ballista_active(cat, ti, td) { return false }
+    let stack = TcStack.new(c.other_item_hash, c.other_meta_id, 1u16, 1i32)
+    ballista_round(cat, tool, 0u16, true, stack) is .Ready { .. }
+}
+
 priv fn bow_ammo(cat: TcCatalog, pid: u32, hand: u16, ti: u16, td: ToolData) -> AmmoChoice needs { marrow.WorldRead, marrow.WorldWrite, marrow.Data } {
     let cross = crossbow_family(cat.tools[ti.to_u64()].behavior)
     if cross {
@@ -21,6 +38,7 @@ priv fn bow_ammo(cat: TcCatalog, pid: u32, hand: u16, ti: u16, td: ToolData) -> 
         }
     }
     let bare = tool_mod_level(cat, ti, td, find_mod_or_none(cat.mod_by_hash, "barebow")) > 0u8
+    let ballista = ballista_active(cat, ti, td)
     let layout = gear_storage(cat, ti, td)
     let rows = [marrow.container_slot_empty(); 25]
     let n = 0u64
@@ -32,18 +50,18 @@ priv fn bow_ammo(cat: TcCatalog, pid: u32, hand: u16, ti: u16, td: ToolData) -> 
     // displaces a specialty projectile handled by the native launcher.
     let trick = n > 0u64 && rows[0u64].slot.to_u64() < layout.main
         && tool_mod_level(cat, ti, td, find_mod_or_none(cat.mod_by_hash, "trick_quiver")) != 0u8
+        && (ballista || ballista_tool(cat, rows[0u64].item_hash).is_none())
     let dry = bare
     if !trick && !bare {
-        if cat.tools[ti.to_u64()].behavior == "longbow"
-            && tool_mod_level(cat, ti, td, find_mod_or_none(cat.mod_by_hash, "ballista")) != 0u8
-            && held_ballista(cat, pid, hand) is .Some(choice) { return move choice }
+        if ballista && held_ballista(cat, pid, hand) is .Some(choice) { return move choice }
         let choice = first_ammo(cat, pid, hand, cross)
         let .Empty { exhausted } = choice else { return move choice }
         dry = exhausted
     }
     let i = 0u64
     if !trick {
-        while i < n && rows[i].slot.to_u64() < BULK_START { i += 1u64 }
+        while i < n && (rows[i].slot.to_u64() < BULK_START
+            || (!ballista && ballista_tool(cat, rows[i].item_hash).is_some())) { i += 1u64 }
         if i < n && tool_mod_level(cat, ti, td, find_mod_or_none(cat.mod_by_hash, "bulk_quiver")) == 0u8 { i = n }
     }
     if i == n {
@@ -53,8 +71,14 @@ priv fn bow_ammo(cat: TcCatalog, pid: u32, hand: u16, ti: u16, td: ToolData) -> 
     let row = rows[i]
     let entity = arrow_entity(cat, row.item_hash, cross)
     let limit = cat.max_stack_of(row.item_hash)
-    if entity == 0u64 || row.count > limit.to_u32() || trick && row.count > 32u32 { return .Refuse }
+    if row.count > limit.to_u32() || trick && row.count > 32u32 { return .Refuse }
     let stack = TcStack.new(row.item_hash, row.meta_id, limit, row.count.to_i32())
+    if entity == 0u64 {
+        if !ballista || !storage_accepts(cat.tools[ti.to_u64()].item_hash, row.item_hash, row.meta_id, row.count)
+            || !empty_projectile_storage(row.meta_id) { return .Refuse }
+        let .Some(tool) = ballista_tool(cat, row.item_hash) else { return .Refuse }
+        return ballista_round(cat, tool, row.slot, true, stack)
+    }
     .Ready { ammo: RangedAmmo {
         slot: row.slot, quiver: true, stack, entity,
         tool: cat.tool_by_hash.lookup(row.item_hash) ?? IDX_NONE_U16, supply: .None,
