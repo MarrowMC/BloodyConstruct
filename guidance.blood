@@ -1,5 +1,14 @@
 namespace tinkersconstruct
 
+/// A bundle limit is space for shots. Only the loose batch is produced by assembly.
+@derive(Copy, Eq)
+pub enum GuideAmmo {
+    Equipment
+    NeedCore
+    Loose { count: i32 }
+    Bind { count: i32, limit: i32, cast_shaft: u16 }
+}
+
 /// A handbook preview is an ordinary station quote plus a typed Echo recipe.
 /// Keep the published recipe to compare saved quantities after a pack change.
 pub struct GuideQuote {
@@ -12,6 +21,7 @@ pub struct GuideQuote {
     pub materials: [u16; 5]
     pub tool: u16
     pub luck: bool
+    pub ammo: GuideAmmo
 }
 
 priv fn guide_ref(id: str, kind: str) -> echo.Ref {
@@ -28,8 +38,7 @@ priv fn guide_row(cat: TcCatalog, pi: u16, mi: u16, slot: u64) -> echo.Material 
     echo.Material { item: .Some(move key), name, quantity: cat.parts[part].cost.to_u32() }
 }
 
-/// Run assembly and any chosen payment through the real station without a write capability.
-pub fn quote_guide(cat: TcCatalog, cfg: TcConfig, ti: u16, mats: [u16; 5], luck: bool) -> Result<GuideQuote, str> {
+priv fn guide_assembly(cat: TcCatalog, cfg: TcConfig, ti: u16, mats: [u16; 5]) -> Result<StationEval, str> {
     let tool = ti.to_u64()
     if tool >= cat.tools.len() { return .Err("Equipment unavailable") }
     let count = cat.tools[tool].part_count.to_u64()
@@ -37,7 +46,6 @@ pub fn quote_guide(cat: TcCatalog, cfg: TcConfig, ti: u16, mats: [u16; 5], luck:
     let slots = [TcStack.empty(); 6]
     let parts = [IDX_NONE_U16; 6]
     let blank = [IDX_NONE_U16; 6]
-    let rows = Vec.new<echo.Material>()
     let i = 0u64
     while i < count {
         let pi = cat.tools[tool].parts[i]
@@ -45,15 +53,73 @@ pub fn quote_guide(cat: TcCatalog, cfg: TcConfig, ti: u16, mats: [u16; 5], luck:
         let h = cat.parts[pi.to_u64()].item_hash
         slots[i + 1u64] = TcStack.new(h, 0u32, cat.max_stack_of(h), 1i32)
         parts[i + 1u64] = mats[i]
-        rows.push(guide_row(cat, pi, mats[i], i))
         i += 1u64
     }
     let anvil = (cat.tools[tool].flags & 1u32) != 0u32
-    let base = ToolData.default_for(cat, ti)
+    let base = ToolData.from_mats([IDX_NONE_U16; 5], 0u8)
     let built = eval_tinker_station(cat, cfg, anvil, slots, base, parts, blank, "")
     if !built.ok { return .Err(built.message.clone()) }
     if built.tool_idx != ti { return .Err("Ambiguous station recipe") }
-    let td = ToolData.clone_of(built.tool_data)
+    .Ok(move built)
+}
+
+priv fn guide_needs_core(cat: TcCatalog, tool: u64) -> bool {
+    tool < cat.tools.len() && cat.tools[tool].behavior == "bolt" && cat.tools[tool].part_count == 2u8
+        && cat.part_by_hash.lookup(tc_hash("bolt_core")) == .Some(cat.tools[tool].parts[0u64])
+}
+
+priv fn guide_ammo(cat: TcCatalog, tool: u64, td: ToolData, count: i32) -> GuideAmmo {
+    if bundle_hash(cat.tools[tool].item_hash) == 0u64 { return .Equipment }
+    if td.mat_count == 2u8 && guide_needs_core(cat, tool) { return .NeedCore }
+    let bolt = cat.tools[tool].behavior == "bolt"
+    let .Some(cap) = ammo_capacity(cat, tool, td) else { return .Loose { count } }
+    let cast_shaft = if bolt { td.mats[2u64] } else { IDX_NONE_U16 }
+    .Bind { count, limit: cap.shots, cast_shaft }
+}
+
+/// Run assembly and any chosen payment through the real station without a write capability.
+pub fn quote_guide(cat: TcCatalog, cfg: TcConfig, ti: u16, mats: [u16; 5], luck: bool) -> Result<GuideQuote, str> {
+    match guide_assembly(cat, cfg, ti, mats) {
+        .Err(msg) => .Err(move msg),
+        .Ok(built) => guide_plan(cat, cfg, mats, luck, move built),
+    }
+}
+
+// The guide never substitutes a default shaft for the material sealed into
+// a bolt core. A valid matching core completes the same quote as the station.
+priv fn guide_with_cores(cat: TcCatalog, cfg: TcConfig, desk: GuideDesk) -> Result<GuideQuote, str> needs { marrow.WorldRead } {
+    let built = match guide_assembly(cat, cfg, desk.tool, desk.mats) {
+        .Err(msg) => return .Err(move msg),
+        .Ok(result) => move result,
+    }
+    let pi = cat.tools[desk.tool.to_u64()].parts[0u64]
+    let slots = [TcStack.empty(); 6]
+    for mid in desk.cores {
+        if mid == 0u32 { continue }
+        let (head, grade) = part_details(cat, pi, mid)
+        if head != desk.mats[0u64] { continue }
+        slots[1u64] = TcStack.new(tc_hash("bolt_core"), mid, cat.max_stack_of(tc_hash("bolt_core")), 1i32)
+        if finish_composite_parts(cat, slots, mut built) {
+            built.tool_data.qualities[0u64] = grade
+            break
+        }
+    }
+    guide_plan(cat, cfg, desk.mats, desk.luck, move built)
+}
+
+priv fn guide_plan(cat: TcCatalog, cfg: TcConfig, mats: [u16; 5], luck: bool, move built: StationEval) -> Result<GuideQuote, str> {
+    let ti = built.tool_idx
+    let tool = ti.to_u64()
+    let anvil = (cat.tools[tool].flags & 1u32) != 0u32
+    let blank = [IDX_NONE_U16; 6]
+    let rows = Vec.new<echo.Material>()
+    let i = 0u64
+    while i < cat.tools[tool].part_count.to_u64() {
+        rows.push(guide_row(cat, cat.tools[tool].parts[i], mats[i], i))
+        i += 1u64
+    }
+    let count = built.out_count
+    let td = move built.tool_data
     if luck {
         let lapis = full_hash("minecraft:lapis_lazuli")
         let .Some(cost) = payment_recipe(cat, cfg.progression, tool_cat_mask(cat, ti), lapis) else {
@@ -96,7 +162,8 @@ pub fn quote_guide(cat: TcCatalog, cfg: TcConfig, ti: u16, mats: [u16; 5], luck:
     if plan.choose(offers, recipe).is_err() { return .Err("Recipe unavailable") }
     .Ok(GuideQuote {
         plan: move plan, offers: move offers, stats: compute_tool_stats(cat, ti, td),
-        stock: compute_tool_stats(cat, ti, base), tool: ti, materials: mats, anvil, luck,
+        stock: compute_tool_stats(cat, ti, ToolData.default_for(cat, ti)), tool: ti, materials: mats, anvil, luck,
+        ammo: guide_ammo(cat, tool, td, count),
         layers: build_tool_item_layers(cat, ti, td, false),
     })
 }
@@ -109,6 +176,8 @@ pub struct GuideDesk {
     pub search_text: str
     pub search_error: str
     pub previews: Vec<GuideQuote>
+    /// Last visible core component IDs, in inventory order. Never saved with a plan.
+    pub cores: [u32; 36]
     pub queued: Vec<echo.Plan>
     pub remove: bool
     pub selected: u64
@@ -126,7 +195,7 @@ pub fn GuideDesk.new() -> GuideDesk {
     GuideDesk {
         owner: "".clone(), books: Vec.new<echo.Projects>(), search: Vec.new<echo.Reader>(),
         search_text: "".clone(), search_error: "".clone(),
-        previews: Vec.new<GuideQuote>(),
+        previews: Vec.new<GuideQuote>(), cores: [0u32; 36],
         queued: Vec.new<echo.Plan>(), remove: false, selected: 0u64, tool: IDX_NONE_U16,
         mats: [IDX_NONE_U16; 5], luck: false, notice: "".clone(), blocked: false,
         show_hud: true, dirty: true, policy: Progression.defaults(),
