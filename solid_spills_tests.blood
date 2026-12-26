@@ -1,0 +1,123 @@
+namespace tinkersconstruct
+
+test "Solid spills return one brick per paid quarter bucket and queue host-refused drops only once" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    let at = marrow.Vec3d { x: 8.5, y: 64.0, z: 7.0 }
+    let cow = marrow.sim_add_entity(sim, "minecraft:cow", 0i32, at, 0.5f32, 1.5f32, 20.0f32)
+    provide { marrow.SimHost(sim) } {
+        let state = TcLiveState.new_boxed()
+        let v = std.Box.view_of_mut<TcLiveState>(mut state)
+        v[0u64].save_blocked = false
+        let _ = mining_equip(v[0u64].cat, "swasher", 0i32)
+        let held = sh_to_stack(v[0u64].cat, marrow.WorldRead.player_slot_get(1u32, 0u16))
+        let clay = FluidStack.new(tc_hash("molten_clay"), 249i64)
+        assert spill_remaining(mut v[0u64], held, cow, clay, 1i64) == 0i64
+        assert marrow.sim_dropped_items_ex(sim).is_empty()
+        clay.amount = 750i64
+        assert spill_remaining(mut v[0u64], held, cow, clay, 2i64) == 250i64
+        let drops = marrow.sim_dropped_items_ex(sim)
+        assert drops.len() == 1u64 && drops[0u64].stack.amount == 2i64
+        assert drops[0u64].stack.key.bits == full_hash("minecraft:brick")
+        let liquid = FluidStack.new(tc_hash("seared_stone"), 250i64)
+        let hit = glass_block_hit(sim, v[0u64].cat, liquid.fluid_hash)
+        hit.item_meta_id = with_tool_fluid(v[0u64].cat, hit.item_meta_id, liquid)
+        hit.kind = marrow.PROJ_EV_POST_HURT
+        hit.target = cow
+        marrow.sim_set_faults(sim, marrow.SimFaultConfig.fail_next(marrow.SIM_FAULT_DROP_ITEM, 1u16))
+        projectile_contact(mut v[0u64], hit)
+        projectile_contact(mut v[0u64], hit)
+        assert v[0u64].world.pending_drops.len() == 1u64
+        assert v[0u64].world.pending_drops[0u64].stack.item_hash == tc_hash("seared_brick")
+        assert shot_state(hit.projectile) == .Some(SMASH_SPENT)
+        assert marrow.sim_dropped_items_ex(sim).len() == 1u64
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut host: marrow.SimState| {
+            assert host.automation.damage_ex_calls.len() == 3u64
+            assert host.automation.damage_ex_calls[1u64].amount == 4.0f32
+            assert host.automation.damage_ex_calls[2u64].amount == 3.0f32
+            assert host.automation.damage_ex_calls[2u64].damage_type == tc_hash("spilling_impact_ranged")
+        })
+    }
+}
+
+test "Solid spills choose a pane, slab or full block at the generated threshold with no hand payment" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    provide { marrow.SimHost(sim) } {
+        let state = TcLiveState.new_boxed()
+        let v = std.Box.view_of_mut<TcLiveState>(mut state)
+        v[0u64].save_blocked = false
+        let sid = 903u32
+        for row in [("liquid_soul", 250i64, "tconstruct:soul_glass_pane"),
+                    ("molten_glass", 750i64, "tconstruct:clear_glass_pane"),
+                    ("molten_obsidian", 1000i64, "minecraft:obsidian"),
+                    ("molten_clay", 500i64, "minecraft:brick_slab"),
+                    ("seared_stone", 999i64, "tconstruct:seared_bricks_slab"),
+                    ("scorched_stone", 1000i64, "tconstruct:scorched_bricks")] {
+            let id = tc_hash(row.0)
+            let amount = row.1
+            let item = full_hash(row.2)
+            assert spill_unit(v[0u64].cat, id) == 250i64 && block_dose(v[0u64].cat, id)
+            marrow.sim_register_block_state(sim, sid, row.2, true, 0u32, 1.0f32, [])
+            marrow.sim_set_block_placement(sim, 0i32, 8i32, 65i32, 7i32, 1u8, item, .Some(sid))
+            let hit = glass_block_hit(sim, v[0u64].cat, id)
+            let dose = FluidStack.new(id, amount)
+            marrow.sim_set_player_may_interact(sim, 1u32, 0i32, 8i32, 65i32, 7i32, false)
+            assert !release_smashing(mut v[0u64], hit, dose, false)
+            assert shot_state(hit.projectile) == .Some(0u16)
+            marrow.sim_set_player_may_interact(sim, 1u32, 0i32, 8i32, 65i32, 7i32, true)
+            assert release_smashing(mut v[0u64], hit, dose, false)
+            assert marrow.WorldRead.get_block(0i32, 8i32, 65i32, 7i32) == sid
+            marrow.WorldWrite.set_block(0i32, 8i32, 65i32, 7i32, 0u32)
+            assert release_smashing(mut v[0u64], hit, dose, false)
+            assert marrow.WorldRead.get_block(0i32, 8i32, 65i32, 7i32) == 0u32
+            sid += 1u32
+        }
+        let clay = tc_hash("molten_clay")
+        let short = glass_block_hit(sim, v[0u64].cat, clay)
+        assert !release_smashing(mut v[0u64], short, FluidStack.new(clay, 249i64), false)
+        assert release_smashing(mut v[0u64], short, FluidStack.new(clay, 250i64), false)
+        let drops = marrow.sim_dropped_items_ex(sim)
+        assert drops.len() == 1u64 && drops[0u64].stack.key.bits == full_hash("minecraft:brick")
+        assert marrow.stack_handle_is_empty(marrow.WorldRead.player_slot_get(1u32, HK_OFFHAND_SLOT))
+    }
+}
+
+test "Solid spills from a cannon use the synthetic actor and a full paid slab without consulting Ichor stock" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    provide { marrow.SimHost(sim) } {
+        let state = TcLiveState.new_boxed()
+        let v = std.Box.view_of_mut<TcLiveState>(mut state)
+        v[0u64].save_blocked = false
+        let p = BlockCoord.new(0i32, 8i32, 64i32, 8i32)
+        let cat = TcCatalog.build()
+        let n = TcNode.new(p, tc_hash("scorched_fluid_cannon"), .Tank, 2u8, CAP_FLUID_CANNON, true, false)
+        assert n.tank.fill(tc_hash("scorched_stone"), 600i64, false) == 600i64
+        let stock = marked_container(full_hash("minecraft:stone"), 3i32)
+        n.items[0u64] = stock
+        let ni = v[0u64].world.put(move n)
+        assert fire_cannon(mut v[0u64].world, cat, ni)
+        let spec = std.sync.Shared.with_mutex<marrow.SimState, marrow.ProjectileSpawnSpec>(sim, |mut host: marrow.SimState| -> marrow.ProjectileSpawnSpec {
+            host.entity_combat.projectiles[0u64].spec
+        })
+        assert v[0u64].world.nodes[ni].tank.total_mb() == 100i64
+        let hit = cannon_impact(sim, spec)
+        marrow.WorldWrite.set_block(0i32, 8i32, 64i32, 4i32, 600u32)
+        let placed = marrow.SyntheticActResult { status: marrow.SYNTH_STATUS_CONSUMED, main_hand: marrow.stack_handle_empty(),
+            overflow_count: 0u32, placed_state_id: 905u32 }
+        marrow.sim_set_next_synth_reply(sim, placed, [])
+        spit_contact(mut v[0u64], hit)
+        spit_contact(mut v[0u64], hit)
+        assert v[0u64].world.nodes[ni].items[0u64] == stock
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut host: marrow.SimState| {
+            assert host.automation.synth_calls.len() == 1u64
+            let req = host.automation.synth_calls[0u64]
+            assert req.held.key.bits == tc_hash("scorched_bricks_slab") && req.held.amount == 1i64
+            assert req.owner_uuid_hi == 0u64 && req.owner_uuid_lo == 0u64 && req.flags == marrow.SYNTH_FLAG_BLOCK_ITEM_ONLY
+        })
+    }
+}

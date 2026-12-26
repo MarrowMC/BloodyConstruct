@@ -162,6 +162,7 @@ priv enum SpillEffect {
     Skip
     Damage { owner: u32, damage: f32, melee: u64, ranged: u64 }
     Blast { owner: u32, burst: FluidBurst }
+    Bricks { item: u64, count: i32 }
     Extinguish
     Remove { id: u64, cost: i64 }
     Cure { cost: i64 }
@@ -188,6 +189,7 @@ priv fn SpillEffect.cost(effect: SpillEffect, dose: i64) -> i64 {
     match effect {
         .Skip => 0i64,
         .Extinguish => SPILL_UNIT,
+        .Bricks { item, count } => count.to_i64() * SOLID_DOSE,
         .Remove { id, cost } => cost,
         .Cure { cost } => cost,
         .Air { ticks, cost } => cost,
@@ -205,6 +207,7 @@ priv fn SpillEffect.apply(effect: SpillEffect, mut st: TcLiveState, victim: ai.E
             marrow.WorldWrite.apply_damage_ex(victim, source, damage, marrow.player_entity(owner), 0u32, 0u8)
         },
         .Blast { owner, burst } => burst.release(owner, target.dim, target.pos, projectile),
+        .Bricks { item, count } => cast_bricks(mut st, target.dim, target.pos, item, count),
         .Extinguish => marrow.WorldWrite.entity_set_fire(victim, 0i32),
         .Remove { id, cost } => marrow.WorldWrite.entity_effect_ex(victim.bits, id, 0i32, 0u8, 0u8),
         .Cure { cost } => cure_milk(st, victim),
@@ -229,17 +232,6 @@ priv fn spill_status(active: [marrow.EntityEffect], effect: u64, extra: i32) -> 
         }
     }
     .Status { id: effect, ticks: extra, amplifier: 0u8, flags: marrow.EFFECT_APPLY_SHOW_PARTICLES | marrow.EFFECT_APPLY_SHOW_ICON, cost: 0i64 }
-}
-
-// FoodData.eat truncates nutrition first, then converts the recipe's
-// saturation modifier into points. Marrow caps both against the new food bar.
-@budget(max_heap_allocs: 0)
-priv fn spill_food(id: u64) -> Option<(i64, f32)> {
-    if id == tc_hash("honey") { return .Some((1i64, 0.12f32)) }
-    if id == tc_hash("beetroot_soup") || id == tc_hash("mushroom_stew") { return .Some((1i64, 0.72f32)) }
-    if id == tc_hash("rabbit_stew") { return .Some((2i64, 0.60f32)) }
-    if id == tc_hash("meat_soup") { return .Some((2i64, 0.48f32)) }
-    .None
 }
 
 @budget(max_heap_allocs: 0)
@@ -271,21 +263,23 @@ priv fn spill_remove(active: [marrow.EntityEffect], id: u64, cost: i64) -> Spill
 
 priv fn spill_effects(cat: TcCatalog, pid: u32, victim: ai.EntityId, target: marrow.EntityInfo, fluid: FluidStack,
     limit: i64, shot: ai.EntityId) -> [SpillEffect; 4] needs { marrow.WorldRead } {
-    let id = fluid.fluid_hash
+    let kind = reaction(cat, fluid.fluid_hash)
     let dose = fluid.amount
-    if milk_fluid(cat, id) { return milk_dose(cat, victim, dose) }
-    if metal_spill(cat, id) is .Some(recipe) {
+    if kind is .Milk { return milk_dose(cat, victim, dose) }
+    if kind is .Solid { recipe } { return solid_effects(pid, victim, target, recipe, dose) }
+    if kind is .Metal { recipe } {
         return metal_effects(cat, pid, victim, target, recipe, dose, limit)
     }
     let result = [SpillEffect.Skip; 4]
-    if blast_spill(cat, id) is .Some(recipe) {
+    if kind is .Blast { recipe } {
         let .Some(burst) = recipe.dose(dose) else { return result }
         if spill_actor(pid, target.dim).is_some() && permitted_living(pid, target.dim, victim, false).is_some() {
             result[0u64] = .Blast { owner: pid, burst }
         }
         return result
     }
-    if cat.brew_effects.lookup(id) is .Some(brew) {
+    if kind is .Brew { index } {
+        let brew = cat.brew_effects[index.to_u64()]
         let effects = [marrow.entity_effect_empty(); 64]
         let count = marrow.WorldRead.entity_effects(victim, mut effects).to_u64()
         let i = 0u64
@@ -295,7 +289,7 @@ priv fn spill_effects(cat: TcCatalog, pid: u32, victim: ai.EntityId, target: mar
         }
         return result
     }
-    if id == full_hash("minecraft:water") {
+    if kind is .Water {
         // These four 26.4.1 types override LivingEntity.isSensitiveToWater.
         let kind = target.type_hash
         let enderman = kind == full_hash("minecraft:enderman")
@@ -309,9 +303,9 @@ priv fn spill_effects(cat: TcCatalog, pid: u32, victim: ai.EntityId, target: mar
         if dose >= SPILL_UNIT && (target.flags & marrow.ENTITY_FLAG_ON_FIRE) != 0u32 { result[1u64] = .Extinguish }
         return result
     }
-    if spill_food(id) is .Some((nutrition, modifier)) {
+    if kind is .Food { nutrition, modifier, honey } {
         result[0u64] = spill_meal(victim, target, (nutrition * dose / SPILL_UNIT).to_i32(), modifier)
-        if id == tc_hash("honey") && dose >= SPILL_UNIT {
+        if honey && dose >= SPILL_UNIT {
             let poison = full_hash("minecraft:poison")
             let effects = [marrow.entity_effect_empty(); 64]
             let count = marrow.WorldRead.entity_effects(victim, mut effects).to_u64()
@@ -319,10 +313,10 @@ priv fn spill_effects(cat: TcCatalog, pid: u32, victim: ai.EntityId, target: mar
         }
         return result
     }
-    let venom = id == tc_hash("venom")
-    let ichor = id == tc_hash("ichor")
-    let earth = id == tc_hash("earth_slime")
-    if !venom && !ichor && !earth && id != tc_hash("sky_slime") { return result }
+    let venom = kind is .Venom
+    let ichor = kind is .Ichor
+    let earth = kind is .Earth
+    if !venom && !ichor && !earth && !(kind is .Sky) { return result }
     let effects = [marrow.entity_effect_empty(); 64]
     let count = marrow.WorldRead.entity_effects(victim, mut effects).to_u64()
     let primary = if venom { full_hash("minecraft:poison") } else { full_hash("minecraft:slowness") }
@@ -348,16 +342,6 @@ priv fn spill_effects(cat: TcCatalog, pid: u32, victim: ai.EntityId, target: mar
         }
     }
     result
-}
-
-@budget(max_heap_allocs: 0)
-priv fn spill_unit(cat: TcCatalog, id: u64) -> i64 {
-    if blast_spill(cat, id) is .Some(recipe) { return recipe.unit() }
-    if milk_fluid(cat, id) { return MILK_DOSE }
-    if metal_spill(cat, id).is_some() { return METAL_DOSE }
-    if cat.brew_effects.contains(id) || id == full_hash("minecraft:water") || id == tc_hash("venom") || id == tc_hash("ichor")
-        || id == tc_hash("earth_slime") || id == tc_hash("sky_slime") || spill_food(id).is_some() { return SPILL_UNIT }
-    0i64
 }
 
 priv fn resolve_dose(cat: TcCatalog, pid: u32, victim: ai.EntityId, dim: i32, fluid: FluidStack, limit: i64, shot: ai.EntityId)
