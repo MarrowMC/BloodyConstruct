@@ -1,16 +1,75 @@
 namespace tinkersconstruct
 
-// Soil controls the block dropped when the grass dies. Foliage controls the
-// plants it grows. Keep both identities when a player seeds a different soil.
-priv fn slime_soil(name: str) -> Option<str> {
-    match name {
-        "minecraft:dirt" => .Some("vanilla"),
-        "tconstruct:earth_slime_dirt" => .Some("earth"),
-        "tconstruct:sky_slime_dirt" => .Some("sky"),
-        "tconstruct:ichor_slime_dirt" => .Some("ichor"),
-        "tconstruct:ender_slime_dirt" => .Some("ender"),
-        _ => .None,
+priv const SPAWN_SKY: u8 = 1u8
+priv const SPAWN_ENDER: u8 = 2u8
+priv const SLIMY_GRASS: u8 = 4u8
+priv const SLIMY_NYLIUM: u8 = 8u8
+priv const SLIME_SOILS: [str; 5] = ["vanilla", "earth", "sky", "ichor", "ender"]
+priv const SLIME_FOLIAGE: [str; 5] = ["earth", "sky", "blood", "ichor", "ender"]
+
+@derive(Copy)
+priv enum SlimeCover {
+    Other
+    Bare { soil: u8 }
+    Grown { soil: u8, plant: u8 }
+}
+
+@derive(Copy)
+pub struct SlimeSurface {
+    cover: SlimeCover
+    roles: u8
+}
+
+priv fn slime_dirt_name(soil: u8) -> str {
+    if soil == 0u8 { "minecraft:dirt".clone() } else { "tconstruct:${SLIME_SOILS[soil.to_u64()]}_slime_dirt" }
+}
+
+// Only native dirt and grass are converted. A pack block may support plants
+// or slimes without giving the mod permission to replace the block itself.
+priv fn load_slime_surfaces(mut cat: TcCatalog) -> Option<str> needs { marrow.Data } {
+    let i = 0u64
+    while i < SLIME_SOILS.len() {
+        let soil = i.to_u8()
+        cat.slime_surfaces.insert(full_hash(slime_dirt_name(soil)), SlimeSurface { cover: .Bare { soil }, roles: 0u8 })
+        let j = 0u64
+        while j < SLIME_FOLIAGE.len() {
+            let hash = tc_hash("${SLIME_FOLIAGE[j]}_${SLIME_SOILS[i]}_slime_grass")
+            cat.slime_surfaces.insert(hash, SlimeSurface { cover: .Grown { soil, plant: j.to_u8() }, roles: 0u8 })
+            j += 1u64
+        }
+        i += 1u64
     }
+    let members = [0u64; 512]
+    // Marrow merges the mounted and server tag tables. Exclusions run last
+    // so a pack can withdraw a compiled surface from just one family.
+    for row in [
+        ("slimy_grass", SLIMY_GRASS, true), ("slimy_nylium", SLIMY_NYLIUM, true),
+        ("slime_spawn/sky", SPAWN_SKY, true), ("slime_spawn/ender", SPAWN_ENDER, true),
+        ("slime_spawn/exclude/sky", SPAWN_SKY, false), ("slime_spawn/exclude/ender", SPAWN_ENDER, false),
+    ] {
+        let (tag, role, enable) = row
+        let n = marrow.Data.tag_entries(marrow.TAG_KIND_BLOCK, tc_hash(tag), mut members)
+        if n < 0i64 || n > members.len().to_i64() { return .Some("invalid or oversized ${tag} block tag") }
+        for hash in members[0u64..n.to_u64()] {
+            let surface = cat.slime_surfaces.lookup(hash) ?? SlimeSurface { cover: .Other, roles: 0u8 }
+            if enable { surface.roles |= role }
+            else if (surface.roles & role) != 0u8 { surface.roles = surface.roles ^ role }
+            else { continue }
+            cat.slime_surfaces.insert(hash, surface)
+        }
+    }
+    .None
+}
+
+priv fn surface_of(cat: TcCatalog, state: u32) -> Option<SlimeSurface> needs { marrow.WorldRead } {
+    if state == 0u32 || state == marrow.BLOCK_UNLOADED { return .None }
+    let block = if marrow.WorldRead.block_meta(state) is .Some(meta) { meta.block_hash } else { state_block_hash(state) }
+    cat.slime_surfaces.lookup(block)
+}
+
+priv fn slime_surface(cat: TcCatalog, role: u8, state: u32) -> bool needs { marrow.WorldRead } {
+    let .Some(surface) = surface_of(cat, state) else { return false }
+    (surface.roles & role) != 0u8
 }
 
 priv fn slime_grass_state(foliage: str, soil: str, snowy: bool) -> Option<u32> needs { marrow.WorldRead } {
@@ -21,16 +80,21 @@ priv fn slime_grass_state(foliage: str, soil: str, snowy: bool) -> Option<u32> n
     }
 }
 
-priv fn seed_target(name: str, seed: u64) -> Option<u32> needs { marrow.WorldRead } {
+priv fn seed_target(cat: TcCatalog, name: str, seed: u64) -> Option<u32> needs { marrow.WorldRead } {
     let vine = name.starts_with("minecraft:vine[")
-    let soil = if vine { "" } else { slime_soil(name)? }
+    let base = 0u8
+    if !vine {
+        let surface = cat.slime_surfaces.lookup(full_hash(name))?
+        let .Bare { soil } = surface.cover else { return .None }
+        base = soil
+    }
     let foliage = if seed == tc_hash("earth_slime_grass_seeds") { "earth" }
         else if seed == tc_hash("sky_slime_grass_seeds") { "sky" }
         else if seed == tc_hash("blood_slime_grass_seeds") { "blood" }
         else if seed == tc_hash("ender_slime_grass_seeds") { "ender" }
         else if seed == tc_hash("ichor_slime_grass_seeds") { "ichor" }
         else { return .None }
-    if !vine { return slime_grass_state(foliage, soil, false) }
+    if !vine { return slime_grass_state(foliage, SLIME_SOILS[base.to_u64()], false) }
     if foliage != "sky" && foliage != "ender" { return .None }
     let east = name.contains("east=true")
     let north = name.contains("north=true")
@@ -44,7 +108,7 @@ priv fn seed_target(name: str, seed: u64) -> Option<u32> needs { marrow.WorldRea
 priv fn plant_slime_seeds(mut st: TcLiveState, ev: marrow.EventContext, slot: u16, held: TcStack,
     p: BlockCoord, before: u32, name: str) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
     if held.is_empty() || before == 0u32 || before == marrow.BLOCK_UNLOADED { return false }
-    let .Some(after) = seed_target(name, held.item_hash) else { return false }
+    let .Some(after) = seed_target(st.cat, name, held.item_hash) else { return false }
     if after == 0u32 || after == before || after == marrow.BLOCK_UNLOADED || st.world.find(p).is_some()
         || !block_hand_access(st, ev, slot, held, p) { return true }
     let required = marrow.BLOCK_CHECK_LOADED | marrow.BLOCK_CHECK_IN_BOUNDS | marrow.BLOCK_CHECK_CAN_SURVIVE
