@@ -1716,7 +1716,7 @@ pub fn on_block_place() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite
 }
 
 /// Handles stateful block break (atomic drops, fluid-preserving tank drop, screen close) + modular tool AoE/durability/autosmelt!
-pub fn on_block_break() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Save } {
+pub fn on_block_break() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Save, marrow.Data } {
     let ev: marrow.EventContext = marrow.Core.event_context()
     let pos: BlockCoord = BlockCoord.new(ev.dim, ev.x, ev.y, ev.z)
     let creative: bool = (ev.flags & HK_CREATIVE) != 0u32
@@ -1776,7 +1776,7 @@ pub fn on_block_break() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite
         marrow.Save.mark_dirty()
     }
 
-    // 2. Modular tool durability, AoE (3x3 hammer/excavator/scythe, vein hammer, broad axe), and autosmelt!
+    // Secondary cuts cost wear. The primary earns one use for the whole strike.
     if sl[0u64].in_aoe || ev.player_id == 0u32 { return }
     let pid: u32 = ev.player_id
     let sel: u32 = marrow.WorldRead.player_selected_slot(pid.to_u64())
@@ -1786,68 +1786,7 @@ pub fn on_block_break() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite
     let td: ToolData = read_tool_meta(sl[0u64].cat, ti, held.meta_id)
     if td.broken || td.unreadable || tool_has_missing_ids(td) { return }
 
-    let dmg_total: i32 = 1i32
-    let aoe: u8 = sl[0u64].cat.tools[ti.to_u64()].aoe_kind
-    let exp_l: i32 = tool_mod_level(sl[0u64].cat, ti, td, sl[0u64].cat.m_expanded).to_i32()
-    let sneak: bool = (ev.flags & HK_SNEAK) != 0u32
-    if !sneak && (aoe == 1u8 || (aoe == 0u8 && exp_l > 0i32)) {
-        sl[0u64].in_aoe = true
-        let rad: i32 = if aoe == 1u8 { 1i32 + (exp_l / 2i32) } else { 1i32 }
-        let face: u8 = ev.face
-        let a: i32 = -rad
-        while a <= rad {
-            let b: i32 = -rad
-            while b <= rad {
-                if !(a == 0i32 && b == 0i32) {
-                    let (nx, ny, nz) = if face == 0u8 || face == 1u8 { (pos.x + a, pos.y, pos.z + b) }
-                        else if face == 2u8 || face == 3u8 { (pos.x + a, pos.y + b, pos.z) }
-                        else { (pos.x, pos.y + b, pos.z + a) }
-                    let nsid: u32 = marrow.WorldRead.get_block(pos.dim, nx, ny, nz)
-                    if nsid != 0u32 {
-                        let nbh: u64 = state_block_hash(nsid)
-                        if nbh != full_hash("minecraft:bedrock") && classify_node_block(nbh).is_none() {
-                            if !creative {
-                                let _ = marrow.WorldWrite.drop_block_loot(pos.dim, nx, ny, nz, nsid, pid, sel.to_u16(), 0u64, 0u32, 0u32)
-                            }
-                            marrow.WorldWrite.set_block(pos.dim, nx, ny, nz, 0u32)
-                            dmg_total += 1i32
-                        }
-                    }
-                }
-                b += 1i32
-            }
-            a += 1i32
-        }
-        sl[0u64].in_aoe = false
-    } else if !sneak && aoe == 2u8 && ev.block_state_id != 0u32 {
-        // Vein hammer: break up to 8 + 4*expanded matching adjacent blocks
-        sl[0u64].in_aoe = true
-        let limit: i32 = 8i32 + exp_l * 4i32
-        let broken_n: i32 = 0i32
-        let dx: i32 = -1i32
-        while dx <= 1i32 && broken_n < limit {
-            let dy: i32 = -1i32
-            while dy <= 1i32 && broken_n < limit {
-                let dz: i32 = -1i32
-                while dz <= 1i32 && broken_n < limit {
-                    if !(dx == 0i32 && dy == 0i32 && dz == 0i32) {
-                        let nsid: u32 = marrow.WorldRead.get_block(pos.dim, pos.x + dx, pos.y + dy, pos.z + dz)
-                        if nsid == ev.block_state_id {
-                            if !creative {
-                                let _ = marrow.WorldWrite.drop_block_loot(pos.dim, pos.x + dx, pos.y + dy, pos.z + dz, nsid, pid, sel.to_u16(), 0u64, 0u32, 0u32)
-                            }
-                            marrow.WorldWrite.set_block(pos.dim, pos.x + dx, pos.y + dy, pos.z + dz, 0u32)
-                            broken_n += 1i32; dmg_total += 1i32
-                        }
-                    }
-                    dz += 1i32
-                }
-                dy += 1i32
-            }
-            dx += 1i32
-        }
-        sl[0u64].in_aoe = false
-    }
+    let dmg_total = 1i32 + mine_secondary(mut sl[0u64], ev, pos, sel, ti, td)
 
     if !creative {
         let rng: u64 = sl[0u64].world.rng
@@ -2885,28 +2824,13 @@ pub fn on_world_render_instanced() needs { marrow.Core, marrow.WorldRead, marrow
         if sel <= 8u32 {
             let held: TcStack = sh_to_stack(sl[0u64].cat, marrow.WorldRead.player_slot_get(pid, sel.to_u16()))
             if sl[0u64].cat.tool_by_hash.lookup(held.item_hash) is .Some(ti) {
-                if sl[0u64].cat.tools[ti.to_u64()].aoe_kind == 1u8 {
-                    if marrow.WorldRead.player_pose(pid) is .Some((pp, yaw, pitch)) {
-                        let yr: f64 = yaw.to_f64() * 0.0174532925f64
-                        let pr: f64 = pitch.to_f64() * 0.0174532925f64
-                        let cp: f64 = std.f64.cos(pr)
-                        let orig: marrow.Vec3d = marrow.Vec3d { x: pp.x, y: pp.y + 1.62f64, z: pp.z }
-                        let dir: marrow.Vec3d = marrow.Vec3d { x: -std.f64.sin(yr) * cp, y: -std.f64.sin(pr), z: std.f64.cos(yr) * cp }
-                        if marrow.WorldRead.raycast(dim, orig, dir, 5.0f32) is .Some(hit) {
-                            let a: i32 = -1i32
-                            while a <= 1i32 {
-                                let b: i32 = -1i32
-                                while b <= 1i32 {
-                                    let (nx, ny, nz) = if hit.face == 0u8 || hit.face == 1u8 { (hit.x + a, hit.y, hit.z + b) }
-                                        else if hit.face == 2u8 || hit.face == 3u8 { (hit.x + a, hit.y + b, hit.z) }
-                                        else { (hit.x, hit.y + b, hit.z + a) }
-                                    if marrow.WorldRead.get_block(dim, nx, ny, nz) != 0u32 {
-                                        aoe.push(BlockCoord.new(dim, nx, ny, nz))
-                                    }
-                                    b += 1i32
-                                }
-                                a += 1i32
-                            }
+                if sl[0u64].cat.tools[ti.to_u64()].eff_mask != 0u8 {
+                    let td = read_tool_meta(sl[0u64].cat, ti, held.meta_id)
+                    if mining_preview(sl[0u64], ti, td, pid, sel, dim, false) is .Some(area) {
+                        let i = 0u64
+                        while i < area.count {
+                            aoe.push(area.cuts[i].pos)
+                            i += 1u64
                         }
                     }
                 }
@@ -3386,7 +3310,7 @@ priv fn tick_heaters_dynamic_fuel(mut st: TcLiveState) needs { marrow.WorldRead,
     }
 }
 
-priv fn tick_player_traits(mut st: TcLiveState, now: u64) needs { marrow.WorldRead, marrow.WorldWrite } {
+priv fn tick_player_traits(mut st: TcLiveState, now: u64) needs { marrow.WorldRead, marrow.WorldWrite, marrow.Data } {
     if st.local_pid != 0u32 { track_player(mut st, st.local_pid) }
     let pi: u64 = 0u64
     while pi < st.players.len() {
@@ -3468,37 +3392,11 @@ priv fn tick_player_traits(mut st: TcLiveState, now: u64) needs { marrow.WorldRe
                     if tool_mod_level(st.cat, ti, td, st.cat.m_airborne) > 0u8 {
                         set_m = set_m | marrow.TRAIT_NO_AIR_MINE_PENALTY
                     }
-                    if st.cat.tools[ti.to_u64()].aoe_kind == 1u8 {
-                        if marrow.WorldRead.player_pose(pid) is .Some((ep, yaw, pitch)) {
-                            let yr: f64 = yaw.to_f64() * 0.0174532925f64
-                            let pr: f64 = pitch.to_f64() * 0.0174532925f64
-                            let cp: f64 = std.f64.cos(pr)
-                            let dir: marrow.Vec3d = marrow.Vec3d { x: -std.f64.sin(yr) * cp, y: -std.f64.sin(pr), z: std.f64.cos(yr) * cp }
-                            if marrow.WorldRead.raycast(dim, marrow.Vec3d { x: ep.x, y: ep.y + 1.62f64, z: ep.z }, dir, 5.0f32) is .Some(hit) {
-                                let csid: [u32; 1] = [marrow.WorldRead.get_block(dim, hit.x, hit.y, hit.z)]
-                                let cf: [marrow.BlockFacts; 1] = [marrow.block_facts_empty()]
-                                if marrow.WorldRead.block_facts(csid, mut cf) == 1u32 && cf[0u64].hardness > 0.05f32 {
-                                    let max_h: f32 = cf[0u64].hardness
-                                    let a: i32 = -1i32
-                                    while a <= 1i32 {
-                                        let b: i32 = -1i32
-                                        while b <= 1i32 {
-                                            let (nx, ny, nz) = if hit.face <= 1u8 { (hit.x + a, hit.y, hit.z + b) }
-                                                else if hit.face <= 3u8 { (hit.x + a, hit.y + b, hit.z) }
-                                                else { (hit.x, hit.y + b, hit.z + a) }
-                                            let ns: [u32; 1] = [marrow.WorldRead.get_block(dim, nx, ny, nz)]
-                                            let nf: [marrow.BlockFacts; 1] = [marrow.block_facts_empty()]
-                                            if ns[0u64] != 0u32 && marrow.WorldRead.block_facts(ns, mut nf) == 1u32 && nf[0u64].hardness > max_h {
-                                                max_h = nf[0u64].hardness
-                                            }
-                                            b += 1i32
-                                        }
-                                        a += 1i32
-                                    }
-                                    let ratio: f32 = std.num.clamp(cf[0u64].hardness / max_h, 0.05f32, 1.0f32)
-                                    let _ = marrow.WorldWrite.player_set_break_speed_mult(eid, dim, hit.x, hit.y, hit.z, ratio)
-                                }
-                            }
+                    if mining_preview(st, ti, td, pid, sel, dim, true) is .Some(area) {
+                        let seed = area.cuts[0u64]
+                        if seed.hardness > 0.05f32 {
+                            let ratio = std.num.clamp(seed.hardness / area.hardest, 0.05f32, 1.0f32)
+                            let _ = marrow.WorldWrite.player_set_break_speed_mult(eid, dim, seed.pos.x, seed.pos.y, seed.pos.z, ratio)
                         }
                     }
                 }
