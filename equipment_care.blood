@@ -364,10 +364,22 @@ priv fn spend_overwield(cat: TcCatalog, ti: u16, mut td: ToolData, mining: bool)
     cost > 0i32
 }
 
-// Spread players over the five equipment refreshes each second. Only
-// materialized tools need a component read. Never replace a tool mid-draw.
+// Spread players over the five equipment refreshes each second.
+@budget(max_heap_allocs: 0)
+priv fn inventory_turn(now: u64, pid: u32) -> bool {
+    now % 4u64 == 0u64 && (now / 4u64 + pid.to_u64()) % 5u64 == 0u64
+}
+
 priv fn tick_inventory(mut st: TcLiveState, player: u64) needs { marrow.WorldRead, marrow.WorldWrite } {
+    update_inventory(mut st, player, 0u64)
+}
+
+// A nonzero mask selects only due Overburn slots. A different item or
+// patch waits for the next regular visit, including its advancement check.
+priv fn update_inventory(mut st: TcLiveState, player: u64, mask: u64) needs { marrow.WorldRead, marrow.WorldWrite } {
     if st.save_blocked || player >= st.players.len() { return }
+    let full = mask == 0u64
+    if full { st.players[player].burn_slots = [0u64; 6] }
     let pid = st.players[player].pid
     let .Some(v) = marrow.WorldRead.player_vitals(pid) else { return }
     if v.health <= 0.0f32 || v.game_mode == marrow.GAME_MODE_SPECTATOR || (v.flags & marrow.PLAYER_FLAG_DEAD) != 0u32 { return }
@@ -377,27 +389,43 @@ priv fn tick_inventory(mut st: TcLiveState, player: u64) needs { marrow.WorldRea
     while slot <= HK_OFFHAND_SLOT {
         let index = slot
         slot += 1u16
+        let bit = 1u64 << index.to_u32()
+        if !full && (mask & bit) == 0u64 { continue }
         let previous = st.players[player].seen[index.to_u64()]
-        st.players[player].seen[index.to_u64()] = 0u64
+        if full { st.players[player].seen[index.to_u64()] = 0u64 }
         let raw = marrow.WorldRead.player_slot_get(pid, index)
         if raw.amount != 1i64 || raw.aux_val == 0u64 || raw.aux_val >= META_INVALID.to_u64() { continue }
         let .Some(ti) = st.cat.tool_by_hash.lookup(raw.key.bits) else { continue }
+        let revision = (ti.to_u64() << 32u32) | raw.aux_val
+        if !full && revision != previous { continue }
         let stack = sh_to_stack(st.cat, raw)
         if !current_hand(st, pid, index, stack) || (st.cat.tools[ti.to_u64()].flags & 64u32) != 0u32 { continue }
         let td = read_tool_meta(st.cat, ti, stack.meta_id)
         if td.unreadable || tool_has_missing_ids(td) { continue }
-        let revision = (ti.to_u64() << 32u32) | raw.aux_val
-        if revision == previous || equipment_criteria(st.cat, pid, stack, ti, td) {
+        if full && (revision == previous || equipment_criteria(st.cat, pid, stack, ti, td)) {
             st.players[player].seen[index.to_u64()] = revision
         }
-        if td.broken || using && (index == HK_OFFHAND_SLOT || index.to_u32() == selected) { continue }
-        let rank = tool_mod_level(st.cat, ti, td, st.cat.m_overgrowth)
-        if rank == 0u8 || td.overslime >= compute_tool_stats(st.cat, ti, td).overslime_cap
-            || rng_fraction(mut st.world.rng) >= rank.to_f32() * 0.05f32 { continue }
-        td.overslime += 1i32
+        if td.broken { continue }
+        let ranks = [0u8; 3]
+        modifier_ranks(st.cat, ti, td, [st.cat.m_overgrowth, st.cat.m_overburn, st.cat.m_overworked], mut ranks)
+        let burn = std.num.min(6u8, ranks[1u64])
+        if burn > 0u8 {
+            if full { st.players[player].burn_slots[burn.to_u64() - 1u64] |= bit }
+            if st.server_tick % burn_interval(burn) != 0u64 { burn = 0u8 }
+        }
+        if using && (index == HK_OFFHAND_SLOT || index.to_u32() == selected) { continue }
+        let growth = if full { ranks[0u64] } else { 0u8 }
+        let rng = st.world.rng
+        if !regrow_coating(st.cat, ti, mut td, pid, growth, burn, ranks[2u64], mut rng) {
+            st.world.rng = rng
+            continue
+        }
         let meta = intern_tool_meta(st.cat, ti, td)
-        if commit_tool_edit(mut st, pid, index, stack, meta) && st.players[player].seen[index.to_u64()] == revision {
-            st.players[player].seen[index.to_u64()] = (ti.to_u64() << 32u32) | meta.to_u64()
+        if commit_tool_edit(mut st, pid, index, stack, meta) {
+            st.world.rng = rng
+            if st.players[player].seen[index.to_u64()] == revision {
+                st.players[player].seen[index.to_u64()] = (ti.to_u64() << 32u32) | meta.to_u64()
+            }
         }
     }
 }
