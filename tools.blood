@@ -585,7 +585,7 @@ pub fn compute_tool_stats(cat: TcCatalog, tool_idx: u16, td: ToolData) -> ToolSt
         acc_x100: std.num.clamp(fin[9u64], 10i64, 100i64).to_i32(),
         limb_damage_x100: if lm_n > 0i64 { (limb_damage / lm_n).to_i32() } else { 0i32 },
         projectile_x100: std.num.clamp(fin[10u64], -10_000i64, 100_000i64).to_i32(),
-        block_x100: cat.tools[ti].base_blk,
+        block_x100: guard_amount(cat, tool_idx, td),
         reach_x100: std.num.clamp(fin[11u64], 0i64, 1_600i64).to_i32(),
         overslime_cap: os_cap,
         free_upg: available_slots(su, td.used_upg),
@@ -663,7 +663,6 @@ pub fn tool_display_name(cat: TcCatalog, tool_idx: u16, td: ToolData) -> str {
 pub fn build_tool_snbt(cat: TcCatalog, tool_idx: u16, td: ToolData, st: ToolStats) -> str {
     let ti: u64 = tool_idx.to_u64()
     let is_arm: bool = (cat.tools[ti].flags & 2u32) != 0u32
-    let is_sh: bool = (cat.tools[ti].flags & 4u32) != 0u32
     let aslot: u8 = cat.tools[ti].armor_slot
     let out: str = "{".clone()
 
@@ -788,7 +787,7 @@ pub fn build_tool_snbt(cat: TcCatalog, tool_idx: u16, td: ToolData, st: ToolStat
     let ench: str = "".clone()
     if !td.broken {
         let slk: u8 = tool_mod_level(cat, tool_idx, td, cat.m_silky)
-        let lck = std.num.min(3u8, tool_mod_level(cat, tool_idx, td, cat.m_luck))
+        let (harvest_luck, combat_luck) = luck_enchantments(cat, tool_idx, td)
         let loot: u8 = tool_mod_level(cat, tool_idx, td, cat.m_looting)
         let aq: u8 = tool_mod_level(cat, tool_idx, td, cat.m_aqua_affinity)
         let rsp: u8 = tool_mod_level(cat, tool_idx, td, cat.m_respiration)
@@ -806,11 +805,11 @@ pub fn build_tool_snbt(cat: TcCatalog, tool_idx: u16, td: ToolData, st: ToolStat
             // Fortune from a binding adds to harvest rolls only. The Luck
             // upgrade contributes up to three levels to both harvest and combat.
             let material = if is_arm { 0u8 } else { tool_mod_level(cat, tool_idx, td, cat.m_fortune) }
-            let fortune = std.num.min(255u16, material.to_u16() + lck.to_u16())
+            let fortune = std.num.min(255u16, material.to_u16() + harvest_luck.to_u16())
             if fortune > 0u16 { ench.push("\"minecraft:fortune\":${fortune}") }
-            if lck > 0u8 { ench.push(",\"minecraft:looting\":${lck}") }
+            if combat_luck > 0u8 { if !ench.is_empty() { ench.push(",") }; ench.push("\"minecraft:looting\":${combat_luck}") }
         }
-        if loot > 0u8 && lck == 0u8 { if !ench.is_empty() { ench.push(",") }; ench.push("\"minecraft:looting\":${loot}") }
+        if loot > 0u8 && combat_luck == 0u8 { if !ench.is_empty() { ench.push(",") }; ench.push("\"minecraft:looting\":${loot}") }
         if kb > 0u8 { if !ench.is_empty() { ench.push(",") }; ench.push("\"minecraft:knockback\":${kb}") }
         if fry > 0u8 { if !ench.is_empty() { ench.push(",") }; ench.push("\"minecraft:fire_aspect\":${fry}") }
         if aq > 0u8 { if !ench.is_empty() { ench.push(",") }; ench.push("\"minecraft:aqua_affinity\":1") }
@@ -875,9 +874,12 @@ pub fn build_tool_snbt(cat: TcCatalog, tool_idx: u16, td: ToolData, st: ToolStat
         }
     }
 
-    // 8. Shield blocking & fireproof
-    if is_sh && !td.broken {
-        out.push(",\"minecraft:blocks_attacks\":{block_delay_seconds:0.0f,damage_reductions:[{factor:1.0f,base:0.0f}]}")
+    // A constant reduction caps the blocked amount at the guard stat.
+    // Minecraft clamps it to incoming damage and checks the attack angle.
+    if st.block_x100 > 0i32 && !td.broken {
+        let angle = guard_half_angle(cat.tools[ti])
+        let amount = fmt_f_x100(st.block_x100)
+        out.push(",\"minecraft:blocks_attacks\":{block_delay_seconds:0.25f,damage_reductions:[{horizontal_blocking_angle:${angle}.0f,factor:0.0f,base:${amount}f}],block_sound:\"minecraft:item.shield.block\",disabled_sound:\"minecraft:item.shield.break\"}")
     }
     if st.fireproof {
         out.push(",\"minecraft:damage_resistant\":{types:\"#minecraft:is_fire\"}")
@@ -1762,7 +1764,7 @@ priv fn station_recipe(
                 spend_slot(mut td, cost.slot_kind, cost.slot_cost)
                 record_belt_slot(cat, mut td, mi, cost.slot_kind, cost.slot_cost)
                 record_armor_slot(cat, mut td, mi, cost.slot_cost)
-                if mi == cat.m_luck { record_luck_rank(mut td, mi, cfg.progression.lapis_per_rank > 0u16) }
+                if mi == cat.m_luck { record_luck_rank(mut td, mi, cost.slot_kind == SLOT_UPGRADE) }
                 cons[si] = 1i32
                 return StationEval {
                     ok: true, tool_idx: tidx, tool_data: td, out_count: 1i32, bundle_shots: .None, consume: cons,
@@ -1820,7 +1822,7 @@ priv fn station_recipe(
     let err_msg: str = "No matching modifier recipe".clone()
     let ri: u64 = 0u64
     while ri < cat.mod_recipes.len() {
-        let mr: ModifierRecipe = cat.mod_recipes[ri]
+        let mr = cat.mod_recipes[ri]
         if mr.mod_idx == cat.m_luck && cfg.progression.lapis_per_rank > 0u16 {
             ri += 1u64
             continue
@@ -1851,6 +1853,7 @@ priv fn station_recipe(
             }
             if ok {
                 if armor_upgrade_error(cat, tidx, center_td, mr.mod_idx) is .Some(problem) { return se_fail(problem) }
+                mr = armor_recipe_price(cat, center_td, mr)
                 if cat.modifiers[mr.mod_idx.to_u64()].id == "night_vision" && !has_night_potion(slots, used, choice) {
                     return se_fail("Use a standard Potion of Night Vision")
                 }
@@ -1873,6 +1876,7 @@ priv fn station_recipe(
                         if mr.mod_idx == cat.m_luck { record_luck_rank(mut td, mr.mod_idx, false) }
                         spend_slot(mut td, mr.slot_kind, mr.slot_cost)
                         record_belt_slot(cat, mut td, mr.mod_idx, mr.slot_kind, mr.slot_cost)
+                        record_armor_slot(cat, mut td, mr.mod_idx, mr.slot_cost)
                         if !rn.is_empty() { td.custom_name = rn }
                         return StationEval {
                             ok: true, tool_idx: tidx, tool_data: td, out_count: 1i32, bundle_shots: .None, consume: cons,
@@ -1892,6 +1896,7 @@ priv fn station_recipe(
         while si <= max_in && slots[si].is_empty() { si += 1u64 }
         let inp: TcStack = slots[si]
         if station_payment(cat, cfg.progression, tidx, inp.item_hash, center_td) is .Some(ir) {
+            if guard_upgrade_error(cat, tidx, center_td, ir.mod_idx) is .Some(problem) { return se_fail(problem) }
             if ir.max_lvl == 0u8 { return se_fail("Max level reached") }
             if ir.amt_per == 0u16 || ir.needed_per_lvl == 0u16 { return se_fail("Invalid modifier cost") }
             if modifier_conflict(cat, tidx, center_td, ir.mod_idx) {
@@ -1919,30 +1924,26 @@ priv fn station_recipe(
                 let need: i32 = needed.to_i32() - cur_p.to_i32()
                 if need <= 0i32 { return se_fail("Invalid modifier balance") }
                 let per: i32 = ir.amt_per.to_i32()
-                // The next rank has a separate slot cost. Only accept whole
-                // items that fit the outstanding balance of this rank.
+                // Accept only whole items that fit this rank's quote.
                 let use_n = std.num.min(inp.count, need / per)
                 if use_n == 0i32 { return se_fail(payment_balance(cat, ir.mod_idx, need.to_u16())) }
-                let np: i32 = cur_p.to_i32() + use_n * per
-                let new_l: u8 = if np >= needed.to_i32() { cur_l + 1u8 } else { cur_l }
-                let rem_p: u16 = if np >= needed.to_i32() { 0u16 } else { np.to_u16() }
-                if found_m < MAX_TOOL_MODS {
-                    td.mods[found_m].flags = if ir.mod_idx == cat.m_luck {
-                        luck_flags(td.mods[found_m].flags, cur_l, true)
-                    } else { td.mods[found_m].flags | 1u8 }
-                    td.mods[found_m].level = new_l
-                    td.mods[found_m].progress = rem_p
-                    td.mods[found_m].needed = needed
-                } else if td.mod_count.to_u64() < MAX_TOOL_MODS {
-                    td.mods[td.mod_count.to_u64()] = ModEntry { mod_idx: ir.mod_idx, level: new_l, flags: 1u8, progress: rem_p, needed }
+                if found_m == MAX_TOOL_MODS {
+                    if td.mod_count.to_u64() >= MAX_TOOL_MODS { return se_fail("Too many modifiers") }
+                    found_m = td.mod_count.to_u64()
+                    td.mods[found_m] = ModEntry { mod_idx: ir.mod_idx, level: 0u8, flags: 0u8, progress: 0u16, needed }
                     td.mod_count += 1u8
-                } else {
-                    return se_fail("Too many modifiers")
                 }
+                let luck = ir.mod_idx == cat.m_luck
                 if cur_p == 0u16 {
+                    td.mods[found_m].needed = needed
+                    td.mods[found_m].flags = if luck {
+                        luck_flags(td.mods[found_m].flags, cur_l + 1u8, if ir.slot_kind == SLOT_UPGRADE { LUCK_UPGRADE } else { LUCK_BASIC })
+                    } else { td.mods[found_m].flags | 1u8 }
                     spend_slot(mut td, ir.slot_kind, ir.slot_cost)
-                    record_armor_slot(cat, mut td, ir.mod_idx, ir.slot_cost)
                 }
+                if !credit_payment(mut td.mods[found_m], (use_n * per).to_u16(), luck) { return se_fail("Invalid modifier balance") }
+                if cur_p == 0u16 { record_armor_slot(cat, mut td, ir.mod_idx, ir.slot_cost) }
+                let rem_p = td.mods[found_m].progress
                 if !rn.is_empty() { td.custom_name = rn }
                 let cons: [i32; 6] = [0i32; 6]
                 cons[0u64] = 1i32
@@ -2091,6 +2092,10 @@ pub fn build_tool_tooltip(cat: TcCatalog, tool_idx: u16, td: ToolData, show_deta
         }
         out.push(("Attack Damage: ${fmt_x100(st.atk_x100 + 100i32)}", 0xD764_64FFu32))
         out.push(("Attack Speed: ${fmt_x100(st.aspd_x100)}", 0x8547_CCFFu32))
+    }
+    if st.block_x100 > 0i32 {
+        let width = guard_half_angle(cat.tools[ti]) * 2u16
+        out.push(("Blocks up to ${fmt_x100(st.block_x100)} damage in a ${width} degree arc", 0x85B8_FFFFu32))
     }
     if st.reach_x100 > 0i32 { out.push(("Reach: +${fmt_x100(st.reach_x100)}", 0xD37C_FFFFu32)) }
     if show_details {

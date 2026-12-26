@@ -1,0 +1,127 @@
+namespace tinkersconstruct
+
+// The first rank can spend an ability slot (old recipe) or an upgrade.
+// A later basic rank shares that first slot. Any rank with free progress
+// can be removed for its slot but cannot become a transferable crystal.
+priv const LUCK_BASIC: u8 = 0u8
+priv const LUCK_UPGRADE: u8 = 1u8
+priv const LUCK_EARNED_UPGRADE: u8 = 2u8
+priv const LUCK_EARNED_SHARED: u8 = 3u8
+priv const EARLY_FORTUNE: u8 = 64u8
+priv const EARLY_LOOTING: u8 = 128u8
+
+// Bits 4..5 contain the first receipt plus one. Zero identifies old
+// saves, where bit zero meant incremental and bits 1..3 marked old recipes.
+// Only the fixed curve can supply ranks beyond three, always at full cost.
+@budget(max_heap_allocs: 0)
+priv fn luck_receipt(flags: u8, rank: u8) -> u8 {
+    if rank > 3u8 { return LUCK_UPGRADE }
+    let first = (flags >> 4u8) & 3u8
+    if first == 0u8 {
+        if (flags & 1u8) == 0u8 || (flags & (1u8 << rank)) != 0u8 { return LUCK_BASIC }
+        return LUCK_UPGRADE
+    }
+    if rank == 1u8 { return first - 1u8 }
+    if rank == 2u8 { flags & 3u8 } else { (flags >> 2u8) & 3u8 }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn luck_flags(flags: u8, rank: u8, cost: u8) -> u8 {
+    if rank > 3u8 { return flags }
+    if rank == 1u8 { return (cost + 1u8) << 4u8 }
+    let first = (luck_receipt(flags, 1u8) + 1u8) << 4u8
+    if rank == 2u8 { first | cost } else { first | luck_receipt(flags, 2u8) | (cost << 2u8) }
+}
+
+priv fn luck_crystal_allowed(me: ModEntry) -> bool {
+    me.level != 0u8 && me.progress == 0u16 && luck_receipt(me.flags, me.level) < LUCK_EARNED_UPGRADE
+}
+
+priv fn has_luck_slot(td: ToolData, me: ModEntry) -> bool {
+    if luck_receipt(me.flags, 1u8) == LUCK_BASIC { return me.level > 0u8 && td.used_abl > 0i16 }
+    td.used_upg > 0i16
+}
+
+priv fn shares_luck_slot(cat: TcCatalog, rules: Progression, td: ToolData) -> bool {
+    if rules.lapis_curve == .Fixed || rules.lapis_per_rank == 0u16 { return false }
+    let i = 0u64
+    while i < td.mod_count.to_u64() && i < MAX_TOOL_MODS {
+        let me = td.mods[i]
+        if me.mod_idx == cat.m_luck { return me.level > 0u8 && has_luck_slot(td, me) }
+        i += 1u64
+    }
+    false
+}
+
+priv fn luck_enchantments(cat: TcCatalog, ti: u16, td: ToolData) -> (u8, u8) {
+    let base = std.num.min(3u8, tool_mod_level(cat, ti, td, cat.m_luck))
+    if active_deposit(td, cat.m_luck) is .Some(me) && me.level < 3u8 {
+        let next = std.num.max(base, me.level + 1u8)
+        return (if (me.flags & EARLY_FORTUNE) != 0u8 { next } else { base },
+            if (me.flags & EARLY_LOOTING) != 0u8 { next } else { base })
+    }
+    (base, base)
+}
+
+// A material trait or an empty modifier record is never a lapis deposit.
+priv fn passive_luck(cat: TcCatalog, ti: u16, td: ToolData, rules: Progression) -> Option<u64> {
+    if rules.lapis_curve == .Fixed || luck_limit(rules) == 0u8 || td.broken || td.unreadable || ti.to_u64() >= cat.tools.len() { return .None }
+    let i = 0u64
+    while i < td.mod_count.to_u64() && i < MAX_TOOL_MODS {
+        let me = td.mods[i]
+        if me.mod_idx == cat.m_luck {
+            if (td.disabled_mask & (1u32 << i.to_u32())) != 0u32 || me.level >= luck_limit(rules)
+                || (me.level == 0u8 && me.progress == 0u16) || (me.progress > 0u16 && me.needed <= me.progress)
+                || !has_luck_slot(td, me) || tool_has_missing_ids(td) || modifier_conflict(cat, ti, td, cat.m_luck) { return .None }
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn luck_hit_rolls(rules: Progression, damage: f32) -> u8 {
+    if !std.f32.is_finite(damage) || damage <= 0.0f32 || rules.lapis_curve == .Fixed { return 0u8 }
+    if rules.lapis_curve == .Gtnh { return 1u8 }
+    std.num.min(50.0f32, damage).to_u8() / 2u8
+}
+
+// GTNH rolls after the lapis point, independently for combat and harvest.
+// The three cumulative windows start at 10, 125 and 350 total lapis.
+priv fn early_luck(tool: ToolSpec, mut me: ModEntry, mut rng: u64) {
+    let minimum = [10u16, 25u16, 50u16]
+    let bounds = [275u16, 675u16, 1000u16]
+    if me.level >= 3u8 || me.progress < minimum[me.level.to_u64()] { return }
+    let bound = (bounds[me.level.to_u64()] - me.progress).to_u64()
+    if (tool.flags & 16u32) != 0u32 && rng_next(mut rng) % bound == 0u64 { me.flags = me.flags | EARLY_LOOTING }
+    if (tool.eff_mask & 15u8) != 0u8 && rng_next(mut rng) % bound == 0u64 { me.flags = me.flags | EARLY_FORTUNE }
+}
+
+priv fn progress_luck(cat: TcCatalog, ti: u16, mut td: ToolData, rules: Progression, rolls: u8, mut rng: u64) -> bool {
+    if rolls == 0u8 { return false }
+    let .Some(i) = passive_luck(cat, ti, td, rules) else { return false }
+    let me = td.mods[i]
+    let gtnh = rules.lapis_curve == .Gtnh
+    let left = if gtnh { 1u8 } else { rolls }
+    while left > 0u8 && me.level < luck_limit(rules) {
+        left -= 1u8
+        let earned = if gtnh { rng_next(mut rng) % 50u64 == 0u64 } else { rng_fraction(mut rng) <= 0.03f32 }
+        if !earned { continue }
+        let rank = me.level + 1u8
+        let cost = LUCK_EARNED_SHARED
+        if me.progress == 0u16 {
+            me.needed = lapis_price(rules, me.level)
+        } else {
+            let paid = luck_receipt(me.flags, rank)
+            if paid == LUCK_UPGRADE || paid == LUCK_EARNED_UPGRADE { cost = LUCK_EARNED_UPGRADE }
+        }
+        me.flags = luck_flags(me.flags, rank, cost) | (me.flags & (EARLY_FORTUNE | EARLY_LOOTING))
+        if !credit_payment(mut me, 1u16, true) { return false }
+    }
+    if gtnh && me.progress > 0u16 && me.needed == lapis_price(rules, me.level) {
+        early_luck(cat.tools[ti.to_u64()], mut me, mut rng)
+    }
+    if me == td.mods[i] { return false }
+    td.mods[i] = me
+    true
+}
