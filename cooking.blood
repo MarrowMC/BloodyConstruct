@@ -20,7 +20,9 @@ priv fn cooking_recipe(cat: TcCatalog, dim: i32, stack: TcStack, pan: bool) -> O
     let (result, duration, _) = furnace_recipe(cat, dim, stack)?
     let count = if pan { 1i32 } else { stack.count }
     if count < 1i32 || count > 16i32 || result.count * count > result.max_stack.to_i32() { return .None }
-    let food = if marrow.WorldRead.item_food(result.item_hash, result.meta_id) is .Some(info) {
+    // A skillet requires an edible result. Reborn discounts raw food itself.
+    let food_item = if pan { result } else { stack }
+    let food = if marrow.WorldRead.item_food(food_item.item_hash, food_item.meta_id) is .Some(info) {
         (info.flags & marrow.FOOD_FLAG_HAS_FOOD) != 0u32
     } else { false }
     if pan && !food { return .None }
@@ -59,52 +61,86 @@ priv fn batch_changed(mut n: TcNode, i: u64, old: TcStack) {
     n.melt_need[i] = 0i32
 }
 
-priv fn has_cooking_work(mut n: TcNode, cat: TcCatalog, start: u64) -> bool needs { marrow.WorldRead } {
-    let useful = false
-    let i = start
-    while i < n.items.len() {
-        if !n.items[i].is_empty() && n.melt_prog[i] != COOKED {
-            if n.melt_need[i] == 0i32 {
-                n.melt_need[i] = if cooking_recipe(cat, n.pos.dim, n.items[i], n.kind == .Skillet) is .Some(recipe) {
-                    recipe.1
-                } else { -1i32 }
-            }
-            if n.melt_need[i] > 0i32 { useful = true }
+// A slot may outlive the host's cached item. Never ask the recipe manager
+// to match the default form when the original had components.
+priv fn slot_recipe(mut w: TcWorld, cat: TcCatalog, ni: u64, i: u64) -> Option<(TcStack, i32)>
+    needs { marrow.WorldRead, marrow.WorldWrite } {
+    let stack = live_stack(w.components, w.nodes[ni].items[i])?
+    let recipe = cooking_recipe(cat, w.nodes[ni].pos.dim, stack, w.nodes[ni].kind == .Skillet)?
+    if !admit_component(mut w, recipe.0.meta_id) { return .None }
+    .Some(recipe)
+}
+
+// Progress is saved in hundredths of a tick. The Seared Furnace heats in
+// eighths. Rounding up on storage preserves odd rates across a save.
+@budget(max_heap_allocs: 0)
+priv fn furnace_progress(saved: i32, rate: i32) -> i64 {
+    let heat = saved.to_i64() * 8i64 / 100i64
+    ((heat + rate.to_i64()) * 100i64 + 7i64) / 8i64
+}
+
+// The skillet finishes on its last heating tick. The furnace collects a hot
+// batch on the next pass. That pass alone never draws another fuel charge.
+priv fn cook_batches(mut w: TcWorld, cat: TcCatalog, ni: u64) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    let pan = w.nodes[ni].kind == .Skillet
+    let i = if pan { 2u64 } else { 0u64 }
+    let heated = false
+    let finished = false
+    let offered = false
+    let fuel: Option<FuelOffer> = .None
+    while i < w.nodes[ni].items.len() {
+        let slot = i
+        i += 1u64
+        let progress = w.nodes[ni].melt_prog[slot]
+        if w.nodes[ni].items[slot].is_empty() || progress == COOKED { continue }
+        if w.nodes[ni].melt_need[slot] == 0i32 {
+            let recipe = slot_recipe(mut w, cat, ni, slot)
+            w.nodes[ni].melt_need[slot] = if recipe is .Some(r) { r.1 } else { -1i32 }
         }
-        i += 1u64
+        let need = w.nodes[ni].melt_need[slot]
+        if need <= 0i32 { continue }
+        if progress < need {
+            if w.nodes[ni].fuel_ticks <= 0i32 {
+                if pan {
+                    if !light_skillet(mut w, cat, ni) { break }
+                } else {
+                    if !offered {
+                        fuel = available_fuel_source(w, cat, ni)
+                        offered = true
+                    }
+                    let .Some(charge) = fuel else { continue }
+                    if charge.burn.temp_c.to_i64() * 100i64 < need.to_i64() { continue }
+                    if !start_burn(mut w, ni, charge) { continue }
+                }
+            }
+            if !pan && w.nodes[ni].fuel_temp.to_i64() * 100i64 < need.to_i64() { continue }
+            let rate = w.nodes[ni].fuel_rate
+            let next = if pan { progress.to_i64() + rate.to_i64() } else { furnace_progress(progress, rate) }
+            w.nodes[ni].melt_prog[slot] = std.num.min(next, need.to_i64()).to_i32()
+            heated = true
+            if !pan || next < need.to_i64() { continue }
+        }
+        // Resolve again after heating. A reload may have replaced the result.
+        let .Some(recipe) = slot_recipe(mut w, cat, ni, slot) else {
+            w.nodes[ni].melt_need[slot] = -1i32
+            continue
+        }
+        w.nodes[ni].melt_need[slot] = recipe.1
+        if w.nodes[ni].melt_prog[slot] >= recipe.1 {
+            w.nodes[ni].items[slot] = recipe.0
+            w.nodes[ni].melt_prog[slot] = COOKED
+            w.nodes[ni].state_dirty = true
+            finished = true
+        }
     }
-    useful
+    if heated { w.nodes[ni].fuel_ticks -= 1i32 }
+    if heated || finished { w.revision += 1u64 }
+    heated || finished
 }
 
-priv fn advance_cooking(mut n: TcNode, cat: TcCatalog, start: u64, rate: i64) needs { marrow.WorldRead } {
-    n.fuel_ticks -= 1i32
-    let i = start
-    while i < n.items.len() {
-        if n.items[i].is_empty() || n.melt_prog[i] == COOKED || n.melt_need[i] <= 0i32 { i += 1u64; continue }
-        let progress = n.melt_prog[i].to_i64() + rate
-        if progress >= n.melt_need[i].to_i64() {
-            // Resolve again before committing. A reload may have replaced the recipe.
-            if cooking_recipe(cat, n.pos.dim, n.items[i], n.kind == .Skillet) is .Some(recipe) {
-                n.melt_need[i] = recipe.1
-                if progress >= recipe.1.to_i64() {
-                    n.items[i] = recipe.0
-                    n.melt_prog[i] = COOKED
-                    n.state_dirty = true
-                } else { n.melt_prog[i] = progress.to_i32() }
-            } else { n.melt_need[i] = -1i32 }
-        } else { n.melt_prog[i] = progress.to_i32() }
-        i += 1u64
-    }
-}
-
-priv fn tick_furnace(mut w: TcWorld, cat: TcCatalog, i: u64) needs { marrow.WorldRead } {
+priv fn tick_furnace(mut w: TcWorld, cat: TcCatalog, i: u64) needs { marrow.WorldRead, marrow.WorldWrite } {
     if !w.nodes[i].in_structure || !mining_loaded(w.nodes[i].pos) { return }
-    let fired = has_cooking_work(mut w.nodes[i], cat, 0u64) && ensure_node_fuel(mut w, cat, i)
-    if fired {
-        let rate = std.num.max(1i64, w.nodes[i].fuel_rate.to_i64() * 10i64)
-        advance_cooking(mut w.nodes[i], cat, 0u64, rate)
-        w.revision += 1u64
-    }
+    let fired = cook_batches(mut w, cat, i)
     if fired != w.nodes[i].active {
         w.nodes[i].active = fired
         w.nodes[i].state_dirty = true
