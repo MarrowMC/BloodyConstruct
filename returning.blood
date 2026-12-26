@@ -1,0 +1,163 @@
+namespace tinkersconstruct
+
+// TCR1 lives on the affected entity. A logout, chunk unload or restart
+// pauses both the active effect and its return point. No world tick
+// walks a second list of victims. Never overwrite another record format.
+priv const RETURN_MAGIC: u32 = 0x3152_4354u32
+
+priv fn return_dimension(dim: i32) -> Option<u64> needs { marrow.WorldRead } {
+    let name = [0u8; 512]
+    let n = marrow.WorldRead.dimension_name(dim, mut name)
+    if n <= 0i64 || n > name.len().to_i64() { return .None }
+    .Some(std.hash.xxh64(name[0u64..n.to_u64()], 0u64))
+}
+
+priv fn return_record(id: ai.EntityId, mut raw: [u8; 48]) -> Option<bool> needs { marrow.WorldRead } {
+    let n = marrow.WorldRead.entity_data_get(id, mut raw)
+    if n == -1i64 { return .Some(false) }
+    if n == 48i64 && wire.get_u32_le(raw, 0u64) == RETURN_MAGIC { return .Some(true) }
+    .None
+}
+
+priv fn forget_return(id: ai.EntityId) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let raw = [0u8; 48]
+    if return_record(id, mut raw) == .Some(true) { let _ = marrow.WorldWrite.entity_data_set(id, []) }
+}
+
+priv fn remember_return(pid: u32, id: ai.EntityId, body: marrow.EntityInfo) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    if !marrow.entity_nav_pos_valid(body.pos) || spill_actor(pid, body.dim).is_none() { return false }
+    let .Some(dimension) = return_dimension(body.dim) else { return false }
+    let .Some((hi, lo)) = marrow.WorldRead.player_uuid(pid) else { return false }
+    let .Some(world) = marrow.WorldRead.world_info(body.dim) else { return false }
+    let raw = [0u8; 48]
+    if return_record(id, mut raw).is_none() { return false }
+    wire.put_u32_le(mut raw, 0u64, RETURN_MAGIC)
+    let off = 4u64
+    for value in [body.pos.x, body.pos.y, body.pos.z] {
+        wire.put_u32_le(mut raw, off, (floor_f64_i32(value).to_i64() & 0xFFFF_FFFFi64).to_u32())
+        off += 4u64
+    }
+    wire.put_u64_le(mut raw, 16u64, dimension)
+    wire.put_u64_le(mut raw, 24u64, hi)
+    wire.put_u64_le(mut raw, 32u64, lo)
+    wire.put_u64_le(mut raw, 40u64, world.game_time.to_u64())
+    marrow.WorldWrite.entity_data_set(id, raw)
+}
+
+priv fn return_ticks(active: [marrow.EntityEffect]) -> i32 {
+    for effect in active {
+        if effect.effect_hash == tc_hash("returning") { return effect.duration_ticks }
+    }
+    if active.len() >= 64u64 { -1i32 } else { 0i32 }
+}
+
+// A cure need not fire a final tick. A fresh grant always replaces the
+// old point. Preserve this tick's own pending grant when the host flushes
+// queued effects after the original Blood callback has returned.
+priv fn returning_applied(ev: marrow.EffectApplyEvent) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let active = [marrow.entity_effect_empty(); 64]
+    let n = marrow.WorldRead.entity_effects(ev.entity, mut active).to_u64()
+    if return_ticks(active[0u64..n]) != 0i32 { return }
+    let raw = [0u8; 48]
+    let .Some(previous) = return_record(ev.entity, mut raw) else { return }
+    if previous && marrow.WorldRead.world_info(ev.dim) is .Some(world)
+        && wire.get_u64_le(raw, 40u64) == world.game_time.to_u64() { return }
+    if ev.player_id != 0u32 && marrow.WorldRead.entity_get(ev.entity) is .Some(body)
+        && remember_return(ev.player_id, ev.entity, body) { return }
+    if previous { let _ = marrow.WorldWrite.entity_data_set(ev.entity, []) }
+}
+
+priv fn return_owner(id: ai.EntityId, hi: u64, lo: u64) -> Option<u32> needs { marrow.WorldRead } {
+    if marrow.entity_player_id(id) is .Some(pid) {
+        if marrow.WorldRead.player_uuid(pid) == .Some((hi, lo)) { return .Some(pid) }
+        return .None
+    }
+    let players = [0u32; 1024]
+    let n = std.num.min(players.len(), marrow.WorldRead.player_list(mut players).to_u64())
+    for pid in players[0u64..n] {
+        if marrow.WorldRead.player_uuid(pid) == .Some((hi, lo)) { return .Some(pid) }
+    }
+    .None
+}
+
+priv fn move_returning(id: ai.EntityId, body: marrow.EntityInfo, to: marrow.Vec3d) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let moved = if marrow.entity_player_id(id) is .Some(pid) {
+        marrow.WorldWrite.player_teleport(pid, body.dim, to, body.yaw, body.pitch)
+    } else {
+        marrow.WorldWrite.entity_teleport(id, body.dim, to, body.yaw, body.pitch, 0u32).bits != 0u64
+    }
+    if moved { ender_sounds(body.dim, body.pos, to) }
+}
+
+priv fn returning_tick(id: ai.EntityId, body: marrow.EntityInfo) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let active = [marrow.entity_effect_empty(); 64]
+    let n = marrow.WorldRead.entity_effects(id, mut active).to_u64()
+    if return_ticks(active[0u64..n]) != 1i32 { return }
+    let raw = [0u8; 48]
+    if return_record(id, mut raw) != .Some(true) || !marrow.WorldWrite.entity_data_set(id, []) { return }
+    if body.health <= 0.0f32 || return_dimension(body.dim) != .Some(wire.get_u64_le(raw, 16u64)) { return }
+    for entry in active[0u64..n] {
+        if entry.effect_hash == tc_hash("enderference") && entry.duration_ticks != 0i32 { return }
+    }
+    let .Some(pid) = return_owner(id, wire.get_u64_le(raw, 24u64), wire.get_u64_le(raw, 32u64)) else { return }
+    if spill_actor(pid, body.dim).is_none() { return }
+    if marrow.entity_player_id(id).is_none() && !can_move_mob(pid, id, body, 1i32) { return }
+    let cell = BlockCoord.new(body.dim, u32_to_i32_bits(wire.get_u32_le(raw, 4u64)),
+        u32_to_i32_bits(wire.get_u32_le(raw, 8u64)), u32_to_i32_bits(wire.get_u32_le(raw, 12u64)))
+    let to = marrow.Vec3d { x: cell.x.to_f64() + 0.5, y: cell.y.to_f64(), z: cell.z.to_f64() + 0.5 }
+    if !marrow.entity_nav_pos_valid(to) || !mining_loaded(cell) || !ender_room(pid, cell, 1i32) { return }
+    let .Some(border) = marrow.WorldRead.world_border(body.dim) else { return }
+    if to.x < border.min_x + 0.5 || to.x > border.max_x - 0.5 || to.z < border.min_z + 0.5 || to.z > border.max_z - 0.5 { return }
+    move_returning(id, body, to)
+}
+
+priv fn grant_return(pid: u32, id: ai.EntityId, body: marrow.EntityInfo, ticks: i32)
+    -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    if !remember_return(pid, id, body) { return false }
+    let flags = marrow.EFFECT_APPLY_SHOW_PARTICLES | marrow.EFFECT_APPLY_SHOW_ICON
+    if !marrow.WorldWrite.entity_effect_ex(id.bits, tc_hash("returning"), ticks, 0u8, flags) {
+        forget_return(id)
+        return false
+    }
+    true
+}
+
+priv fn start_return(pid: u32, id: ai.EntityId, body: marrow.EntityInfo, ticks: i32, diameter: i32, mut rng: u64)
+    -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    if !grant_return(pid, id, body, ticks) { return false }
+    if diameter > 0i32 && ender_landing(pid, body.dim, body.pos, diameter, 1i32, mut rng) is .Some(to) {
+        move_returning(id, body, to)
+    }
+    true
+}
+
+priv fn ender_dose(pid: u32, id: ai.EntityId, body: marrow.EntityInfo, active: [marrow.EntityEffect], amount: i64) -> SpillEffect
+    needs { marrow.WorldRead } {
+    let ticks = (140i64 * amount / SPILL_UNIT).to_i32()
+    let remaining = return_ticks(active)
+    if remaining < 0i32 { return .Skip }
+    if remaining != 0i32 {
+        return spill_status(active, tc_hash("returning"), 0u8, ticks)
+    }
+    if pid == 0u32 || spill_actor(pid, body.dim).is_none() { return .Skip }
+    if marrow.entity_player_id(id) != .Some(pid) {
+        if permitted_living(pid, body.dim, id, false).is_none() || !can_move_mob(pid, id, body, 1i32) { return .Skip }
+    }
+    for entry in active {
+        if entry.effect_hash == tc_hash("enderference") && entry.duration_ticks != 0i32 { return .Skip }
+    }
+    .Return { owner: pid, ticks, diameter: (8i64 * amount / SPILL_UNIT).to_i32() }
+}
+
+priv fn return_cake(pid: u32) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let id = marrow.player_entity(pid)
+    let .Some(body) = marrow.WorldRead.entity_get(id) else { return }
+    let active = [marrow.entity_effect_empty(); 64]
+    let n = marrow.WorldRead.entity_effects(id, mut active).to_u64()
+    let ticks = return_ticks(active[0u64..n])
+    if ticks == 0i32 {
+        let _ = grant_return(pid, id, body, 600i32)
+    } else if ticks > 0i32 && ticks < 600i32 {
+        let _ = marrow.WorldWrite.player_effect(pid.to_u64(), tc_hash("returning"), 600i32, 0u8, false, true)
+    }
+}
