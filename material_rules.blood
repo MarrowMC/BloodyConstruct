@@ -1,0 +1,156 @@
+namespace tinkersconstruct
+
+priv fn role_bit(name: str) -> u32 {
+    match name {
+        "head" => 1u32, "handle" => 2u32, "binding" => 4u32,
+        "limb" => 8u32, "grip" => 16u32, "bowstring" => 32u32,
+        "plating" => 64u32, "maille" => 128u32, "shield_core" => 256u32,
+        "arrow_head" => 512u32, "arrow_shaft" => 1024u32, "fletching" => 2048u32,
+        "shell" => 4096u32, "repair" => 8192u32,
+        _ => 0u32,
+    }
+}
+
+priv fn read_roles(value: std.json.DocNode) -> Option<u32> {
+    if !value.is_array() || value.len() == 0u64 || value.len() > 14u64 { return .None }
+    let mask = 0u32
+    let iter = value.elems()
+    loop {
+        let .Some(node) = iter.next(value) else { break }
+        let .Some(name) = node.as_str() else { return .None }
+        let bit = role_bit(name)
+        if bit == 0u32 || (mask & bit) != 0u32 { return .None }
+        mask |= bit
+    }
+    .Some(mask)
+}
+
+// Copy gameplay stats and traits, never identity, item bindings, dedicated assets
+// or a provider's permission to shape the ingot cold at a Part Builder.
+priv fn material_from_template(m: MaterialSpec, id: str, name: str) -> MaterialSpec {
+    MaterialSpec {
+        id: id.clone(), id_hash: full_hash(id), name: name.clone(), tier: m.tier,
+        color_rgb: m.color_rgb, flags: 0u32, stat_mask: m.stat_mask,
+        hd_dur: m.hd_dur, hd_spd: m.hd_spd, hd_atk: m.hd_atk, hd_tier: m.hd_tier,
+        hn_dur: m.hn_dur, hn_spd: m.hn_spd, hn_atk: m.hn_atk, hn_aspd: m.hn_aspd,
+        lm_dur: m.lm_dur, lm_draw: m.lm_draw, lm_vel: m.lm_vel, lm_acc: m.lm_acc,
+        gr_dur: m.gr_dur, gr_acc: m.gr_acc, gr_atk: m.gr_atk,
+        plating: m.plating, traits: m.traits, trait_count: m.trait_count,
+        armor_traits: m.armor_traits, armor_trait_count: m.armor_trait_count,
+    }
+}
+
+priv fn set_material_stat(mut m: MaterialSpec, key: str, n: i64) -> bool {
+    if n < -10000i64 || n > 16_777_215i64 { return false }
+    let v = n.to_i32()
+    if key == "color" && v >= 0i32 { m.color_rgb = v.to_u32(); return true }
+    if key == "tier" && v >= 1i32 && v <= 4i32 { m.tier = v.to_u8(); return true }
+    if key == "harvest_tier" && v >= 0i32 && v <= 4i32 { m.hd_tier = v.to_u8(); return true }
+    if key == "durability" && v >= 1i32 && v <= 100_000i32 { m.hd_dur = v; return true }
+    if key == "limb_durability" && v >= 1i32 && v <= 100_000i32 { m.lm_dur = v; return true }
+    if key == "speed" && v >= 0i32 && v <= 50_000i32 { m.hd_spd = v; return true }
+    if key == "damage" && v >= 0i32 && v <= 50_000i32 { m.hd_atk = v; return true }
+    if v < -99i32 || v > 1000i32 { return false }
+    match key {
+        "handle_durability" => { m.hn_dur = v },
+        "handle_speed" => { m.hn_spd = v },
+        "handle_damage" => { m.hn_atk = v },
+        "handle_attack_speed" => { m.hn_aspd = v },
+        "limb_draw" => { m.lm_draw = v },
+        "limb_velocity" => { m.lm_vel = v },
+        "limb_accuracy" => { m.lm_acc = v },
+        "grip_durability" => { m.gr_dur = v },
+        "grip_accuracy" => { m.gr_acc = v },
+        "grip_damage" => { m.gr_atk = v },
+        _ => return false,
+    }
+    true
+}
+
+priv fn set_material_traits(mut cat: TcCatalog, mi: u16, obj: std.json.DocNode, armor: bool) -> Option<str> {
+    if !obj.is_object() || obj.len() > 4u64 { return .Some("expected up to four traits") }
+    let traits = cat.materials[mi.to_u64()].traits
+    let count = 0u64
+    let iter = obj.fields()
+    loop {
+        let .Some(field) = iter.next(obj) else { break }
+        let id = field.key_str()
+        if !id.starts_with("tconstruct:") { return .Some("unknown trait ${id}") }
+        let .Some(idx) = cat.mod_by_hash.lookup(full_hash(id[11u64..id.len()])) else { return .Some("unknown trait ${id}") }
+        let level = field.value.as_u64() ?? 0u64
+        if level == 0u64 || level > 255u64 { return .Some("invalid level for ${id}") }
+        let j = 0u64
+        while j < count {
+            if traits[j].mod_idx == idx { return .Some("duplicate trait ${id}") }
+            j += 1u64
+        }
+        traits[count] = ModEntry { mod_idx: idx, level: level.to_u8(), flags: 0u8, progress: 0u16, needed: 0u16 }
+        count += 1u64
+    }
+    if armor {
+        cat.materials[mi.to_u64()].armor_traits = traits
+        cat.materials[mi.to_u64()].armor_trait_count = count.to_u8()
+    } else {
+        cat.materials[mi.to_u64()].traits = traits
+        cat.materials[mi.to_u64()].trait_count = count.to_u8()
+    }
+    .None
+}
+
+priv fn apply_material_fields(mut cat: TcCatalog, mi: u16, mut writers: Map<str, str>, r: MaterialRule) -> Option<str> {
+    let root = r.doc.root()
+    let id = cat.material_key(mi)
+    let m = mi.to_u64()
+    let seen = Set.new<str>()
+    let fields = root.fields()
+    let automatic = false
+    let enabled = !cat.bindings.disabled.contains(mi)
+    if cat.bindings.disabled.remove(mi) is .Some(old_mask) { cat.materials[m].stat_mask = old_mask }
+    loop {
+        let .Some(entry) = fields.next(root) else { break }
+        let key = entry.key_str()
+        let val = entry.value
+        if !seen.insert(key.clone()) { return .Some("duplicate field ${key}") }
+        if key == "id" || key == "layer" || key == "priority" || key == "optional" { continue }
+        if key == "machine_grades" || key == "part_costs" {
+            if apply_workshop_rules(mut cat, mut writers, r, key, val) is .Some(err) { return .Some(err) }
+            continue
+        }
+        if record_rule(mut cat, mut writers, r, id, key) is .Some(err) { return .Some(err) }
+        if key == "template" || key == "ingots" || key == "fluid" || key == "temperature" || key == "exclude" { continue }
+        if key == "name" {
+            let name = val.as_str() ?? "".clone()
+            if name.is_empty() || !content.is_safe_mcnt_text(name, 96u64) { return .Some("invalid display name") }
+            cat.materials[m].name = move name
+        } else if key == "roles" {
+            let .Some(mask) = read_roles(val) else { return .Some("unknown, duplicate or empty roles") }
+            cat.materials[m].stat_mask = mask
+        } else if key == "craftable" {
+            let .Some(flag) = val.as_bool() else { return .Some("expected boolean craftable") }
+            if flag { cat.materials[m].flags |= 1u32 } else { cat.materials[m].flags &= 0xFFFF_FFFEu32 }
+        } else if key == "enabled" {
+            let .Some(flag) = val.as_bool() else { return .Some("expected boolean enabled") }
+            enabled = flag
+        } else if key == "traits" || key == "armor_traits" {
+            if set_material_traits(mut cat, mi, val, key == "armor_traits") is .Some(err) { return .Some(err) }
+        } else if key == "toughness" {
+            let n = val.as_u64() ?? 0u64
+            if n == 0u64 || n > 1000u64 { return .Some("toughness outside 1..1000") }
+            cat.bindings.toughness.insert(mi, n.to_i32())
+        } else if key == "durability" && val.as_str() == .Some("auto".clone()) {
+            automatic = true
+        } else {
+            let .Some(n) = val.as_i64() else { return .Some("expected numeric field ${key}") }
+            if !set_material_stat(mut cat.materials[m], key, n) { return .Some("unknown or out-of-range field ${key}") }
+        }
+    }
+    if automatic {
+        let .Some(toughness) = cat.bindings.toughness.lookup(mi) else { return .Some("automatic durability needs toughness") }
+        cat.materials[m].hd_dur = 50i32 * toughness
+    }
+    if !enabled {
+        cat.bindings.disabled.insert(mi, cat.materials[m].stat_mask)
+        cat.materials[m].stat_mask = 0u32
+    }
+    .None
+}

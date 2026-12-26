@@ -23,6 +23,20 @@ pub struct ToolData {
     pub mats: [u16; 5]
     /// Number of valid material entries (`0..=5`).
     pub mat_count: u8
+    /// Quality by material slot. Zero is standard workmanship.
+    pub qualities: [u8; 5]
+    /// Progress earned by this item, independent of its bearer.
+    pub xp: u32
+    /// Levels already awarded, including any earned slot bonuses.
+    pub level: u16
+    /// Artisan's mark. Zero selects the default Blood drop.
+    pub mark: u64
+    /// Unresolved IDs retained in their original material or modifier slot.
+    pub missing: Vec<(u8, u64)>
+    /// A malformed or newer record cannot be edited by this reader.
+    pub unreadable: bool
+    /// Original metadata for a failed read. Never persisted into another item.
+    pub source_meta: u32
     /// True when durability reached `0` (tool is broken, never destroyed).
     pub broken: bool
     /// Accumulated durability damage (`0..=max_dur`).
@@ -60,6 +74,8 @@ pub struct ToolData {
 /// Returns a copy of `td`.
 pub fn ToolData.clone_of(td: ToolData) -> ToolData {
     ToolData {
+        qualities: td.qualities, xp: td.xp, level: td.level, mark: td.mark,
+        missing: td.missing.clone(), unreadable: td.unreadable, source_meta: td.source_meta,
         mats: td.mats, mat_count: td.mat_count, broken: td.broken,
         damage: td.damage, overslime: td.overslime,
         bonus_upg: td.bonus_upg, bonus_abl: td.bonus_abl, bonus_def: td.bonus_def, bonus_soul: td.bonus_soul,
@@ -74,6 +90,8 @@ pub fn ToolData.clone_of(td: ToolData) -> ToolData {
 pub fn ToolData.from_mats(mats: [u16; 5], mat_count: u8) -> ToolData {
     let empty_m: ModEntry = ModEntry { mod_idx: IDX_NONE_U16, level: 0u8, flags: 0u8, progress: 0u16, needed: 0u16 }
     ToolData {
+        qualities: [0u8; 5], xp: 0u32, level: 0u16, mark: 0u64,
+        missing: Vec.new<(u8, u64)>(), unreadable: false, source_meta: 0u32,
         mats, mat_count: if mat_count > 5u8 { 5u8 } else { mat_count },
         broken: false, damage: 0i32, overslime: 0i32,
         bonus_upg: 0i16, bonus_abl: 0i16, bonus_def: 0i16, bonus_soul: 0i16,
@@ -213,7 +231,7 @@ pub fn tool_applied_level(td: ToolData, mod_idx: u16) -> u8 {
 /// Adds `delta` levels of `mod_idx` to `td.mods` (returns `false` if full).
 @budget(max_heap_allocs: 0)
 pub fn tool_add_mod(mut td: ToolData, mod_idx: u16, delta: u8) -> bool {
-    if mod_idx == IDX_NONE_U16 || delta == 0u8 { return false }
+    if td.unreadable || tool_has_missing_ids(td) || mod_idx == IDX_NONE_U16 || delta == 0u8 { return false }
     let i: u64 = 0u64
     while i < td.mod_count.to_u64() && i < MAX_TOOL_MODS {
         if td.mods[i].mod_idx == mod_idx {
@@ -233,6 +251,7 @@ pub fn tool_add_mod(mut td: ToolData, mod_idx: u16, delta: u8) -> bool {
 /// Removes 1 level (or all when `all == true`) of `mod_idx` from `td.mods`.
 @budget(max_heap_allocs: 0)
 pub fn tool_remove_mod(mut td: ToolData, mod_idx: u16, all: bool) -> bool {
+    if td.unreadable || tool_has_missing_ids(td) { return false }
     let i: u64 = 0u64
     while i < td.mod_count.to_u64() && i < MAX_TOOL_MODS {
         if td.mods[i].mod_idx == mod_idx {
@@ -249,7 +268,9 @@ pub fn tool_remove_mod(mut td: ToolData, mod_idx: u16, all: bool) -> bool {
             }
             td.mods[last] = ModEntry { mod_idx: IDX_NONE_U16, level: 0u8, flags: 0u8, progress: 0u16, needed: 0u16 }
             td.mod_count -= 1u8
-            td.disabled_mask = 0u32
+            let lower: u32 = (1u32 << i.to_u32()) - 1u32
+            let upper: u32 = td.disabled_mask >> (i.to_u32() + 1u32)
+            td.disabled_mask = (td.disabled_mask & lower) | (upper << i.to_u32())
             return true
         }
         i += 1u64
@@ -402,7 +423,14 @@ pub fn compute_tool_stats(cat: TcCatalog, tool_idx: u16, td: ToolData) -> ToolSt
         + (if lm_n > 0i64 { lm_dur / lm_n } else { 0i64 })
         + pl_dur
     if dur0 <= 0i64 { dur0 = if is_arm { 220i64 } else if is_sh { 300i64 } else { 100i64 } }
-    base[0u64] = dur0 * 100i64
+    // Each grade adds five percent, weighted by the part's share of the layout.
+    let grade = 0i64
+    let qi = 0u64
+    while qi < td.mat_count.to_u64() && qi < 5u64 {
+        grade += td.qualities[qi].to_i64()
+        qi += 1u64
+    }
+    base[0u64] = dur0 * 100i64 + (if grade > 0i64 { dur0 * 5i64 * grade / qi.to_i64() } else { 0i64 })
     base[1u64] = cat.tools[ti].base_atk.to_i64() + (if hd_n > 0i64 { hd_atk / hd_n } else { 0i64 }) + (if gr_n > 0i64 { gr_atk / gr_n } else { 0i64 })
     base[2u64] = cat.tools[ti].base_aspd.to_i64()
     base[3u64] = cat.tools[ti].base_mspd.to_i64() + (if hd_n > 0i64 { hd_spd / hd_n } else { 0i64 })
@@ -540,7 +568,7 @@ pub fn compute_tool_stats(cat: TcCatalog, tool_idx: u16, td: ToolData) -> ToolSt
 /// Returns `(changed, just_broke)`.
 @budget(max_heap_allocs: 0)
 pub fn damage_tool(cat: TcCatalog, tool_idx: u16, mut td: ToolData, amount: i32, mut rng: u64) -> (bool, bool) {
-    if amount <= 0i32 || td.broken { return (false, false) }
+    if amount <= 0i32 || td.broken || td.unreadable || tool_has_missing_ids(td) { return (false, false) }
     let st: ToolStats = compute_tool_stats(cat, tool_idx, td)
     if st.unbreakable { return (false, false) }
     let reinf: i32 = tool_mod_level(cat, tool_idx, td, cat.m_reinforced).to_i32()
@@ -578,7 +606,7 @@ pub fn damage_tool(cat: TcCatalog, tool_idx: u16, mut td: ToolData, amount: i32,
 /// Repairs `td` by `amount` durability points, clearing `broken` when `damage < max_dur`.
 @budget(max_heap_allocs: 0)
 pub fn repair_tool(cat: TcCatalog, tool_idx: u16, mut td: ToolData, amount: i32) -> i32 {
-    if amount <= 0i32 || (td.damage <= 0i32 && !td.broken) { return 0i32 }
+    if td.unreadable || tool_has_missing_ids(td) || amount <= 0i32 || (td.damage <= 0i32 && !td.broken) { return 0i32 }
     let st: ToolStats = compute_tool_stats(cat, tool_idx, td)
     let cult: i32 = tool_mod_level(cat, tool_idx, td, cat.m_cultivated).to_i32()
     let boosted: i32 = if cult > 0i32 { (amount * (100i32 + cult * 50i32)) / 100i32 } else { amount }
@@ -587,103 +615,6 @@ pub fn repair_tool(cat: TcCatalog, tool_idx: u16, mut td: ToolData, amount: i32)
     td.damage = cur - healed
     if td.damage < st.max_dur { td.broken = false }
     healed
-}
-
-/// Encodes `ToolData` into a compact, versioned binary `MCP1` payload (`TT1`).
-pub fn encode_tool_bytes(td: ToolData) -> Vec<u8> {
-    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64 + td.mod_count.to_u64() * 8u64 + td.custom_name.len())
-    b.push_byte(1u8) // version
-    b.push_byte(td.mat_count)
-    b.push_byte(if td.broken { 1u8 } else { 0u8 })
-    b.push_byte(td.mod_count)
-    let i: u64 = 0u64
-    while i < 5u64 { b.push_u16_le(td.mats[i]); i += 1u64 }
-    b.push_u32_le(std.num.max(0i32, td.damage).to_u32())
-    b.push_u32_le(std.num.max(0i32, td.overslime).to_u32())
-    b.push_u16_le((td.bonus_upg.to_i32() + 1000i32).to_u16())
-    b.push_u16_le((td.bonus_abl.to_i32() + 1000i32).to_u16())
-    b.push_u16_le((td.bonus_def.to_i32() + 1000i32).to_u16())
-    b.push_u16_le((td.bonus_soul.to_i32() + 1000i32).to_u16())
-    b.push_u16_le((td.used_upg.to_i32() + 1000i32).to_u16())
-    b.push_u16_le((td.used_abl.to_i32() + 1000i32).to_u16())
-    b.push_u16_le((td.used_def.to_i32() + 1000i32).to_u16())
-    b.push_u16_le((td.used_soul.to_i32() + 1000i32).to_u16())
-    b.push_u32_le(td.dye_rgb)
-    b.push_u32_le(td.disabled_mask)
-    i = 0u64
-    while i < td.mod_count.to_u64() && i < MAX_TOOL_MODS {
-        let m: ModEntry = td.mods[i]
-        b.push_u16_le(m.mod_idx)
-        b.push_byte(m.level)
-        b.push_byte(m.flags)
-        b.push_u16_le(m.progress)
-        b.push_u16_le(m.needed)
-        i += 1u64
-    }
-    let nlen: u64 = if td.custom_name.len() > MAX_TOOL_NAME_BYTES { MAX_TOOL_NAME_BYTES } else { td.custom_name.len() }
-    b.push_byte(nlen.to_u8())
-    if nlen > 0u64 {
-        let nb: [u8] = td.custom_name
-        b.push_bytes(nb[0u64..nlen])
-    }
-    std.bytes.Bytes.into_vec(move b)
-}
-
-/// Decodes `ToolData` from raw `KEY_TC_TOOL` bytes (fails closed to `.None`).
-pub fn decode_tool_bytes(raw: [u8], mat_len: u64, mod_len: u64) -> Option<ToolData> {
-    if raw.len() < 47u64 { return .None }
-    if raw[0u64] != 1u8 { return .None }
-    let mc: u8 = raw[1u64]
-    let brk: bool = raw[2u64] != 0u8
-    let mdc: u8 = raw[3u64]
-    if mc > 5u8 || mdc.to_u64() > MAX_TOOL_MODS { return .None }
-    let need: u64 = 46u64 + mdc.to_u64() * 8u64 + 1u64
-    if raw.len() < need { return .None }
-    let mats: [u16; 5] = [IDX_NONE_U16; 5]
-    let i: u64 = 0u64
-    while i < 5u64 {
-        let v: u16 = wire.get_u16_le(raw, 4u64 + i * 2u64)
-        mats[i] = if v.to_u64() < mat_len { v } else { IDX_NONE_U16 }
-        i += 1u64
-    }
-    let td: ToolData = ToolData.from_mats(mats, mc)
-    td.broken = brk
-    td.damage = std.num.min(wire.get_u32_le(raw, 14u64), 10_000_000u32).to_i32()
-    td.overslime = std.num.min(wire.get_u32_le(raw, 18u64), 1_000_000u32).to_i32()
-    td.bonus_upg = (wire.get_u16_le(raw, 22u64).to_i32() - 1000i32).to_i16()
-    td.bonus_abl = (wire.get_u16_le(raw, 24u64).to_i32() - 1000i32).to_i16()
-    td.bonus_def = (wire.get_u16_le(raw, 26u64).to_i32() - 1000i32).to_i16()
-    td.bonus_soul = (wire.get_u16_le(raw, 28u64).to_i32() - 1000i32).to_i16()
-    td.used_upg = (wire.get_u16_le(raw, 30u64).to_i32() - 1000i32).to_i16()
-    td.used_abl = (wire.get_u16_le(raw, 32u64).to_i32() - 1000i32).to_i16()
-    td.used_def = (wire.get_u16_le(raw, 34u64).to_i32() - 1000i32).to_i16()
-    td.used_soul = (wire.get_u16_le(raw, 36u64).to_i32() - 1000i32).to_i16()
-    td.dye_rgb = wire.get_u32_le(raw, 38u64)
-    td.disabled_mask = wire.get_u32_le(raw, 42u64)
-    let off: u64 = 46u64
-    let kept: u64 = 0u64
-    i = 0u64
-    while i < mdc.to_u64() {
-        let mi: u16 = wire.get_u16_le(raw, off)
-        let lv: u8 = raw[off + 2u64]
-        let fl: u8 = raw[off + 3u64]
-        let pr: u16 = wire.get_u16_le(raw, off + 4u64)
-        let nd: u16 = wire.get_u16_le(raw, off + 6u64)
-        if mi.to_u64() < mod_len && (lv > 0u8 || pr > 0u16) {
-            td.mods[kept] = ModEntry { mod_idx: mi, level: lv, flags: fl, progress: pr, needed: nd }
-            kept += 1u64
-        }
-        off += 8u64
-        i += 1u64
-    }
-    td.mod_count = kept.to_u8()
-    let nlen: u64 = raw[off].to_u64()
-    if nlen > MAX_TOOL_NAME_BYTES || off + 1u64 + nlen > raw.len() { return .None }
-    if nlen > 0u64 {
-        let ns: Option<str> = try { .Some(std.text.from_utf8_slice(raw[(off + 1u64)..(off + 1u64 + nlen)])?) } catch { std.Malformed { .. } => .None }
-        if ns is .Some(s) { td.custom_name = s }
-    }
-    .Some(td)
 }
 
 /// Computes the display name of `(tool_idx, td)` (e.g. `"Manyullyn Pickaxe"` or `"Broken Cobalt Sword"`).
@@ -860,7 +791,7 @@ pub fn build_tool_snbt(cat: TcCatalog, tool_idx: u16, td: ToolData, st: ToolStat
     // 7. Per-material 3D worn equipment asset for plate armor + dyeable color!
     if is_arm && aslot >= 1u8 && aslot <= 4u8 {
         let sname: str = match aslot { 1u8 => "head", 2u8 => "chest", 3u8 => "legs", _ => "feet" }
-        let tid: str = cat.tools[ti].id.clone()
+        let tid: str = cat.tools[ti].behavior.clone()
         if tid.starts_with("plate_") && td.mat_count > 0u8 && td.mats[0u64].to_u64() < cat.materials.len() {
             let mu: u64 = td.mats[0u64].to_u64()
             let asset_m: str = if (cat.materials[mu].flags & 8u32) != 0u32 { cat.materials[mu].id.clone() } else { "iron".clone() }
@@ -1022,7 +953,7 @@ pub fn build_tool_armor_layers(cat: TcCatalog, tool_idx: u16, td: ToolData) -> V
     if tu >= cat.tools.len() { return out }
     let aslot: u8 = cat.tools[tu].armor_slot
     if aslot < 1u8 || aslot > 4u8 { return out }
-    let tid: str = cat.tools[tu].id.clone()
+    let tid: str = cat.tools[tu].behavior.clone()
     let lt: str = if aslot == 3u8 { "humanoid_leggings" } else { "humanoid" }
     let m0: u16 = if td.mat_count >= 1u8 { td.mats[0u64] } else { IDX_NONE_U16 }
     let m1: u16 = if td.mat_count >= 2u8 { td.mats[1u64] } else { IDX_NONE_U16 }
@@ -1066,14 +997,14 @@ pub fn build_tool_armor_layers(cat: TcCatalog, tool_idx: u16, td: ToolData) -> V
 
 /// Builds the unwrapped canonical `MCP1` overlay for a modular tool (including `MITD` v2 dual
 /// durability + overslime bars, `marrow:item_layers`, `marrow:item_layers_large`, and `marrow:armor_layers`).
-pub fn build_tool_mcp1(td: ToolData, st: ToolStats) -> Vec<u8> {
+pub fn build_tool_mcp1(cat: TcCatalog, td: ToolData, st: ToolStats) -> Vec<u8> {
     let p: component.ComponentPatch = component.ComponentPatch.new()
-    fill_tool_mcp1_base(mut p, td, st)
+    fill_tool_mcp1_base(mut p, cat, td, st)
     component.encode_patch(p)
 }
 
-priv fn fill_tool_mcp1_base(mut p: component.ComponentPatch, td: ToolData, st: ToolStats) {
-    let raw: Vec<u8> = encode_tool_bytes(td)
+priv fn fill_tool_mcp1_base(mut p: component.ComponentPatch, cat: TcCatalog, td: ToolData, st: ToolStats) {
+    let raw: Vec<u8> = encode_tool_bytes(cat, td)
     component.ComponentPatch.set_key(mut p, KEY_TC_TOOL, raw.view_of())
     // Primary MITD bar: durability (always shown when damaged or broken)
     let bv: [u8; 4] = [0u8; 4]
@@ -1100,7 +1031,7 @@ priv fn fill_tool_mcp1_base(mut p: component.ComponentPatch, td: ToolData, st: T
 /// Builds the full unwrapped canonical `MCP1` overlay including dynamic client layer payloads.
 pub fn build_tool_mcp1_full(cat: TcCatalog, tool_idx: u16, td: ToolData, st: ToolStats) -> Vec<u8> {
     let p: component.ComponentPatch = component.ComponentPatch.new()
-    fill_tool_mcp1_base(mut p, td, st)
+    fill_tool_mcp1_base(mut p, cat, td, st)
     let sm: Vec<marrow.ItemLayerSpec> = build_tool_item_layers(cat, tool_idx, td, false)
     if !sm.is_empty() {
         let sb: Vec<u8> = marrow.encode_item_layers_text(sm.view_of())
@@ -1121,6 +1052,7 @@ pub fn build_tool_mcp1_full(cat: TcCatalog, tool_idx: u16, td: ToolData, st: Too
 
 /// Interns a modular tool's `MCP1` + `26.4.1` `DataComponentPatch` SNBT and returns the new `meta_id`.
 pub fn intern_tool_meta(cat: TcCatalog, tool_idx: u16, td: ToolData) -> u32 needs { marrow.WorldWrite } {
+    if td.unreadable || (tool_has_missing_ids(td) && td.source_meta != 0u32) { return td.source_meta }
     let st: ToolStats = compute_tool_stats(cat, tool_idx, td)
     let snbt: str = build_tool_snbt(cat, tool_idx, td, st)
     let ov: Vec<u8> = build_tool_mcp1_full(cat, tool_idx, td, st)
@@ -1133,23 +1065,33 @@ pub fn intern_tool_meta(cat: TcCatalog, tool_idx: u16, td: ToolData) -> u32 need
     if m1 == META_INVALID { 0u32 } else { m1 }
 }
 
-/// Reads `ToolData` from `meta_id` (falling back to `ToolData.default_for` when `meta_id == 0` or absent).
+/// Only an uninstantiated creative item receives showcase materials. Preserve
+/// any unrecognized record verbatim until a compatible reader is available.
 pub fn read_tool_meta(cat: TcCatalog, tool_idx: u16, meta_id: u32) -> ToolData needs { marrow.WorldRead } {
-    if meta_id != 0u32 && meta_id != META_INVALID {
-        let buf: [u8; 320] = [0u8; 320]
-        let rc: i64 = marrow.WorldRead.component_read(meta_id, cat.k_tool, mut buf)
-        if rc > 0i64 && rc <= 320i64 {
-            if decode_tool_bytes(buf[0u64..rc.to_u64()], cat.materials.len(), cat.modifiers.len()) is .Some(td) {
-                return td
-            }
+    if meta_id == 0u32 { return ToolData.default_for(cat, tool_idx) }
+    let buf: [u8; 481] = [0u8; 481]
+    let rc: i64 = marrow.WorldRead.component_read(meta_id, cat.k_tool, mut buf)
+    if rc > 0i64 && rc.to_u64() <= buf.len() {
+        if decode_tool_bytes(cat, buf[0u64..rc.to_u64()]) is .Some(td) {
+            td.source_meta = meta_id
+            return td
         }
     }
-    ToolData.default_for(cat, tool_idx)
+    let invalid: ToolData = ToolData.from_mats([IDX_NONE_U16; 5], 0u8)
+    invalid.broken = true
+    invalid.unreadable = true
+    invalid.source_meta = meta_id
+    invalid
 }
 
-/// Interns a tool part's material `meta_id` (`KEY_TC_PART` + `custom_model_data` + `item_name`).
+/// Interns a standard-quality part.
 pub fn intern_part_meta(cat: TcCatalog, part_idx: u16, mat_idx: u16) -> u32 needs { marrow.WorldWrite } {
-    if mat_idx.to_u64() >= cat.materials.len() { return 0u32 }
+    intern_part_meta_quality(cat, part_idx, mat_idx, 0u8)
+}
+
+/// Keep the quality attached to the part through assembly and replacement.
+pub fn intern_part_meta_quality(cat: TcCatalog, part_idx: u16, mat_idx: u16, quality: u8) -> u32 needs { marrow.WorldWrite } {
+    if mat_idx.to_u64() >= cat.materials.len() || part_idx.to_u64() >= cat.parts.len() || quality > 2u8 { return 0u32 }
     let mu: u64 = mat_idx.to_u64()
     let mid: str = cat.materials[mu].id.clone()
     let mname: str = cat.materials[mu].name.clone()
@@ -1158,8 +1100,7 @@ pub fn intern_part_meta(cat: TcCatalog, part_idx: u16, mat_idx: u16) -> u32 need
     let nm: str = escape_snbt_str("${mname} ${pname}")
     let snbt: str = "{\"minecraft:custom_model_data\":{strings:[\"${mid}\"],colors:[${col}]},\"minecraft:item_name\":{\"text\":\"${nm}\"}}"
     let p: component.ComponentPatch = component.ComponentPatch.new()
-    let b: [u8; 2] = [0u8; 2]
-    wire.put_u16_le(mut b, 0u64, mat_idx)
+    let b: [u8; 11] = encode_loose_id(cat.materials[mu].id_hash, quality)
     component.ComponentPatch.set_key(mut p, KEY_TC_PART, b)
     if cat.part_models.lookup(part_idx) is .Some(pmi) {
         let pmu: u64 = pmi.to_u64()
@@ -1182,16 +1123,10 @@ pub fn intern_part_meta(cat: TcCatalog, part_idx: u16, mat_idx: u16) -> u32 need
     if m1 == META_INVALID { 0u32 } else { m1 }
 }
 
-/// Reads a tool part's material index from `meta_id` (returns default `wood` or `iron` if unset).
+/// A missing material must never turn into a different creative part.
 pub fn read_part_meta(cat: TcCatalog, part_idx: u16, meta_id: u32) -> u16 needs { marrow.WorldRead } {
-    if meta_id != 0u32 && meta_id != META_INVALID {
-        let buf: [u8; 4] = [0u8; 4]
-        let rc: i64 = marrow.WorldRead.component_read(meta_id, cat.k_part, mut buf)
-        if rc == 2i64 {
-            let mi: u16 = wire.get_u16_le(buf, 0u64)
-            if mi.to_u64() < cat.materials.len() { return mi }
-        }
-    }
+    if part_idx.to_u64() >= cat.parts.len() { return IDX_NONE_U16 }
+    if meta_id != 0u32 { return read_loose_id(cat, meta_id, false).0 }
     // Default compatible material for un-instantiated creative-tab part
     let need_bit: u32 = if part_idx.to_u64() < cat.parts.len() { cat.parts[part_idx.to_u64()].stat_bit } else { 1u32 }
     let prefs: [str; 6] = ["cobalt", "iron", "wood", "leather", "string", "feather"]
@@ -1207,7 +1142,13 @@ pub fn read_part_meta(cat: TcCatalog, part_idx: u16, meta_id: u32) -> u16 needs 
         if (cat.materials[i].stat_mask & need_bit) != 0u32 { return i.to_u16() }
         i += 1u64
     }
-    0u16
+    IDX_NONE_U16
+}
+
+/// Read a part's workmanship, including standard-quality v1 parts.
+pub fn read_part_quality(cat: TcCatalog, part_idx: u16, meta_id: u32) -> u8 needs { marrow.WorldRead } {
+    if part_idx.to_u64() >= cat.parts.len() || meta_id == 0u32 { return 0u8 }
+    read_loose_id(cat, meta_id, false).1
 }
 
 /// Interns a fluid-container `meta_id` (`copper_can`, `seared_*_tank`, `scorched_*_tank`, `lantern`).
@@ -1260,8 +1201,7 @@ pub fn intern_crystal_meta(cat: TcCatalog, mod_idx: u16) -> u32 needs { marrow.W
     let nm: str = escape_snbt_str("${cat.modifiers[mod_idx.to_u64()].name} Modifier Crystal")
     let snbt: str = "{\"minecraft:custom_model_data\":{colors:[${col}]},\"minecraft:item_name\":{\"text\":\"${nm}\"}}"
     let p: component.ComponentPatch = component.ComponentPatch.new()
-    let b: [u8; 2] = [0u8; 2]
-    wire.put_u16_le(mut b, 0u64, mod_idx)
+    let b: [u8; 11] = encode_loose_id(cat.modifiers[mod_idx.to_u64()].id_hash, 0u8)
     component.ComponentPatch.set_key(mut p, KEY_TC_CRYSTAL, b)
     let ov: Vec<u8> = component.encode_patch(p)
     let ms: u32 = marrow.WorldWrite.component_intern_snbt(0u32, marrow.SNBT_ITEM_COMPONENTS, snbt)
@@ -1275,11 +1215,7 @@ pub fn intern_crystal_meta(cat: TcCatalog, mod_idx: u16) -> u32 needs { marrow.W
 
 /// Reads `mod_idx` from a `modifier_crystal` `meta_id`.
 pub fn read_crystal_meta(cat: TcCatalog, meta_id: u32) -> u16 needs { marrow.WorldRead } {
-    if meta_id == 0u32 || meta_id == META_INVALID { return IDX_NONE_U16 }
-    let buf: [u8; 2] = [0u8; 2]
-    if marrow.WorldRead.component_read(meta_id, cat.k_crystal, mut buf) != 2i64 { return IDX_NONE_U16 }
-    let mi: u16 = wire.get_u16_le(buf, 0u64)
-    if mi.to_u64() < cat.modifiers.len() { mi } else { IDX_NONE_U16 }
+    read_loose_id(cat, meta_id, true).0
 }
 
 /// Interns a `marrow:materials` retextured-block `meta_id` (`slot=ns:block\n`).
@@ -1322,6 +1258,8 @@ pub struct StationEval {
     pub swap_return_part: u16
     /// Old material index for `swap_return_part`.
     pub swap_return_mat: u16
+    /// Workmanship stored on the returned part.
+    pub swap_return_quality: u8
     /// Short status/error message for the right-hand info panel.
     pub message: str
 }
@@ -1331,7 +1269,7 @@ priv fn se_fail(msg: str) -> StationEval {
         ok: false, tool_idx: IDX_NONE_U16,
         tool_data: ToolData.from_mats([IDX_NONE_U16; 5], 0u8),
         out_count: 0i32, consume: [0i32; 6],
-        swap_return_part: IDX_NONE_U16, swap_return_mat: IDX_NONE_U16,
+        swap_return_part: IDX_NONE_U16, swap_return_mat: IDX_NONE_U16, swap_return_quality: 0u8,
         message: msg.clone(),
     }
 }
@@ -1400,6 +1338,32 @@ pub fn eval_tinker_station(
     crystal_mods: [u16; 6],
     rename: str,
 ) -> StationEval {
+    quote_station(cat, cfg, is_anvil, slots, center_td, part_mats, crystal_mods, rename, StationChoice.automatic())
+}
+
+/// Slot zero is the center item. A target of 255 accepts only unambiguous changes.
+@derive(Copy, Eq)
+pub struct StationChoice {
+    pub quality: [u8; 6]
+    pub target: u8
+}
+
+pub fn StationChoice.automatic() -> StationChoice {
+    StationChoice { quality: [0u8; 6], target: 255u8 }
+}
+
+/// Evaluate the requested operation without spending the inputs.
+pub fn quote_station(
+    cat: TcCatalog,
+    cfg: TcConfig,
+    is_anvil: bool,
+    slots: [TcStack; 6],
+    center_td: ToolData,
+    part_mats: [u16; 6],
+    crystal_mods: [u16; 6],
+    rename: str,
+    choice: StationChoice,
+) -> StationEval {
     let max_in: u64 = if is_anvil { 5u64 } else { 3u64 }
     let non_empty: u64 = 0u64
     let i: u64 = 1u64
@@ -1419,6 +1383,7 @@ pub fn eval_tinker_station(
                 // Match required parts in order first, then unordered
                 let used: [bool; 6] = [false; 6]
                 let mats: [u16; 5] = [IDX_NONE_U16; 5]
+                let grades = [0u8; 5]
                 let cons: [i32; 6] = [0i32; 6]
                 let ok: bool = true
                 let p: u64 = 0u64
@@ -1438,7 +1403,8 @@ pub fn eval_tinker_station(
                     }
                     if found == 0u64 { ok = false; break }
                     let mi: u16 = part_mats[found]
-                    if mi.to_u64() >= cat.materials.len() { ok = false; break }
+                    if !cat.accepts_part(mi, want_pi) || choice.quality[found] > 2u8 { ok = false; break }
+                    grades[p] = choice.quality[found]
                     used[found] = true
                     mats[p] = mi
                     cons[found] = 1i32
@@ -1449,13 +1415,14 @@ pub fn eval_tinker_station(
                         return se_fail("Requires a Tinkers' Anvil")
                     }
                     let td: ToolData = ToolData.from_mats(mats, pc.to_u8())
+                    td.qualities = grades
                     let rn: str = rename.trim().clone()
                     if !rn.is_empty() { td.custom_name = rn }
                     let is_ammo: bool = (cat.tools[ti].flags & 64u32) != 0u32
                     return StationEval {
                         ok: true, tool_idx: ti.to_u16(), tool_data: td,
                         out_count: if is_ammo { 4i32 } else { 1i32 },
-                        consume: cons, swap_return_part: IDX_NONE_U16, swap_return_mat: IDX_NONE_U16,
+                        consume: cons, swap_return_part: IDX_NONE_U16, swap_return_mat: IDX_NONE_U16, swap_return_quality: 0u8,
                         message: "Build ${cat.tools[ti].name}",
                     }
                 }
@@ -1469,6 +1436,7 @@ pub fn eval_tinker_station(
     let .Some(tidx) = cat.tool_by_hash.lookup(slots[0u64].item_hash) else {
         return se_fail("Place a Tinker tool in center")
     }
+    if center_td.unreadable || tool_has_missing_ids(center_td) { return se_fail("Restore missing equipment data first") }
     let st: ToolStats = compute_tool_stats(cat, tidx, center_td)
     let rn: str = rename.trim().clone()
 
@@ -1480,7 +1448,7 @@ pub fn eval_tinker_station(
             return StationEval {
                 ok: true, tool_idx: tidx, tool_data: td, out_count: 1i32,
                 consume: [1i32, 0i32, 0i32, 0i32, 0i32, 0i32],
-                swap_return_part: IDX_NONE_U16, swap_return_mat: IDX_NONE_U16,
+                swap_return_part: IDX_NONE_U16, swap_return_mat: IDX_NONE_U16, swap_return_quality: 0u8,
                 message: "Rename tool".clone(),
             }
         }
@@ -1507,7 +1475,7 @@ pub fn eval_tinker_station(
                 cons[si] = 1i32
                 return StationEval {
                     ok: true, tool_idx: tidx, tool_data: td, out_count: 1i32, consume: cons,
-                    swap_return_part: IDX_NONE_U16, swap_return_mat: IDX_NONE_U16,
+                    swap_return_part: IDX_NONE_U16, swap_return_mat: IDX_NONE_U16, swap_return_quality: 0u8,
                     message: "Repair with kit".clone(),
                 }
             }
@@ -1516,29 +1484,32 @@ pub fn eval_tinker_station(
         // Part swapping (must be undamaged or we keep damage clamped; returns old part cleanly!)
         if cat.part_by_hash.lookup(inp.item_hash) is .Some(pi) {
             let new_mat: u16 = part_mats[si]
-            if new_mat.to_u64() < cat.materials.len() {
-                let pc: u64 = cat.tools[tidx.to_u64()].part_count.to_u64()
-                let p: u64 = 0u64
-                while p < pc && p < center_td.mat_count.to_u64() {
-                    if cat.tools[tidx.to_u64()].parts[p] == pi && center_td.mats[p] != new_mat {
-                        if center_td.damage > 0i32 || center_td.broken {
-                            return se_fail("Repair tool before swapping parts")
-                        }
-                        let old_mat: u16 = center_td.mats[p]
-                        let td: ToolData = ToolData.clone_of(center_td)
-                        td.mats[p] = new_mat
-                        let nst: ToolStats = compute_tool_stats(cat, tidx, td)
-                        if td.damage > nst.max_dur { td.damage = nst.max_dur }
-                        if !rn.is_empty() { td.custom_name = rn }
-                        cons[si] = 1i32
-                        return StationEval {
-                            ok: true, tool_idx: tidx, tool_data: td, out_count: 1i32, consume: cons,
-                            swap_return_part: pi, swap_return_mat: old_mat,
-                            message: "Swap ${cat.parts[pi.to_u64()].name}",
-                        }
-                    }
-                    p += 1u64
+            if !cat.accepts_part(new_mat, pi) || choice.quality[si] > 2u8 { return se_fail("Incompatible material") }
+            let pc = cat.tools[tidx.to_u64()].part_count.to_u64()
+            let target = 5u64
+            let p = 0u64
+            while p < pc && p < center_td.mat_count.to_u64() {
+                if cat.tools[tidx.to_u64()].parts[p] == pi && (choice.target == 255u8 || p == choice.target.to_u64()) {
+                    if target != 5u64 { return se_fail("Select a part to replace") }
+                    target = p
                 }
+                p += 1u64
+            }
+            if target == 5u64 { return se_fail("Choose a matching part") }
+            if center_td.damage > 0i32 || center_td.broken { return se_fail("Repair tool before swapping parts") }
+            let old_mat = center_td.mats[target]
+            let old_quality = center_td.qualities[target]
+            if old_mat == new_mat && old_quality == choice.quality[si] { return se_fail("Part already installed") }
+            let td = ToolData.clone_of(center_td)
+            td.mats[target] = new_mat
+            td.qualities[target] = choice.quality[si]
+            if !rn.is_empty() { td.custom_name = rn }
+            cons[si] = 1i32
+            let after = compute_tool_stats(cat, tidx, td)
+            return StationEval {
+                ok: true, tool_idx: tidx, tool_data: td, out_count: 1i32, consume: cons,
+                swap_return_part: pi, swap_return_mat: old_mat, swap_return_quality: old_quality,
+                message: "Durability ${st.max_dur} to ${after.max_dur}",
             }
         }
 
@@ -1550,7 +1521,7 @@ pub fn eval_tinker_station(
             cons[si] = 1i32
             return StationEval {
                 ok: true, tool_idx: tidx, tool_data: td, out_count: 1i32, consume: cons,
-                swap_return_part: IDX_NONE_U16, swap_return_mat: IDX_NONE_U16,
+                swap_return_part: IDX_NONE_U16, swap_return_mat: IDX_NONE_U16, swap_return_quality: 0u8,
                 message: "+1 Upgrade & Ability slot".clone(),
             }
         }
@@ -1558,12 +1529,17 @@ pub fn eval_tinker_station(
         // Modifier crystal
         if inp.item_hash == tc_hash("modifier_crystal") && crystal_mods[si] != IDX_NONE_U16 {
             let mi: u16 = crystal_mods[si]
-            let td: ToolData = ToolData.clone_of(center_td)
+            if mi.to_u64() >= cat.modifiers.len() || modifier_conflict(cat, tidx, center_td, mi) { return se_fail("Incompatible modifier") }
+            let td = ToolData.clone_of(center_td)
+            let .Some(cost) = crystal_cost(cat, cfg.progression, tidx, td, mi) else { return se_fail("Modifier cannot be applied") }
+            if !has_free_slot(st, cost.slot_kind, cost.slot_cost) { return se_fail("No free modifier slot") }
             if tool_add_mod(mut td, mi, 1u8) {
+                spend_slot(mut td, cost.slot_kind, cost.slot_cost)
+                if mi == cat.m_luck && cfg.progression.lapis_per_rank > 0u16 { mark_lapis_rank(mut td, mi) }
                 cons[si] = 1i32
                 return StationEval {
                     ok: true, tool_idx: tidx, tool_data: td, out_count: 1i32, consume: cons,
-                    swap_return_part: IDX_NONE_U16, swap_return_mat: IDX_NONE_U16,
+                    swap_return_part: IDX_NONE_U16, swap_return_mat: IDX_NONE_U16, swap_return_quality: 0u8,
                     message: "Apply ${cat.modifiers[mi.to_u64()].name}",
                 }
             }
@@ -1586,7 +1562,7 @@ pub fn eval_tinker_station(
                     cons[si] = use_n
                     return StationEval {
                         ok: true, tool_idx: tidx, tool_data: td, out_count: 1i32, consume: cons,
-                        swap_return_part: IDX_NONE_U16, swap_return_mat: IDX_NONE_U16,
+                        swap_return_part: IDX_NONE_U16, swap_return_mat: IDX_NONE_U16, swap_return_quality: 0u8,
                         message: "Restore Overslime".clone(),
                     }
                 }
@@ -1605,7 +1581,7 @@ pub fn eval_tinker_station(
             cons[si] = 1i32
             return StationEval {
                 ok: true, tool_idx: tidx, tool_data: td, out_count: 1i32, consume: cons,
-                swap_return_part: IDX_NONE_U16, swap_return_mat: IDX_NONE_U16,
+                swap_return_part: IDX_NONE_U16, swap_return_mat: IDX_NONE_U16, swap_return_quality: 0u8,
                 message: "Dye armor".clone(),
             }
         }
@@ -1644,7 +1620,7 @@ pub fn eval_tinker_station(
                 if !rn.is_empty() { td.custom_name = rn }
                 return StationEval {
                     ok: true, tool_idx: tidx, tool_data: td, out_count: 1i32, consume: cons,
-                    swap_return_part: IDX_NONE_U16, swap_return_mat: IDX_NONE_U16,
+                    swap_return_part: IDX_NONE_U16, swap_return_mat: IDX_NONE_U16, swap_return_quality: 0u8,
                     message: "Repair tool".clone(),
                 }
             }
@@ -1657,6 +1633,10 @@ pub fn eval_tinker_station(
     let ri: u64 = 0u64
     while ri < cat.mod_recipes.len() {
         let mr: ModifierRecipe = cat.mod_recipes[ri]
+        if mr.mod_idx == cat.m_luck && cfg.progression.lapis_per_rank > 0u16 {
+            ri += 1u64
+            continue
+        }
         if mr.input_count.to_u64() == non_empty && (mr.tool_mask & tmask) != 0u8 {
             let used: [bool; 6] = [false; 6]
             let cons: [i32; 6] = [0i32; 6]
@@ -1682,6 +1662,7 @@ pub fn eval_tinker_station(
                 k += 1u64
             }
             if ok {
+                if modifier_conflict(cat, tidx, center_td, mr.mod_idx) { return se_fail("Luck conflicts with Silky") }
                 let cur_l: u8 = tool_applied_level(center_td, mr.mod_idx)
                 let next_l: u8 = cur_l + 1u8
                 if next_l > mr.max_lvl {
@@ -1695,7 +1676,7 @@ pub fn eval_tinker_station(
                         if !rn.is_empty() { td.custom_name = rn }
                         return StationEval {
                             ok: true, tool_idx: tidx, tool_data: td, out_count: 1i32, consume: cons,
-                            swap_return_part: IDX_NONE_U16, swap_return_mat: IDX_NONE_U16,
+                            swap_return_part: IDX_NONE_U16, swap_return_mat: IDX_NONE_U16, swap_return_quality: 0u8,
                             message: "+ ${cat.modifiers[mr.mod_idx.to_u64()].name}",
                         }
                     }
@@ -1710,53 +1691,57 @@ pub fn eval_tinker_station(
         let si: u64 = 1u64
         while si <= max_in && slots[si].is_empty() { si += 1u64 }
         let inp: TcStack = slots[si]
-        let ii: u64 = 0u64
-        while ii < cat.inc_mod_recipes.len() {
-            let ir: IncModRecipe = cat.inc_mod_recipes[ii]
-            if ir.ing_hash == inp.item_hash && (ir.tool_mask & tmask) != 0u8 {
-                let td: ToolData = ToolData.clone_of(center_td)
-                let found_m: u64 = MAX_TOOL_MODS
-                let m: u64 = 0u64
-                while m < td.mod_count.to_u64() {
-                    if td.mods[m].mod_idx == ir.mod_idx { found_m = m; break }
-                    m += 1u64
-                }
-                let cur_l: u8 = if found_m < MAX_TOOL_MODS { td.mods[found_m].level } else { 0u8 }
-                let cur_p: u16 = if found_m < MAX_TOOL_MODS { td.mods[found_m].progress } else { 0u16 }
-                if cur_l >= ir.max_lvl {
-                    err_msg = "Max level reached".clone()
-                } else if cur_p == 0u16 && !has_free_slot(st, ir.slot_kind, ir.slot_cost) {
-                    err_msg = "Needs ${ir.slot_cost} ${slot_kind_name(ir.slot_kind)} slot"
+        if payment_recipe(cat, cfg.progression, tmask, inp.item_hash) is .Some(ir) {
+            if ir.amt_per == 0u16 || ir.needed_per_lvl == 0u16 { return se_fail("Invalid modifier cost") }
+            if modifier_conflict(cat, tidx, center_td, ir.mod_idx) {
+                return se_fail("Luck conflicts with Silky")
+            }
+            let td: ToolData = ToolData.clone_of(center_td)
+            let found_m: u64 = MAX_TOOL_MODS
+            let m: u64 = 0u64
+            while m < td.mod_count.to_u64() {
+                if td.mods[m].mod_idx == ir.mod_idx { found_m = m; break }
+                m += 1u64
+            }
+            let cur_l: u8 = if found_m < MAX_TOOL_MODS { td.mods[found_m].level } else { 0u8 }
+            let cur_p: u16 = if found_m < MAX_TOOL_MODS { td.mods[found_m].progress } else { 0u16 }
+            if cur_l >= ir.max_lvl {
+                err_msg = "Max level reached".clone()
+            } else if cur_p == 0u16 && !has_free_slot(st, ir.slot_kind, ir.slot_cost) {
+                err_msg = "Needs ${ir.slot_cost} ${slot_kind_name(ir.slot_kind)} slot"
+            } else {
+                // A rank in progress keeps its original quote across pack changes.
+                let needed: u16 = if cur_p > 0u16 && td.mods[found_m].needed > cur_p {
+                    td.mods[found_m].needed
+                } else { ir.needed_per_lvl }
+                let need: i32 = needed.to_i32() - cur_p.to_i32()
+                let per: i32 = ir.amt_per.to_i32()
+                let use_n: i32 = std.num.min(inp.count, std.num.max(1i32, (need + per - 1i32) / per))
+                let np: i32 = cur_p.to_i32() + use_n * per
+                let new_l: u8 = if np >= needed.to_i32() { cur_l + 1u8 } else { cur_l }
+                let rem_p: u16 = if np >= needed.to_i32() { 0u16 } else { np.to_u16() }
+                if found_m < MAX_TOOL_MODS {
+                    td.mods[found_m].flags = td.mods[found_m].flags | 1u8
+                    td.mods[found_m].level = new_l
+                    td.mods[found_m].progress = rem_p
+                    td.mods[found_m].needed = needed
+                } else if td.mod_count.to_u64() < MAX_TOOL_MODS {
+                    td.mods[td.mod_count.to_u64()] = ModEntry { mod_idx: ir.mod_idx, level: new_l, flags: 1u8, progress: rem_p, needed: ir.needed_per_lvl }
+                    td.mod_count += 1u8
                 } else {
-                    let need: i32 = ir.needed_per_lvl.to_i32() - cur_p.to_i32()
-                    let per: i32 = ir.amt_per.to_i32()
-                    let use_n: i32 = std.num.min(inp.count, std.num.max(1i32, (need + per - 1i32) / per))
-                    let np: i32 = cur_p.to_i32() + use_n * per
-                    let new_l: u8 = if np >= ir.needed_per_lvl.to_i32() { cur_l + 1u8 } else { cur_l }
-                    let rem_p: u16 = if np >= ir.needed_per_lvl.to_i32() { 0u16 } else { np.to_u16() }
-                    if found_m < MAX_TOOL_MODS {
-                        td.mods[found_m].level = new_l
-                        td.mods[found_m].progress = rem_p
-                        td.mods[found_m].needed = ir.needed_per_lvl
-                    } else if td.mod_count.to_u64() < MAX_TOOL_MODS {
-                        td.mods[td.mod_count.to_u64()] = ModEntry { mod_idx: ir.mod_idx, level: new_l, flags: 1u8, progress: rem_p, needed: ir.needed_per_lvl }
-                        td.mod_count += 1u8
-                    } else {
-                        return se_fail("Too many modifiers")
-                    }
-                    if cur_p == 0u16 { spend_slot(mut td, ir.slot_kind, ir.slot_cost) }
-                    if !rn.is_empty() { td.custom_name = rn }
-                    let cons: [i32; 6] = [0i32; 6]
-                    cons[0u64] = 1i32
-                    cons[si] = use_n
-                    return StationEval {
-                        ok: true, tool_idx: tidx, tool_data: td, out_count: 1i32, consume: cons,
-                        swap_return_part: IDX_NONE_U16, swap_return_mat: IDX_NONE_U16,
-                        message: "+ ${cat.modifiers[ir.mod_idx.to_u64()].name}",
-                    }
+                    return se_fail("Too many modifiers")
+                }
+                if cur_p == 0u16 { spend_slot(mut td, ir.slot_kind, ir.slot_cost) }
+                if !rn.is_empty() { td.custom_name = rn }
+                let cons: [i32; 6] = [0i32; 6]
+                cons[0u64] = 1i32
+                cons[si] = use_n
+                return StationEval {
+                    ok: true, tool_idx: tidx, tool_data: td, out_count: 1i32, consume: cons,
+                    swap_return_part: IDX_NONE_U16, swap_return_mat: IDX_NONE_U16, swap_return_quality: 0u8,
+                    message: "+ ${cat.modifiers[ir.mod_idx.to_u64()].name}",
                 }
             }
-            ii += 1u64
         }
     }
 
@@ -1832,7 +1817,7 @@ pub fn eval_part_builder(cat: TcCatalog, pat: TcStack, mat: TcStack, sel_idx: u3
     let pb_i: u64 = sel_idx.to_u64()
     let pi: u16 = cat.part_builder[pb_i].part_idx
     if pi.to_u64() >= cat.parts.len() { return none }
-    if (cat.materials[mu].stat_mask & cat.parts[pi.to_u64()].stat_bit) == 0u32 { return none }
+    if !cat.accepts_part(mu.to_u16(), pi) { return none }
     let cost: i32 = cat.part_builder[pb_i].cost
     // Units needed: ceil(cost / mr.value) * mr.needed
     let batches: i32 = (cost + mr.value - 1i32) / mr.value
@@ -1864,6 +1849,11 @@ pub fn build_tool_tooltip(cat: TcCatalog, tool_idx: u16, td: ToolData, show_deta
     let st: ToolStats = compute_tool_stats(cat, tool_idx, td)
     let is_arm: bool = (cat.tools[ti].flags & 2u32) != 0u32
 
+    if td.unreadable || tool_has_missing_ids(td) {
+        out.push(("Missing equipment data".clone(), 0xFF55_55FFu32))
+        return out
+    }
+    out.push(("Level ${td.level}   XP ${td.xp}", 0x55FF_55FFu32))
     if td.broken {
         out.push(("Broken (repair in Tinker Station)".clone(), 0xFF55_55FFu32))
     }

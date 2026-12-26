@@ -10,7 +10,7 @@ pub const TC_SAVE_MAX_BYTES: u64 = 16_777_216u64
 /// Magic word `"TCS1"` little-endian.
 pub const TC_SAVE_MAGIC: u32 = 0x3153_4354u32
 /// Save format version.
-pub const TC_SAVE_VERSION: u16 = 1u16
+pub const TC_SAVE_VERSION: u16 = 2u16
 /// Maximum nodes accepted from a save blob.
 pub const TC_SAVE_MAX_NODES: u32 = 65_536u32
 /// Maximum exported `MCP1` metadata blobs accepted from a save blob.
@@ -273,7 +273,15 @@ pub struct DecodedSave {
 
 /// Encodes `w` and exported `metas` into a `TCS1` binary blob.
 pub fn encode_world_save(w: TcWorld, metas: Vec<(u32, Vec<u8>)>) -> Vec<u8> {
-    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64 + w.nodes.len() * 192u64)
+    // A partial save could remove inventories, so refuse the whole write when
+    // any section exceeds the reader's bounds. Count every variable section
+    // before growing the buffer to avoid allocating beyond the blob limit.
+    let bg: [u64] = w.book_given.items_view()
+    if metas.len() > TC_SAVE_MAX_METAS.to_u64() || w.nodes.len() > TC_SAVE_MAX_NODES.to_u64()
+        || w.pending_drops.len() > 4096u64 || bg.len() > 65_536u64 { return Vec.new<u8>() }
+    let size: u64 = 28u64 + w.nodes.len() * 195u64 + bg.len() * 8u64
+    if !w.pending_drops.is_empty() { size += 4u64 + w.pending_drops.len() * 34u64 }
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(size)
     b.push_u32_le(TC_SAVE_MAGIC)
     b.push_u16_le(TC_SAVE_VERSION)
     let hdr_flags: u16 = if w.pending_drops.is_empty() { 0u16 } else { 1u16 }
@@ -281,29 +289,36 @@ pub fn encode_world_save(w: TcWorld, metas: Vec<(u32, Vec<u8>)>) -> Vec<u8> {
     b.push_u64_le(w.rng)
 
     // 1. Exported MCP1 meta table
-    let mc: u64 = std.num.min(metas.len(), TC_SAVE_MAX_METAS.to_u64())
+    let mc: u64 = metas.len()
     b.push_u32_le(mc.to_u32())
     let i: u64 = 0u64
     while i < mc {
         b.push_u32_le(metas[i].0)
-        let blen: u64 = std.num.min(metas[i].1.len(), TC_SAVE_MAX_META_BYTES.to_u64())
+        let blen: u64 = metas[i].1.len()
+        size += 8u64 + blen
+        if blen == 0u64 || blen > TC_SAVE_MAX_META_BYTES.to_u64() || size > TC_SAVE_MAX_BYTES { return Vec.new<u8>() }
         b.push_u32_le(blen.to_u32())
         b.push_bytes(metas[i].1.view_of()[0u64..blen])
         i += 1u64
     }
 
     // 2. Book-given player hashes
-    let bg: [u64] = w.book_given.items_view()
-    let bgc: u64 = std.num.min(bg.len(), 65_536u64)
+    let bgc: u64 = bg.len()
     b.push_u32_le(bgc.to_u32())
     i = 0u64
     while i < bgc { b.push_u64_le(bg[i]); i += 1u64 }
 
     // 3. Nodes
-    let nc: u64 = std.num.min(w.nodes.len(), TC_SAVE_MAX_NODES.to_u64())
+    let nc: u64 = w.nodes.len()
     b.push_u32_le(nc.to_u32())
     i = 0u64
     while i < nc {
+        let ftc: u8 = w.nodes[i].fuel_tank_count
+        let rl: u64 = w.nodes[i].retex_id.len()
+        let slen: u64 = w.nodes[i].items.len()
+        if ftc > 16u8 || w.nodes[i].tank.count > 32u8 || rl > 120u64 || slen > MAX_SMELTERY_SLOTS.to_u64()
+            || w.nodes[i].pending_cast_meta != 0u8 { return Vec.new<u8>() }
+        size += (ftc.to_u64() + w.nodes[i].tank.count.to_u64()) * 16u64 + rl
         put_coord(mut b, w.nodes[i].pos)
         b.push_u64_le(w.nodes[i].block_hash)
         b.push_byte(node_kind_code(w.nodes[i].kind))
@@ -333,7 +348,6 @@ pub fn encode_world_save(w: TcWorld, metas: Vec<(u32, Vec<u8>)>) -> Vec<u8> {
         put_coord(mut b, w.nodes[i].mb_min)
         put_coord(mut b, w.nodes[i].mb_max)
         put_coord(mut b, w.nodes[i].master)
-        let ftc: u8 = if w.nodes[i].fuel_tank_count > 16u8 { 16u8 } else { w.nodes[i].fuel_tank_count }
         b.push_byte(ftc)
         let fi: u64 = 0u64
         while fi < ftc.to_u64() { put_coord(mut b, w.nodes[i].fuel_tanks[fi]); fi += 1u64 }
@@ -344,13 +358,14 @@ pub fn encode_world_save(w: TcWorld, metas: Vec<(u32, Vec<u8>)>) -> Vec<u8> {
         b.push_u32_le(w.nodes[i].sel_idx)
         b.push_u64_le(w.nodes[i].filter_fluid)
         b.push_u64_le(w.nodes[i].pour_fluid)
-        // CastJob (40 B)
+        // CastJob v2 (56 bytes), using stable keys for both materials.
         let cj: CastJob = w.nodes[i].cast
         b.push_byte(cj.kind)
         b.push_byte((if cj.consume_cast { 1u8 } else { 0u8 }) | (if cj.switch_slots { 2u8 } else { 0u8 }))
-        b.push_u16_le(cj.result_mat)
-        b.push_u16_le(cj.base_mat)
-        b.push_u16_le(0u16)
+        b.push_byte(cj.quality)
+        b.push_byte(0u8)
+        b.push_u64_le(cj.result_key)
+        b.push_u64_le(cj.base_key)
         b.push_u64_le(cj.fluid_hash)
         b.push_u64_le(std.num.max(0i64, cj.target_mb).to_u64())
         b.push_u64_le(cj.result_hash)
@@ -358,17 +373,17 @@ pub fn encode_world_save(w: TcWorld, metas: Vec<(u32, Vec<u8>)>) -> Vec<u8> {
         put_i32(mut b, cj.cool_ticks)
         put_i32(mut b, cj.cool_total)
         // Retex string
-        let rl: u64 = std.num.min(w.nodes[i].retex_id.len(), 120u64)
         b.push_byte(rl.to_u8())
         if rl > 0u64 {
             let rb: [u8] = w.nodes[i].retex_id
             b.push_bytes(rb[0u64..rl])
         }
         // Items (sparse: total_len + non_empty_count)
-        let slen: u64 = std.num.min(w.nodes[i].items.len(), MAX_SMELTERY_SLOTS.to_u64())
         let ne: u64 = 0u64
         let s: u64 = 0u64
         while s < slen { if !w.nodes[i].items[s].is_empty() { ne += 1u64 }; s += 1u64 }
+        size += ne * 24u64
+        if size > TC_SAVE_MAX_BYTES { return Vec.new<u8>() }
         b.push_u16_le(slen.to_u16())
         b.push_u16_le(ne.to_u16())
         s = 0u64
@@ -388,7 +403,7 @@ pub fn encode_world_save(w: TcWorld, metas: Vec<(u32, Vec<u8>)>) -> Vec<u8> {
         i += 1u64
     }
     if !w.pending_drops.is_empty() {
-        let pdc: u64 = std.num.min(w.pending_drops.len(), 4096u64)
+        let pdc: u64 = w.pending_drops.len()
         b.push_u32_le(pdc.to_u32())
         let pi: u64 = 0u64
         while pi < pdc {
@@ -412,8 +427,11 @@ pub fn decode_world_save(raw: [u8]) -> Option<DecodedSave> {
     let n: u64 = raw.len()
     if n < 28u64 || n > TC_SAVE_MAX_BYTES { return .None }
     if wire.get_u32_le(raw, 0u64) != TC_SAVE_MAGIC { return .None }
-    if wire.get_u16_le(raw, 4u64) != TC_SAVE_VERSION { return .None }
+    let version = wire.get_u16_le(raw, 4u64)
+    if version != 1u16 && version != TC_SAVE_VERSION { return .None }
+    let cast_size: u64 = if version == 1u16 { 44u64 } else { 56u64 }
     let hdr_flags: u16 = wire.get_u16_le(raw, 6u64)
+    if hdr_flags > 1u16 { return .None }
     let w: TcWorld = TcWorld.new()
     w.rng = wire.get_u64_le(raw, 8u64)
     let off: u64 = 16u64
@@ -421,7 +439,8 @@ pub fn decode_world_save(raw: [u8]) -> Option<DecodedSave> {
     // 1. Metas
     if off + 4u64 > n { return .None }
     let mc: u32 = wire.get_u32_le(raw, off); off += 4u64
-    if mc > TC_SAVE_MAX_METAS { return .None }
+    if mc > TC_SAVE_MAX_METAS || off + mc.to_u64() * 8u64 > n { return .None }
+    let seen: Set<u32> = Set.new<u32>()
     let metas: Vec<(u32, Vec<u8>)> = Vec.with_capacity<(u32, Vec<u8>)>(mc.to_u64())
     let i: u64 = 0u64
     while i < mc.to_u64() {
@@ -429,6 +448,8 @@ pub fn decode_world_save(raw: [u8]) -> Option<DecodedSave> {
         let mid: u32 = wire.get_u32_le(raw, off)
         let blen: u32 = wire.get_u32_le(raw, off + 4u64)
         off += 8u64
+        if mid == 0u32 || mid == META_INVALID || seen.contains(mid) || blen == 0u32 { return .None }
+        let _ = seen.insert(mid)
         if blen > TC_SAVE_MAX_META_BYTES || off + blen.to_u64() > n { return .None }
         let mv: Vec<u8> = Vec.with_capacity<u8>(blen.to_u64())
         let k: u64 = 0u64
@@ -452,21 +473,22 @@ pub fn decode_world_save(raw: [u8]) -> Option<DecodedSave> {
     // 3. Nodes
     if off + 4u64 > n { return .None }
     let nc: u32 = wire.get_u32_le(raw, off); off += 4u64
-    if nc > TC_SAVE_MAX_NODES { return .None }
+    if nc > TC_SAVE_MAX_NODES || off + nc.to_u64() * (139u64 + cast_size) > n { return .None }
     i = 0u64
     while i < nc.to_u64() {
         if off + 37u64 > n { return .None }
         let pos: BlockCoord = get_coord(raw, off); off += 16u64
         let bh: u64 = wire.get_u64_le(raw, off); off += 8u64
         let .Some(kind) = node_kind_from_code(raw[off]) else { return .None }
-        let facing: u8 = if raw[off + 1u64] <= 5u8 { raw[off + 1u64] } else { 2u8 }
+        if w.find(pos) is .Some(_) || bh == 0u64 || raw[off + 1u64] > 5u8 || raw[off + 2u64] >= 128u8 { return .None }
+        let facing: u8 = raw[off + 1u64]
         let fl: u8 = raw[off + 2u64]
         let max_l: u8 = raw[off + 3u64]
         off += 4u64
         let cap_u: u64 = wire.get_u64_le(raw, off); off += 8u64
         if cap_u > 1_000_000_000u64 { return .None }
         let tcnt: u8 = raw[off]; off += 1u64
-        if tcnt > 32u8 || off + tcnt.to_u64() * 16u64 > n { return .None }
+        if max_l == 0u8 || max_l > 32u8 || tcnt > max_l || off + tcnt.to_u64() * 16u64 > n { return .None }
         let nd: TcNode = TcNode.new(pos, bh, kind, facing, cap_u.to_i64(), (fl & 1u8) != 0u8, (fl & 2u8) != 0u8)
         nd.in_structure = (fl & 4u8) != 0u8
         nd.active = (fl & 8u8) != 0u8
@@ -479,10 +501,9 @@ pub fn decode_world_save(raw: [u8]) -> Option<DecodedSave> {
             let fh: u64 = wire.get_u64_le(raw, off)
             let fa: u64 = wire.get_u64_le(raw, off + 8u64)
             off += 16u64
-            if fh != 0u64 && fa > 0u64 && fa <= 1_000_000_000u64 {
-                nd.tank.layers[nd.tank.count.to_u64()] = FluidStack.new(fh, fa.to_i64())
-                nd.tank.count += 1u8
-            }
+            if fh == 0u64 || fa == 0u64 || fa > 1_000_000_000u64 { return .None }
+            nd.tank.layers[t] = FluidStack.new(fh, fa.to_i64())
+            nd.tank.count += 1u8
             t += 1u64
         }
         if off + 73u64 > n { return .None }
@@ -500,7 +521,7 @@ pub fn decode_world_save(raw: [u8]) -> Option<DecodedSave> {
         nd.fuel_tank_count = ftc
         let fi: u64 = 0u64
         while fi < ftc.to_u64() { nd.fuel_tanks[fi] = get_coord(raw, off); off += 16u64; fi += 1u64 }
-        if off + 24u64 + 44u64 + 1u64 > n { return .None }
+        if off + 24u64 + cast_size + 1u64 > n { return .None }
         nd.ch_sides = [
             if raw[off] <= 2u8 { raw[off] } else { 0u8 },
             if raw[off + 1u64] <= 2u8 { raw[off + 1u64] } else { 0u8 },
@@ -511,28 +532,16 @@ pub fn decode_world_save(raw: [u8]) -> Option<DecodedSave> {
         nd.filter_fluid = wire.get_u64_le(raw, off + 8u64)
         nd.pour_fluid = wire.get_u64_le(raw, off + 16u64)
         off += 24u64
-        // CastJob (44 B)
-        let cjk: u8 = raw[off]
-        let cjf: u8 = raw[off + 1u64]
-        nd.cast = CastJob {
-            kind: if cjk <= 6u8 { cjk } else { 0u8 },
-            consume_cast: (cjf & 1u8) != 0u8,
-            switch_slots: (cjf & 2u8) != 0u8,
-            result_mat: wire.get_u16_le(raw, off + 2u64),
-            base_mat: wire.get_u16_le(raw, off + 4u64),
-            fluid_hash: wire.get_u64_le(raw, off + 8u64),
-            target_mb: std.num.min(wire.get_u64_le(raw, off + 16u64), 100_000_000u64).to_i64(),
-            result_hash: wire.get_u64_le(raw, off + 24u64),
-            result_count: std.num.clamp(u32_to_i32_bits(wire.get_u32_le(raw, off + 32u64)), 0i32, 64i32),
-            cool_ticks: std.num.max(0i32, u32_to_i32_bits(wire.get_u32_le(raw, off + 36u64))),
-            cool_total: std.num.max(0i32, u32_to_i32_bits(wire.get_u32_le(raw, off + 40u64))),
-        }
-        off += 44u64
+        let .Some(job) = decode_cast_job(raw[off..(off + cast_size)], version) else { return .None }
+        if job.kind != 0u8 && (kind != .CastingTable && kind != .CastingBasin) { return .None }
+        nd.cast = job
+        off += cast_size
         let rl: u64 = raw[off].to_u64(); off += 1u64
         if rl > 120u64 || off + rl > n { return .None }
         if rl > 0u64 {
             let ro: Option<str> = try { .Some(std.text.from_utf8_slice(raw[off..(off + rl)])?) } catch { std.Malformed { .. } => .None }
-            if ro is .Some(rs) { nd.retex_id = rs }
+            let .Some(rs) = ro else { return .None }
+            nd.retex_id = rs
             off += rl
         }
         if off + 4u64 > n { return .None }
@@ -555,10 +564,10 @@ pub fn decode_world_save(raw: [u8]) -> Option<DecodedSave> {
             let cnt: i32 = u32_to_i32_bits(wire.get_u32_le(raw, off + 16u64))
             let mp: i32 = u32_to_i32_bits(wire.get_u32_le(raw, off + 20u64))
             off += 24u64
-            if si.to_u64() < nd.items.len() && cnt > 0i32 && cnt <= 99i32 {
-                nd.items[si.to_u64()] = TcStack.new(ih, mid, if ms == 0u16 { 64u16 } else { ms }, cnt)
-                if si.to_u64() < nd.melt_prog.len() { nd.melt_prog[si.to_u64()] = std.num.max(0i32, mp) }
-            }
+            if si >= slen || si.to_u64() >= nd.items.len() || !nd.items[si.to_u64()].is_empty()
+                || ih == 0u64 || mid == META_INVALID || cnt <= 0i32 || cnt > 99i32 || mp < 0i32 { return .None }
+            nd.items[si.to_u64()] = TcStack.new(ih, mid, if ms == 0u16 { 64u16 } else { ms }, cnt)
+            if si.to_u64() < nd.melt_prog.len() { nd.melt_prog[si.to_u64()] = mp }
             s += 1u64
         }
         nd.state_dirty = true
@@ -580,14 +589,55 @@ pub fn decode_world_save(raw: [u8]) -> Option<DecodedSave> {
             let ms: u16 = wire.get_u16_le(raw, off + 28u64)
             let cnt: i32 = u32_to_i32_bits(wire.get_u32_le(raw, off + 30u64))
             off += 34u64
-            if ih != 0u64 && cnt > 0i32 && cnt <= 99i32 && mid != META_INVALID {
-                w.pending_drops.push(PendingDrop {
-                    pos: BlockCoord.new(dm, px, py, pz),
-                    stack: TcStack.new(ih, mid, if ms == 0u16 { 64u16 } else { ms }, cnt),
-                })
-            }
+            if ih == 0u64 || cnt <= 0i32 || cnt > 99i32 || mid == META_INVALID { return .None }
+            w.pending_drops.push(PendingDrop {
+                pos: BlockCoord.new(dm, px, py, pz),
+                stack: TcStack.new(ih, mid, if ms == 0u16 { 64u16 } else { ms }, cnt),
+            })
             pi += 1u64
         }
     }
+    if off != n { return .None }
     .Some(DecodedSave { world: w, metas })
+}
+// Both layouts have the same 36 byte tail. Version 1 used 16 bit positions
+// in a frozen release dictionary. Version 2 carries stable keys and quality.
+priv fn decode_cast_job(raw: [u8], version: u16) -> Option<CastJob> {
+    let kind = raw[0u64]
+    let flags = raw[1u64]
+    if kind > 6u8 || flags > 3u8 { return .None }
+    let job = CastJob.empty()
+    job.kind = kind
+    job.consume_cast = (flags & 1u8) != 0u8
+    job.switch_slots = (flags & 2u8) != 0u8
+    if version == 1u16 {
+        let result = wire.get_u16_le(raw, 2u64)
+        let base = wire.get_u16_le(raw, 4u64)
+        job.result_key = legacy_material_key(result)
+        job.base_key = legacy_material_key(base)
+        if (result != IDX_NONE_U16 && job.result_key == 0u64) || (base != IDX_NONE_U16 && job.base_key == 0u64)
+            || wire.get_u16_le(raw, 6u64) != 0u16 { return .None }
+    } else {
+        job.quality = raw[2u64]
+        if job.quality > 2u8 || raw[3u64] != 0u8 { return .None }
+        job.result_key = wire.get_u64_le(raw, 4u64)
+        job.base_key = wire.get_u64_le(raw, 12u64)
+    }
+    let off = raw.len() - 36u64
+    job.fluid_hash = wire.get_u64_le(raw, off)
+    let target = wire.get_u64_le(raw, off + 8u64)
+    if target > 100_000_000u64 { return .None }
+    job.target_mb = target.to_i64()
+    job.result_hash = wire.get_u64_le(raw, off + 16u64)
+    job.result_count = u32_to_i32_bits(wire.get_u32_le(raw, off + 24u64))
+    job.cool_ticks = u32_to_i32_bits(wire.get_u32_le(raw, off + 28u64))
+    job.cool_total = u32_to_i32_bits(wire.get_u32_le(raw, off + 32u64))
+    if kind == 0u8 {
+        if job != CastJob.empty() { return .None }
+    } else if target == 0u64 || job.fluid_hash == 0u64 || job.result_hash == 0u64
+        || job.result_count <= 0i32 || job.result_count > 64i32
+        || job.cool_ticks < 0i32 || job.cool_ticks > job.cool_total || job.cool_ticks == 2147483647i32
+        || (kind >= 2u8 && kind <= 4u8 && job.result_key == 0u64)
+        || (kind == 3u8 && job.base_key == 0u64) { return .None }
+    .Some(job)
 }

@@ -1,0 +1,94 @@
+namespace tinkersconstruct
+
+/// Build from a single revision. The caller swaps the whole catalog only on success.
+pub fn load_material_catalog() -> Result<TcCatalog, str> needs { marrow.Data } {
+    let revision = marrow.Data.data_revision()
+    let cat = embedded_catalog()
+    let items = Map.new<u64, str>()
+    if read_material_registry("minecraft:item", mut items) is .Some(err) { return .Err(err) }
+    bind_native_ingots(mut cat, items, false)
+    if apply_material_resources(mut cat, items) is .Some(err) { return .Err(err) }
+    if bind_tagged_ingots(mut cat, items) is .Some(err) { return .Err(err) }
+    if revision != marrow.Data.data_revision() {
+        return .Err("data changed during material resolution")
+    }
+    .Ok(move cat)
+}
+
+// Index by hash once. Missing registries cannot satisfy required provider references.
+priv fn read_material_registry(key: str, mut ids: Map<u64, str>) -> Option<str> needs { marrow.Data } {
+    let empty: [u8; 0] = []
+    let n = marrow.Data.registry_ids(full_hash(key), mut empty)
+    if n == -1i64 || n == 0i64 { return .None }
+    if n < 0i64 || n > 8_388_608i64 { return .Some("invalid or changing registry ${key}") }
+    let bytes = Vec.filled<u8>(n.to_u64(), 0u8)
+    if marrow.Data.registry_ids(full_hash(key), mut bytes.view_of_mut()) != n {
+        return .Some("unstable registry ${key}")
+    }
+    let raw: str = try { std.text.from_utf8_slice(bytes.view_of())? }
+        catch { std.Malformed { .. } => return .Some("invalid registry ${key}") }
+    let lines = raw.lines()
+    let i = 0u64
+    while i < lines.len() {
+        if !lines[i].is_empty() {
+            let h = full_hash(lines[i])
+            if h == 0u64 || ids.contains(h) { return .Some("duplicate registry key ${lines[i]}") }
+            ids.insert(h, lines[i].clone())
+        }
+        i += 1u64
+    }
+    .None
+}
+
+// A tag may propose aliases only for an authored metal with a known thermal profile.
+// Gather every claim before binding, so tag traversal order cannot choose a winner.
+priv fn bind_tagged_ingots(mut cat: TcCatalog, items: Map<u64, str>) -> Option<str> needs { marrow.Data } {
+    let claims = Map.new<u64, u16>()
+    let candidates = Vec.new<u64>()
+    let members: [u64; 512] = [0u64; 512]
+    let i = 0u64
+    while i < cat.materials.len() {
+        let name = cat.materials[i].id.clone()
+        let mi = i.to_u16()
+        i += 1u64
+        let .Some(fi) = cat.fluid_by_hash.lookup(tc_hash("molten_${name}")) else { continue }
+        if cat.fluids[fi.to_u64()].unit_kind != UNIT_METAL { continue }
+        let tag = "c:ingots/${name}"
+        let n = marrow.Data.tag_entries(marrow.TAG_KIND_ITEM, full_hash(tag), mut members)
+        if n < 0i64 || n > members.len().to_i64() { return .Some("invalid or oversized tag ${tag}") }
+        let j = 0u64
+        while j < n.to_u64() {
+            let h = members[j]
+            j += 1u64
+            if !items.contains(h) || cat.bindings.origins.contains(h) || cat.bindings.excluded.contains(h) { continue }
+            if claims.lookup(h) is .Some(prev) {
+                if prev != IDX_NONE_U16 && prev != mi {
+                    claims.insert(h, IDX_NONE_U16)
+                    let id = items.get_cloned(h) ?? "".clone()
+                    cat.bindings.warnings.push("${id} claims both ${cat.material_key(prev)} and ${name}")
+                }
+            } else {
+                candidates.push(h)
+                claims.insert(h, mi)
+            }
+        }
+    }
+    i = 0u64
+    while i < candidates.len() {
+        let item = candidates[i]
+        i += 1u64
+        let mi = claims.lookup(item) ?? IDX_NONE_U16
+        if mi == IDX_NONE_U16 { continue }
+        let name = cat.materials[mi.to_u64()].id.clone()
+        let fluid = tc_hash("molten_${name}")
+        let .Some(fi) = cat.fluid_by_hash.lookup(fluid) else { continue }
+        let temp = cat.fluids[fi.to_u64()].temp_k - 300i32
+        let id = items.get_cloned(item) ?? "".clone()
+        if bind_metal(mut cat, mi, fluid, temp, item, "c:ingots/${name}") {
+            cat.item_id_by_hash.insert(item, id)
+        } else {
+            cat.bindings.warnings.push("${id} conflicts with an authored recipe for ${name}")
+        }
+    }
+    .None
+}

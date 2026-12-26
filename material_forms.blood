@@ -1,0 +1,154 @@
+namespace tinkersconstruct
+
+// External fluids are already registered by a provider. Represent their metal
+// properties without inventing buckets, blocks, ore generation or contact effects.
+priv fn index_external_fluid(mut cat: TcCatalog, mi: u16, fluid: str, temp: i32) {
+    let h = full_hash(fluid)
+    let rgb = cat.materials[mi.to_u64()].color_rgb
+    let name = cat.materials[mi.to_u64()].name.clone()
+    let path = fluid.split(":")
+    cat.fluid_by_hash.insert(h, cat.fluids.len().to_u32())
+    cat.fluids.push(FluidSpec {
+        id: fluid.clone(), path: path[1u64].clone(), hash: h, block_hash: 0u64, bucket_hash: 0u64,
+        temp_k: temp + 273i32, light: 0u8, density: 2000i32, viscosity: 10000i32,
+        tint_rgba: rgb_to_rgba(rgb), avg_rgb: rgb, fog_rgba: rgb_to_rgba(rgb),
+        fog_start: 0.25f32, fog_end: 2.0f32, flags: 13u32, slope_find: 2u8, drop_off: 2u8,
+        tick_delay: 30u16, unit_kind: UNIT_METAL, burn_sec: 0i32, burn_dmg_x10: 0i32,
+        effect: "".clone(), still_tex: "".clone(), flow_tex: "".clone(), name: "Molten ${name}",
+    })
+}
+
+priv fn set_metal_temperature(mut cat: TcCatalog, mi: u16, fluid: u64, temp: i32) {
+    if cat.bindings.remelt.lookup(mi) is .Some(index) {
+        cat.mat_melting[index.to_u64()].temp_c = temp
+    }
+    let key = MaterialFluidKey { fluid_hash: fluid, input_mat: IDX_NONE_U16 }
+    if cat.bindings.cast.lookup(key) is .Some(index) {
+        cat.mat_fluids[index.to_u64()].temp_c = temp
+    }
+    let i = 0u64
+    while i < cat.melting.len() {
+        if cat.melting[i].fluid_hash == fluid { cat.melting[i].temp_c = temp }
+        i += 1u64
+    }
+}
+
+priv fn material_forms(root: std.json.DocNode, key: str, mut out: Vec<str>) -> Option<str> {
+    let .Some(list) = root.get(key) else { return .None }
+    if !list.is_array() || list.len() == 0u64 || list.len() > 64u64 { return .Some("invalid ${key} list") }
+    let iter = list.elems()
+    let seen = Set.new<u64>()
+    loop {
+        let .Some(node) = iter.next(list) else { break }
+        let id = node.as_str() ?? "".clone()
+        if !content.is_strict_resource_id(id) || !seen.insert(full_hash(id)) {
+            return .Some("invalid or duplicate ${key} entry ${id}")
+        }
+        out.push(move id)
+    }
+    .None
+}
+
+priv fn resolve_thermal_profile(mut cat: TcCatalog, r: MaterialRule, mi: u16, ingots: Vec<str>) -> Option<str> {
+    let root = r.doc.root()
+    let old = cat.find_mat_melting(mi)
+    let id = rule_string(root, "fluid")
+    let fluid = if root.get("fluid").is_some() { full_hash(id) }
+        else if old is .Some(prev) { prev.fluid_hash }
+        else { tc_hash("molten_${cat.materials[mi.to_u64()].id}") }
+    let fi = cat.fluid_by_hash.lookup(fluid)
+    let heat = root.get("temperature")
+    let temp = if heat is .Some(value) { value.as_i64() ?? 0i64 }
+        else if old is .Some(prev) { prev.temp_c.to_i64() }
+        else if fi is .Some(idx) { cat.fluids[idx.to_u64()].temp_k.to_i64() - 300i64 }
+        else { 0i64 }
+    if temp <= 0i64 || temp > 10000i64 { return .Some("temperature must be within 1..10000") }
+    if fi is .Some(idx) {
+        if cat.fluids[idx.to_u64()].unit_kind != UNIT_METAL { return .Some("expected a metal fluid") }
+    } else {
+        if id.is_empty() { return .Some("no authored molten form") }
+        index_external_fluid(mut cat, mi, id, temp.to_i32())
+    }
+    if old is .Some(prev) {
+        if prev.amount != MB_INGOT || prev.fluid_hash != fluid { return .Some("conflicting thermal profile") }
+        if prev.temp_c != temp.to_i32() { set_metal_temperature(mut cat, mi, fluid, temp.to_i32()) }
+    } else if ingots.is_empty() { return .Some("missing metal ingots") }
+    let i = 0u64
+    while i < ingots.len() {
+        let h = full_hash(ingots[i])
+        if !bind_metal(mut cat, mi, fluid, temp.to_i32(), h, r.source) {
+            return .Some("ingot or fluid conflicts with a recipe for ${ingots[i]}")
+        }
+        let _ = cat.bindings.excluded.remove(h)
+        cat.item_id_by_hash.insert(h, ingots[i].clone())
+        i += 1u64
+    }
+    .None
+}
+
+priv fn apply_material_rule(mut cat: TcCatalog, items: Map<u64, str>, fluids: Map<u64, str>, mut writers: Map<str, str>, r: MaterialRule) -> Option<str> {
+    let root = r.doc.root()
+    let id = rule_string(root, "id")
+    if !content.is_strict_resource_id(id) { return .Some("expected a namespaced material id") }
+    let optional = false
+    if root.get("optional") is .Some(node) {
+        let .Some(flag) = node.as_bool() else { return .Some("expected boolean optional") }
+        optional = flag
+    }
+    let ingots = Vec.new<str>()
+    let excluded = Vec.new<str>()
+    if material_forms(root, "ingots", mut ingots) is .Some(err) { return .Some(err) }
+    if material_forms(root, "exclude", mut excluded) is .Some(err) { return .Some(err) }
+    let i = 0u64
+    while i < ingots.len() {
+        let h = full_hash(ingots[i])
+        if !items.contains(h) && !cat.item_max_stack.contains(h) {
+            if !optional { return .Some("missing required ingot ${ingots[i]}") }
+            cat.bindings.warnings.push("${r.source} skipped because ${ingots[i]} is absent")
+            return .None
+        }
+        i += 1u64
+    }
+    if root.get("fluid").is_some() {
+        let id_fluid = rule_string(root, "fluid")
+        if !content.is_strict_resource_id(id_fluid) { return .Some("invalid fluid id") }
+        if !cat.fluid_by_hash.contains(full_hash(id_fluid)) && !fluids.contains(full_hash(id_fluid)) {
+            if !optional { return .Some("missing required fluid ${id_fluid}") }
+            cat.bindings.warnings.push("${r.source} skipped because ${id_fluid} is absent")
+            return .None
+        }
+    }
+    let mi = cat.material_index(id) ?? IDX_NONE_U16
+    if mi == IDX_NONE_U16 {
+        if id.starts_with("tconstruct:") || full_hash(id) == 0u64 { return .Some("unknown embedded material ${id}") }
+        let template = rule_string(root, "template")
+        let .Some(base) = cat.material_index(template) else { return .Some("unknown template ${template} for ${id}") }
+        if ingots.is_empty() || !root.get("fluid").is_some() { return .Some("new metals need ingots and a fluid") }
+        if cat.materials.len() >= IDX_NONE_U16.to_u64() { return .Some("material capacity exceeded") }
+        let name = rule_string(root, "name")
+        if name.is_empty() { return .Some("new metals need a name") }
+        let spec = material_from_template(cat.materials[base.to_u64()], id, name)
+        mi = cat.materials.len().to_u16()
+        cat.materials.push(move spec)
+        cat.mat_by_hash.insert(full_hash(id), mi)
+    } else if root.get("template").is_some() {
+        return .Some("duplicate definition for ${id}, omit template to patch")
+    }
+    if apply_material_fields(mut cat, mi, mut writers, r) is .Some(err) { return .Some(err) }
+    if !ingots.is_empty() || root.get("temperature").is_some() || root.get("fluid").is_some() {
+        if resolve_thermal_profile(mut cat, r, mi, ingots) is .Some(err) { return .Some(err) }
+    }
+    i = 0u64
+    while i < excluded.len() {
+        let h = full_hash(excluded[i])
+        if cat.mat_item_by_hash.lookup(h) is .Some(idx) {
+            if cat.mat_items[idx.to_u64()].mat_idx != mi { return .Some("cannot exclude another material's ingot") }
+            let _ = cat.mat_item_by_hash.remove(h)
+            let _ = cat.melting_by_item.remove(h)
+            let _ = cat.bindings.origins.remove(h)
+        }
+        let _ = cat.bindings.excluded.insert(h)
+        i += 1u64
+    }
+    .None
+}

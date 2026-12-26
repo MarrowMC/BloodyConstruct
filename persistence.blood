@@ -1,0 +1,91 @@
+namespace tinkersconstruct
+
+// Host metadata IDs are session-local. Install a decoded world only after
+// every inventory and pending drop has a valid replacement in this session.
+priv fn restore_inventory(mut st: TcLiveState, mut dec: DecodedSave) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    let remap = Map.new<u32, u32>()
+    let i = 0u64
+    while i < dec.metas.len() {
+        let old_id = dec.metas[i].0
+        let raw = dec.metas[i].1.view_of()
+        if !component.is_valid_canonical_patch(raw) { return false }
+        let new_id = marrow.WorldWrite.component_merge(0u32, raw)
+        if new_id == META_INVALID || new_id == 0u32 { return false }
+        let _ = remap.insert(old_id, new_id)
+        if st.meta_cache.len() < 4096u64 {
+            st.meta_cache.push((new_id, dec.metas[i].1.clone()))
+        }
+        i += 1u64
+    }
+    i = 0u64
+    while i < dec.world.nodes.len() {
+        let s = 0u64
+        while s < dec.world.nodes[i].items.len() {
+            let id = dec.world.nodes[i].items[s].meta_id
+            if id != 0u32 {
+                let .Some(current) = remap.lookup(id) else { return false }
+                dec.world.nodes[i].items[s].meta_id = current
+            }
+            s += 1u64
+        }
+        let kind = dec.world.nodes[i].kind
+        if (kind == .CastingTable || kind == .CastingBasin) && !dec.world.nodes[i].items.is_empty() {
+            let input = dec.world.nodes[i].items[0u64]
+            if st.cat.part_by_hash.lookup(input.item_hash) is .Some(part) {
+                dec.world.nodes[i].pending_cast_base_mat = read_part_meta(st.cat, part, input.meta_id)
+            }
+        }
+        i += 1u64
+    }
+    i = 0u64
+    while i < dec.world.pending_drops.len() {
+        let id = dec.world.pending_drops[i].stack.meta_id
+        if id != 0u32 {
+            let .Some(current) = remap.lookup(id) else { return false }
+            dec.world.pending_drops[i].stack.meta_id = current
+        }
+        i += 1u64
+    }
+    true
+}
+
+// A confirmed absence is the sole path to a fresh save. Transport errors,
+// unsupported versions and invalid components preserve the original blob.
+priv fn restore_world(mut st: TcLiveState) -> bool needs { marrow.WorldRead, marrow.WorldWrite, marrow.Save } {
+    let probe: [u8; 1] = [0u8; 1]
+    let total = marrow.Save.load_blob(TC_SAVE_BLOB_KEY, mut probe)
+    if total == -1i64 { return true }
+    if total <= 0i64 || total.to_u64() > TC_SAVE_MAX_BYTES { return false }
+    let buf = Vec.filled<u8>(total.to_u64(), 0u8)
+    if marrow.Save.load_blob(TC_SAVE_BLOB_KEY, mut buf.view_of_mut()) != total { return false }
+    let .Some(dec) = decode_world_save(buf.view_of()) else { return false }
+    if !restore_inventory(mut st, mut dec) { return false }
+    st.world = dec.world
+    true
+}
+
+priv fn export_inventory(st: TcLiveState) -> Option<Vec<(u32, Vec<u8>)>> needs { marrow.WorldRead } {
+    let seen = Set.new<u32>()
+    let metas = Vec.new<(u32, Vec<u8>)>()
+    let total = 0u64
+    let i = 0u64
+    while i <= st.world.nodes.len() {
+        let drops = i == st.world.nodes.len()
+        let count = if drops { st.world.pending_drops.len() } else { st.world.nodes[i].items.len() }
+        let s = 0u64
+        while s < count {
+            let id = if drops { st.world.pending_drops[s].stack.meta_id } else { st.world.nodes[i].items[s].meta_id }
+            if id != 0u32 && !seen.contains(id) {
+                if metas.len() >= TC_SAVE_MAX_METAS.to_u64() { return .None }
+                let .Some(bytes) = export_meta_with_cache(st.meta_cache, id) else { return .None }
+                total += 8u64 + bytes.len()
+                if total > TC_SAVE_MAX_BYTES || !component.is_valid_canonical_patch(bytes.view_of()) { return .None }
+                let _ = seen.insert(id)
+                metas.push((id, move bytes))
+            }
+            s += 1u64
+        }
+        i += 1u64
+    }
+    .Some(move metas)
+}

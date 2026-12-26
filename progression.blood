@@ -1,0 +1,124 @@
+namespace tinkersconstruct
+
+/// Shared equipment progression policy. A zero step disables the associated reward.
+@derive(Copy, Eq)
+pub struct Progression {
+    /// XP needed for the first level. Subsequent costs grow linearly.
+    pub base_xp: u32
+    /// Highest earnable level, without stripping levels from existing gear.
+    pub max_level: u16
+    /// Number of levels between upgrade slots.
+    pub slot_interval: u16
+    /// Material cost per rank. Zero restores the multi-ingredient Luck recipes.
+    pub lapis_per_rank: u16
+    /// Maximum rank reachable by feeding lapis.
+    pub luck_cap: u8
+}
+
+/// Base game defaults, shared by the workshop and handbook.
+pub fn Progression.defaults() -> Progression {
+    Progression { base_xp: 100u32, max_level: 99u16, slot_interval: 2u16, lapis_per_rank: 60u16, luck_cap: 3u8 }
+}
+
+/// Resolve a single material payment, including pack policy, before the station spends anything.
+pub fn payment_recipe(cat: TcCatalog, rules: Progression, mask: u8, item: u64) -> Option<IncModRecipe> {
+    if rules.lapis_per_rank > 0u16 && item == full_hash("minecraft:lapis_lazuli") && (mask & 7u8) != 0u8 {
+        if cat.m_luck == IDX_NONE_U16 { return .None }
+        return .Some(IncModRecipe {
+            mod_idx: cat.m_luck, slot_kind: SLOT_UPGRADE, slot_cost: 1u8,
+            min_lvl: 1u8, max_lvl: rules.luck_cap, tool_mask: 7u8,
+            ing_hash: item, amt_per: 1u16, needed_per_lvl: rules.lapis_per_rank,
+        })
+    }
+    let i = 0u64
+    while i < cat.inc_mod_recipes.len() {
+        let r = cat.inc_mod_recipes[i]
+        if r.ing_hash == item && (r.tool_mask & mask) != 0u8 { return .Some(r) }
+        i += 1u64
+    }
+    .None
+}
+
+/// Count successful actions even when reinforcement prevents durability loss.
+/// Store earned capacity so changing a pack's schedule never revokes a reward.
+@budget(max_heap_allocs: 0)
+pub fn earn_use(mut td: ToolData, rules: Progression, points: u32) -> bool {
+    if points == 0u32 || rules.base_xp == 0u32 || td.level >= rules.max_level
+        || td.broken || td.unreadable || tool_has_missing_ids(td) { return false }
+    let remaining = td.xp.to_u64() + points.to_u64()
+    while td.level < rules.max_level {
+        let cost = rules.base_xp.to_u64() * (td.level.to_u64() + 1u64)
+        if remaining < cost { break }
+        remaining -= cost
+        td.level += 1u16
+        if rules.slot_interval > 0u16 && td.level % rules.slot_interval == 0u16 && td.bonus_upg < 32000i16 {
+            td.bonus_upg += 1i16
+        }
+    }
+    td.xp = if td.level >= rules.max_level { 0u32 } else { std.num.min(remaining, 4294967295u64).to_u32() }
+    true
+}
+
+/// A disabled or partially funded modifier still occupies its place on the tool.
+pub fn modifier_conflict(cat: TcCatalog, ti: u16, td: ToolData, candidate: u16) -> bool {
+    let other = if candidate == cat.m_luck { cat.m_silky } else if candidate == cat.m_silky { cat.m_luck } else { IDX_NONE_U16 }
+    if other == IDX_NONE_U16 { return false }
+    if tool_mod_level(cat, ti, td, other) != 0u8 { return true }
+    let i = 0u64
+    while i < td.mod_count.to_u64() {
+        if td.mods[i].mod_idx == other { return true }
+        i += 1u64
+    }
+    false
+}
+
+/// Slot receipts for lapis are distinct from the older ability-slot Luck recipes.
+pub fn rank_receipt(cat: TcCatalog, me: ModEntry) -> Option<SalvageRecipe> {
+    if me.mod_idx == cat.m_luck && (me.flags & 1u8) != 0u8 {
+        return .Some(SalvageRecipe { mod_idx: me.mod_idx, slot_kind: SLOT_UPGRADE, slot_cost: 1u8 })
+    }
+    cat.find_salvage(me.mod_idx)
+}
+
+pub fn mark_lapis_rank(mut td: ToolData, mi: u16) {
+    let i = 0u64
+    while i < td.mod_count.to_u64() {
+        if td.mods[i].mod_idx == mi { td.mods[i].flags = td.mods[i].flags | 1u8; return }
+        i += 1u64
+    }
+}
+
+/// A crystal substitutes for ingredients only. It cannot finish a deposit for free.
+pub fn crystal_cost(cat: TcCatalog, rules: Progression, ti: u16, td: ToolData, mi: u16) -> Option<SalvageRecipe> {
+    let level = 0u8
+    let i = 0u64
+    while i < td.mod_count.to_u64() {
+        if td.mods[i].mod_idx == mi {
+            if td.mods[i].progress > 0u16 { return .None }
+            level = td.mods[i].level
+        }
+        i += 1u64
+    }
+    let mask = tool_cat_mask(cat, ti)
+    if mi == cat.m_luck && rules.lapis_per_rank > 0u16 {
+        if level >= rules.luck_cap || (mask & 7u8) == 0u8 { return .None }
+        return .Some(SalvageRecipe { mod_idx: mi, slot_kind: SLOT_UPGRADE, slot_cost: 1u8 })
+    }
+    i = 0u64
+    while i < cat.mod_recipes.len() {
+        let r = cat.mod_recipes[i]
+        if r.mod_idx == mi && (r.tool_mask & mask) != 0u8 && level < r.max_lvl && level.to_u16() + 1u16 >= r.min_lvl.to_u16() {
+            return .Some(SalvageRecipe { mod_idx: mi, slot_kind: r.slot_kind, slot_cost: r.slot_cost })
+        }
+        i += 1u64
+    }
+    i = 0u64
+    while i < cat.inc_mod_recipes.len() {
+        let r = cat.inc_mod_recipes[i]
+        if r.mod_idx == mi && (r.tool_mask & mask) != 0u8 && level < r.max_lvl && level.to_u16() + 1u16 >= r.min_lvl.to_u16() {
+            return .Some(SalvageRecipe { mod_idx: mi, slot_kind: r.slot_kind, slot_cost: r.slot_cost })
+        }
+        i += 1u64
+    }
+    .None
+}

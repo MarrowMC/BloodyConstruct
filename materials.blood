@@ -1,0 +1,157 @@
+namespace tinkersconstruct
+
+/// Composite casts use the same fluid with distinct input materials.
+@derive(Copy, Eq, Hash)
+pub struct MaterialFluidKey {
+    pub fluid_hash: u64
+    pub input_mat: u16
+}
+
+/// Derived once when the world catalog is built. Runtime queries never read pack files.
+pub struct MaterialBindings {
+    pub remelt: Map<u16, u32>
+    pub cast: Map<MaterialFluidKey, u32>
+    pub grades: Map<u64, u8>
+    pub origins: Map<u64, str>
+    pub warnings: Vec<str>
+    pub sources: Map<str, str>
+    pub excluded: Set<u64>
+    pub toughness: Map<u16, i32>
+    pub disabled: Map<u16, u32>
+}
+
+pub fn MaterialBindings.new() -> MaterialBindings {
+    MaterialBindings {
+        remelt: Map.new<u16, u32>(),
+        cast: Map.new<MaterialFluidKey, u32>(),
+        grades: Map.new<u64, u8>(),
+        origins: Map.new<u64, str>(),
+        warnings: Vec.new<str>(),
+        sources: Map.new<str, str>(),
+        excluded: Set.new<u64>(),
+        toughness: Map.new<u16, i32>(),
+        disabled: Map.new<u16, u32>(),
+    }
+}
+
+/// Short IDs remain stable in legacy components. Pack IDs always carry their namespace.
+pub fn TcCatalog.material_key(cat: TcCatalog, mat_idx: u16) -> str {
+    if mat_idx.to_u64() >= cat.materials.len() { return "".clone() }
+    let id = cat.materials[mat_idx.to_u64()].id.clone()
+    if id.contains(":") { return id }
+    "tconstruct:${id}"
+}
+
+/// Resolve a namespaced ID or an embedded short ID without constructing a second string.
+@budget(max_heap_allocs: 0)
+pub fn TcCatalog.material_index(cat: TcCatalog, key: str) -> Option<u16> {
+    if key.starts_with("tconstruct:") {
+        return cat.mat_by_hash.lookup(full_hash(key[11u64..key.len()]))
+    }
+    cat.mat_by_hash.lookup(full_hash(key))
+}
+
+/// Common eligibility check for molds, station assembly and part replacement.
+@budget(max_heap_allocs: 0)
+pub fn TcCatalog.accepts_part(cat: TcCatalog, mat_idx: u16, part_idx: u16) -> bool {
+    mat_idx.to_u64() < cat.materials.len() && part_idx.to_u64() < cat.parts.len()
+        && (cat.materials[mat_idx.to_u64()].stat_mask & cat.parts[part_idx.to_u64()].stat_bit) != 0u32
+}
+
+/// Structural contribution of an installed block: standard, premium lining, or gauge.
+@budget(max_heap_allocs: 0)
+pub fn TcCatalog.machine_grade(cat: TcCatalog, block_hash: u64) -> u8 {
+    cat.bindings.grades.lookup(block_hash) ?? 0u8
+}
+
+priv fn index_material_bindings(mut cat: TcCatalog) {
+    let i = 0u64
+    while i < cat.mat_melting.len() {
+        cat.bindings.remelt.insert(cat.mat_melting[i].mat_idx, i.to_u32())
+        i += 1u64
+    }
+    i = 0u64
+    while i < cat.mat_fluids.len() {
+        let r = cat.mat_fluids[i]
+        let key = MaterialFluidKey { fluid_hash: r.fluid_hash, input_mat: r.input_mat }
+        cat.bindings.cast.insert(key, i.to_u32())
+        i += 1u64
+    }
+
+    let lining = ["seared_fancy_bricks", "seared_triangle_bricks", "seared_soul_glass",
+        "chiseled_scorched_bricks", "polished_scorched_stone", "scorched_soul_glass"]
+    i = 0u64
+    while i < lining.len() {
+        cat.bindings.grades.insert(tc_hash(lining[i]), 1u8)
+        i += 1u64
+    }
+    cat.bindings.grades.insert(tc_hash("seared_fuel_gauge"), 2u8)
+    cat.bindings.grades.insert(tc_hash("scorched_fuel_gauge"), 2u8)
+}
+
+priv fn bind_native_ingots(mut cat: TcCatalog, items: Map<u64, str>, offline: bool) {
+    // An explicit provider form is also usable when a server omits common tags.
+    let native = ["osmium", "bronze", "lead", "steel"]
+    let i = 0u64
+    while i < native.len() {
+        let name = native[i].clone()
+        let item = "mekanism:ingot_${name}"
+        if (offline || items.contains(full_hash(item))) && cat.material_index(name) is .Some(mi) {
+            let fluid = tc_hash("molten_${name}")
+            if cat.fluid_by_hash.lookup(fluid) is .Some(fi) {
+                let temp = cat.fluids[fi.to_u64()].temp_k - 300i32
+                if bind_metal(mut cat, mi, fluid, temp, full_hash(item), "mekanism") {
+                    cat.item_id_by_hash.insert(full_hash(item), item)
+                }
+            }
+        }
+        i += 1u64
+    }
+}
+
+/// Compile one conserved ingot into the existing recipe indices. Check every claim
+/// first so an ambiguous tag never leaves a partial repair or melt recipe behind.
+priv fn bind_metal(mut cat: TcCatalog, mi: u16, fluid: u64, temp: i32, item: u64, source: str) -> bool {
+    if mi.to_u64() >= cat.materials.len() || item == 0u64 || fluid == 0u64 || temp <= 0i32 { return false }
+    if cat.find_mat_melting(mi) is .Some(old) {
+        if old.fluid_hash != fluid || old.amount != MB_INGOT || old.temp_c != temp { return false }
+    }
+    if cat.find_mat_fluid(fluid, IDX_NONE_U16) is .Some(old) {
+        if old.output_mat != mi || old.amount != MB_INGOT || old.temp_c != temp { return false }
+    }
+    if cat.mat_item_by_hash.lookup(item) is .Some(idx) {
+        let r = cat.mat_items[idx.to_u64()]
+        if r.mat_idx != mi || r.value != 1i32 || r.needed != 1i32 || r.leftover_count != 0i32 { return false }
+    }
+    if cat.find_melting(item) is .Some(old) {
+        if old.fluid_hash != fluid || old.amount != MB_INGOT || old.rate != 0u8
+            || old.temp_c != temp || old.damageable || old.bp_amount != 0i64 { return false }
+    }
+    if !cat.bindings.remelt.contains(mi) {
+        cat.bindings.remelt.insert(mi, cat.mat_melting.len().to_u32())
+        cat.mat_melting.push(MatMeltingRecipe { mat_idx: mi, fluid_hash: fluid, amount: MB_INGOT, temp_c: temp })
+    }
+    let key = MaterialFluidKey { fluid_hash: fluid, input_mat: IDX_NONE_U16 }
+    if !cat.bindings.cast.contains(key) {
+        cat.bindings.cast.insert(key, cat.mat_fluids.len().to_u32())
+        cat.mat_fluids.push(MatFluidRecipe {
+            fluid_hash: fluid, amount: MB_INGOT, temp_c: temp, input_mat: IDX_NONE_U16, output_mat: mi,
+        })
+    }
+    if !cat.mat_item_by_hash.contains(item) {
+        cat.mat_item_by_hash.insert(item, cat.mat_items.len().to_u32())
+        cat.mat_items.push(MatItemRecipe {
+            item_hash: item, mat_idx: mi, value: 1i32, needed: 1i32, leftover_hash: 0u64, leftover_count: 0i32,
+        })
+    }
+    if !cat.melting_by_item.contains(item) {
+        cat.melting_by_item.insert(item, cat.melting.len().to_u32())
+        cat.melting.push(MeltingRecipe {
+            item_hash: item, fluid_hash: fluid, amount: MB_INGOT, temp_c: temp,
+            time: 30i32 + temp / 25i32, rate: 0u8, damageable: false,
+            bp_fluid: 0u64, bp_amount: 0i64, bp_rate: 0u8,
+        })
+    }
+    cat.bindings.origins.insert(item, source.clone())
+    true
+}
