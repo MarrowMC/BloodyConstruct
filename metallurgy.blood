@@ -72,6 +72,59 @@ pub fn MetallurgyPolicy.primary_amount(p: MetallurgyPolicy, grade: u8, r: Meltin
     base
 }
 
+@budget(max_heap_allocs: 0)
+priv fn alloy_catalyst(recipe: AlloyRecipe, i: u64) -> bool {
+    (recipe.catalysts & (1u8 << i.to_u8())) != 0u8
+}
+
+// Look up each layer once per scan. Only a chosen input changes identity,
+// so two providers of one metal remain separate even during a preview.
+@budget(max_heap_allocs: 0)
+priv fn alloy_families(cat: TcCatalog, layers: [FluidStack]) -> [u64; 32] {
+    let families = [0u64; 32]
+    if cat.cast_fluids.len() > 0u64 {
+        let i = 0u64
+        while i < layers.len() {
+            families[i] = cat.cast_fluids.lookup(layers[i].fluid_hash) ?? 0u64
+            i += 1u64
+        }
+    }
+    families
+}
+
+// Both vessels use the first unused layer holding the full dose. Return
+// its real fluid ID and position so payment cannot select a different tank.
+@budget(max_heap_allocs: 0)
+priv fn select_alloy(r: AlloyRecipe, layers: [FluidStack], families: [u64; 32]) -> Option<(AlloyRecipe, [u64; 4])> {
+    if r.input_count < 2u8 || r.input_count > 4u8 || r.input_count.to_u64() > layers.len() { return .None }
+    let sources = [0u64; 4]
+    let used = 0u32
+    let j = 0u64
+    while j < r.input_count.to_u64() {
+        let need = r.inputs[j]
+        let i = 0u64
+        while i < layers.len() {
+            let bit = 1u32 << i.to_u32()
+            if (used & bit) == 0u32 && layers[i].amount >= need.amount
+                && (layers[i].fluid_hash == need.fluid_hash || (r.tagged && families[i] == need.fluid_hash)) {
+                used |= bit
+                sources[j] = i
+                break
+            }
+            i += 1u64
+        }
+        if i == layers.len() { return .None }
+        j += 1u64
+    }
+    let recipe = r
+    j = 0u64
+    while j < r.input_count.to_u64() {
+        recipe.inputs[j].fluid_hash = layers[sources[j]].fluid_hash
+        j += 1u64
+    }
+    .Some((recipe, sources))
+}
+
 /// Test the whole reaction on a bounded copy. This also handles the last
 /// free layer being released by one of the inputs.
 @budget(max_heap_allocs: 0)
@@ -81,7 +134,7 @@ pub fn react(tank: MultiTank, r: AlloyRecipe) -> Option<MultiTank> {
     let i = 0u64
     while i < r.input_count.to_u64() {
         let input = r.inputs[i]
-        if input.is_empty() || after.drain(input.fluid_hash, input.amount, false).amount != input.amount { return .None }
+        if input.is_empty() || after.drain(input.fluid_hash, input.amount, alloy_catalyst(r, i)).amount != input.amount { return .None }
         i += 1u64
     }
     if after.fill(r.out_fluid, r.out_amount, false) != r.out_amount { return .None }
@@ -90,14 +143,16 @@ pub fn react(tank: MultiTank, r: AlloyRecipe) -> Option<MultiTank> {
 
 @budget(max_heap_allocs: 0)
 pub fn next_reaction(cat: TcCatalog, tank: MultiTank, temp: i32) -> Option<AlloyRecipe> {
-    if tank.count < 2u8 { return .None }
+    if tank.count < 2u8 || tank.count > MAX_TANK_FLUIDS { return .None }
+    let families = alloy_families(cat, tank.layers[0u64..tank.count.to_u64()])
     let i = 0u64
     while i < cat.alloys.len() {
         let recipe = cat.alloys[i]
         i += 1u64
         if recipe.temp_c > temp || recipe.input_count > tank.count { continue }
-        let first = recipe.inputs[0u64]
-        if tank.amount_of(first.fluid_hash) >= first.amount && react(tank, recipe) is .Some(_) { return .Some(recipe) }
+        if select_alloy(recipe, tank.layers[0u64..tank.count.to_u64()], families) is .Some((batch, _)) && react(tank, batch) is .Some(_) {
+            return .Some(batch)
+        }
     }
     .None
 }
@@ -120,7 +175,7 @@ priv fn match_window(window: AlloyWindow, tank: MultiTank) -> Option<AlloyRecipe
         i += 1u64
     }
     .Some(AlloyRecipe {
-        out_fluid: window.output, out_amount: amount, temp_c: window.temperature, inputs, input_count: window.count,
+        out_fluid: window.output, out_amount: amount, temp_c: window.temperature, inputs, input_count: window.count, tagged: false, catalysts: 0u8,
     })
 }
 
