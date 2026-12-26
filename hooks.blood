@@ -130,8 +130,6 @@ pub struct TcLiveState {
     pub last_traits: Map<u32, EquipmentTraits>
     /// Prevent overwriting a save that did not load completely.
     pub save_blocked: bool
-    /// Cached canonical `MCP1` bytes keyed by active session `meta_id` for lossless reload.
-    pub meta_cache: InventoryComponents
 }
 
 /// Allocates a new boxed `TcLiveState`.
@@ -177,7 +175,6 @@ pub fn TcLiveState.new_boxed() -> std.Box<TcLiveState> {
         players: Vec.new<u32>(),
         last_traits: Map.new<u32, EquipmentTraits>(),
         save_blocked: true,
-        meta_cache: InventoryComponents.new(),
     })
 }
 
@@ -375,7 +372,7 @@ priv fn flush_pending_drops(mut st: TcLiveState) needs { marrow.WorldRead, marro
     while i < st.world.pending_drops.len() && tried < 16u32 {
         tried += 1u32
         let pd: PendingDrop = st.world.pending_drops[i]
-        let .Some(item) = live_stack(st.meta_cache, pd.stack) else { i += 1u64; continue }
+        let .Some(item) = live_stack(st.world.components, pd.stack) else { i += 1u64; continue }
         if try_drop_at(pd.pos, item) {
             let last: u64 = st.world.pending_drops.len() - 1u64
             if i != last { st.world.pending_drops[i] = st.world.pending_drops[last] }
@@ -951,12 +948,12 @@ priv fn return_cursor(mut st: TcLiveState) -> bool needs { marrow.WorldRead, mar
         if st.world.pending_drops.len() >= TC_SAVE_MAX_DROPS.to_u64() { return false }
     }
     let pid = st.screen.player_id
-    if live_stack(st.meta_cache, held) is .Some(item) && admit_component(mut st, item.meta_id) {
+    if live_stack(st.world.components, held) is .Some(item) && admit_component(mut st.world, item.meta_id) {
         give_or_drop(mut st, pid, item)
     } else {
         // The host can refuse to re-intern a cached item temporarily. Queue
         // its original ID and let the same drop retry path remap it later.
-        if !st.meta_cache.patches.contains(held.meta_id) { return false }
+        if !st.world.components.patches.contains(held.meta_id) { return false }
         queue_pending_drop(mut st.world, st.screen.pos, held)
     }
     st.screen.carried = TcStack.empty()
@@ -1120,7 +1117,7 @@ priv fn handle_active_packet(mut st: TcLiveState, sender: u32, pkt: TcC2s) needs
         },
         .WorktableAct { session_id, mode, mod_slot } => {
             if session_id != st.screen.session_id || st.world.nodes[ni].kind != .ModifierWorktable { return }
-            let .Some(ts) = live_stack(st.meta_cache, st.world.nodes[ni].items[0u64]) else { return }
+            let .Some(ts) = live_stack(st.world.components, st.world.nodes[ni].items[0u64]) else { return }
             let .Some(ti) = st.cat.tool_by_hash.lookup(ts.item_hash) else { return }
             let td: ToolData = read_tool_meta(st.cat, ti, ts.meta_id)
             if mod_slot >= td.mod_count || td.unreadable || tool_has_missing_ids(td) { return }
@@ -1149,9 +1146,9 @@ priv fn handle_active_packet(mut st: TcLiveState, sender: u32, pkt: TcC2s) needs
                 td.mods[j - 1u64] = me
             } else { return }
             let nmid = intern_tool_meta(st.cat, ti, td)
-            if nmid == 0u32 || !admit_component(mut st, nmid) { return }
+            if nmid == 0u32 || !admit_component(mut st.world, nmid) { return }
             if mode == 0u8 && (st.world.pending_drops.len() >= TC_SAVE_MAX_DROPS.to_u64()
-                || !admit_component(mut st, crystal)) { return }
+                || !admit_component(mut st.world, crystal)) { return }
             st.world.nodes[ni].items[0u64] = TcStack.new(ts.item_hash, nmid, 1u16, 1i32)
             if mode == 0u8 { give_or_drop(mut st, pid, TcStack.new(tc_hash("modifier_crystal"), crystal, 64u16, 1i32)) }
             st.world.revision += 1u64
@@ -1169,15 +1166,15 @@ priv fn handle_active_packet(mut st: TcLiveState, sender: u32, pkt: TcC2s) needs
                 if st.screen.station_preview.is_empty() && st.screen.craft_preview.is_empty() { return }
                 if action != CLICK_SHIFT {
                     let out = if st.screen.station_preview.is_empty() { st.screen.craft_preview } else { st.screen.station_preview }
-                    if !admit_component(mut st, out.meta_id) { refresh_screen_preview(mut st); return }
+                    if !admit_component(mut st.world, out.meta_id) { refresh_screen_preview(mut st); return }
                 }
             }
             let orig_inv: [TcStack; 36] = read_player_inv(st, pid)
             let inv: [TcStack; 36] = orig_inv
             let orig_car: TcStack = st.screen.carried
-            let .Some(cursor) = live_stack(st.meta_cache, orig_car) else { return }
-            if zone == ZONE_PLAYER && slot < 36u16 && !admit_component(mut st, inv[slot.to_u64()].meta_id) { return }
-            if !admit_component(mut st, cursor.meta_id) { return }
+            let .Some(cursor) = live_stack(st.world.components, orig_car) else { return }
+            if zone == ZONE_PLAYER && slot < 36u16 && !admit_component(mut st.world, inv[slot.to_u64()].meta_id) { return }
+            if !admit_component(mut st.world, cursor.meta_id) { return }
             let orig_items: Vec<TcStack> = Vec.with_capacity<TcStack>(st.world.nodes[ni].items.len())
             let oi: u64 = 0u64
             while oi < st.world.nodes[ni].items.len() { orig_items.push(st.world.nodes[ni].items[oi]); oi += 1u64 }
@@ -1312,7 +1309,7 @@ priv fn handle_active_packet(mut st: TcLiveState, sender: u32, pkt: TcC2s) needs
                     if si < st.world.nodes[tni].items.len() {
                         let tk: NodeKind = st.world.nodes[tni].kind
                         let stored = st.world.nodes[tni].items[si]
-                        let .Some(cur) = live_stack(st.meta_cache, stored) else { return }
+                        let .Some(cur) = live_stack(st.world.components, stored) else { return }
                         if action == CLICK_SHIFT && !cur.is_empty() {
                             let lo: TcStack = inv_insert(mut inv, cur, mut dirty)
                             if lo.count != cur.count {
@@ -1326,7 +1323,7 @@ priv fn handle_active_packet(mut st: TcLiveState, sender: u32, pkt: TcC2s) needs
                                 && (tk != .Furnace || st.world.nodes[tni].melt_prog[si] != COOKED))
                             let (ch, dr) = apply_basic_slot_click(mut sl, mut car, action, arg, lim, can_p)
                             if ch {
-                                if !admit_component(mut st, car.meta_id) || !admit_component(mut st, dr.meta_id) { return }
+                                if !admit_component(mut st.world, car.meta_id) || !admit_component(mut st.world, dr.meta_id) { return }
                                 st.world.nodes[tni].items[si] = if sl.same_kind(cur) { stored.with_count(sl.count) } else { sl }
                                 changed = true
                             }
@@ -1728,7 +1725,7 @@ priv fn drop_block_inventory(mut st: TcLiveState, ni: u64) -> bool needs { marro
     let i = st.world.nodes[ni].items.len()
     while i > 0u64 {
         i -= 1u64
-        let .Some(item) = stored_item(st.cat, st.meta_cache, st.world.nodes[ni], i) else { return false }
+        let .Some(item) = stored_item(st.cat, st.world.components, st.world.nodes[ni], i) else { return false }
         if item.is_empty() { continue }
         if !try_drop_at(pos, item) { return false }
         st.world.nodes[ni].items[i] = TcStack.empty()
@@ -1765,7 +1762,7 @@ pub fn on_block_place() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite
     if kind == .MaterialBlock {
         if (ev.flags & HK_ITEM_META) == 0u32 { return }
         if sl[0u64].world.find(pos).is_some() || read_loose_id(sl[0u64].cat, mid, false).0 == IDX_NONE_U16
-            || !admit_component(mut sl[0u64], mid) {
+            || !admit_component(mut sl[0u64].world, mid) {
             marrow.Core.cancel_event()
             return
         }
@@ -2595,10 +2592,8 @@ pub fn on_world_load() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite,
     portbus_unregister_all(mut sl[0u64].ports)
     sl[0u64].cfg = load_tc_config()
 
-    sl[0u64].meta_cache = InventoryComponents.new()
     sl[0u64].world = TcWorld.new()
     if !restore_world(mut sl[0u64]) {
-        sl[0u64].meta_cache = InventoryComponents.new()
         marrow.Core.log(marrow.LogLevel.Error, "Could not load the Tinkers world or its item metadata. Saving is disabled until a successful reload.")
         return
     }

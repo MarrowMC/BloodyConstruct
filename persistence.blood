@@ -31,21 +31,21 @@ priv fn export_component(mid: u32, count: u64, used: u64) -> Option<Vec<u8>> nee
 
 // A simulation can discard the returned bytes. Zero and known IDs need no
 // work on commit, so their successful quote has an empty payload.
-priv fn validate_component(st: TcLiveState, mid: u32) -> Option<Vec<u8>> needs { marrow.WorldRead } {
-    if mid == 0u32 || st.meta_cache.patches.contains(mid) { return .Some(Vec.new<u8>()) }
-    export_component(mid, st.meta_cache.patches.len(), st.meta_cache.bytes)
+priv fn validate_component(w: TcWorld, mid: u32) -> Option<Vec<u8>> needs { marrow.WorldRead } {
+    if mid == 0u32 || w.components.patches.contains(mid) { return .Some(Vec.new<u8>()) }
+    export_component(mid, w.components.patches.len(), w.components.bytes)
 }
 
-priv fn remember_component(mut st: TcLiveState, mid: u32, move raw: Vec<u8>) {
-    if raw.is_empty() || st.meta_cache.patches.contains(mid) { return }
-    st.meta_cache.bytes += 8u64 + raw.len()
-    st.meta_cache.patches.insert(mid, move raw)
+priv fn remember_component(mut w: TcWorld, mid: u32, move raw: Vec<u8>) {
+    if raw.is_empty() || w.components.patches.contains(mid) { return }
+    w.components.bytes += 8u64 + raw.len()
+    w.components.patches.insert(mid, move raw)
 }
 
 /// Keep the item with its owner when its metadata cannot survive a reload.
-pub fn admit_component(mut st: TcLiveState, mid: u32) -> bool needs { marrow.WorldRead } {
-    let .Some(raw) = validate_component(st, mid) else { return false }
-    remember_component(mut st, mid, move raw)
+pub fn admit_component(mut w: TcWorld, mid: u32) -> bool needs { marrow.WorldRead } {
+    let .Some(raw) = validate_component(w, mid) else { return false }
+    remember_component(mut w, mid, move raw)
     true
 }
 
@@ -54,14 +54,14 @@ priv fn cache_node_metas(mut st: TcLiveState, ni: u64) needs { marrow.WorldRead 
     let slot = 0u64
     while slot < st.world.nodes[ni].items.len() {
         let mid = st.world.nodes[ni].items[slot].meta_id
-        let _ = admit_component(mut st, mid)
+        let _ = admit_component(mut st.world, mid)
         slot += 1u64
     }
 }
 
 // Host metadata IDs are session-local. Install a decoded world only after
 // every inventory and pending drop has a valid replacement in this session.
-priv fn restore_inventory(mut st: TcLiveState, mut dec: DecodedSave) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+priv fn restore_inventory(cat: TcCatalog, mut dec: DecodedSave) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
     let remap = Map.new<u32, u32>()
     let i = 0u64
     while i < dec.metas.len() {
@@ -79,7 +79,7 @@ priv fn restore_inventory(mut st: TcLiveState, mut dec: DecodedSave) -> bool nee
             new_id = pinned
         }
         let _ = remap.insert(old_id, new_id)
-        remember_component(mut st, new_id, dec.metas[i].1.clone())
+        remember_component(mut dec.world, new_id, std.mem.take(mut dec.metas[i].1))
         i += 1u64
     }
     i = 0u64
@@ -95,7 +95,7 @@ priv fn restore_inventory(mut st: TcLiveState, mut dec: DecodedSave) -> bool nee
         }
         let kind = dec.world.nodes[i].kind
         if (kind == .CastingTable || kind == .CastingBasin) && !dec.world.nodes[i].items.is_empty() {
-            prepare_cast_input(mut dec.world.nodes[i], st.cat)
+            prepare_cast_input(mut dec.world.nodes[i], cat)
         }
         i += 1u64
     }
@@ -121,7 +121,7 @@ priv fn restore_world(mut st: TcLiveState) -> bool needs { marrow.WorldRead, mar
     let buf = Vec.filled<u8>(total.to_u64(), 0u8)
     if marrow.Save.load_blob(TC_SAVE_BLOB_KEY, mut buf.view_of_mut()) != total { return false }
     let .Some(dec) = decode_world_save(buf.view_of()) else { return false }
-    if !restore_inventory(mut st, mut dec) { return false }
+    if !restore_inventory(st.cat, mut dec) { return false }
     st.world = dec.world
     true
 }
@@ -138,7 +138,7 @@ priv fn export_inventory(st: TcLiveState) -> Option<Vec<(u32, Vec<u8>)>> needs {
         while s < count {
             let id = if drops { st.world.pending_drops[s].stack.meta_id } else { st.world.nodes[i].items[s].meta_id }
             if id != 0u32 && seen.insert(id) {
-                let bytes = if st.meta_cache.patches.get_cloned(id) is .Some(cached) {
+                let bytes = if st.world.components.patches.get_cloned(id) is .Some(cached) {
                     if !patch_fits(metas.len(), total, cached.len()) { return .None }
                     move cached
                 } else {
@@ -158,23 +158,23 @@ priv fn export_inventory(st: TcLiveState) -> Option<Vec<(u32, Vec<u8>)>> needs {
 // Only a successful save can retire old references. Move its validated
 // snapshot into the index without a second export or payload copy.
 priv fn retain_saved_components(mut st: TcLiveState, mut metas: Vec<(u32, Vec<u8>)>) {
-    let previous = std.mem.replace(mut st.meta_cache, InventoryComponents.new())
+    let previous = std.mem.replace(mut st.world.components, InventoryComponents.new())
     while !metas.is_empty() {
         let .Ok((mid, raw)) = try metas.pop() else { break }
-        remember_component(mut st, mid, move raw)
+        remember_component(mut st.world, mid, move raw)
     }
     // A cursor belongs to its visitor, outside the workshop save. Retain
     // those live references until the items reach a host slot or a drop.
     let i = 0u64
     while i <= st.visitors.len() {
         let mid = if i == st.visitors.len() { st.screen.carried.meta_id } else { st.visitors[i].carried.meta_id }
-        if mid != 0u32 && !st.meta_cache.patches.contains(mid) {
+        if mid != 0u32 && !st.world.components.patches.contains(mid) {
             if previous.patches.get_cloned(mid) is .Some(raw) {
-                if !patch_fits(st.meta_cache.patches.len(), st.meta_cache.bytes, raw.len()) {
-                    st.meta_cache = move previous
+                if !patch_fits(st.world.components.patches.len(), st.world.components.bytes, raw.len()) {
+                    st.world.components = move previous
                     return
                 }
-                remember_component(mut st, mid, move raw)
+                remember_component(mut st.world, mid, move raw)
             }
         }
         i += 1u64
