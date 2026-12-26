@@ -163,6 +163,63 @@ priv fn can_edit_loot(info: marrow.LootContextInfo) -> bool {
     info.stack_count > 0u16 && info.stack_count.to_u64() < marrow.LOOT_MAX_STACKS
 }
 
+// Loot edits match the item ID across the entire roll. Never consume named
+// drops or charge against a group whose components cannot be distinguished.
+@budget(max_heap_allocs: 0)
+priv fn plain_drop_count(loot: [marrow.LootStack], item: u64) -> u32 {
+    let count = 0u32
+    let i = 0u64
+    while i < loot.len() {
+        let stack = loot[i]
+        i += 1u64
+        if stack.item_hash != item { continue }
+        if stack.meta_id != 0u32 || stack.count > 64u32 { return 0u32 }
+        count += stack.count
+    }
+    count
+}
+
+// Loot removals are deferred. Pay only after preparing the tool patch,
+// and mirror each debit before the next modifier can spend the same items.
+priv fn pay_with_drops(mut st: TcLiveState, pid: u32, slot: u16, mut held: TcStack, meta: u32,
+    item: u64, cost: u32, mut loot: [marrow.LootStack]) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    if meta == 0u32 || meta == META_INVALID || meta == held.meta_id || cost == 0u32 || cost > 4096u32
+        || !current_hand(st, pid, slot, held) || !marrow.loot_remove(item, cost) { return false }
+    let paid = commit_tool_edit(mut st, pid, slot, held, meta)
+    if paid {
+        held.meta_id = meta
+    } else {
+        if marrow.loot_add(item, cost, 0u32) { return false }
+        let max_stack = st.cat.max_stack_of(item)
+        give_or_drop(mut st, pid, TcStack.new(item, 0u32, max_stack, cost.to_i32()))
+    }
+    let left = cost
+    let i = 0u64
+    while i < loot.len() && left != 0u32 {
+        if loot[i].item_hash == item {
+            let take = std.num.min(left, loot[i].count)
+            loot[i].count -= take
+            left -= take
+        }
+        i += 1u64
+    }
+    paid
+}
+
+priv fn store_mining_drops(mut st: TcLiveState, pid: u32, slot: u16, held: TcStack, ti: u16, mut td: ToolData,
+    stone: u8, melt: u8, info: marrow.LootContextInfo, mut loot: [marrow.LootStack])
+    needs { marrow.WorldRead, marrow.WorldWrite, marrow.Data } {
+    let required = marrow.LOOT_FLAG_HAS_BLOCK | marrow.LOOT_FLAG_HAS_TOOL
+    if st.save_blocked || held.count != 1i32 || held.meta_id == 0u32 || td.unreadable || tool_has_missing_ids(td)
+        || (info.flags & required) != required || info.tool_hash != held.item_hash || !current_hand(st, pid, slot, held)
+        || marrow.WorldRead.player_dim(pid) != info.dim { return }
+    let .Some(player) = marrow.WorldRead.player_vitals(pid) else { return }
+    if player.game_mode != marrow.GAME_MODE_SURVIVAL || player.health <= 0.0f32 || (player.flags & marrow.PLAYER_FLAG_DEAD) != 0u32 { return }
+    let tool = held
+    if stone > 0u8 { gather_stone(mut st, pid, slot, mut tool, ti, mut td, stone, mut loot) }
+    if melt > 0u8 { melt_drops(mut st, pid, slot, tool, ti, td, melt, mut loot) }
+}
+
 priv fn apply_mining_loot(mut st: TcLiveState, pid: u32, slot: u16, held: TcStack, info: marrow.LootContextInfo)
     needs { marrow.WorldRead, marrow.WorldWrite, marrow.Data } {
     if !can_edit_loot(info) || (info.tool_hash != 0u64 && info.tool_hash != held.item_hash) { return }
@@ -174,6 +231,7 @@ priv fn apply_mining_loot(mut st: TcLiveState, pid: u32, slot: u16, held: TcStac
         if gold == 0u8 { ores = ores & (~CHRYSOPHILITE) }
     }
     let smelt = 0u8
+    let melt = 0u8
     let lustrous = 0u8
     let stone = 0u8
     let payment: Option<(u16, ToolData)> = .None
@@ -185,16 +243,18 @@ priv fn apply_mining_loot(mut st: TcLiveState, pid: u32, slot: u16, held: TcStac
             let .Some(entry) = next_trait(st.cat, ti, td, mut cursor) else { break }
             if entry.mod_idx == st.cat.m_autosmelt {
                 smelt = std.num.min(255u16, smelt.to_u16() + entry.level.to_u16()).to_u8()
+            } else if entry.mod_idx == st.cat.m_melting {
+                melt = std.num.min(255u16, melt.to_u16() + entry.level.to_u16()).to_u8()
             } else if entry.mod_idx == st.cat.m_stoneshield {
                 stone = std.num.min(5u16, stone.to_u16() + entry.level.to_u16()).to_u8()
             } else if entry.mod_idx == st.cat.bindings.ore_loot.lustrous {
                 lustrous = std.num.min(255u16, lustrous.to_u16() + entry.level.to_u16()).to_u8()
             }
         }
-        if stone > 0u8 { payment = .Some((ti, move td)) }
+        if stone > 0u8 || melt > 0u8 { payment = .Some((ti, move td)) }
     }
     if lustrous == 0u8 { ores = ores & CHRYSOPHILITE }
-    if stone == 0u8 && smelt == 0u8 && ores == 0u32 { return }
+    if payment.is_none() && smelt == 0u8 && ores == 0u32 { return }
     let drops = [marrow.loot_stack_empty(); 256]
     let n = info.stack_count.to_u64()
     if marrow.WorldWrite.loot_stacks(mut drops[0u64..n]).to_u64() != n { return }
@@ -202,7 +262,7 @@ priv fn apply_mining_loot(mut st: TcLiveState, pid: u32, slot: u16, held: TcStac
     reward_ores(st.cat.bindings.ore_loot, ores & EARLY_ORES, gold, lustrous, drops[0u64..n], mut rng)
     if payment is .Some((ti, td)) {
         st.world.rng = rng
-        gather_stone(mut st, pid, slot, held, ti, mut td, stone, mut drops[0u64..n])
+        store_mining_drops(mut st, pid, slot, held, ti, mut td, stone, melt, info, mut drops[0u64..n])
         rng = st.world.rng
     }
     if smelt > 0u8 { autosmelt_drops(st.cat.bindings.ore_loot, info.dim, smelt, mut drops[0u64..n], mut rng) }
