@@ -1,0 +1,142 @@
+namespace tinkersconstruct
+
+priv fn equip_sling(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, hand: u8, damage: u32)
+    -> marrow.EventContext needs { marrow.WorldRead, marrow.WorldWrite } {
+    let ev = marrow.event_context_empty()
+    ev.player_id = 1u32
+    ev.hand = hand
+    ev.item_hash = tc_hash("slime_sling")
+    let slot = if hand == 0u8 { 0u16 } else { HK_OFFHAND_SLOT }
+    let stack = stack_to_sh(TcStack.new(ev.item_hash, 0u32, 1u16, 1i32))
+    assert marrow.WorldWrite.set_player_slot(1u32, slot, stack)
+    let details = marrow.sim_item_details_new(1u32, damage, 100u32, 0u64, 0u32, "Slime Sling", "", [], [], "", "", [])
+    marrow.sim_set_player_item_details(sim, 1u32, slot, move details)
+    let .Some(v) = marrow.WorldRead.player_vitals(1u32) else { assert false; return ev }
+    v.flags = marrow.PLAYER_FLAG_ON_GROUND
+    marrow.sim_set_player_vitals(sim, 1u32, .Some(v))
+    marrow.sim_set_player_eye_height(sim, 1u32, .Some(0.5f32))
+    marrow.sim_set_block_outline_boxes(sim, 600u32, [0.0f32, 0.0f32, 0.0f32, 1.0f32, 1.0f32, 1.0f32])
+    ev
+}
+
+priv fn draw_sling(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, start: marrow.EventContext, ticks: u32)
+    -> marrow.EventContext needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Data, marrow.Net } {
+    let ev = start
+    assert staff_use(sim, ev)
+    ev.flags = marrow.EV_FLAG_ITEM_USE_TICK
+    ev.block_state_id = WEAPON_USE_TICKS
+    hold_weapon(sim, mut ev, ticks)
+    ev.flags = marrow.EV_FLAG_ITEM_RELEASE_USE
+    ev
+}
+
+test "Slime sling registers a durable single item with an explicit bow draw" {
+    let raw = build_content_defs()
+    let .Ok(view) = content.ContentPackView.open(raw.view_of()) else { assert false; return }
+    let id = tc_hash("slime_sling")
+    let .Some(item) = content.find_item(raw.view_of(), id) else { assert false; return }
+    assert item.durability == 100u32 && item.max_stack == 1u16
+    let .Some(i) = content.find_index(raw.view_of(), content.TBL_ITEM, id) else { assert false; return }
+    let .Some(ex) = view.item_extras(raw.view_of(), i) else { assert false; return }
+    assert ex.continuous_use_ticks == WEAPON_USE_TICKS && ex.use_anim == content.USE_ANIM_BOW
+    assert (ex.flags & content.MITX_FLAG_EXPLICIT_START_USE) != 0u32
+}
+
+test "Slime sling applies the observed draw once, caps horizontal power and breaks on the last use" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        on_init()
+        on_world_load()
+        defer reset_live_state()
+        let ev = equip_sling(sim, 0u8, 98u32)
+        marrow.WorldWrite.set_block(0i32, 8i32, 64i32, 8i32, 600u32)
+        let release = draw_sling(sim, ev, 12u32)
+        assert marrow.sim_item_damages(sim).is_empty()
+        assert staff_use(sim, release)
+        assert !staff_use(sim, release)
+        let .Some(details) = marrow.WorldRead.player_item_details(1u32, 0u16) else { assert false; return }
+        assert details.damage == 99u32
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut host: marrow.SimState| {
+            let p = host.players[0u64]
+            assert p.move_flags == marrow.MOVE_ADD_IMPULSE && p.thrust_y == 0.0f32 && p.thrust_z == -0.6f32
+            assert host.sounds.len() == 1u64 && host.sounds[0u64].sound_hash == tc_hash("slime_sling")
+        })
+        assert staff_use(sim, draw_sling(sim, ev, 41u32))
+        assert marrow.stack_handle_is_empty(marrow.WorldRead.player_slot_get(1u32, 0u16))
+        let hits = marrow.sim_item_damages(sim)
+        assert hits.len() == 2u64 && hits[1u64].result.broke
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut host: marrow.SimState| {
+            assert host.players[0u64].thrust_z == -1.8f32
+        })
+    }
+}
+
+test "Slime sling caps upward impulse in the offhand and preserves creative durability" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        on_init()
+        on_world_load()
+        defer reset_live_state()
+        let ev = equip_sling(sim, 1u8, 0u32)
+        let pos = marrow.Vec3d { x: 8.5, y: 64.0, z: 5.5 }
+        assert marrow.WorldWrite.player_teleport(1u32, 0i32, pos, 0.0f32, 90.0f32)
+        marrow.WorldWrite.set_block(0i32, 8i32, 63i32, 5i32, 600u32)
+        assert staff_use(sim, draw_sling(sim, ev, 36u32))
+        let hits = marrow.sim_item_damages(sim)
+        assert hits.len() == 1u64 && hits[0u64].slot == HK_OFFHAND_SLOT
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut host: marrow.SimState| {
+            assert host.players[0u64].thrust_y == 2.0f32 && host.players[0u64].move_flags == marrow.MOVE_ADD_IMPULSE
+        })
+        let .Some(v) = marrow.WorldRead.player_vitals(1u32) else { assert false; return }
+        v.game_mode = marrow.GAME_MODE_CREATIVE
+        marrow.sim_set_player_vitals(sim, 1u32, .Some(v))
+        assert staff_use(sim, draw_sling(sim, ev, 1u32))
+        assert marrow.sim_item_damages(sim).len() == 1u64
+    }
+}
+
+test "Slime sling refuses zero charge, a missing aim, airborne, canceled and mismatched releases without wear" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        on_init()
+        on_world_load()
+        defer reset_live_state()
+        let ev = equip_sling(sim, 0u8, 0u32)
+        assert !staff_use(sim, draw_sling(sim, ev, 4u32))
+        marrow.WorldWrite.set_block(0i32, 8i32, 64i32, 8i32, 600u32)
+        assert !staff_use(sim, draw_sling(sim, ev, 0u32))
+        let release = draw_sling(sim, ev, 2u32)
+        let .Some(v) = marrow.WorldRead.player_vitals(1u32) else { assert false; return }
+        v.flags = 0u32
+        marrow.sim_set_player_vitals(sim, 1u32, .Some(v))
+        assert !staff_use(sim, release)
+        v.flags = marrow.PLAYER_FLAG_ON_GROUND
+        marrow.sim_set_player_vitals(sim, 1u32, .Some(v))
+        assert !staff_use(sim, release)
+        release = draw_sling(sim, ev, 2u32)
+        let finish = release
+        finish.flags = marrow.EV_FLAG_ITEM_FINISH_USE
+        assert !staff_use(sim, finish)
+        assert !staff_use(sim, release)
+        release = draw_sling(sim, ev, 3u32)
+        release.block_state_id -= 1u32
+        assert !staff_use(sim, release)
+        release = draw_sling(sim, ev, 3u32)
+        assert marrow.WorldWrite.set_player_slot(1u32, 0u16, stack_to_sh(TcStack.empty()))
+        assert !staff_use(sim, release)
+        assert !staff_use(sim, ev)
+        assert marrow.sim_item_damages(sim).is_empty()
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut host: marrow.SimState| {
+            assert host.sounds.is_empty() && host.players[0u64].move_flags == 0u32
+        })
+    }
+}
