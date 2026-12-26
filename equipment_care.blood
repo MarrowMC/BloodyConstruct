@@ -1,13 +1,5 @@
 namespace tinkersconstruct
 
-// A partial final unit still costs one item.
-@budget(max_heap_allocs: 0)
-priv fn restoration(missing: i32, per: i64, available: i32) -> (i32, i32) {
-    if missing <= 0i32 || per <= 0i64 || available <= 0i32 { return (0i32, 0i32) }
-    let used = std.num.min(available.to_i64(), 1i64 + (missing.to_i64() - 1i64) / per)
-    (used.to_i32(), std.num.min(missing.to_i64(), used * per).to_i32())
-}
-
 // Keep material values as ratios until we know the size of the paid
 // stack. Three string at a quarter unit each repair exactly 35 points.
 @derive(Copy)
@@ -21,34 +13,78 @@ priv fn repair_points(amount: i32) -> RepairRate {
     RepairRate { points: amount.to_i64(), cost: 1i64 }
 }
 
+// A partial final unit still costs one item.
+@budget(max_heap_allocs: 0)
+priv fn restore_at_rate(missing: i32, rate: RepairRate, available: i32) -> (i32, i32) {
+    if missing <= 0i32 || rate.points <= 0i64 || available <= 0i32 { return (0i32, 0i32) }
+    let need = missing.to_i64() * rate.cost
+    let used = std.num.min(available.to_i64(), 1i64 + (need - 1i64) / rate.points)
+    let healed = (std.num.min(need, used * rate.points) / rate.cost).to_i32()
+    (used.to_i32(), healed)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn restoration(missing: i32, per: i64, available: i32) -> (i32, i32) {
+    restore_at_rate(missing, RepairRate { points: per, cost: 1i64 }, available)
+}
+
+// Keep all four repair factors exact until pricing the paid inputs.
+// Cultivated and Emerald use halves, Preserved uses twentieths and
+// Dense uses hundredths. Rank ten Dense prevents repair altogether.
+priv const REPAIR_SCALE: i64 = 8000i64
+
+@budget(max_heap_allocs: 0)
+priv fn repair_factor(cat: TcCatalog, ti: u16, td: ToolData) -> i64 {
+    let ranks = [0u8; 4]
+    modifier_ranks(cat, ti, td, [cat.m_cultivated, cat.m_emerald, cat.m_preserved, cat.m_dense], mut ranks)
+    let dense = ranks[3u64].to_i64()
+    if dense >= 10i64 { return 0i64 }
+    let percent = if dense <= 5i64 { 100i64 - 5i64 * dense * (11i64 - dense) / 2i64 }
+        else { 50i64 - 5i64 * dense }
+    let emerald = if ranks[1u64] > 0u8 { 3i64 } else { 2i64 }
+    (2i64 + ranks[0u64].to_i64()) * emerald * (20i64 + 3i64 * ranks[2u64].to_i64()) * percent
+}
+
+@derive(Copy, Eq)
+priv enum RepairGrouping {
+    PerItem
+    MaterialStack
+    TastyCells
+}
+
 @budget(max_heap_allocs: 0)
 priv fn repair_stack(cat: TcCatalog, ti: u16, mut td: ToolData, limit: i32, amount: i32, count: i32) -> (i32, i32) {
-    apply_repairs(cat, ti, mut td, limit, repair_points(amount), count, 0u8, false)
+    apply_repairs(cat, ti, mut td, limit, repair_points(amount), count, 0u8, .PerItem)
 }
 
 @budget(max_heap_allocs: 0)
 priv fn apply_repairs(
-    cat: TcCatalog, ti: u16, mut td: ToolData, limit: i32, rate: RepairRate, count: i32, bonus: u8, combine_cells: bool,
+    cat: TcCatalog, ti: u16, mut td: ToolData, limit: i32, rate: RepairRate, count: i32, bonus: u8, grouping: RepairGrouping,
 ) -> (i32, i32) {
-    if td.unreadable || tool_has_missing_ids(td) || rate.points <= 0i64 || limit <= 0i32 || td.damage <= 0i32 || count <= 0i32 {
+    if td.unreadable || tool_has_missing_ids(td) || rate.points <= 0i64 || rate.cost <= 0i64
+        || limit <= 0i32 || td.damage <= 0i32 || count <= 0i32 {
         return (0i32, 0i32)
     }
-    let cultivated = tool_mod_level(cat, ti, td, cat.m_cultivated).to_i64()
+    let factor = repair_factor(cat, ti, td)
+    if factor == 0i64 { return (0i32, 0i32) }
     let wear = std.num.min(limit, td.damage)
     let used = 0i32
     let healed = 0i32
     if rate.cost == 1i64 {
-        let half_points = practice_repair(rate.points.to_i32(), bonus).to_i64() * (2i64 + cultivated)
-        let priced = restoration(wear, half_points / 2i64, count)
+        let points = practice_repair(rate.points.to_i32(), bonus).to_i64() * factor
+        let stack = RepairRate { points, cost: REPAIR_SCALE }
+        let priced = if grouping == .MaterialStack { restore_at_rate(wear, stack, count) }
+            else { restoration(wear, points / REPAIR_SCALE, count) }
         used = priced.0
         // Tasty prices one portion, then combines all occupied cells.
-        healed = if combine_cells { std.num.min(wear.to_i64(), half_points * count.to_i64() / 2i64).to_i32() } else { priced.1 }
+        healed = if grouping == .TastyCells { restore_at_rate(wear, stack, count).1 } else { priced.1 }
     } else {
-        let value = rate.points.to_f64() * ((100i64 + bonus.to_i64()) * (2i64 + cultivated)).to_f64()
-        let cost = (rate.cost * 200i64).to_f64()
+        let value = rate.points.to_f64() * ((100i64 + bonus.to_i64()) * factor).to_f64()
+        let cost = (rate.cost * 100i64 * REPAIR_SCALE).to_f64()
         used = std.num.min(count.to_f64(), std.f64.ceil(wear.to_f64() * cost / value)).to_i32()
         healed = std.num.min(wear.to_f64(), used.to_f64() * value / cost).to_i32()
     }
+    if used == 0i32 || healed == 0i32 { return (0i32, 0i32) }
     td.damage = wear - healed
     td.broken = false
     (used, healed)
@@ -218,7 +254,7 @@ priv fn craft_equipment(cat: TcCatalog, kit_units: i32, ci: marrow.CraftInput, k
             if first.item_hash != tc_hash("bacon") { return }
             let per = tool_mod_level(cat, ti, td, cat.m_tasty).to_i32() * 25i32
             let limit = compute_tool_stats(cat, ti, td).max_dur
-            apply_repairs(cat, ti, mut td, limit, repair_points(per), count, 0u8, true).0
+            apply_repairs(cat, ti, mut td, limit, repair_points(per), count, 0u8, .TastyCells).0
         },
     }
     if used == 0i32 { return }

@@ -147,11 +147,15 @@ pub struct ToolWear {
     pub tanned: bool
     /// Alumite rolls once per action.
     pub duritos: bool
+    /// Modern Dense rolls per point. Classic Dense rolls once per use.
+    pub dense: u8
+    pub dense_legacy: bool
 }
 
 @budget(max_heap_allocs: 0)
 priv fn plain_wear() -> ToolWear {
-    ToolWear { reinforced_milli: 0i32, solar_rank: 0u8, hot_chance: 0i32, tanned: false, duritos: false }
+    ToolWear { reinforced_milli: 0i32, solar_rank: 0u8, hot_chance: 0i32, tanned: false, duritos: false,
+        dense: 0u8, dense_legacy: false }
 }
 
 /// Computed final stats for a modular tool or armor piece.
@@ -296,6 +300,25 @@ pub fn tool_mod_level(cat: TcCatalog, tool_idx: u16, td: ToolData, mod_idx: u16)
         if entry.mod_idx == mod_idx { total += entry.level.to_u32() }
     }
     std.num.min(total, 255u32).to_u8()
+}
+
+// Resolve a group in one pass over the actual installed parts. A disabled
+// upgrade leaves any matching innate or material rank intact.
+@budget(max_heap_allocs: 0)
+priv fn modifier_ranks(cat: TcCatalog, ti: u16, td: ToolData, indices: [u16], mut ranks: [u8]) {
+    let cursor = trait_cursor()
+    while true {
+        let .Some(entry) = next_trait(cat, ti, td, mut cursor) else { break }
+        if entry.level == 0u8 || entry.mod_idx == IDX_NONE_U16 { continue }
+        let i = 0u64
+        while i < indices.len() {
+            if indices[i] == entry.mod_idx {
+                ranks[i] = std.num.min(255u16, ranks[i].to_u16() + entry.level.to_u16()).to_u8()
+                break
+            }
+            i += 1u64
+        }
+    }
 }
 
 // Material hooks can inspect installed modifiers without recursively
@@ -495,6 +518,10 @@ priv fn apply_one_mod_boosts(
         else if mod_idx == cat.m_stoneshield { fx.stone += whole_lvl }
         else if mod_idx == cat.m_frostshield { fx.frost += whole_lvl }
         else if mod_idx == cat.m_duritos { fx.wear.duritos = true }
+        else if mod_idx == cat.m_dense {
+            fx.wear.dense = std.num.min(255i32, fx.wear.dense.to_i32() + whole_lvl).to_u8()
+        }
+        else if mod_idx == cat.m_dense_legacy { fx.wear.dense_legacy = true }
         else if cat.modifiers[mu].id == "tanned" { fx.wear.tanned = true }
         else if cat.modifiers[mu].id == "solar_powered" {
             fx.wear.solar_rank = std.num.min(255i32, fx.wear.solar_rank.to_i32() + whole_lvl).to_u8()
@@ -703,9 +730,11 @@ pub fn compute_tool_stats(cat: TcCatalog, tool_idx: u16, td: ToolData) -> ToolSt
     let reverted = false
     let indomitable = false
     let skeletal = false
+    let cheapskate = false
     let cursor = trait_cursor()
     while true {
         let .Some(me) = next_trait(cat, tool_idx, td, mut cursor) else { break }
+        if me.mod_idx == cat.m_cheapskate && me.level > 0u8 { cheapskate = true }
         if is_arm && me.level > 0u8 {
             if me.mod_idx == cat.m_indomitable { indomitable = true }
             if me.mod_idx == cat.m_skeletal { skeletal = true }
@@ -740,6 +769,8 @@ pub fn compute_tool_stats(cat: TcCatalog, tool_idx: u16, td: ToolData) -> ToolSt
         apply_one_mod_boosts(cat, me.mod_idx, eff, me.level.to_i32(), scope, mut add, mut pct, mut mul, mut tier, mut fx, overlay, mut vis)
     }
 
+    // Cheapskate acts once on the assembled body, before flat upgrades.
+    if cheapskate { base[0u64] = std.num.max(100i64, base[0u64] * 4i64 / 5i64) }
     // Both bonuses use the original piece, including any polishing kit.
     // Neither duplicate parts nor flat upgrade points increase the basis.
     if indomitable { add[4u64] += base[4u64] / 5i64 }
@@ -834,23 +865,34 @@ priv fn reinforced_chance(milli: i32) -> i32 {
     milli * (11000i32 - milli) / 4000i32
 }
 
+// Dense needs more precision than basis points for its geometric curve.
+// At rank 43 the float reduction already rounds to one.
+priv const DENSE_ROLLS: i32 = 16777216i32
+
+@budget(max_heap_allocs: 0)
+priv fn dense_chance(rank: u8) -> i32 {
+    if rank >= 43u8 { return DENSE_ROLLS }
+    let saved = 1.0f32 - 1.0f32 / std.f64.pow(1.5f64, rank.to_f64()).to_f32()
+    std.f32.ceil(saved * DENSE_ROLLS.to_f32()).to_i32()
+}
+
 // Roll per point for ordinary strikes. A command or extreme amount of
 // incoming damage cannot make a server tick loop over millions of points.
 @budget(max_heap_allocs: 0)
-priv fn reduce_wear(amount: i32, chance: i32, mut rng: u64) -> i32 {
+priv fn reduce_wear(amount: i32, chance: i32, scale: i32, mut rng: u64) -> i32 {
     if amount == 0i32 || chance <= 0i32 { return amount }
-    if chance >= 10000i32 { return 0i32 }
+    if chance >= scale { return 0i32 }
     if amount > 32i32 {
-        let expected = amount.to_i64() * (10000i64 - chance.to_i64())
-        let whole = (expected / 10000i64).to_i32()
-        let fraction = (expected % 10000i64).to_u64()
-        if fraction != 0u64 && rng_next(mut rng) % 10000u64 < fraction { return whole + 1i32 }
+        let expected = amount.to_i64() * (scale - chance).to_i64()
+        let whole = (expected / scale.to_i64()).to_i32()
+        let fraction = (expected % scale.to_i64()).to_u64()
+        if fraction != 0u64 && rng_next(mut rng) % scale.to_u64() < fraction { return whole + 1i32 }
         return whole
     }
     let taken = 0i32
     let i = 0i32
     while i < amount {
-        if rng_next(mut rng) % 10000u64 >= chance.to_u64() { taken += 1i32 }
+        if rng_next(mut rng) % scale.to_u64() >= chance.to_u64() { taken += 1i32 }
         i += 1i32
     }
     taken
@@ -861,12 +903,19 @@ priv fn apply_wear(st: ToolStats, mut td: ToolData, amount: i32, sky: u8, mut rn
     if amount <= 0i32 || td.broken || td.unreadable || tool_has_missing_ids(td) || st.unbreakable { return (false, false) }
     let rem = if st.wear.tanned { 1i32 } else { amount }
     if st.wear.duritos { rem = duritos_wear(rem, mut rng) }
+    if st.wear.dense_legacy {
+        let remaining = st.max_dur - scaled_damage(td, st.max_dur)
+        rem = std.num.max(0i32, rem - classic_dense_saving(amount, remaining, st.max_dur, mut rng))
+    }
     if st.wear.solar_rank > 0u8 && sky > 0u8 {
-        rem = reduce_wear(rem, (4i32 + st.wear.solar_rank.to_i32()) * sky.to_i32() * 100i32, mut rng)
+        rem = reduce_wear(rem, (4i32 + st.wear.solar_rank.to_i32()) * sky.to_i32() * 100i32, 10000i32, mut rng)
     }
     let absorbed = absorb_layers(mut td.shields, st.shield_capacity, rem)
-    rem = reduce_wear(rem - absorbed, reinforced_chance(st.wear.reinforced_milli), mut rng)
-    if st.wear.hot_chance > 0i32 { rem = reduce_wear(rem, st.wear.hot_chance, mut rng) }
+    rem = reduce_wear(rem - absorbed, reinforced_chance(st.wear.reinforced_milli), 10000i32, mut rng)
+    if st.wear.hot_chance > 0i32 { rem = reduce_wear(rem, st.wear.hot_chance, 10000i32, mut rng) }
+    if rem > 0i32 && st.wear.dense > 0u8 {
+        rem = reduce_wear(rem, dense_chance(st.wear.dense), DENSE_ROLLS, mut rng)
+    }
     if rem == 0i32 { return (absorbed > 0i32, false) }
     if td.overslime > 0i32 {
         let absorb: i32 = if rem < td.overslime { rem } else { td.overslime }
@@ -1945,7 +1994,9 @@ priv fn station_recipe(
             let amt = kit_repair(cat, tidx, center_td, st.max_dur, inp, part_mats[si], cfg.repair_kit_amount_x100)
             if amt > 0i32 {
                 let td: ToolData = ToolData.clone_of(center_td)
-                let _ = repair_stack(cat, tidx, mut td, st.max_dur, practice_repair(amt, choice.repair_bonus), 1i32)
+                if repair_stack(cat, tidx, mut td, st.max_dur, practice_repair(amt, choice.repair_bonus), 1i32).1 == 0i32 {
+                    return se_fail("This kit cannot restore any durability")
+                }
                 if !rn.is_empty() { td.custom_name = rn }
                 cons[si] = 1i32
                 return StationEval {
@@ -2118,7 +2169,7 @@ priv fn station_recipe(
                         if per_unit.points > 0i64 && (repair_material == IDX_NONE_U16 || repair_material == mr.mat_idx) {
                             repair_material = mr.mat_idx
                             let (used, _) = apply_repairs(cat, tidx, mut td, st.max_dur,
-                                per_unit, slots[s].count, choice.repair_bonus, false)
+                                per_unit, slots[s].count, choice.repair_bonus, .MaterialStack)
                             cons[s] = used
                             total_used += used
                         } else { all_rep = false }
