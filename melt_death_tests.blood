@@ -1,0 +1,119 @@
+namespace tinkersconstruct
+
+priv fn melting_kill(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, full: bool)
+    -> (marrow.LootContextInfo, marrow.LootActors) needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Data } {
+    let flags = marrow.COMBAT_FLAG_DIRECT
+    if full { flags |= marrow.COMBAT_FLAG_FULL_STRENGTH }
+    let _ = hit_creature(sim, "minecraft:blaze", flags)
+    let hit = melee_loss()
+    hit.health_before = hit.damage
+    on_living_damaged(hit)
+    let details = marrow.entity_details_empty()
+    details.flags = marrow.ED_FLAG_LIVING
+    details.type_hash = full_hash("minecraft:blaze")
+    details.health = 0.0f32
+    marrow.sim_set_entity_details(sim, hit.victim, .Some(details))
+    let death = marrow.LivingDeathEvent {
+        kind: marrow.LIVING_DEATH_EV_DEATH, flags: marrow.LIVING_DEATH_FLAG_DIRECT,
+        dim: 0i32, from_dim: 0i32, entity_id: hit.victim, player_id: 0u32, old_player_id: 0u32,
+        attacker_id: hit.attacker, direct_id: hit.attacker, damage_type_hash: hit.damage_type_hash,
+        entity_type_hash: details.type_hash, pos: marrow.Vec3d { x: 8.5, y: 64.0, z: 6.5 },
+    }
+    marrow.sim_set_living_death_event(sim, .Some(death))
+    on_living_death()
+    let info = marrow.loot_context_info_empty()
+    info.table_hash = full_hash("minecraft:entities/blaze")
+    info.entity_type_hash = details.type_hash
+    info.tool_hash = hit.weapon_hash
+    info.flags = marrow.LOOT_FLAG_HAS_ENTITY | marrow.LOOT_FLAG_HAS_TOOL | marrow.LOOT_FLAG_KILLER_IS_PLAYER
+    (info, marrow.LootActors { this_entity: hit.victim, attacker_entity: hit.attacker })
+}
+
+test "Death Melting distinguishes living contact from rolled drops and accepts one receipt" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        on_init()
+        on_world_load()
+        defer reset_live_state()
+        let cat = TcCatalog.build()
+        let .Some(ti) = cat.tool_by_hash.lookup(tc_hash("sword")) else { assert false; return }
+        let td = ToolData.default_for(cat, ti)
+        assert tool_add_mod(mut td, cat.m_melting, 1u8)
+        armor_trait_slot(cat, ti, td, 0u16)
+        let blood = tc_hash("blazing_blood")
+        let rod = marrow.LootStack { item_hash: full_hash("minecraft:blaze_rod"), count: 2u32, meta_id: 0u32 }
+        let iron = marrow.LootStack { item_hash: full_hash("minecraft:iron_ingot"), count: 1u32, meta_id: 0u32 }
+        let (info, actors) = melting_kill(sim, true)
+        let impact = marrow.WorldRead.player_slot_get(1u32, 0u16).aux_val.to_u32()
+        assert read_fluid_item_meta(cat, impact) == FluidStack.new(blood, 20i64)
+        let loot = entity_death_roll(sim, info, .Some(actors), [rod, iron])
+        assert loot.len() == 1u64 && loot[0u64] == iron
+        let paid = marrow.WorldRead.player_slot_get(1u32, 0u16).aux_val.to_u32()
+        assert read_fluid_item_meta(cat, paid) == FluidStack.new(blood, 220i64)
+        assert read_tool_meta(cat, ti, paid).damage == 1i32
+        assert ore_count(entity_death_roll(sim, info, .Some(actors), [rod]), rod.item_hash) == 2u32
+        assert marrow.WorldRead.player_slot_get(1u32, 0u16).aux_val.to_u32() == paid
+        let (weak, next) = melting_kill(sim, false)
+        assert entity_death_roll(sim, weak, .Some(next), [rod]).is_empty()
+        let second = marrow.WorldRead.player_slot_get(1u32, 0u16).aux_val.to_u32()
+        assert read_fluid_item_meta(cat, second) == FluidStack.new(blood, 420i64)
+        assert read_tool_meta(cat, ti, second).damage == 2i32
+    }
+}
+
+test "Death Melting returns refused loot and cannot transfer payment to a replacement sword" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        on_init()
+        on_world_load()
+        defer reset_live_state()
+        let cat = TcCatalog.build()
+        let .Some(ti) = cat.tool_by_hash.lookup(tc_hash("sword")) else { assert false; return }
+        let td = ToolData.default_for(cat, ti)
+        assert tool_add_mod(mut td, cat.m_melting, 1u8)
+        armor_trait_slot(cat, ti, td, 0u16)
+        let rod = marrow.LootStack { item_hash: full_hash("minecraft:blaze_rod"), count: 2u32, meta_id: 0u32 }
+        let (info, actors) = melting_kill(sim, false)
+        let impact = marrow.WorldRead.player_slot_get(1u32, 0u16)
+        marrow.sim_set_faults(sim, marrow.SimFaultConfig.fail_next(marrow.SIM_FAULT_SET_PLAYER_SLOT, 1u16))
+        assert ore_count(entity_death_roll(sim, info, .Some(actors), [rod]), rod.item_hash) == 2u32
+        assert marrow.WorldRead.player_slot_get(1u32, 0u16) == impact
+        let (later, mob) = melting_kill(sim, true)
+        td.custom_name = "Replacement"
+        armor_trait_slot(cat, ti, td, 0u16)
+        let swapped = marrow.WorldRead.player_slot_get(1u32, 0u16)
+        assert ore_count(entity_death_roll(sim, later, .Some(mob), [rod]), rod.item_hash) == 2u32
+        assert marrow.WorldRead.player_slot_get(1u32, 0u16) == swapped
+    }
+}
+
+test "Tool Melting fills an unarmed chestplate once without wear or strike XP" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        on_init()
+        on_world_load()
+        defer reset_live_state()
+        let cat = TcCatalog.build()
+        let .Some(ti) = cat.tool_by_hash.lookup(tc_hash("travelers_chestplate")) else { assert false; return }
+        let td = ToolData.default_for(cat, ti)
+        assert tool_add_mod(mut td, cat.m_melting, 1u8)
+        armor_trait_slot(cat, ti, td, 38u16)
+        let _ = hit_creature(sim, "minecraft:blaze", marrow.COMBAT_FLAG_DIRECT | marrow.COMBAT_FLAG_FULL_STRENGTH)
+        let hit = melee_loss()
+        on_living_damaged(hit)
+        on_living_damaged(hit)
+        let mid = marrow.WorldRead.player_slot_get(1u32, 38u16).aux_val.to_u32()
+        assert read_fluid_item_meta(cat, mid) == FluidStack.new(tc_hash("blazing_blood"), 20i64)
+        let saved = read_tool_meta(cat, ti, mid)
+        assert saved.damage == 0i32 && saved.xp == 0u32
+    }
+}
