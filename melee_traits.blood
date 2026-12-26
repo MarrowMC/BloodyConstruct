@@ -1,0 +1,177 @@
+namespace tinkersconstruct
+
+// A swing visits the assembled tool once. Resolve target details, worn
+// items and active effects only when a trait actually needs them.
+@derive(Copy)
+priv struct MeleeTraits {
+    smite: f32
+    bane: f32
+    cooling: f32
+    aquatic: f32
+    charge: bool
+    ram: u8
+    ambush: u8
+    shock: u8
+    valiant: u8
+    raging: u8
+    conducting: u8
+    insatiable: u8
+    necrotic: u8
+    lacerating: u8
+    freezing: u8
+    fiery_milli: u32
+    knockback: u8
+    padded: u8
+    enderference: bool
+    enderporting: bool
+    dual: bool
+    blunted: bool
+    smelting: bool
+}
+
+@budget(max_heap_allocs: 0)
+priv fn melee_rank(a: u8, b: u8) -> u8 {
+    std.num.min(255u16, a.to_u16() + b.to_u16()).to_u8()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn melee_traits(cat: TcCatalog, ti: u16, td: ToolData) -> MeleeTraits {
+    let fx = MeleeTraits {
+        smite: 0.0f32, bane: 0.0f32, cooling: 0.0f32, aquatic: 0.0f32, charge: false,
+        ram: 0u8, ambush: 0u8, shock: 0u8, valiant: 0u8, raging: 0u8, conducting: 0u8, insatiable: 0u8,
+        necrotic: 0u8, lacerating: 0u8, freezing: 0u8, fiery_milli: 0u32, knockback: 0u8, padded: 0u8,
+        enderference: false, enderporting: false,
+        dual: false, blunted: false, smelting: false,
+    }
+    let cursor = trait_cursor()
+    while true {
+        let .Some(entry) = next_trait(cat, ti, td, mut cursor) else { break }
+        let mi = entry.mod_idx
+        if mi.to_u64() >= cat.modifiers.len() { continue }
+        let rank = entry.level
+        let paid = rank.to_f32()
+        if entry.progress > 0u16 && entry.progress < entry.needed {
+            paid += entry.progress.to_f32() / entry.needed.to_f32()
+        }
+        if mi == cat.m_smite { fx.smite += paid }
+        else if mi == cat.m_bane { fx.bane += paid }
+        else if mi == cat.m_cooling { fx.cooling += paid }
+        else if mi == cat.m_antiaquatic { fx.aquatic += paid }
+        else if mi == cat.m_fiery {
+            fx.fiery_milli += rank.to_u32() * 1000u32
+            if entry.progress > 0u16 && entry.progress < entry.needed {
+                fx.fiery_milli += entry.progress.to_u32() * 1000u32 / entry.needed.to_u32()
+            }
+        }
+        else if rank == 0u8 { continue }
+        else if mi == cat.m_conducting { fx.conducting = melee_rank(fx.conducting, rank) }
+        else if mi == cat.m_insatiable { fx.insatiable = melee_rank(fx.insatiable, rank) }
+        else if mi == cat.m_necrotic { fx.necrotic = melee_rank(fx.necrotic, rank) }
+        else if mi == cat.m_lacerating { fx.lacerating = melee_rank(fx.lacerating, rank) }
+        else if mi == cat.m_freezing { fx.freezing = melee_rank(fx.freezing, rank) }
+        else if mi == cat.m_knockback { fx.knockback = melee_rank(fx.knockback, rank) }
+        else if mi == cat.m_padded { fx.padded = melee_rank(fx.padded, rank) }
+        else if mi == cat.m_enderference { fx.enderference = true }
+        else if mi == cat.m_enderporting { fx.enderporting = true }
+        else if mi == cat.m_smelting { fx.smelting = true }
+        else {
+            match cat.modifiers[mi.to_u64()].id {
+                "charge_attack" => { fx.charge = true },
+                "ram_attack" => { fx.ram = melee_rank(fx.ram, rank) },
+                "ambush" => { fx.ambush = melee_rank(fx.ambush, rank) },
+                "valiant" => { fx.valiant = melee_rank(fx.valiant, rank) },
+                "raging" => { fx.raging = melee_rank(fx.raging, rank) },
+                "shock" => { fx.shock = melee_rank(fx.shock, rank) },
+                "dual_wielding" => { fx.dual = true },
+                "blunted" => { fx.blunted = true },
+                _ => {},
+            }
+        }
+    }
+    fx
+}
+
+@budget(max_heap_allocs: 0)
+priv fn full_health(health: f32, maximum: f32) -> bool {
+    maximum > 0.0f32 && std.f32.is_finite(health) && std.f32.ceil(health) >= maximum
+}
+
+// Minecraft counts the four occupied humanoid armor slots. A helmet
+// counts even if it supplies no armor points. A saddle does not.
+priv fn armor_coverage(victim: ai.EntityId) -> f32 needs { marrow.WorldRead } {
+    let pieces = 0u8
+    let slot = marrow.ENTITY_ARMOR_FEET
+    while slot <= marrow.ENTITY_ARMOR_HEAD {
+        let raw = marrow.WorldRead.entity_item(victim, slot)
+        if raw.key.bits != 0u64 && raw.amount > 0i64 { pieces += 1u8 }
+        slot += 1u8
+    }
+    pieces.to_f32() * 0.25f32
+}
+
+priv fn shock_water(victim: ai.EntityId, flags: u32) -> f32 needs { marrow.WorldRead } {
+    if marrow.WorldRead.entity_get(victim) is .Some(e)
+        && (e.flags & (marrow.ENTITY_FLAG_IN_WATER | marrow.ENTITY_FLAG_UNDER_WATER)) != 0u32 { return 2.0f32 }
+    if (flags & marrow.ED_FLAG_IN_WATER_OR_RAIN) != 0u32 { 1.0f32 } else { 0.0f32 }
+}
+
+// The host exposes the on-fire flag but no remaining fire ticks on a
+// player. Use the same binary estimate as the reference client.
+priv fn conducting_scale(pid: u32, rank: u8) -> f32 needs { marrow.WorldRead } {
+    if rank == 0u8 { return 1.0f32 }
+    let .Some(e) = marrow.WorldRead.entity_get(marrow.player_entity(pid)) else { return 1.0f32 }
+    if (e.flags & marrow.ENTITY_FLAG_ON_FIRE) == 0u32 { return 1.0f32 }
+    let effects = [marrow.active_effect_empty(); 64]
+    let n = marrow.WorldRead.player_effects(pid, mut effects).to_u64()
+    let resist = full_hash("minecraft:fire_resistance")
+    let i = 0u64
+    while i < n {
+        if effects[i].effect_hash == resist && effects[i].duration_ticks != 0i32 { return 1.0f32 + 0.1f32 * rank.to_f32() }
+        i += 1u64
+    }
+    1.0f32 + 0.2f32 * rank.to_f32()
+}
+
+priv fn melee_bonus(cat: TcCatalog, ti: u16, fx: MeleeTraits, actor: marrow.PlayerVitals, victim: ai.EntityId)
+    -> f32 needs { marrow.WorldRead, marrow.Data } {
+    let tool = cat.tools[ti.to_u64()]
+    let scale = tool.mul_atk.to_f32() / 100.0f32
+    if fx.dual { scale *= dual_damage_factor(tool.behavior).to_f32() * 0.1f32 }
+    let bonus = 0.0f32
+    if (actor.flags & marrow.PLAYER_FLAG_SPRINTING) != 0u32 {
+        if fx.charge { bonus += 7.0f32 }
+        bonus += 4.0f32 * fx.ram.to_f32()
+    }
+    if fx.ambush > 0u8 && full_health(actor.health, actor.max_health) { bonus += fx.ambush.to_f32() }
+    if fx.raging > 0u8 && std.f32.is_finite(actor.health) {
+        bonus += std.num.clamp(11.0f32 - actor.health, 0.0f32, 10.0f32) * 0.25f32 * fx.raging.to_f32()
+    }
+    if fx.smite == 0.0f32 && fx.bane == 0.0f32 && fx.cooling == 0.0f32 && fx.aquatic == 0.0f32
+        && fx.ambush == 0u8 && fx.valiant == 0u8 && fx.shock == 0u8 { return bonus * scale }
+    let .Some(target) = marrow.WorldRead.entity_details(victim) else { return bonus * scale }
+    if (target.flags & marrow.ED_FLAG_LIVING) == 0u32 { return bonus * scale }
+    if fx.ambush > 0u8 && full_health(target.health, target.max_health) { bonus += 0.6f32 * fx.ambush.to_f32() }
+    if fx.valiant > 0u8 { bonus += 1.6f32 * armor_coverage(victim) * fx.valiant.to_f32() }
+    if fx.shock > 0u8 { bonus += shock_water(victim, target.flags) * fx.shock.to_f32() }
+    bonus * scale + creature_damage(cat, fx, target.type_hash)
+}
+
+priv const CREATURE_DAMAGE_PER_RANK: u8 = 7u8
+
+/// Resolve target traits once for the direct hit. Installed ranks and partial
+/// payments use the same predicate, including on pack-defined creatures.
+priv fn creature_damage(cat: TcCatalog, fx: MeleeTraits, kind: u64) -> f32 needs { marrow.Data } {
+    if kind == 0u64 { return 0.0f32 }
+    let key = resource.key_from_bits(kind)
+    let bonus = 0.0f32
+    if fx.smite > 0.0f32 && marrow.Data.tag_has(full_hash("minecraft:sensitive_to_smite"), key) {
+        bonus += fx.smite * CREATURE_DAMAGE_PER_RANK.to_f32()
+    }
+    if fx.bane > 0.0f32 && (kind == full_hash("minecraft:creeper")
+        || marrow.Data.tag_has(full_hash("minecraft:sensitive_to_bane_of_arthropods"), key)) {
+        bonus += fx.bane * CREATURE_DAMAGE_PER_RANK.to_f32()
+    }
+    if fx.cooling > 0.0f32 && cat.fire_immune_types.contains(kind) { bonus += fx.cooling * 1.6f32 }
+    if fx.aquatic > 0.0f32 && marrow.Data.tag_has(full_hash("minecraft:aquatic"), key) { bonus += fx.aquatic * 2.0f32 }
+    bonus
+}

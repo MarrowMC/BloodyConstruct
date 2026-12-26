@@ -348,7 +348,8 @@ priv fn charged_tool_hit(ev: marrow.LivingDamagedEvent) needs { marrow.Core, mar
         defer marrow.state_release<std.Box<TcLiveState>>(move lease)
         let live = std.Box.view_of_mut<TcLiveState>(mut lease.value)
         if fist_equipment(live[0u64], pid, slot) is .Some((ti, td)) {
-            manual_contact(live[0u64].cat, ti, td, pid, ev.victim)
+            let fx = melee_traits(live[0u64].cat, ti, td)
+            manual_contact(fx, pid, ev.victim, mut live[0u64].world.rng)
         }
         return
     }
@@ -384,13 +385,13 @@ priv fn blunted_sound(aid: u32) needs { marrow.WorldRead, marrow.WorldWrite } {
         floor_f64_i32(pos.z)), "tconstruct:toy_squeak", 1.0f32, 1.0f32)
 }
 
-priv fn weapon_contact(cat: TcCatalog, ti: u16, td: ToolData, aid: u32, victim: ai.EntityId, damage: f32)
+priv fn weapon_contact(cat: TcCatalog, ti: u16, fx: MeleeTraits, aid: u32, victim: ai.EntityId, damage: f32)
     needs { marrow.WorldRead, marrow.WorldWrite } {
-    let nec: u8 = tool_mod_level(cat, ti, td, cat.m_necrotic)
+    let nec: u8 = fx.necrotic
     if nec > 0u8 {
         let _ = marrow.WorldWrite.player_heal(aid, damage * 0.1f32 * nec.to_f32())
     }
-    let lac: u8 = tool_mod_level(cat, ti, td, cat.m_lacerating)
+    let lac: u8 = fx.lacerating
     if lac > 0u8 {
         let _ = marrow.WorldWrite.entity_effect_ex(victim.bits, tc_hash("bleeding"), 100i32, lac - 1u8, 0u8)
     }
@@ -398,16 +399,16 @@ priv fn weapon_contact(cat: TcCatalog, ti: u16, td: ToolData, aid: u32, victim: 
     if behavior == "dagger" {
         let _ = marrow.WorldWrite.entity_set_invulnerable_time(victim.bits, 10i32)
     }
-    if tool_mod_level(cat, ti, td, cat.m_enderference) > 0u8 {
+    if fx.enderference {
         let _ = marrow.WorldWrite.entity_effect_ex(victim.bits, tc_hash("enderference"), 100i32, 0u8, 0u8)
     }
-    let frz: u8 = tool_mod_level(cat, ti, td, cat.m_freezing)
+    let frz: u8 = fx.freezing
     if frz > 0u8 || behavior == "frying_pan" {
         let duration = if behavior == "frying_pan" { 100i32 } else { 80i32 }
         let level = if frz > 0u8 { std.num.min(3u8, frz - 1u8) } else { 0u8 }
         let _ = marrow.WorldWrite.entity_effect_ex(victim.bits, full_hash("minecraft:slowness"), duration, level, 0u8)
     }
-    if tool_mod_level(cat, ti, td, cat.m_enderporting) > 0u8 {
+    if fx.enderporting {
         if marrow.WorldRead.entity_details(victim) is .Some(tdet) {
             let dim: i32 = marrow.WorldRead.player_dim(aid)
             let _ = marrow.WorldWrite.entity_teleport(marrow.player_entity(aid), dim, tdet.pos, 0.0f32, 0.0f32, 0u32)
@@ -419,17 +420,17 @@ priv fn weapon_contact(cat: TcCatalog, ti: u16, td: ToolData, aid: u32, victim: 
     }
 }
 
-priv fn melee_strike(st: TcLiveState, ti: u16, td: ToolData, aid: u32, actor: marrow.PlayerVitals,
-    victim: ai.EntityId, base: f32, mut rng: u64) -> (f32, u8) needs { marrow.WorldRead, marrow.Data } {
+priv fn melee_strike(st: TcLiveState, ti: u16, fx: MeleeTraits, aid: u32, actor: marrow.PlayerVitals,
+    victim: ai.EntityId, base: f32, mut rng: u64) -> f32 needs { marrow.WorldRead, marrow.Data } {
     let behavior = st.cat.tools[ti.to_u64()].behavior
     let bonus = practice_bonus(st, aid, 2u64)
     // GTNH boosts the strike before adding the modifier damage.
     let sprint = behavior == "longsword" && (actor.flags & marrow.PLAYER_FLAG_SPRINTING) != 0u32
-    let damage = (if sprint { base * 1.5f32 } else { base }) + creature_damage(st.cat, ti, td, victim)
-    let rank = tool_mod_level(st.cat, ti, td, st.cat.m_insatiable)
+    let damage = (if sprint { base * 1.5f32 } else { base }) + melee_bonus(st.cat, ti, fx, actor, victim)
+    let rank = fx.insatiable
     if rank > 0u8 { damage += melee_insatiable(st, aid, ti, rank) }
-    let hit = direct_weapon_damage(st.cat.tools[ti.to_u64()], damage, actor, bonus, mut rng)
-    (hit, rank)
+    damage *= conducting_scale(aid, fx.conducting)
+    direct_weapon_damage(st.cat.tools[ti.to_u64()], damage, actor, bonus, mut rng)
 }
 
 priv fn attack_with_tool(mut st: TcLiveState, ci: marrow.CombatEventInfo) needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Data } {
@@ -445,7 +446,7 @@ priv fn attack_with_tool(mut st: TcLiveState, ci: marrow.CombatEventInfo) needs 
     let hand = marrow.WorldRead.player_slot_get(aid, sel.to_u16())
     if hand.key.bits == 0u64 && hand.amount == 0i64 {
         if melee_source(ci, 0u64) && fist_equipment(st, aid, sel.to_u16()) is .Some((ti, td)) {
-            let bonus = fist_bonus(st.cat, ti, td, ai.EntityId { bits: ci.target_id })
+            let bonus = fist_bonus(st.cat, ti, td, aid, actor, ai.EntityId { bits: ci.target_id })
             if bonus > 0.0f32 {
                 let damage = marrow.WorldRead.entity_attr_value(attacker, full_hash("minecraft:attack_damage"))
                 let scale = if damage is .Some(base) && base > 0.0f64 && std.f64.is_finite(base) {
@@ -461,23 +462,24 @@ priv fn attack_with_tool(mut st: TcLiveState, ci: marrow.CombatEventInfo) needs 
     if !melee_source(ci, held.item_hash) { return }
     let td = read_tool_meta(st.cat, ti, held.meta_id)
     if td.broken || td.unreadable || tool_has_missing_ids(td) { return }
-    if tool_mod_level(st.cat, ti, td, find_mod_or_none(st.cat.mod_by_hash, "blunted")) > 0u8 {
+    let fx = melee_traits(st.cat, ti, td)
+    if fx.blunted {
         marrow.WorldWrite.set_damage_out(0.0f32)
         marrow.Core.cancel_event()
         blunted_sound(aid)
         return
     }
     let victim = ai.EntityId { bits: ci.target_id }
-    weapon_contact(st.cat, ti, td, aid, victim, ci.damage_in)
+    weapon_contact(st.cat, ti, fx, aid, victim, ci.damage_in)
     if actor.game_mode == marrow.GAME_MODE_CREATIVE { return }
     practice_use(mut st, aid)
     let rng = st.world.rng
-    let (hit, rank) = melee_strike(st, ti, td, aid, actor, victim, ci.damage_in, mut rng)
+    let hit = melee_strike(st, ti, fx, aid, actor, victim, ci.damage_in, mut rng)
     st.world.rng = rng
     if hit != ci.damage_in { marrow.WorldWrite.set_damage_out(hit) }
-    let insatiable = rank > 0u8 && (st.cfg.reborn_insatiable || (ci.flags & marrow.COMBAT_FLAG_FULL_STRENGTH) != 0u32)
+    let insatiable = fx.insatiable > 0u8 && (st.cfg.reborn_insatiable || (ci.flags & marrow.COMBAT_FLAG_FULL_STRENGTH) != 0u32)
     let deferred_use = st.cfg.progression.damage_xp || (insatiable && st.cfg.reborn_insatiable)
-        || tool_mod_level(st.cat, ti, td, st.cat.m_smelting) > 0u8
+        || fx.smelting
         || passive_luck(st.cat, ti, td, st.cfg.progression).is_some()
     if insatiable || deferred_use {
         st.impact = .Some(WeaponImpact {
@@ -496,8 +498,9 @@ priv fn prepare_weapon_use(cat: TcCatalog, rules: Progression, ti: u16, mut td: 
     points: u32, luck_rolls: u8, mut rng: u64) -> Option<u32> needs { marrow.WorldWrite } {
     let earned = earn_use(mut td, rules.for_tool(cat.tools[ti.to_u64()]), points)
     let lucky = progress_luck(cat, ti, mut td, rules, luck_rolls, mut rng)
+    let boosted = spend_overwield(cat, ti, mut td, false)
     let (changed, _) = damage_tool(cat, ti, mut td, wear, mut rng)
-    if !changed && !earned && !lucky { return .Some(0u32) }
+    if !boosted && !changed && !earned && !lucky { return .Some(0u32) }
     let mid = intern_tool_meta(cat, ti, td)
     if mid == 0u32 || mid == META_INVALID { return .None }
     .Some(mid)
@@ -511,32 +514,6 @@ priv fn apply_weapon_use(mut st: TcLiveState, aid: u32, slot: u16, held: TcStack
     if mid == 0u32 { mid = held.meta_id }
     let xp = smelt_tool(st.cat, ti, td, aid, mut mid, heat, mut st.world.rng)
     if mid != held.meta_id && commit_tool_edit(mut st, aid, slot, held, mid) { award_smelt(aid, xp) }
-}
-
-priv const CREATURE_DAMAGE_PER_RANK: u8 = 7u8
-
-/// Resolve target traits once for the direct hit. Installed ranks and partial
-/// payments use the same predicate, including on pack-defined creatures.
-priv fn creature_damage(cat: TcCatalog, ti: u16, td: ToolData, victim: ai.EntityId) -> f32 needs { marrow.WorldRead, marrow.Data } {
-    let smite = funded_rank(cat, ti, td, cat.m_smite)
-    let bane = funded_rank(cat, ti, td, cat.m_bane)
-    let cooling = funded_rank(cat, ti, td, cat.m_cooling)
-    let aquatic = funded_rank(cat, ti, td, cat.m_antiaquatic)
-    if smite == 0.0f32 && bane == 0.0f32 && cooling == 0.0f32 && aquatic == 0.0f32 { return 0.0f32 }
-    let .Some(target) = marrow.WorldRead.entity_details(victim) else { return 0.0f32 }
-    if target.type_hash == 0u64 || (target.flags & marrow.ED_FLAG_LIVING) == 0u32 { return 0.0f32 }
-    let key = resource.key_from_bits(target.type_hash)
-    let bonus = 0.0f32
-    if smite > 0.0f32 && marrow.Data.tag_has(full_hash("minecraft:sensitive_to_smite"), key) {
-        bonus += smite * CREATURE_DAMAGE_PER_RANK.to_f32()
-    }
-    if bane > 0.0f32 && (target.type_hash == full_hash("minecraft:creeper")
-        || marrow.Data.tag_has(full_hash("minecraft:sensitive_to_bane_of_arthropods"), key)) {
-        bonus += bane * CREATURE_DAMAGE_PER_RANK.to_f32()
-    }
-    if cooling > 0.0f32 && cat.fire_immune_types.contains(target.type_hash) { bonus += cooling * 1.6f32 }
-    if aquatic > 0.0f32 && marrow.Data.tag_has(full_hash("minecraft:aquatic"), key) { bonus += aquatic * 2.0f32 }
-    bonus
 }
 
 /// The host already handles falling criticals. Roll the family bonus only on

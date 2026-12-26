@@ -8,15 +8,21 @@ priv const CROSSBOW_DRAW: u16 = 25u16
 priv const SHORTBOW_VELOCITY: f32 = 0.9f32
 priv const LONGBOW_VELOCITY: f32 = 1.15f32
 priv const CROSSBOW_VELOCITY: f32 = 1.1f32
+priv const WAR_CHARGE_MAX: u8 = 25u8
+
+@budget(max_heap_allocs: 0)
+priv fn crossbow_family(family: str) -> bool {
+    family == "crossbow" || family == "war_pick"
+}
 
 @budget(max_heap_allocs: 0)
 priv fn bow_family(family: str) -> bool {
-    family == "shortbow" || family == "longbow" || family == "crossbow"
+    family == "shortbow" || family == "longbow" || crossbow_family(family)
 }
 
 @budget(max_heap_allocs: 0)
 priv fn bow_ticks(family: str, draw: i32) -> u32 {
-    let base = if family == "crossbow" { CROSSBOW_DRAW } else if family == "longbow" { LONGBOW_DRAW } else { SHORTBOW_DRAW }
+    let base = if crossbow_family(family) { CROSSBOW_DRAW } else if family == "longbow" { LONGBOW_DRAW } else { SHORTBOW_DRAW }
     let rate = std.num.max(10i32, draw).to_u32()
     (base.to_u32() * 100u32 + rate - 1u32) / rate
 }
@@ -46,7 +52,6 @@ priv fn draw_duration(mut st: TcLiveState, use_state: marrow.PlayerUseState) -> 
     let family = st.cat.tools[ti.to_u64()].behavior
     if !bow_family(family) && !throwing_family(family) {
         if family == "throwing_knife" { return KNIFE_WINDUP.to_f32() }
-        if family == "war_pick" { return 25.0f32 }
         if family == "javelin" { return 20.0f32 }
         return 0.0f32
     }
@@ -76,21 +81,47 @@ priv fn draw_duration(mut st: TcLiveState, use_state: marrow.PlayerUseState) -> 
 // A drawn crossbow stores tension, never an extra copy of a projectile.
 // Reborn selects and pays for its bolt on firing. Transferring or editing a
 // loaded weapon cannot erase a reserved stack.
-priv fn crossbow_drawn(meta: u32) -> bool needs { marrow.WorldRead } {
-    if meta == 0u32 || meta == META_INVALID { return false }
+// One is the original drawn byte. Each harvested block adds one point
+// above it, so relaxing or firing cannot leave charge on a slack string.
+priv fn crossbow_tension(meta: u32) -> u8 needs { marrow.WorldRead } {
+    if meta == 0u32 || meta == META_INVALID { return 0u8 }
     let flag = [0u8; 1]
-    marrow.WorldRead.component_read(meta, component.component_key_hash(DRAWN_CROSSBOW), mut flag) == 1i64 && flag[0u64] == 1u8
+    if marrow.WorldRead.component_read(meta, component.component_key_hash(DRAWN_CROSSBOW), mut flag) != 1i64
+        || flag[0u64] > WAR_CHARGE_MAX + 1u8 { return 0u8 }
+    flag[0u64]
 }
 
-priv fn set_drawn(meta: u32, drawn: bool) -> u32 needs { marrow.WorldWrite } {
+priv fn crossbow_drawn(meta: u32) -> bool needs { marrow.WorldRead } {
+    crossbow_tension(meta) > 0u8
+}
+
+priv fn set_tension(meta: u32, tension: u8) -> u32 needs { marrow.WorldWrite } {
+    if tension > WAR_CHARGE_MAX + 1u8 { return META_INVALID }
     let p = component.ComponentPatch.new()
-    if drawn { component.ComponentPatch.set_key(mut p, DRAWN_CROSSBOW, [1u8]) }
+    if tension > 0u8 { component.ComponentPatch.set_key(mut p, DRAWN_CROSSBOW, [tension]) }
     else { component.ComponentPatch.remove_key(mut p, DRAWN_CROSSBOW) }
     let encoded = component.encode_patch(p)
     if encoded.is_empty() { return META_INVALID }
     let updated = marrow.WorldWrite.component_merge(meta, encoded.view_of())
     if updated == 0u32 || updated == meta { return META_INVALID }
     updated
+}
+
+priv fn set_drawn(meta: u32, drawn: bool) -> u32 needs { marrow.WorldWrite } {
+    set_tension(meta, if drawn { 1u8 } else { 0u8 })
+}
+
+priv fn war_tension(cat: TcCatalog, ti: u16, td: ToolData) -> u8 needs { marrow.WorldRead } {
+    if !crossbow_family(cat.tools[ti.to_u64()].behavior) { return 0u8 }
+    let tension = crossbow_tension(td.source_meta)
+    if tension == 0u8 || tool_mod_level(cat, ti, td, cat.m_war_charge) == 0u8 { return 0u8 }
+    tension
+}
+
+priv fn mining_tension(cat: TcCatalog, ti: u16, td: ToolData, harvested: i32) -> u8 needs { marrow.WorldRead } {
+    let prior = war_tension(cat, ti, td)
+    if prior == 0u8 || prior > WAR_CHARGE_MAX || harvested <= 0i32 { return 0u8 }
+    prior + std.num.min(harvested, (WAR_CHARGE_MAX + 1u8 - prior).to_i32()).to_u8()
 }
 
 // The vanilla crossbow stores a paid specialty projectile in a patch over
@@ -230,12 +261,15 @@ priv fn launch_spec(
 ) -> Option<marrow.ProjectileSpawnSpec> needs { marrow.WorldRead, marrow.WorldWrite } {
     let .Some((p, yaw, pitch)) = marrow.WorldRead.player_pose(pid) else { return .None }
     if !std.f32.is_finite(yaw) || !std.f32.is_finite(pitch) { return .None }
-    let cross = cat.tools[ti.to_u64()].behavior == "crossbow"
-    let longbow = cat.tools[ti.to_u64()].behavior == "longbow"
+    let family = cat.tools[ti.to_u64()].behavior
+    let cross = crossbow_family(family)
+    let longbow = family == "longbow"
     let thrown = ammo.entity == tc_hash("thrown_tool")
-    let nominal = if thrown { 3.0f32 } else if cross { 3.15f32 * CROSSBOW_VELOCITY }
+    let nominal = if thrown { 3.0f32 } else if family == "war_pick" { 3.15f32 } else if cross { 3.15f32 * CROSSBOW_VELOCITY }
         else if longbow { 3.0f32 * LONGBOW_VELOCITY } else { 3.0f32 * SHORTBOW_VELOCITY }
-    let velocity = nominal * power * stats.vel_x100.to_f32() / 100.0f32
+    let charge = war_tension(cat, ti, td)
+    let bonus = if charge > 1u8 { (charge - 1u8).to_i32() } else { 0i32 }
+    let velocity = nominal * power * (stats.vel_x100 + bonus).to_f32() / 100.0f32
     let precision = 100i32
     let glass = ammo.entity == tc_hash("glass_arrow")
     let spec = marrow.projectile_spawn_spec_default()
@@ -364,7 +398,7 @@ priv fn commit_shot(
 priv fn sinistral_load(cat: TcCatalog, held: TcStack) -> Option<(u16, ToolData)> needs { marrow.WorldRead } {
     if held.count != 1i32 || held.meta_id == 0u32 || held.meta_id == META_INVALID { return .None }
     let .Some(ti) = cat.tool_by_hash.lookup(held.item_hash) else { return .None }
-    if cat.tools[ti.to_u64()].behavior != "crossbow" || !crossbow_drawn(held.meta_id) || native_crossbow_loaded(held.meta_id) {
+    if !crossbow_family(cat.tools[ti.to_u64()].behavior) || !crossbow_drawn(held.meta_id) || native_crossbow_loaded(held.meta_id) {
         return .None
     }
     let td = read_tool_meta(cat, ti, held.meta_id)
@@ -402,7 +436,7 @@ priv fn bow_action(mut st: TcLiveState, ev: marrow.EventContext, ti: u16, draw: 
     let pid = ev.player_id
     let release = draw.is_some()
     let elapsed = if draw is .Some(active) { active.elapsed } else { 0u32 }
-    let cross = st.cat.tools[ti.to_u64()].behavior == "crossbow"
+    let cross = crossbow_family(st.cat.tools[ti.to_u64()].behavior)
     let selected = marrow.WorldRead.player_selected_slot(pid.to_u64())
     if ev.hand > 1u8 || selected > 8u32 { marrow.Core.cancel_event(); return }
     let slot = if ev.hand == 1u8 { HK_OFFHAND_SLOT } else { selected.to_u16() }
@@ -488,7 +522,7 @@ priv fn bow_action(mut st: TcLiveState, ev: marrow.EventContext, ti: u16, draw: 
 priv fn shoot_bow(mut st: TcLiveState, pid: u32, slot: u16, initial: TcStack, ti: u16, mut td: ToolData, stats: ToolStats,
     mut ammo: RangedAmmo, power: f32, creative: bool) needs { marrow.WorldRead, marrow.WorldWrite, marrow.Data } {
     let bow = initial
-    let cross = st.cat.tools[ti.to_u64()].behavior == "crossbow"
+    let cross = crossbow_family(st.cat.tools[ti.to_u64()].behavior)
     let slime = ammo.entity == tc_hash("slimeball")
     let seed = st.world.rng
     let launch = if slime { slime_spec(pid, st.cat.tools[ti.to_u64()].behavior, bow, ammo, stats, mut seed) }
@@ -507,7 +541,11 @@ priv fn shoot_bow(mut st: TcLiveState, pid: u32, slot: u16, initial: TcStack, ti
             if index == 0u64 && (!rules.damage_xp || slime) { let _ = earn_use(mut td, rules, 1u32) }
             let cost = if ammo.entity == tc_hash("thrown_tool") { 3i32 } else { 1i32 }
             let wear = cost + insatiable_wear(st, pid, ti, td)
+            let _ = spend_overwield(st.cat, ti, mut td, false)
             if crystal { let _ = damage_tool(st.cat, ti, mut td, CRYSTAL_WEAR, mut rng) }
+            if index == 0u64 && tool_mod_level(st.cat, ti, td, st.cat.m_spectral) > 0u8 {
+                let _ = damage_tool(st.cat, ti, mut td, 5i32, mut rng)
+            }
             let _ = damage_tool(st.cat, ti, mut td, wear, mut rng)
             next = intern_tool_meta(st.cat, ti, td)
             if next == 0u32 || next == META_INVALID { break }

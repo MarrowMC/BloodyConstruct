@@ -1,0 +1,92 @@
+namespace tinkersconstruct
+
+test "War Charge stores only harvested blocks on a drawn pick and the paid shot spends them once" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    let arrow = full_hash("minecraft:arrow")
+    marrow.sim_add_tag(sim, tc_hash("crossbow_ammo"), resource.key_from_bits(arrow))
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        on_init()
+        on_world_load()
+        defer reset_live_state()
+        let cat = TcCatalog.build()
+        let ev = armed_use(sim, cat, "war_pick")
+        let .Some(ti) = cat.tool_by_hash.lookup(ev.item_hash) else { assert false; return }
+        let .Some(iron) = cat.material_index("iron") else { assert false; return }
+        let .Some(wood) = cat.material_index("wood") else { assert false; return }
+        let .Some(cord) = cat.material_index("string") else { assert false; return }
+        let td = ToolData.from_mats([iron, wood, cord, IDX_NONE_U16, IDX_NONE_U16], 3u8)
+        assert tool_add_mod(mut td, cat.m_expanded, 1u8)
+        ev.meta_id = intern_tool_meta(cat, ti, td)
+        let weapon = TcStack.new(ev.item_hash, ev.meta_id, 1u16, 1i32)
+        let stock = stack_to_sh(TcStack.new(arrow, 0u32, 64u16, 4i32))
+        assert marrow.WorldWrite.set_player_slot(1u32, 0u16, stack_to_sh(weapon))
+        assert marrow.WorldWrite.set_player_slot(1u32, 8u16, stock)
+        let stats = compute_tool_stats(cat, ti, td)
+        let ticks = bow_ticks("war_pick", stats.draw_x100)
+        assert release_bow(sim, ev, ticks)
+        let loaded = marrow.WorldRead.player_slot_get(1u32, 0u16).aux_val.to_u32()
+        assert crossbow_tension(loaded) == 1u8 && marrow.WorldRead.player_slot_get(1u32, 8u16) == stock
+        expanded_floor(600u32)
+        mine_event(sim, 600u32, 0u32)
+        on_block_break()
+        assert crossbow_tension(marrow.WorldRead.player_slot_get(1u32, 0u16).aux_val.to_u32()) == 1u8
+        mine_event(sim, 600u32, marrow.EV_FLAG_CAN_HARVEST)
+        on_block_break()
+        ev.meta_id = marrow.WorldRead.player_slot_get(1u32, 0u16).aux_val.to_u32()
+        assert crossbow_tension(ev.meta_id) == 6u8
+        let paid = read_tool_meta(cat, ti, ev.meta_id)
+        assert mining_tension(cat, ti, paid, 29i32) == 26u8
+        marrow.sim_set_faults(sim, marrow.SimFaultConfig.fail_next(marrow.SIM_FAULT_SET_PLAYER_SLOT, 1u16))
+        assert press_bow(sim, ev)
+        assert marrow.WorldRead.player_slot_get(1u32, 8u16) == stock
+        assert marrow.WorldRead.player_slot_get(1u32, 0u16).aux_val == ev.meta_id.to_u64()
+        assert press_bow(sim, ev)
+        let after = marrow.WorldRead.player_slot_get(1u32, 0u16).aux_val.to_u32()
+        assert crossbow_tension(after) == 0u8 && marrow.WorldRead.player_slot_get(1u32, 8u16).amount == 3i64
+        let fired = read_tool_meta(cat, ti, after)
+        assert mining_tension(cat, ti, fired, 8i32) == 0u8 && fired.damage == paid.damage + 1i32
+        let expected = 3.15f32 * (compute_tool_stats(cat, ti, paid).vel_x100 + 5i32).to_f32() / 100.0f32
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut host: marrow.SimState| {
+            assert host.entity_combat.projectiles.len() == 1u64
+            let shot = host.entity_combat.projectiles[0u64].spec
+            assert shot.weapon_hash == ev.item_hash && shot.weapon_meta_id == ev.meta_id
+            let speed = std.f64.sqrt(shot.vel.x * shot.vel.x + shot.vel.y * shot.vel.y + shot.vel.z * shot.vel.z)
+            assert std.f32.abs(speed.to_f32() - expected) < 0.0001f32
+        })
+    }
+}
+
+test "War Charge survives an equipment rewrite and relaxes without payment or hidden credit" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        on_init()
+        defer reset_live_state()
+        let cat = TcCatalog.build()
+        let ev = armed_use(sim, cat, "war_pick")
+        let .Some(ti) = cat.tool_by_hash.lookup(ev.item_hash) else { assert false; return }
+        assert set_tension(ev.meta_id, 27u8) == META_INVALID
+        let high = set_tension(ev.meta_id, 26u8)
+        let td = read_tool_meta(cat, ti, high)
+        assert war_tension(cat, ti, td) == 26u8 && mining_tension(cat, ti, td, 1i32) == 0u8
+        td.xp = 4u32
+        ev.meta_id = intern_tool_meta(cat, ti, td)
+        assert crossbow_tension(ev.meta_id) == 26u8
+        assert marrow.WorldWrite.set_player_slot(1u32, 0u16, stack_to_sh(TcStack.new(ev.item_hash, ev.meta_id, 1u16, 1i32)))
+        ev.flags = HK_SNEAK
+        marrow.sim_set_event_context(sim, ev)
+        on_item_action()
+        let relaxed = marrow.WorldRead.player_slot_get(1u32, 0u16).aux_val.to_u32()
+        assert !crossbow_drawn(relaxed) && crossbow_tension(set_drawn(relaxed, true)) == 1u8
+        let data = read_tool_meta(cat, ti, relaxed)
+        assert data.xp == 4u32 && data.damage == 0i32
+        let .Some(bow) = cat.tool_by_hash.lookup(tc_hash("crossbow")) else { assert false; return }
+        let ordinary = set_drawn(intern_tool_meta(cat, bow, ToolData.default_for(cat, bow)), true)
+        assert mining_tension(cat, bow, read_tool_meta(cat, bow, ordinary), 8i32) == 0u8
+    }
+}
