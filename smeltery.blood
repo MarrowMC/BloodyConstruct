@@ -373,6 +373,14 @@ pub fn CastJob.empty() -> CastJob {
     }
 }
 
+/// Component-derived slot data. Rebuilt on load and recipe changes.
+@derive(Copy)
+pub enum MeltInput {
+    Empty
+    Part { meta: u32, material: u16 }
+    Equipment { item: u64, meta: u32, amount: i64, byproduct: i64 }
+}
+
 /// One stateful Tinkers' Construct block entity.
 pub struct TcNode {
     /// Block position.
@@ -399,8 +407,8 @@ pub struct TcNode {
     pub melt_prog: Vec<i32>
     /// Cached recipe requirement per slot, reconstructed after loading.
     pub melt_need: Vec<i32>
-    /// Last resolved (component ID, material index) for part-bearing slots only.
-    pub part_inputs: Vec<(u32, u16)>
+    /// Lazily allocated for component-bearing parts and equipment.
+    pub melt_inputs: Vec<MeltInput>
     /// Fluid tank (1 layer for tank/melter/alloyer/casting/channel, 32 for smeltery/foundry).
     pub tank: MultiTank
     /// Component-sensitive heater quote, rebuilt on first use and catalog reload.
@@ -500,7 +508,7 @@ pub fn TcNode.new(pos: BlockCoord, block_hash: u64, kind: NodeKind, facing: u8, 
     TcNode {
         pos, block_hash, kind, facing, is_scorched, is_fuel_tank,
         in_structure: false, active: false, state_dirty: true,
-        items, melt_prog: mp, melt_need: mn, part_inputs: Vec.new<(u32, u16)>(),
+        items, melt_prog: mp, melt_need: mn, melt_inputs: Vec.new<MeltInput>(),
         tank: MultiTank.new(cap, max_layers),
         heater_charge: .None, fuel_ticks: 0i32, fuel_total: 0i32, fuel_temp: 0i32, fuel_rate: 0i32, fuel_fluid: 0u64,
         mb_min: zero, mb_max: zero, shape: VesselShape.empty(vessel_controller(kind)),
@@ -695,7 +703,7 @@ pub fn TcWorld.remove(mut w: TcWorld, pos: BlockCoord) -> Option<TcNode> {
 pub fn resize_melting_slots(mut n: TcNode, new_count: u32) -> Vec<TcStack> {
     let target: u64 = std.num.min(new_count, MAX_SMELTERY_SLOTS).to_u64()
     let ejected: Vec<TcStack> = Vec.new<TcStack>()
-    if n.part_inputs.len() > target { n.part_inputs.truncate(target) }
+    if n.melt_inputs.len() > target { n.melt_inputs.truncate(target) }
     while n.items.len() > target {
         let s: TcStack = try { n.items.pop()? } catch { NotFound { .. } => TcStack.empty() }
         if !s.is_empty() { ejected.push(s) }
@@ -881,7 +889,36 @@ priv fn match_pour(cat: TcCatalog, is_basin: bool, is_scorched: bool, cast: TcSt
     CastJob.empty()
 }
 
-/// Resolve part components once per changed input. The hot loop is pure,
+// Recipe amounts are positive signed 32-bit values, so multiplication by
+// the unsigned remaining durability fits in i64 even for modded gear.
+@budget(max_heap_allocs: 0)
+priv fn worn_yield(amount: i64, unit: u8, damage: u32, maximum: u32) -> i64 {
+    if maximum == 0u32 || amount <= 0i64 || unit == 0u8 { return amount }
+    let left = maximum - std.num.min(maximum, damage)
+    let scaled = amount * left.to_i64() / maximum.to_i64()
+    let step = unit.to_i64()
+    std.num.max(step, scaled - scaled % step)
+}
+
+priv fn resolve_melt_input(cat: TcCatalog, it: TcStack, cached: MeltInput) -> Option<MeltInput> needs { marrow.WorldRead } {
+    if it.is_empty() || it.meta_id == 0u32 || it.meta_id == META_INVALID { return .None }
+    if material_form(cat, it.item_hash).is_some() {
+        if cached is .Part { meta, .. } && meta == it.meta_id { return .None }
+        let (material, _quality) = read_loose_id(cat, it.meta_id, false)
+        return .Some(.Part { meta: it.meta_id, material })
+    }
+    if cached is .Equipment { item, meta, .. } && item == it.item_hash && meta == it.meta_id { return .None }
+    let recipe = cat.find_melting(it.item_hash)?
+    if recipe.wear_unit == 0u8 { return .None }
+    let info = marrow.WorldRead.item_details_for(it.item_hash, it.meta_id)?
+    .Some(.Equipment {
+        item: it.item_hash, meta: it.meta_id,
+        amount: worn_yield(recipe.amount, recipe.wear_unit, info.damage, info.max_damage),
+        byproduct: worn_yield(recipe.bp_amount, recipe.bp_wear_unit, info.damage, info.max_damage),
+    })
+}
+
+/// Resolve components once per changed input. The hot loop is pure,
 /// and the cache is bounded by the number of slots, including after reload.
 pub fn prepare_melting_inputs(mut w: TcWorld, cat: TcCatalog) -> u64 needs { marrow.WorldRead } {
     if w.prepared_revision == w.revision { return 0u64 }
@@ -894,17 +931,11 @@ pub fn prepare_melting_inputs(mut w: TcWorld, cat: TcCatalog) -> u64 needs { mar
         } else if melting_inventory(kind) {
             let s: u64 = 0u64
             while s < w.nodes[i].items.len() {
-                let it: TcStack = w.nodes[i].items[s]
-                if !it.is_empty() && it.meta_id != 0u32 && it.meta_id != META_INVALID
-                    && (it.item_hash == tc_hash("fake_storage_block") || cat.part_by_hash.contains(it.item_hash)) {
-                    while w.nodes[i].part_inputs.len() <= s {
-                        w.nodes[i].part_inputs.push((0u32, IDX_NONE_U16))
-                    }
-                    if w.nodes[i].part_inputs[s].0 != it.meta_id {
-                        let (mat, _quality) = read_loose_id(cat, it.meta_id, false)
-                        w.nodes[i].part_inputs[s] = (it.meta_id, mat)
-                        reads += 1u64
-                    }
+                let cached: MeltInput = if s < w.nodes[i].melt_inputs.len() { w.nodes[i].melt_inputs[s] } else { .Empty }
+                if resolve_melt_input(cat, w.nodes[i].items[s], cached) is .Some(input) {
+                    while w.nodes[i].melt_inputs.len() <= s { w.nodes[i].melt_inputs.push(.Empty) }
+                    w.nodes[i].melt_inputs[s] = input
+                    reads += 1u64
                 }
                 s += 1u64
             }
@@ -918,17 +949,27 @@ pub fn prepare_melting_inputs(mut w: TcWorld, cat: TcCatalog) -> u64 needs { mar
 @budget(max_heap_allocs: 0)
 priv fn melt_recipe(n: TcNode, cat: TcCatalog, slot: u64) -> Option<MeltingRecipe> {
     let it: TcStack = n.items[slot]
-    if it.is_empty() { return .None }
-    let .Some((part, cost)) = material_form(cat, it.item_hash) else { return cat.find_melting(it.item_hash) }
-    if slot >= n.part_inputs.len() || it.meta_id == 0u32 || it.meta_id != n.part_inputs[slot].0 { return .None }
-    let mat: u16 = n.part_inputs[slot].1
+    if it.is_empty() || it.meta_id == META_INVALID { return .None }
+    let .Some((part, cost)) = material_form(cat, it.item_hash) else {
+        let recipe = cat.find_melting(it.item_hash)?
+        if recipe.wear_unit == 0u8 || it.meta_id == 0u32 { return .Some(recipe) }
+        if slot >= n.melt_inputs.len() { return .None }
+        let .Equipment { item, meta, amount, byproduct } = n.melt_inputs[slot] else { return .None }
+        if item != it.item_hash || meta != it.meta_id { return .None }
+        recipe.amount = amount
+        recipe.bp_amount = byproduct
+        return .Some(recipe)
+    }
+    if slot >= n.melt_inputs.len() || it.meta_id == 0u32 { return .None }
+    let .Part { meta, material: mat } = n.melt_inputs[slot] else { return .None }
+    if it.meta_id != meta { return .None }
     if !cat.accepts_part(mat, part) { return .None }
     let .Some(recipe) = cat.find_mat_melting(mat) else { return .None }
     if cost <= 0i32 || cost > 10000i32 || recipe.amount <= 0i64 || recipe.bp_amount < 0i64 { return .None }
     if std.num.max(recipe.amount, recipe.bp_amount) > 1_000_000_000i64 / cost.to_i64() { return .None }
     .Some(MeltingRecipe {
         item_hash: it.item_hash, fluid_hash: recipe.fluid_hash, amount: recipe.amount * cost.to_i64(),
-        temp_c: recipe.temp_c, time: 20i32 * cost, rate: 0u8, damageable: false,
+        temp_c: recipe.temp_c, time: 20i32 * cost, rate: 0u8, wear_unit: 0u8, bp_wear_unit: 0u8,
         bp_fluid: recipe.bp_fluid, bp_amount: recipe.bp_amount * cost.to_i64(), bp_rate: 0u8,
     })
 }
@@ -1313,7 +1354,7 @@ pub fn rebind_metallurgy(mut w: TcWorld, cat: TcCatalog) needs { marrow.WorldRea
                 slot += 1u64
             }
         }
-        w.nodes[i].part_inputs.clear()
+        w.nodes[i].melt_inputs.clear()
         w.nodes[i].heater_charge = .None
         prepare_port_input(mut w.nodes[i], cat)
         i += 1u64
