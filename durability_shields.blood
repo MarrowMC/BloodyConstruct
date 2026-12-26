@@ -151,3 +151,64 @@ priv fn gather_stone(mut st: TcLiveState, pid: u32, slot: u16, held: TcStack, ti
         st.world.rng = rng
     }
 }
+
+// A second slot participates in the original action. Keep its previous stack
+// until the item payment and any host operation both succeed.
+@derive(Copy)
+priv struct BarkGift {
+    slot: u16
+    before: TcStack
+}
+
+priv fn restore_bark(mut st: TcLiveState, pid: u32, gift: Option<BarkGift>) needs { marrow.WorldWrite } {
+    if gift is .Some(g) && !try_write_slot(mut st, pid, g.slot, g.before) {
+        msg_player(pid, "Could not restore Barkskin. Check your equipment.", true)
+    }
+}
+
+priv fn reserve_bark(mut st: TcLiveState, pid: u32, slot: u16, ti: u16, mut td: ToolData,
+    amount: i32, mut rng: u64) -> Option<BarkGift> needs { marrow.WorldRead, marrow.WorldWrite } {
+    if amount <= 0i32 || td.broken || st.save_blocked { return .None }
+    let rank = tool_mod_level(st.cat, ti, td, st.cat.m_deciduous)
+    if rank == 0u8 { return .None }
+    if pending_slot(st, pid, slot) is .Some(paid) && paid.meta_id != td.source_meta { return .None }
+    let donor = compute_tool_stats(st.cat, ti, td)
+    if donor.unbreakable || td.damage >= donor.max_dur { return .None }
+    let worn = slot >= 36u16 && slot <= 39u16
+    // Draw without replacement so we only decode peers until one can accept
+    // the charge. No scan of the backpack or other players is needed.
+    let slots = [0u16, 1u16, 2u16, 3u16, 4u16, 5u16, 6u16, 7u16, 8u16, HK_OFFHAND_SLOT]
+    let left = slots.len()
+    if worn {
+        left = 4u64
+        for i in [0u64, 1u64, 2u64, 3u64] { slots[i] = 36u16 + i.to_u16() }
+    }
+    let seed = rng
+    while left > 0u64 {
+        let i = rng_next(mut seed) % left
+        let peer = slots[i]
+        left -= 1u64
+        slots[i] = slots[left]
+        if peer == slot { continue }
+        let stack = sh_to_stack(st.cat, marrow.WorldRead.player_slot_get(pid, peer))
+        if stack.count != 1i32 || !current_hand(st, pid, peer, stack) { continue }
+        let .Some(index) = st.cat.tool_by_hash.lookup(stack.item_hash) else { continue }
+        if (st.cat.tools[index.to_u64()].flags & 64u32) != 0u32 { continue }
+        let other = read_tool_meta(st.cat, index, stack.meta_id)
+        if other.broken || other.unreadable || tool_has_missing_ids(other)
+            || worn && !active_armor_piece(st.cat, index, other, peer) { continue }
+        let stats = compute_tool_stats(st.cat, index, other)
+        let room = stats.shield_capacity.bark - other.shields.bark
+        if stats.unbreakable || room <= 0i32 { continue }
+        let grant = amount.to_i64() * (1i64 + rank.to_i64())
+        other.shields.bark += std.num.min(room.to_i64(), grant).to_i32()
+        let mid = intern_tool_meta(st.cat, index, other)
+        if !commit_tool_edit(mut st, pid, peer, stack, mid) { return .None }
+        rng = seed
+        // The extra debit is direct. It cannot consume a shield or recursively share.
+        td.damage += std.num.min(amount, donor.max_dur - td.damage)
+        td.broken = td.damage == donor.max_dur
+        return .Some(BarkGift { slot: peer, before: stack })
+    }
+    .None
+}
