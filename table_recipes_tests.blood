@@ -138,6 +138,8 @@ test "Table recipes reload pack item tags and require a resolvable texture block
     marrow.sim_add_named_tag(sim, marrow.TAG_KIND_BLOCK, "tconstruct:planklike", [w.key.bits])
     marrow.sim_add_named_tag(sim, marrow.TAG_KIND_ITEM, "minecraft:logs", [log.key.bits])
     table_block(sim, 1u32, "arc:walnut")
+    table_block(sim, 2u32, "arc:carving_bench")
+    table_block(sim, 3u32, "arc:older_bench")
     provide { marrow.SimHost(sim) } {
         reset_live_state()
         on_init()
@@ -148,11 +150,151 @@ test "Table recipes reload pack item tags and require a resolvable texture block
         assert craft_grid_result(sim, table_grid("crafting_station_from_logs", 1u8, [p,log])).amount == 0i64
         marrow.sim_add_named_tag(sim, marrow.TAG_KIND_ITEM, "tconstruct:planklike", [w.key.bits])
         marrow.sim_add_named_tag(sim, marrow.TAG_KIND_ITEM, "minecraft:logs", [w.key.bits])
+        // The host resolves the nested recipe-book tag into the broader one.
+        let bench = table_item("arc:carving_bench")
+        let old = table_item("arc:older_bench")
+        marrow.sim_add_named_tag(sim, marrow.TAG_KIND_ITEM, "tconstruct:tables/reusable", [bench.key.bits])
+        marrow.sim_add_named_tag(sim, marrow.TAG_KIND_ITEM, "tconstruct:tables", [bench.key.bits, old.key.bits])
         marrow.sim_set_data_revision(sim, 2u64)
         on_server_tick()
         let leg = intern_retex_meta("leg", "arc:walnut").to_u64()
         let out = craft_grid_result(sim, grid)
         assert out.key.bits == tc_hash("part_builder") && out.aux_val == leg
         assert craft_grid_result(sim, table_grid("crafting_station_from_logs", 1u8, [p,w])).aux_val == leg
+        for source in [bench, old] {
+            let table = craft_grid_result(sim, table_grid("crafting_station_from_tables", 1u8, [p,source]))
+            assert table.key.bits == tc_hash("crafting_station") && table.aux_val != 0u64
+        }
+    }
+}
+
+priv fn place_table_item(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, sid: u32, item: marrow.StackHandle)
+    needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Save } {
+    marrow.WorldWrite.set_block(0i32, 8i32, 64i32, 8i32, sid)
+    let ev = marrow.event_context_empty()
+    ev.player_id = 1u32
+    ev.x = 8i32
+    ev.y = 64i32
+    ev.z = 8i32
+    ev.flags = HK_ITEM_META
+    ev.block_state_id = sid
+    ev.item_hash = item.key.bits
+    ev.block_hash = item.key.bits
+    ev.meta_id = item.aux_val.to_u32()
+    marrow.sim_set_event_context(sim, ev)
+    on_block_place()
+}
+
+test "Table recipes preserve Tool Forge identity on placement or station upgrade through reload and mining" {
+    for upgrade in [false, true] {
+        let sim = marrow.sim_new()
+        defer marrow.sim_close(move sim)
+        mining_fixture(sim)
+        let (recipe, block, group, base) = if upgrade {
+            ("scorched_forge", "scorched_anvil", "scorched_blocks", "scorched_stone")
+        } else {
+            ("tinkers_forge", "tinkers_anvil", "seared_blocks", "seared_stone")
+        }
+        let s = table_item("tconstruct:${base}")
+        let m = table_item("minecraft:netherite_block")
+        let t = table_item("tconstruct:tinker_station")
+        marrow.sim_add_named_tag(sim, marrow.TAG_KIND_ITEM, "tconstruct:anvil_metal", [m.key.bits])
+        marrow.sim_add_named_tag(sim, marrow.TAG_KIND_ITEM, "tconstruct:${group}", [s.key.bits])
+        table_block(sim, 801u32, "minecraft:netherite_block")
+        table_block(sim, 802u32, "tconstruct:tinker_station[facing=north]")
+        table_block(sim, 803u32, "tconstruct:${block}[facing=north]")
+        provide { marrow.SimHost(sim) } {
+            reset_live_state()
+            on_init()
+            on_world_load()
+            defer reset_live_state()
+            t.aux_val = intern_retex_meta("leg", "minecraft:oak_planks").to_u64()
+            let item = craft_grid_result(sim, table_grid(recipe, 3u8, [s,s,s,m,t,m,m,marrow.stack_handle_empty(),m]))
+            assert item.key.bits == tc_hash(block) && item.aux_val != 0u64
+            if upgrade {
+                place_table_item(sim, 802u32, t)
+                assert marrow.WorldWrite.set_player_slot(1u32, 0u16, item)
+                mine_event(sim, 802u32, HK_SNEAK)
+                on_block_interact()
+                assert marrow.stack_handle_is_empty(marrow.WorldRead.player_slot_get(1u32, 0u16))
+                assert marrow.WorldRead.get_block(0i32, 8i32, 64i32, 8i32) == 803u32
+                marrow.sim_set_event_cancelled(sim, false)
+            } else {
+                place_table_item(sim, 803u32, item)
+            }
+            on_world_save()
+            reset_live_state()
+            on_init()
+            on_world_load()
+            let .Some(lease) = hk_claim() else { assert false; return }
+            let st = std.Box.view_of<TcLiveState>(lease.value)
+            let .Some(i) = st[0u64].world.find(BlockCoord.new(0i32, 8i32, 64i32, 8i32)) else { assert false; return }
+            assert st[0u64].world.nodes[i].tool_forge && st[0u64].world.nodes[i].retex_id == "minecraft:netherite_block"
+            marrow.state_release<std.Box<TcLiveState>>(move lease)
+            mine_event(sim, 803u32, marrow.EV_FLAG_CAN_HARVEST)
+            on_block_break()
+            assert !marrow.sim_event_cancelled(sim) && marrow.sim_vanilla_drops_suppressed(sim)
+            let drops = marrow.sim_dropped_items_ex(sim)
+            assert drops.len() == 1u64 && drops[0u64].stack == item
+        }
+    }
+}
+
+test "Table recipes keep ordinary anvil saves unchanged and reject impossible forge flags" {
+    let w = TcWorld.new()
+    let pos = BlockCoord.new(0i32, 8i32, 64i32, 8i32)
+    let i = w.put(TcNode.new(pos, tc_hash("tinkers_anvil"), .TinkersAnvil, 2u8, 0i64, false, false))
+    w.nodes[i].retex_id = "tconstruct:rose_gold_block".clone()
+    let empty = Vec.new<(u32, Vec<u8>)>()
+    let ordinary = encode_world_save(w, empty)
+    let .Some(restored) = decode_world_save(ordinary.view_of()) else { assert false; return }
+    assert !restored.world.nodes[i].tool_forge
+    let roundtrip = encode_world_save(restored.world, empty)
+    assert std.bytes.eq(ordinary.view_of(), roundtrip.view_of())
+    w.nodes[i].tool_forge = true
+    let named = encode_world_save(w, empty)
+    assert ordinary.len() == named.len()
+    // With no metadata or books the node flags follow the 28-byte header,
+    // coordinates, block hash, kind and facing.
+    assert (ordinary[54u64] | 128u8) == named[54u64] && ordinary[54u64] != named[54u64]
+    w.nodes[i].retex_id = "".clone()
+    assert encode_world_save(w, empty).is_empty()
+    w.nodes[i].tool_forge = false
+    let bad = encode_world_save(w, empty)
+    bad[54u64] |= 128u8
+    assert decode_world_save(bad.view_of()).is_none()
+}
+
+test "Table recipes preserve the explosion survival roll and never release a second table" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    table_block(sim, 804u32, "tconstruct:modifier_worktable[facing=north]")
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        on_init()
+        on_world_load()
+        defer reset_live_state()
+        let item = table_item("tconstruct:modifier_worktable")
+        item.aux_val = intern_retex_meta("leg", "minecraft:calcite").to_u64()
+        place_table_item(sim, 804u32, item)
+        let info = marrow.loot_context_info_empty()
+        info.table_hash = tc_hash("blocks/modifier_worktable")
+        info.block_hash = item.key.bits
+        info.flags = marrow.LOOT_FLAG_HAS_ORIGIN
+        info.origin_x = 8.5f64
+        info.origin_y = 64.5f64
+        info.origin_z = 8.5f64
+        marrow.sim_begin_loot_modify(sim, info, [])
+        on_loot_modify()
+        assert marrow.sim_finish_loot_modify(sim).is_empty()
+        let roll = marrow.LootStack { item_hash: info.block_hash, count: 1u32, meta_id: 0u32 }
+        marrow.sim_begin_loot_modify(sim, info, [roll])
+        on_loot_modify()
+        let loot = marrow.sim_finish_loot_modify(sim)
+        assert loot.len() == 1u64 && loot[0u64].count == 1u32 && loot[0u64].meta_id.to_u64() == item.aux_val
+        mine_event(sim, 804u32, marrow.EV_FLAG_COMMITTED)
+        on_block_break()
+        assert marrow.sim_dropped_items_ex(sim).is_empty()
     }
 }

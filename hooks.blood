@@ -1795,8 +1795,7 @@ pub fn on_block_place() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite
             let fs: FluidStack = read_fluid_item_meta(sl[0u64].cat, mid)
             if !fs.is_empty() { let _ = nd.tank.fill(fs.fluid_hash, fs.amount, false) }
         }
-        let rt: str = read_retex_meta(sl[0u64].cat, mid)
-        if !rt.is_empty() { nd.retex_id = rt }
+        if textured_worktable(bh) { place_table_finish(mut nd, sl[0u64].cat, mid) }
     }
     if sl[0u64].world.find(pos) is .Some(old_i) {
         let oi: u64 = 0u64
@@ -1817,6 +1816,13 @@ pub fn on_block_place() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite
     marrow.Save.mark_dirty()
 }
 
+// Sealed metal blocks and decorated tables must give the same item to a
+// player and to the host's explosion loot roll.
+priv fn block_drop_meta(n: TcNode) -> u32 needs { marrow.WorldWrite } {
+    if n.kind == .MaterialBlock { return n.items[0u64].meta_id }
+    table_item_meta(n.block_hash, n.retex_id, n.tool_forge)
+}
+
 /// Return workshop contents before removing a block, then apply mining effects.
 pub fn on_block_break() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Save, marrow.Data } {
     let ev: marrow.EventContext = marrow.Core.event_context()
@@ -1831,19 +1837,7 @@ pub fn on_block_break() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite
     // Empty the skillet from the top down so its original pan stays until the end.
     if sl[0u64].world.find(pos) is .Some(bni) {
         let bk: NodeKind = sl[0u64].world.nodes[bni].kind
-        let i = sl[0u64].world.nodes[bni].items.len()
-        if bk == .MaterialBlock {
-            // An explosion rolls the block's loot before its committed removal.
-            // Only a cancellable player harvest needs a direct drop here.
-            i = 0u64
-            if ev.player_id != 0u32 && (ev.flags & marrow.EV_FLAG_COMMITTED) == 0u32 {
-                if !creative && marrow.event_can_harvest(ev) && !try_drop_at(pos, sl[0u64].world.nodes[bni].items[0u64]) {
-                    marrow.Core.cancel_event()
-                    return
-                }
-                marrow.Core.suppress_vanilla_drops()
-            }
-        }
+        let i = if bk == .MaterialBlock { 0u64 } else { sl[0u64].world.nodes[bni].items.len() }
         while i > 0u64 {
             i -= 1u64
             let it: TcStack = sl[0u64].world.nodes[bni].items[i]
@@ -1872,13 +1866,14 @@ pub fn on_block_break() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite
                 return
             }
             marrow.Core.suppress_vanilla_drops()
-        } else if !creative && !sl[0u64].world.nodes[bni].retex_id.is_empty() {
-            let sn: str = if bk == .TinkersAnvil || bk == .ScorchedAnvil { "top" } else { "leg" }
-            let rtid: str = sl[0u64].world.nodes[bni].retex_id.clone()
-            let mid: u32 = intern_retex_meta(sn, rtid)
-            if mid == 0u32 || mid == META_INVALID || !try_drop_at(pos, TcStack.new(bbh, mid, 64u16, 1i32)) {
-                marrow.Core.cancel_event()
-                return
+        } else if (bk == .MaterialBlock || !sl[0u64].world.nodes[bni].retex_id.is_empty())
+            && ev.player_id != 0u32 && (ev.flags & marrow.EV_FLAG_COMMITTED) == 0u32 {
+            if !creative && marrow.event_can_harvest(ev) {
+                let mid = block_drop_meta(sl[0u64].world.nodes[bni])
+                if mid == 0u32 || mid == META_INVALID || !try_drop_at(pos, TcStack.new(bbh, mid, sl[0u64].cat.max_stack_of(bbh), 1i32)) {
+                    marrow.Core.cancel_event()
+                    return
+                }
             }
             marrow.Core.suppress_vanilla_drops()
         }
@@ -2017,7 +2012,7 @@ pub fn on_block_interact() needs { marrow.Core, marrow.WorldRead, marrow.WorldWr
             marrow.Core.cancel_event()
             return
         }
-        if sneak && k == .TinkerStation && (held.item_hash == tc_hash("tinkers_anvil") || held.item_hash == tc_hash("scorched_anvil")) {
+        if sneak && k == .TinkerStation && anvil_item(held.item_hash) {
             marrow.Core.cancel_event()
             install_anvil(mut sl[0u64], ni, pid, sel, held, creative, bh)
             return
@@ -2568,18 +2563,20 @@ pub fn on_living_death() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrit
 /// Loot modification hook: applies `autosmelt` via `WorldRead.match_cooking` when mining with an `autosmelt` tool.
 pub fn on_loot_modify() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite } {
     let .Some(info) = marrow.WorldWrite.loot_info() else { return }
-    if info.block_hash == tc_hash("fake_storage_block") {
+    if info.block_hash != 0u64 && (info.block_hash == tc_hash("fake_storage_block") || textured_worktable(info.block_hash)) {
         if (info.flags & marrow.LOOT_FLAG_HAS_ORIGIN) == 0u32 || info.stack_count == 0u16 { return }
         let .Some(lease) = hk_claim() else { return }
         defer marrow.state_release<std.Box<TcLiveState>>(move lease)
         let data = std.Box.view_of<TcLiveState>(lease.value)
         let pos = BlockCoord.new(info.dim, floor_f64_i32(info.origin_x), floor_f64_i32(info.origin_y), floor_f64_i32(info.origin_z))
         let .Some(ni) = data[0u64].world.find(pos) else { return }
-        if data[0u64].world.nodes[ni].kind != .MaterialBlock { return }
+        if data[0u64].world.nodes[ni].block_hash != info.block_hash { return }
+        let mid = block_drop_meta(data[0u64].world.nodes[ni])
+        if mid == 0u32 || mid == META_INVALID { return }
         // Preserve the host's survival roll, including no drop at all.
         let _ = marrow.WorldWrite.loot_edit(marrow.LootEdit {
             op: marrow.LOOT_EDIT_REPLACE, count: 0u32, flags: 0u32,
-            meta_id: data[0u64].world.nodes[ni].items[0u64].meta_id,
+            meta_id: mid,
             a_hash: info.block_hash, b_hash: info.block_hash,
         })
         return
@@ -3872,6 +3869,7 @@ priv fn install_anvil(mut st: TcLiveState, ni: u64, pid: u32, sel: u16, held: Tc
     if !creative && !try_write_slot(mut st, pid, sel, held.with_count(held.count - 1i32)) { return }
     set_block_quiet(mut st, pos, state)
     let _ = upgrade_station(mut st.world, ni, held.item_hash)
+    place_table_finish(mut st.world.nodes[ni], st.cat, held.meta_id)
     let upgraded = st.world.nodes[ni].kind
     portbus_unregister_pos(mut st.ports, pos)
     portbus_publish(mut st.ports, pos, upgraded)
