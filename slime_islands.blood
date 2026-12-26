@@ -9,22 +9,22 @@ priv struct IslandBlocks {
     tuft: u32
     fern: u32
     vine: u32
-    tree: u8
+    family: u8
 }
 
 @budget(max_heap_allocs: 0)
 priv fn empty_island_blocks() -> IslandBlocks {
-    IslandBlocks { dirt: 0u32, grass: 0u32, gel: 0u32, fluid: 0u32, tuft: 0u32, fern: 0u32, vine: 0u32, tree: 0u8 }
+    IslandBlocks { dirt: 0u32, grass: 0u32, gel: 0u32, fluid: 0u32, tuft: 0u32, fern: 0u32, vine: 0u32, family: 0u8 }
 }
 
-priv fn island_blocks(soil: str, plant: str, pool: str, tree: u8) -> IslandBlocks needs { marrow.Data, marrow.WorldRead } {
+priv fn island_blocks(soil: str, plant: str, pool: str, family: u8) -> IslandBlocks needs { marrow.Data, marrow.WorldRead } {
     let vine = if plant == "sky" || plant == "ender" {
         marrow.WorldRead.block_state_id("tconstruct:${plant}_slime_vine[up=true]") ?? 0u32
     } else { 0u32 }
     IslandBlocks {
         dirt: wg_mod("${soil}_slime_dirt"), grass: wg_mod("${plant}_${soil}_slime_grass"),
         gel: wg_mod("${soil}_congealed_slime"), fluid: wg_mod(pool),
-        tuft: wg_mod("${plant}_slime_tall_grass"), fern: wg_mod("${plant}_slime_fern"), vine, tree,
+        tuft: wg_mod("${plant}_slime_tall_grass"), fern: wg_mod("${plant}_slime_fern"), vine, family,
     }
 }
 
@@ -37,12 +37,20 @@ priv fn island_palette(c: TcWgCache, dim: i32, mixed: bool, mut rng: u64) -> Isl
     if roll < 2u64 { c.ender } else if roll < 6u64 { c.sky } else { c.earth }
 }
 
+// Tree species is independent from the island's grass, pool and discovery.
+@budget(max_heap_allocs: 0)
+priv fn island_tree(family: u8, ocean: bool, roll: u64) -> u8 {
+    if ocean { return (roll % 2u64).to_u8() }
+    if family == 1u8 && roll % 4u64 == 0u64 { return 0u8 }
+    family
+}
+
 // Check the complete footprint before the first write. Ocean islands
 // need a five-cell cross of source fluid three blocks below the surface.
 priv fn place_slime_island(c: TcWgCache, dim: i32, cx: i32, cy: i32, cz: i32, p: IslandBlocks, mut rng: u64) -> bool
     needs { marrow.WorldRead, marrow.WorldWrite } {
     if p.dirt == 0u32 || p.grass == 0u32 || p.gel == 0u32 || p.fluid == 0u32 { return false }
-    let ocean = dim == 0i32 && p.tree == 0u8 && cy < 128i32
+    let ocean = dim == 0i32 && p.family <= 1u8 && cy < 128i32
     let sea = ocean || dim == -1i32
     let fluid = if ocean { c.clay.fluid } else { c.lava }
     if sea && (fluid == 0u32 || dim == -1i32 && cy != 34i32) { return false }
@@ -73,22 +81,24 @@ priv fn place_slime_island(c: TcWgCache, dim: i32, cx: i32, cy: i32, cz: i32, p:
         plan_terrain_block(mut plan, x, cy, z, if pond { p.fluid } else { p.grass })
         if pond || (dx == 4i32 && dz == 0i32) || (dx == -3i32 && dz == 3i32) { continue }
         let roll = rng_next(mut flora)
-        let fern = if p.tree == CLAY_ISLAND { (roll >> 4u64) % 8u64 == 0u64 } else { roll % 4u64 == 0u64 }
+        let fern = (roll >> 4u64) % 8u64 == 0u64
         let plant = if fern { p.fern } else { p.tuft }
         if plant != 0u32 && (roll >> 2u64) % 4u64 == 0u64 { plan_terrain_block(mut plan, x, cy + 1i32, z, plant) }
-        if d2 >= 25i32 && p.vine != 0u32 && (roll >> 4u64) % 6u64 == 0u64
+        if !ocean && d2 >= 25i32 && p.vine != 0u32 && (roll >> 4u64) % 6u64 == 0u64
             && cells[(4i32 - depth).to_u64() * 169u64 + cell] == 0u32 {
             plan_terrain_block(mut plan, x, cy - depth - 1i32, z, p.vine)
         }
     }
     if !submit_terrain(dim, plan) { return false }
-    let _ = grow_slime_tree(c, dim, cx + 4i32, cy + 1i32, cz, p.tree, mut rng)
-    let _ = grow_slime_tree(c, dim, cx - 3i32, cy + 1i32, cz + 3i32, p.tree, mut rng)
+    let trees = rng ^ 0x7472_6565_73u64
+    let east = island_tree(p.family, ocean, rng_next(mut trees))
+    let west = island_tree(p.family, ocean, rng_next(mut trees))
+    let _ = grow_slime_tree(c, dim, cx + 4i32, cy + 1i32, cz, east, mut rng)
+    let _ = grow_slime_tree(c, dim, cx - 3i32, cy + 1i32, cz + 3i32, west, mut rng)
     true
 }
 
-// Existing tree indices identify the five palettes without inspecting
-// blocks after placement. The ichor tree (3) has no island of its own.
+// Preserve the five discovery IDs. The ichor tree (3) has no island of its own.
 priv const CLAY_ISLAND: u8 = 5u8
 
 /// The successful placement returned to the authoritative generation hook.
@@ -119,10 +129,11 @@ priv fn generate_island(c: TcWgCache, cfg: TcConfig, seed: u64, dim: i32, cx: i3
             else if dim == -1i32 { 34i32 } else { 88i32 + (rng_next(mut rng) % 24u64).to_i32() }
         island_palette(c, dim, cfg.mixed_slime_islands, mut rng)
     } else {
-        if dim != 0i32 || (!cfg.gen_clay_islands && !cfg.gen_earth_islands) { return .None }
+        let oceans = cfg.gen_earth_islands || cfg.gen_ocean_sky_islands
+        if dim != 0i32 || (!cfg.gen_clay_islands && !oceans) { return .None }
         let roll = chunk_seed(seed, dim, cx, cz, 0x4953_4c41_4e44_5301u64)
         let pick = roll % 1024u64
-        if pick > 1u64 || (pick == 0u64 && !cfg.gen_clay_islands) || (pick == 1u64 && !cfg.gen_earth_islands) { return .None }
+        if pick > 1u64 || (pick == 0u64 && !cfg.gen_clay_islands) || (pick == 1u64 && !oceans) { return .None }
         let sample = [marrow.gen_column_sample_empty()]
         if marrow.WorldRead.sample_gen_columns(dim, marrow.HEIGHTMAP_OCEAN_FLOOR_WG,
             marrow.GEN_SAMPLE_FLAG_SKIP_HEIGHT, [x, z], mut sample) != 1u32 || sample[0u64].biome_hash == 0u64 { return .None }
@@ -132,7 +143,9 @@ priv fn generate_island(c: TcWgCache, cfg: TcConfig, seed: u64, dim: i32, cx: i3
             let sea = sample[0u64].sea_level
             if !ocean || sea < 4i32 || sea > 125i32 { return .None }
             surface = sea + 2i32
-            c.earth
+            // Reuse one ocean candidate. A disabled family yields its share
+            // to the other without adding any site or changing the Clay roll.
+            if cfg.gen_ocean_sky_islands && (!cfg.gen_earth_islands || (roll & 1024u64) != 0u64) { c.sky } else { c.earth }
         } else {
             if !ocean && !marrow.Data.tag_has(full_hash("minecraft:is_beach"), key)
                 && !marrow.Data.tag_has(full_hash("minecraft:is_river"), key)
@@ -144,5 +157,5 @@ priv fn generate_island(c: TcWgCache, cfg: TcConfig, seed: u64, dim: i32, cx: i3
         }
     }
     if !place_slime_island(c, dim, x, surface, z, blocks, mut rng) { return .None }
-    .Some(IslandSite { family: blocks.tree, surface })
+    .Some(IslandSite { family: blocks.family, surface })
 }
