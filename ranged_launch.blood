@@ -20,11 +20,50 @@ priv fn bow_family(family: str) -> bool {
     family == "shortbow" || family == "longbow" || crossbow_family(family)
 }
 
+// Equipment defines neutral timing and speed. Materials and modifiers
+// still contribute the same relative multipliers to every launcher.
+@derive(Copy)
+pub struct LaunchProfile {
+    pub draw_ticks: u16
+    pub minimum: u16
+    pub speed: f32
+}
+
+priv const MAX_DRAW_BASE: u16 = 50u16
+
 @budget(max_heap_allocs: 0)
-priv fn bow_ticks(family: str, draw: i32) -> u32 {
-    let base = if crossbow_family(family) { CROSSBOW_DRAW } else if family == "longbow" { LONGBOW_DRAW } else { SHORTBOW_DRAW }
+pub fn LaunchProfile.for_family(family: str) -> LaunchProfile {
+    let (draw_ticks, speed) = match family {
+        "shortbow" => (SHORTBOW_DRAW, 3.0f32 * SHORTBOW_VELOCITY),
+        "longbow" => (LONGBOW_DRAW, 3.0f32 * LONGBOW_VELOCITY),
+        "crossbow" => (CROSSBOW_DRAW, 3.15f32 * CROSSBOW_VELOCITY),
+        "war_pick" => (CROSSBOW_DRAW, 3.15f32),
+        // Slings and slimeball casters share launch physics. Their timing
+        // belongs to the ability that releases the projectile.
+        _ => (0u16, 3.0f32 * SHORTBOW_VELOCITY),
+    }
+    LaunchProfile { draw_ticks, minimum: 0u16, speed }
+}
+
+pub fn LaunchProfile.set(mut profile: LaunchProfile, field: str, n: u64) -> bool {
+    if profile.draw_ticks == 0u16 { return false }
+    if field == "draw_ticks" && n > 0u64 && n <= MAX_DRAW_BASE.to_u64() { profile.draw_ticks = n.to_u16(); return true }
+    if field == "minimum_draw_ticks" && n <= MAX_DRAW_BASE.to_u64() { profile.minimum = n.to_u16(); return true }
+    if field == "launch_speed" && n >= 10u64 && n <= 1600u64 { profile.speed = n.to_f32() / 100.0f32; return true }
+    false
+}
+
+@budget(max_heap_allocs: 0)
+pub fn LaunchProfile.ticks(profile: LaunchProfile, draw: i32) -> u32 {
     let rate = std.num.max(10i32, draw).to_u32()
-    (base.to_u32() * 100u32 + rate - 1u32) / rate
+    std.num.max(profile.minimum.to_u32(), (profile.draw_ticks.to_u32() * 100u32 + rate - 1u32) / rate)
+}
+
+@budget(max_heap_allocs: 0)
+pub fn LaunchProfile.earliest(profile: LaunchProfile, required: u32) -> u32 {
+    // At least one twentieth of the draw must have elapsed for a shot
+    // with a nonzero velocity.
+    std.num.max(profile.minimum.to_u32(), (required + 19u32) / 20u32)
 }
 
 /// Render frames share a duration. Once per client tick, verify the held
@@ -61,7 +100,7 @@ priv fn draw_duration(mut st: TcLiveState, use_state: marrow.PlayerUseState) -> 
     let last = st.draw_timing
     st.draw_timing = .None
     if hand.key.bits != item || hand.amount != 1i64 || hand.aux_val >= META_INVALID.to_u64() {
-        return if bow_family(family) { bow_ticks(family, 100i32).to_f32() } else { 0.0f32 }
+        return st.cat.tools[ti.to_u64()].launch.ticks(100i32).to_f32()
     }
     let meta = hand.aux_val.to_u32()
     let dynamic = false
@@ -75,7 +114,7 @@ priv fn draw_duration(mut st: TcLiveState, use_state: marrow.PlayerUseState) -> 
         } else if throwing_family(family) {
             if !has_throwing(st.cat, ti, td) { return 0.0f32 }
             throw_ticks(st.cat, ti, stats)
-        } else { bow_ticks(family, stats.draw_x100) }
+        } else { st.cat.tools[ti.to_u64()].launch.ticks(stats.draw_x100) }
     }
     st.draw_timing = .Some(DrawTiming {
         player: pid, hand: use_state.hand, item, meta, revision: st.catalog_revision, tick: st.client_tick, ticks, dynamic,
@@ -279,8 +318,7 @@ priv fn launch_spec(
     let longbow = family == "longbow"
     let thrown = ammo.entity == tc_hash("thrown_tool")
     let spit = ammo.supply is .Some(.Fluid)
-    let nominal = if thrown || spit { 3.0f32 } else if family == "war_pick" { 3.15f32 } else if cross { 3.15f32 * CROSSBOW_VELOCITY }
-        else if longbow { 3.0f32 * LONGBOW_VELOCITY } else { 3.0f32 * SHORTBOW_VELOCITY }
+    let nominal = if thrown || spit { 3.0f32 } else { cat.tools[ti.to_u64()].launch.speed }
     let charge = war_tension(cat, ti, td)
     let bonus = if charge > 1u8 { (charge - 1u8).to_i32() } else { 0i32 }
     let velocity = nominal * power * (stats.vel_x100 + bonus).to_f32() / 100.0f32
@@ -529,7 +567,8 @@ priv fn bow_action(mut st: TcLiveState, ev: marrow.EventContext, ti: u16, draw: 
     }
     let creative = vital.game_mode == marrow.GAME_MODE_CREATIVE || (ev.flags & HK_CREATIVE) != 0u32
     let stats = draw_stats(st.cat, ti, td, pid)
-    let required = bow_ticks(st.cat.tools[ti.to_u64()].behavior, stats.draw_x100)
+    let profile = st.cat.tools[ti.to_u64()].launch
+    let required = profile.ticks(stats.draw_x100)
     if release && cross {
         if elapsed < required { return }
         let base = if bow.meta_id == 0u32 { intern_tool_meta(st.cat, ti, td) } else { bow.meta_id }
@@ -544,7 +583,9 @@ priv fn bow_action(mut st: TcLiveState, ev: marrow.EventContext, ti: u16, draw: 
         return
     }
     let power = if drawn { 1.0f32 } else { shot_power(elapsed, required) }
-    if power < 0.1f32 { return }
+    if profile.minimum == 0u16 {
+        if power < 0.1f32 { return }
+    } else if !drawn && elapsed < profile.earliest(required) { return }
     shoot_bow(mut st, pid, slot, bow, ti, mut td, stats, mut ammo, power, creative)
 }
 
@@ -614,7 +655,7 @@ priv fn shoot_bow(mut st: TcLiveState, pid: u32, slot: u16, initial: TcStack, ti
         let credit = index + 1u64 == plan.count && !ball && !spit && !creative && !td.broken
             && (train || enabled_rank(td, st.cat.m_smelting) > 0i32 || tool_mod_level(st.cat, ti, td, st.cat.m_melting) > 0u8)
         if port || credit {
-            let ticks = if credit { bow_ticks(st.cat.tools[ti.to_u64()].behavior, stats.draw_x100) } else { 0u32 }
+            let ticks = if credit { st.cat.tools[ti.to_u64()].launch.ticks(stats.draw_x100) } else { 0u32 }
             if !record_draw(mut shot, next, pid, ticks, port) && port { break }
         }
         // Each commit can roll back only its own arrow. Earlier accepted
