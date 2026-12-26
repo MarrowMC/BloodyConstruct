@@ -1,0 +1,158 @@
+namespace tinkersconstruct
+
+// The stack owns the inventory. Child component handles are valid only for
+// this interaction and must never enter a player record or a screen cache.
+priv const KNAPSACK_SLOTS: u32 = 27u32
+
+// Both the tooltip and the transaction read the same sparse rows. Never
+// mistake an unavailable patch, partial result or foreign inventory for an
+// empty bag. Slots come back in increasing index order from the host.
+priv fn knapsack_read(meta: u32, mut rows: [marrow.ContainerSlot; 27]) -> Option<u64> needs { marrow.WorldRead } {
+    if meta == 0u32 { return .Some(0u64) }
+    let .Some(info) = marrow.WorldRead.item_container_info(meta) else { return .None }
+    let foreign = marrow.CONTAINER_INFO_HAS_BUNDLE | marrow.CONTAINER_INFO_HAS_LOOT_TABLE
+        | marrow.CONTAINER_INFO_HAS_BLOCK_ENTITY_DATA | marrow.CONTAINER_INFO_TRUNCATED
+    if (info.flags & foreign) != 0u32 || info.slot_count > KNAPSACK_SLOTS
+        || info.non_empty_count > info.slot_count { return .None }
+    if (info.flags & marrow.CONTAINER_INFO_HAS_CONTAINER) == 0u32 {
+        if info.slot_count != 0u32 { return .None }
+        return .Some(0u64)
+    }
+    let count = marrow.WorldRead.item_container_slots(meta, 0u32, mut rows)
+    if count != info.non_empty_count { return .None }
+    let i = 0u64
+    while i < count.to_u64() {
+        let row = rows[i]
+        if row.slot.to_u32() >= info.slot_count || (i > 0u64 && rows[i - 1u64].slot >= row.slot)
+            || row.item_hash == 0u64 || row.count == 0u32 || row.count > 99u32
+            || row.meta_id == META_INVALID || (row.flags & marrow.CONTAINER_SLOT_FLAG_DEPTH_LIMITED) != 0u16 {
+            return .None
+        }
+        i += 1u64
+    }
+    .Some(i)
+}
+
+// An item provider may forbid storage even on an otherwise ordinary stack.
+// Check the effective item, including component and runtime overrides.
+priv fn knapsack_accepts(c: marrow.ItemStackClickContext) -> bool needs { marrow.WorldRead } {
+    if c.other_item_hash == c.self_item_hash || c.other_count > 64u32 { return false }
+    let .Some(item) = marrow.WorldRead.item_details_for(c.other_item_hash, c.other_meta_id) else { return false }
+    if (item.flags & marrow.ITEM_FLAG_NO_CONTAINER_NEST) != 0u32 || c.other_count > item.max_stack { return false }
+    if c.other_meta_id == 0u32 { return true }
+    let .Some(info) = marrow.WorldRead.item_container_info(c.other_meta_id) else { return false }
+    let nested = marrow.CONTAINER_INFO_HAS_CONTAINER | marrow.CONTAINER_INFO_HAS_BUNDLE
+        | marrow.CONTAINER_INFO_HAS_LOOT_TABLE | marrow.CONTAINER_INFO_HAS_BLOCK_ENTITY_BOOK
+        | marrow.CONTAINER_INFO_TRUNCATED
+    (info.flags & nested) == 0u32 && info.slot_count == 0u32
+}
+
+// The click callback authorizes changes to the slot. On withdrawal into a
+// menu slot, also respect its own capacity, which can be below the item's.
+priv fn knapsack_fits(c: marrow.ItemStackClickContext, count: u32) -> bool needs { marrow.WorldRead } {
+    if c.kind == marrow.STACK_CLICK_ON_ME { return true }
+    let slots = [marrow.server_menu_slot_empty(); 128]
+    if c.slot_index < 0i32 || c.slot_index.to_u64() >= slots.len() { return false }
+    let n = marrow.WorldRead.player_menu_slots(c.player_id, c.container_id, mut slots)
+    if c.slot_index.to_u32() >= n { return false }
+    let slot = slots[c.slot_index.to_u64()]
+    let blocked = marrow.MENU_SLOT_FLAG_FAKE | marrow.MENU_SLOT_FLAG_RESULT
+        | marrow.MENU_SLOT_FLAG_NON_INTERACTIVE | marrow.MENU_SLOT_FLAG_DESTROY_ITEM
+    if (slot.flags & blocked) != 0u32 || (slot.flags & marrow.MENU_SLOT_FLAG_ACTIVE) == 0u32
+        || slot.item_hash != 0u64 || slot.count != 0u32 || count > slot.max_stack.to_u32() { return false }
+    count == 1u32 || (slot.flags_ex.to_u16() & marrow.MENU_SLOT_EX_SINGLE_ITEM) == 0u16
+}
+
+priv fn knapsack_exchange(ev: marrow.EventContext) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    let .Some(c) = marrow.WorldWrite.item_stack_click_context() else { return false }
+    let in_slot = c.kind == marrow.STACK_CLICK_ON_ME
+    let expected = if in_slot { marrow.EV_FLAG_ITEM_STACK_ON_ME } else { marrow.EV_FLAG_ITEM_STACK_ON_OTHER }
+    if (ev.flags & expected) == 0u32 || c.action != marrow.CLICK_ACTION_SECONDARY
+        || (c.flags & marrow.STACK_CLICK_FLAG_ALLOW_MOD) == 0u16
+        || in_slot != ((c.flags & marrow.STACK_CLICK_FLAG_SELF_IN_SLOT) != 0u16)
+        || c.player_id == 0u32 || c.player_id != ev.player_id || c.self_item_hash != ev.item_hash
+        || c.self_count != 1u32 || c.self_meta_id != ev.meta_id || c.self_meta_id == META_INVALID
+        || !marrow.is_valid_stack_click_tuple(c.other_item_hash, c.other_meta_id, c.other_count) { return false }
+
+    let rows = [marrow.container_slot_empty(); 27]
+    let .Some(n) = knapsack_read(c.self_meta_id, mut rows) else { return false }
+    let out = marrow.container_slot_empty()
+    let len = n
+    if c.other_count == 0u32 {
+        if n == 0u64 { return false }
+        len -= 1u64
+        out = rows[len]
+        if !knapsack_fits(c, out.count) { return false }
+    } else {
+        if n == rows.len() || !knapsack_accepts(c) { return false }
+        // Ordinary inserts append. A sparse imported bag keeps its other
+        // slot numbers, including any gaps below the highlighted stack.
+        let next = if n == 0u64 { 0u16 } else { rows[n - 1u64].slot + 1u16 }
+        if next.to_u32() == KNAPSACK_SLOTS {
+            next = 0u16
+            while next.to_u64() < n && rows[next.to_u64()].slot == next { next += 1u16 }
+        }
+        rows[n].slot = next
+        rows[n].item_hash = c.other_item_hash
+        rows[n].meta_id = c.other_meta_id
+        rows[n].count = c.other_count
+        len += 1u64
+    }
+
+    // Building a component only interns a candidate. The host installs the
+    // two stacks together after validating both. No compensating drop exists.
+    let meta = marrow.WorldWrite.component_set_container(c.self_meta_id, rows[0u64..len])
+    if meta == META_INVALID || (len > 0u64 && meta == 0u32) { return false }
+    marrow.WorldWrite.item_stack_click_set_result(c.self_item_hash, meta, 1u32, out.item_hash, out.meta_id, out.count)
+}
+
+priv fn knapsack_action(ev: marrow.EventContext) needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite } {
+    if (ev.flags & (marrow.EV_FLAG_ITEM_STACK_ON_ME | marrow.EV_FLAG_ITEM_STACK_ON_OTHER)) == 0u32 { return }
+    // Avoid racing a deferred workshop inventory write or a live node screen.
+    let .Some(lease) = hk_claim() else { return }
+    defer marrow.state_release<std.Box<TcLiveState>>(move lease)
+    let st = std.Box.view_of_mut<TcLiveState>(mut lease.value)
+    if st[0u64].screen.kind == .Node && st[0u64].screen.player_id == ev.player_id { return }
+    let i = 0u64
+    while i < st[0u64].pending_inv.len() {
+        let p = st[0u64].pending_inv[i]
+        if p.pid == ev.player_id && p.expire >= st[0u64].server_tick { return }
+        i += 1u64
+    }
+    let _ = knapsack_exchange(ev)
+}
+
+priv fn knapsack_tooltip(ctx: marrow.TooltipContext) needs { marrow.WorldRead, marrow.Ui } {
+    if ctx.kind != marrow.TOOLTIP_KIND_LINES || (ctx.flags & marrow.TOOLTIP_FLAG_HIDE_TOOLTIP) != 0u32 { return }
+    let rows = [marrow.container_slot_empty(); 27]
+    let .Some(n) = knapsack_read(ctx.meta_id, mut rows) else {
+        let _ = marrow.Ui.tooltip_add_line("item.tconstruct.knapsack.unavailable", 0xE7AD80FFu32, marrow.TOOLTIP_STYLE_TRANSLATABLE)
+        return
+    }
+    if n < rows.len() {
+        let _ = marrow.Ui.tooltip_add_line("item.tconstruct.knapsack.stow", 0xCBC5BAFFu32, marrow.TOOLTIP_STYLE_TRANSLATABLE)
+    }
+    if n > 0u64 {
+        let _ = marrow.Ui.tooltip_add_line("item.tconstruct.knapsack.take", 0xFFCA70FFu32, marrow.TOOLTIP_STYLE_TRANSLATABLE)
+    }
+    let cmds = marrow.tooltip_cmd_builder_new()
+    let i = 0u64
+    let r = 0u64
+    while i < rows.len() {
+        let x = (i % 9u64).to_i32() * 18i32
+        let y = (i / 9u64).to_i32() * 18i32
+        let occupied = r < n && rows[r].slot.to_u64() == i
+        let highlight = occupied && r + 1u64 == n
+        let color = if highlight { 0xAB7832FFu32 } else { 0x38343DFFu32 }
+        if !marrow.tooltip_cmd_fill(mut cmds, x, y, 17u16, 17u16, color) { return }
+        if occupied {
+            let row = rows[r]
+            if !marrow.tooltip_cmd_item(mut cmds, x + 1i32, y + 1i32, row.item_hash, row.meta_id, row.count) { return }
+            r += 1u64
+        }
+        i += 1u64
+    }
+    if marrow.Ui.tooltip_add_component(162u16, 54u16, cmds.buf.view_of()) != 0u32 {
+        let _ = marrow.Ui.tooltip_suppress(marrow.TOOLTIP_SUPPRESS_CONTAINER)
+    }
+}

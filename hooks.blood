@@ -31,6 +31,16 @@ priv struct RateSlot {
     pub count: u32
 }
 
+@derive(Copy, Eq)
+priv struct EquipmentTraits {
+    pub mask: u32
+    pub break_speed: f32
+    pub bounce: f32
+    pub jumps: f32
+    pub experience: f32
+    pub night_vision: f32
+}
+
 /// Boxed persistent runtime state for `tinkersconstruct`.
 pub struct TcLiveState {
     /// True once `on_init` completed.
@@ -110,8 +120,8 @@ pub struct TcLiveState {
     pub momentum: Vec<(u32, u32, u64)>
     /// Known online player IDs for periodic dynamic mining-speed and trait-scalar updates.
     pub players: Vec<u32>
-    /// Last applied `(pid, trait_mask, break_mult_x100)` to avoid redundant FFM writes.
-    pub last_traits: Vec<(u32, u32, i32)>
+    /// Last complete equipment update accepted by the host for each online player.
+    pub last_traits: Map<u32, EquipmentTraits>
     /// Prevent overwriting a save that did not load completely.
     pub save_blocked: bool
     /// Cached canonical `MCP1` bytes keyed by active session `meta_id` for lossless reload.
@@ -157,7 +167,7 @@ pub fn TcLiveState.new_boxed() -> std.Box<TcLiveState> {
         crosshair_suppressed: false,
         momentum: Vec.new<(u32, u32, u64)>(),
         players: Vec.new<u32>(),
-        last_traits: Vec.new<(u32, u32, i32)>(),
+        last_traits: Map.new<u32, EquipmentTraits>(),
         save_blocked: true,
         meta_cache: Vec.new<(u32, Vec<u8>)>(),
     })
@@ -229,6 +239,7 @@ pub fn load_tc_config() -> TcConfig needs { marrow.Save } {
     d.foundry_nuggets = cfg_i32("tinkersconstruct.foundry_nuggets", d.foundry_nuggets)
     d.foundry_shards = cfg_i32("tinkersconstruct.foundry_shards", d.foundry_shards)
     d.foundry_bp_nuggets = cfg_i32("tinkersconstruct.foundry_bp_nuggets", d.foundry_bp_nuggets)
+    d.king_slime_chance = cfg_i32("tinkersconstruct.king_slime_chance", d.king_slime_chance)
     d.foundry_bp_shards = cfg_i32("tinkersconstruct.foundry_bp_shards", d.foundry_bp_shards)
     d.modifier_ids_in_tooltips = cfg_bool("tinkersconstruct.modifier_ids_in_tooltips", d.modifier_ids_in_tooltips)
     d.render_aoe_outline = cfg_bool("tinkersconstruct.render_aoe_outline", d.render_aoe_outline)
@@ -257,6 +268,7 @@ pub fn save_tc_config(c: TcConfig) needs { marrow.Save } {
     marrow.Save.cfg_set("tinkersconstruct.smeltery_nuggets", "${b.smeltery_nuggets}")
     marrow.Save.cfg_set("tinkersconstruct.foundry_nuggets", "${b.foundry_nuggets}")
     marrow.Save.cfg_set("tinkersconstruct.foundry_bp_nuggets", "${b.foundry_bp_nuggets}")
+    marrow.Save.cfg_set("tinkersconstruct.king_slime_chance", "${b.king_slime_chance}")
 }
 
 // ---- Stack / block-state / sound helpers ----
@@ -796,6 +808,7 @@ priv fn eval_station_live(st: TcLiveState, ni: u64) -> StationEval needs { marro
     while i < 6u64 && i < st.world.nodes[ni].items.len() {
         let s: TcStack = st.world.nodes[ni].items[i]
         slots[i] = s
+        if s.item_hash == full_hash("minecraft:potion") && i > 0u64 { choice.potion[i] = potion_identity(s) }
         if !s.is_empty() {
             if st.cat.part_by_hash.lookup(s.item_hash) is .Some(pi) {
                 let (material, quality) = part_details(st.cat, pi, s.meta_id)
@@ -954,8 +967,8 @@ priv fn handle_active_packet(mut st: TcLiveState, sender: u32, pkt: TcC2s) needs
             return
         },
         .KeyAction { kind } => {
-            if kind == 0u8 {
-                msg_player(pid, "Helmet interaction triggered", true)
+            if kind == 0u8 && sender != 0u32 {
+                toggle_goggles(mut st, sender)
             } else if kind == 1u8 && sender != 0u32 {
                 swap_travel_belt(mut st, sender)
             }
@@ -1473,6 +1486,7 @@ pub fn on_player_leave() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrit
     let sl: [TcLiveState] = std.Box.view_of_mut<TcLiveState>(mut lease.value)
     let _ = sl[0u64].dash_ready.remove(ev.player_id)
     let _ = sl[0u64].weapon_use.remove(ev.player_id)
+    let _ = sl[0u64].last_traits.remove(ev.player_id)
     close_player_workshop(mut sl[0u64], ev.player_id)
     practice_leave(mut sl[0u64], ev.player_id)
     if sl[0u64].local_pid == ev.player_id {
@@ -1852,9 +1866,10 @@ pub fn on_block_break() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite
         let rng: u64 = sl[0u64].world.rng
         practice_use(mut sl[0u64], pid)
         let earned = earn_use(mut td, sl[0u64].cfg.progression, 1u32)
+        let mined = credit_pick(sl[0u64].cat.tools[ti.to_u64()], mut td, ev, sel)
         let (ch, broke) = wear_mining_strike(sl[0u64].cat, ti, mut td, dmg_total, ev, mut rng)
         sl[0u64].world.rng = rng
-        if ch || earned {
+        if ch || earned || mined {
             bump_momentum(mut sl[0u64], pid)
             let nmid: u32 = intern_tool_meta(sl[0u64].cat, ti, td)
             if nmid != 0u32 && nmid != META_INVALID {
@@ -2224,6 +2239,7 @@ pub fn on_block_interact() needs { marrow.Core, marrow.WorldRead, marrow.WorldWr
 /// Dispatch plain item use after resolving the server-held stack.
 pub fn on_item_action() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Data, marrow.Net } {
     let ev: marrow.EventContext = marrow.Core.event_context()
+    if ev.item_hash == tc_hash("knapsack") { knapsack_action(ev); return }
     if miniature_heal(ev.item_hash) != 0u8 { eat_miniature(ev); return }
     if ev.item_hash == tc_hash("potion_launcher") { launcher_action(ev); return }
     if (ev.flags & (marrow.EV_FLAG_ITEM_USE_TICK | marrow.EV_FLAG_ITEM_RELEASE_USE | marrow.EV_FLAG_ITEM_FINISH_USE)) != 0u32 {
@@ -2517,7 +2533,8 @@ pub fn on_living_death() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrit
     }
 
     let rng: u64 = sl[0u64].world.rng
-    if ev.entity_type_hash == tc_hash("sky_slime") { drop_vec(ev.dim, ev.pos, tc_hash("sky_slime_ball"), 1i32 + (rng_next(mut rng) % 2u64).to_i32()) }
+    if ev.entity_type_hash == tc_hash("king_slime") { king_slime_death(ev, mut rng) }
+    else if ev.entity_type_hash == tc_hash("sky_slime") { drop_vec(ev.dim, ev.pos, tc_hash("sky_slime_ball"), 1i32 + (rng_next(mut rng) % 2u64).to_i32()) }
     else if ev.entity_type_hash == tc_hash("ender_slime") { drop_vec(ev.dim, ev.pos, tc_hash("ender_slime_ball"), 1i32 + (rng_next(mut rng) % 2u64).to_i32()) }
     else if ev.entity_type_hash == tc_hash("terracube") { drop_vec(ev.dim, ev.pos, full_hash("minecraft:clay_ball"), 1i32 + (rng_next(mut rng) % 3u64).to_i32()) }
     else if ev.entity_type_hash == full_hash("minecraft:wither_skeleton") && sl[0u64].cfg.wither_bone_drop {
@@ -2555,6 +2572,7 @@ pub fn on_loot_modify() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite
             defer marrow.state_release<std.Box<TcLiveState>>(move lease)
             let data = std.Box.view_of<TcLiveState>(lease.value)
             add_discoveries(data[0u64].cat, info.table_hash)
+            add_king_slime_loot(data[0u64].cat, info)
         }
         return
     }
@@ -2907,6 +2925,7 @@ pub fn on_hud_2d() needs { marrow.Core, marrow.Ui, marrow.Input, marrow.WorldRea
 /// Appends rich colored Tinkers' tooltips for modular tools, parts, fluid containers, and modifier crystals.
 pub fn on_item_tooltip() needs { marrow.Core, marrow.Ui, marrow.WorldRead } {
     let .Some(ctx) = marrow.Ui.tooltip_context() else { return }
+    if ctx.item_hash == tc_hash("knapsack") { knapsack_tooltip(ctx); return }
     let .Some(lease) = hk_claim() else { return }
     defer marrow.state_release<std.Box<TcLiveState>>(move lease)
     let sl: [TcLiveState] = std.Box.view_of_mut<TcLiveState>(mut lease.value)
@@ -3338,6 +3357,38 @@ priv fn tick_workshop_cooking(mut st: TcLiveState) needs { marrow.WorldRead, mar
     }
 }
 
+priv fn publish_equipment_traits(mut cache: Map<u32, EquipmentTraits>, pid: u32, next: EquipmentTraits) needs { marrow.WorldWrite } {
+    let previous = cache.lookup(pid)
+    if previous is .Some(last) && last == next { return }
+    let full = previous.is_none()
+    let old = previous ?? next
+    let eid = marrow.player_entity(pid)
+    let ok = true
+    if full || old.mask != next.mask {
+        let managed = marrow.TRAIT_NO_AIR_MINE_PENALTY | marrow.TRAIT_NO_WATER_MINE_PENALTY
+            | marrow.TRAIT_PIGLIN_SAFE | marrow.TRAIT_GAZE_DISGUISED | marrow.TRAIT_REPEL_CREEPERS | marrow.TRAIT_NO_FREEZE
+        ok = marrow.WorldWrite.entity_set_traits(eid, next.mask, managed & (~next.mask), 0i16, 0i16)
+    }
+    let scalars = [
+        (marrow.TRAIT_STAT_BREAK_SPEED_MULT, old.break_speed, next.break_speed),
+        (marrow.TRAIT_STAT_BOUNCY, old.bounce, next.bounce),
+        (marrow.TRAIT_STAT_JUMP_COUNT, old.jumps, next.jumps),
+        (marrow.TRAIT_STAT_XP_DROP_MULT, old.experience, next.experience),
+        (marrow.TRAIT_STAT_NIGHT_VISION_SCALE, old.night_vision, next.night_vision),
+    ]
+    let i = 0u64
+    while i < scalars.len() {
+        let (stat, before, value) = scalars[i]
+        if full || before != value {
+            if !marrow.WorldWrite.entity_set_trait_scalar(eid, stat, value) { ok = false }
+        }
+        i += 1u64
+    }
+    // A refused write can leave a partial update. Retry every field on the next tick.
+    if ok { cache.insert(pid, next) }
+    else { let _ = cache.remove(pid) }
+}
+
 priv fn tick_player_traits(mut st: TcLiveState, now: u64) needs { marrow.WorldRead, marrow.WorldWrite, marrow.Data } {
     if st.local_pid != 0u32 { track_player(mut st, st.local_pid) }
     let pi: u64 = 0u64
@@ -3345,13 +3396,14 @@ priv fn tick_player_traits(mut st: TcLiveState, now: u64) needs { marrow.WorldRe
         let pid: u32 = st.players[pi]
         pi += 1u64
         if marrow.WorldRead.player_vitals(pid).is_none() { continue }
-        let eid: ai.EntityId = ai.EntityId { bits: pid.to_u64() }
+        let eid = marrow.player_entity(pid)
         let dim: i32 = marrow.WorldRead.player_dim(pid)
         let pp: marrow.Vec3d = marrow.WorldRead.player_pos(pid)
         let set_m: u32 = 0u32
         let mult: f32 = 1.0f32
         let bouncy: f32 = 0.0f32
         let jumps: f32 = 0.0f32
+        let night = false
         let xp_mult: f32 = 1.0f32
 
         let as_i: u16 = 36u16
@@ -3360,6 +3412,7 @@ priv fn tick_player_traits(mut st: TcLiveState, now: u64) needs { marrow.WorldRe
             if !arm.is_empty() && (st.cat.tool_by_hash.lookup(arm.item_hash) is .Some(ati)) {
                 let atd: ToolData = read_tool_meta(st.cat, ati, arm.meta_id)
                 if !atd.broken {
+                    if as_i == 39u16 { night = night_vision_active(st.cat, ati, atd) }
                     if arm.item_hash == tc_hash("slime_boots") || tool_mod_level(st.cat, ati, atd, st.cat.m_bouncy) > 0u8 {
                         bouncy = 0.9f32
                     }
@@ -3431,30 +3484,10 @@ priv fn tick_player_traits(mut st: TcLiveState, now: u64) needs { marrow.WorldRe
             }
         }
 
-        let managed: u32 = marrow.TRAIT_NO_AIR_MINE_PENALTY | marrow.TRAIT_NO_WATER_MINE_PENALTY
-            | marrow.TRAIT_PIGLIN_SAFE | marrow.TRAIT_GAZE_DISGUISED | marrow.TRAIT_REPEL_CREEPERS | marrow.TRAIT_NO_FREEZE
-        let mx: i32 = (mult * 100.0f32).to_i32()
-        let sig: u32 = set_m ^ ((bouncy * 10.0f32).to_u32() << 24u32) ^ (std.num.min(15u32, jumps.to_u32()) << 28u32)
-        let same: bool = false
-        let li: u64 = 0u64
-        while li < st.last_traits.len() {
-            if st.last_traits[li].0 == pid {
-                if st.last_traits[li].1 == sig && st.last_traits[li].2 == mx { same = true }
-                else { st.last_traits[li] = (pid, sig, mx) }
-                break
-            }
-            li += 1u64
-        }
-        if li == st.last_traits.len() && st.last_traits.len() < 64u64 {
-            st.last_traits.push((pid, sig, mx))
-        }
-        if !same {
-            let _ = marrow.WorldWrite.entity_set_traits(eid, set_m, managed & (~set_m), 0i16, 0i16)
-            let _ = marrow.WorldWrite.entity_set_trait_scalar(eid, marrow.TRAIT_STAT_BREAK_SPEED_MULT, mult)
-            let _ = marrow.WorldWrite.entity_set_trait_scalar(eid, marrow.TRAIT_STAT_BOUNCY, bouncy)
-            let _ = marrow.WorldWrite.entity_set_trait_scalar(eid, marrow.TRAIT_STAT_JUMP_COUNT, jumps)
-            let _ = marrow.WorldWrite.entity_set_trait_scalar(eid, marrow.TRAIT_STAT_XP_DROP_MULT, xp_mult)
-        }
+        publish_equipment_traits(mut st.last_traits, pid, EquipmentTraits {
+            mask: set_m, break_speed: mult, bounce: bouncy, jumps, experience: xp_mult,
+            night_vision: if night { 1.0f32 } else { 0.0f32 },
+        })
     }
 }
 
@@ -3881,8 +3914,9 @@ pub fn is_ender_slime_spawn_block(block_hash: u64) -> bool {
 /// Enforces upstream `SlimePlacementPredicate` for natural `sky_slime` and `ender_slime` spawns
 /// (restricting ambient spawns to `#tconstruct:slime_spawn/{sky,ender}` while allowing spawners,
 /// spawn eggs, and commands anywhere).
-pub fn on_entity_spawn() needs { marrow.Core, marrow.WorldRead } {
+pub fn on_entity_spawn() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite } {
     let .Some(ev) = marrow.WorldRead.entity_spawn_event() else { return }
+    if ev.kind == marrow.SPAWN_KIND_FINALIZE { king_slime_spawn(ev); return }
     if ev.kind != marrow.SPAWN_KIND_CHECK { return }
     if ev.reason != marrow.SPAWN_REASON_NATURAL
         && ev.reason != marrow.SPAWN_REASON_CHUNK_GENERATION

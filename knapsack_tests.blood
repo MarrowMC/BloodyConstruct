@@ -1,0 +1,207 @@
+namespace tinkersconstruct
+
+priv fn bag_click(meta: u32, item: u64, child: u32, count: u32) -> marrow.ItemStackClickContext {
+    let c = marrow.item_stack_click_context_empty()
+    c.player_id = 1u32
+    c.container_id = 0i32
+    c.slot_index = 0i32
+    c.flags = marrow.STACK_CLICK_FLAG_ALLOW_MOD | marrow.STACK_CLICK_FLAG_SELF_IN_SLOT
+    c.action = marrow.CLICK_ACTION_SECONDARY
+    c.self_item_hash = tc_hash("knapsack")
+    c.self_count = 1u32
+    c.self_meta_id = meta
+    c.other_item_hash = item
+    c.other_count = count
+    c.other_meta_id = child
+    c
+}
+
+priv fn bag_fixture(
+    sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, hash: u64, meta: u32, limit: u32, flags: u32,
+) {
+    let details = marrow.sim_item_details_new(limit, 0u32, 0u32, 0u64, flags, "Fixture", "", [], [], "", "", [])
+    marrow.sim_set_item_details_for(sim, hash, meta, move details)
+}
+
+priv fn bag_action(
+    sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, c: marrow.ItemStackClickContext,
+) -> Option<marrow.ItemStackClickResult> needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Data, marrow.Net } {
+    let ev = marrow.event_context_empty()
+    ev.item_hash = c.self_item_hash
+    ev.player_id = c.player_id
+    ev.meta_id = c.self_meta_id
+    ev.flags = if c.kind == marrow.STACK_CLICK_ON_ME { marrow.EV_FLAG_ITEM_STACK_ON_ME } else { marrow.EV_FLAG_ITEM_STACK_ON_OTHER }
+    marrow.sim_set_event_context(sim, ev)
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut st: marrow.SimState| {
+        marrow.sim_set_item_stack_click(mut st, .Some(c))
+    })
+    on_item_action()
+    std.sync.Shared.with_mutex<marrow.SimState, Option<marrow.ItemStackClickResult>>(sim, |mut st: marrow.SimState| -> Option<marrow.ItemStackClickResult> {
+        st.tooltip.stack_click_result
+    })
+}
+
+test "Knapsack metadata and child identity follow the stack across players" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    provide { marrow.SimHost(sim) } {
+        defer reset_live_state()
+        let tool = tc_hash("cutlass")
+        let mark = marrow.WorldWrite.component_intern_snbt(0u32, marrow.SNBT_ITEM_CUSTOM_DATA, "{maker:1}")
+        let child = marrow.WorldWrite.component_intern_snbt(0u32, marrow.SNBT_ITEM_CUSTOM_DATA, "{xp:113}")
+        let details = marrow.item_container_info_empty()
+        details.flags = marrow.CONTAINER_INFO_HAS_CUSTOM_DATA
+        marrow.sim_set_item_container(sim, mark, details, [], "")
+        marrow.sim_set_item_container(sim, child, details, [], "")
+        bag_fixture(sim, tool, child, 1u32, 0u32)
+        let .Some(packed) = bag_action(sim, bag_click(mark, tool, child, 1u32)) else { assert false; return }
+        assert packed.self_item_hash == tc_hash("knapsack") && packed.self_count == 1u32
+        assert packed.self_meta_id != mark && packed.other_item_hash == 0u64 && packed.other_count == 0u32
+        let rows = [marrow.container_slot_empty(); 27]
+        assert knapsack_read(packed.self_meta_id, mut rows) == .Some(1u64)
+        assert rows[0u64].item_hash == tool && rows[0u64].meta_id == child
+        let transfer = bag_click(packed.self_meta_id, 0u64, 0u32, 0u32)
+        transfer.player_id = 2u32
+        let .Some(taken) = bag_action(sim, transfer) else { assert false; return }
+        assert taken.other_item_hash == tool && taken.other_meta_id == child && taken.other_count == 1u32
+        assert taken.self_meta_id != 0u32 && taken.self_meta_id != META_INVALID
+        assert marrow.WorldRead.item_container_slots(taken.self_meta_id, 0u32, mut rows) == 0u32
+        let kept = std.sync.Shared.with_mutex<marrow.SimState, bool>(sim, |mut st: marrow.SimState| -> bool {
+            let .Some(data) = st.world_ops.interned_snbt.get_view(taken.self_meta_id) else { return false }
+            data.contains("maker")
+        })
+        assert kept
+    }
+}
+
+test "Knapsack holds twenty seven whole stacks and shows the next withdrawal" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    provide { marrow.SimHost(sim) } {
+        defer reset_live_state()
+        let item = full_hash("minecraft:stone")
+        bag_fixture(sim, item, 0u32, 64u32, 0u32)
+        let meta = 0u32
+        let i = 1u32
+        while i <= 27u32 {
+            let .Some(added) = bag_action(sim, bag_click(meta, item, 0u32, i)) else { assert false; return }
+            assert added.other_count == 0u32
+            meta = added.self_meta_id
+            i += 1u32
+        }
+        assert bag_action(sim, bag_click(meta, item, 0u32, 1u32)).is_none()
+        let ctx = marrow.tooltip_context_empty()
+        ctx.item_hash = tc_hash("knapsack")
+        ctx.meta_id = meta
+        ctx.count = 1u32
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut st: marrow.SimState| {
+            marrow.sim_set_tooltip_context(mut st, .Some(ctx))
+        })
+        on_item_tooltip()
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut st: marrow.SimState| {
+            assert st.tooltip.components.len() == 1u64 && st.tooltip.lines.len() == 1u64
+            assert (st.tooltip.suppress_mask & marrow.TOOLTIP_SUPPRESS_CONTAINER) != 0u32
+            let cmds = st.tooltip.components[0u64].cmds.view_of()
+            let off = 0u64
+            let icons = 0u32
+            while off < cmds.len() {
+                let .Some((cmd, end)) = marrow.decode_tooltip_cmd_at(cmds, off) else { assert false; return }
+                if cmd.op == marrow.TOOLTIP_CMD_ITEM {
+                    icons += 1u32
+                    assert cmd.item_hash == item && cmd.count == icons
+                    if icons == 27u32 { assert cmd.x == 145i32 && cmd.y == 37i32 }
+                }
+                off = end
+            }
+            assert icons == 27u32
+        })
+        while i > 1u32 {
+            i -= 1u32
+            let .Some(taken) = bag_action(sim, bag_click(meta, 0u64, 0u32, 0u32)) else { assert false; return }
+            assert taken.other_count == i && taken.other_item_hash == item && taken.other_meta_id == 0u32
+            meta = taken.self_meta_id
+        }
+        assert meta == 0u32
+        assert bag_action(sim, bag_click(meta, 0u64, 0u32, 0u32)).is_none()
+    }
+}
+
+test "Knapsack rejects disallowed storage and never rewrites uncertain containers" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    provide { marrow.SimHost(sim) } {
+        defer reset_live_state()
+        let item = full_hash("example:carrier")
+        let c = bag_click(0u32, item, 0u32, 1u32)
+        assert bag_action(sim, c).is_none()
+        bag_fixture(sim, item, 0u32, 16u32, marrow.ITEM_FLAG_NO_CONTAINER_NEST)
+        assert bag_action(sim, c).is_none()
+        bag_fixture(sim, item, 0u32, 16u32, 0u32)
+        assert bag_action(sim, bag_click(0u32, item, 0u32, 17u32)).is_none()
+        assert bag_action(sim, bag_click(0u32, tc_hash("knapsack"), 0u32, 1u32)).is_none()
+        assert bag_action(sim, bag_click(99u32, item, 0u32, 1u32)).is_none()
+        let info = marrow.item_container_info_empty()
+        info.flags = marrow.CONTAINER_INFO_HAS_CONTAINER
+        info.slot_count = 28u32
+        let row = marrow.container_slot_empty()
+        row.item_hash = item
+        row.slot = 27u16
+        row.count = 1u32
+        marrow.sim_set_item_container(sim, 70u32, info, [row], "")
+        assert bag_action(sim, bag_click(70u32, item, 0u32, 1u32)).is_none()
+        info.slot_count = 27u32
+        row.slot = 8u16
+        marrow.sim_set_item_container(sim, 71u32, info, [row, row], "")
+        assert bag_action(sim, bag_click(71u32, 0u64, 0u32, 0u32)).is_none()
+        marrow.sim_set_item_container(sim, 72u32, info, [row], "example:hidden")
+        bag_fixture(sim, item, 72u32, 1u32, 0u32)
+        assert bag_action(sim, bag_click(0u32, item, 72u32, 1u32)).is_none()
+        assert bag_action(sim, bag_click(72u32, 0u64, 0u32, 0u32)).is_none()
+        c.action = marrow.CLICK_ACTION_PRIMARY
+        assert bag_action(sim, c).is_none()
+        c.action = marrow.CLICK_ACTION_SECONDARY
+        c.self_count = 2u32
+        assert bag_action(sim, c).is_none()
+        c.self_count = 1u32
+        c.flags = marrow.STACK_CLICK_FLAG_SELF_IN_SLOT
+        assert bag_action(sim, c).is_none()
+    }
+}
+
+test "Knapsack carried on the cursor honors the destination slot limit" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    provide { marrow.SimHost(sim) } {
+        defer reset_live_state()
+        let item = full_hash("minecraft:carrot")
+        bag_fixture(sim, item, 0u32, 64u32, 0u32)
+        let c = bag_click(0u32, item, 0u32, 11u32)
+        c.flags = marrow.STACK_CLICK_FLAG_ALLOW_MOD
+        c.kind = marrow.STACK_CLICK_ON_OTHER
+        let .Some(added) = bag_action(sim, c) else { assert false; return }
+        c.self_meta_id = added.self_meta_id
+        c.other_count = 0u32
+        c.other_item_hash = 0u64
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut st: marrow.SimState| {
+            let slots = Vec.new<marrow.ServerMenuSlot>()
+            let dst = marrow.server_menu_slot_empty()
+            dst.flags = marrow.MENU_SLOT_FLAG_ACTIVE | marrow.MENU_SLOT_FLAG_PLAYER_INV
+            dst.max_stack = 1u16
+            slots.push(dst)
+            dst.max_stack = 64u16
+            slots.push(dst)
+            marrow.sim_set_server_menu(mut st, marrow.SimServerMenu {
+                player_id: 1u32, player_can_mutate: true,
+                info: marrow.ServerMenuInfo {
+                    container_id: 0i32, state_id: 1i32, slot_count: 2u32,
+                    flags: marrow.SERVER_MENU_FLAG_STILL_VALID | marrow.SERVER_MENU_FLAG_IS_INV_MENU, menu_type_hash: 0u64,
+                },
+                texts: ["Inventory", "InventoryMenu", "Inventory"], slots: move slots, may_place_deny: [],
+            })
+        })
+        assert bag_action(sim, c).is_none()
+        c.slot_index = 1i32
+        let .Some(taken) = bag_action(sim, c) else { assert false; return }
+        assert taken.other_item_hash == item && taken.other_count == 11u32 && taken.self_meta_id == 0u32
+    }
+}
