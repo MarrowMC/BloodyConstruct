@@ -1,0 +1,94 @@
+namespace tinkersconstruct
+
+priv fn has_boot_trail(cat: TcCatalog, ti: u16, td: ToolData) -> bool {
+    tool_mod_level(cat, ti, td, cat.m_glowing) > 0u8
+        || tool_mod_level(cat, ti, td, find_mod_or_none(cat.mod_by_hash, "snowdrift")) > 0u8
+        || tool_mod_level(cat, ti, td, find_mod_or_none(cat.mod_by_hash, "flamewake")) > 0u8
+}
+
+priv fn foot_cell(dim: i32, at: marrow.Vec3d) -> Option<BlockCoord> {
+    if !std.f64.is_finite(at.x) || !std.f64.is_finite(at.y) || !std.f64.is_finite(at.z) { return .None }
+    if at.x < -30000000.0f64 || at.x > 30000000.0f64 || at.z < -30000000.0f64 || at.z > 30000000.0f64
+        || at.y < -30000000.0f64 || at.y > 30000000.0f64 { return .None }
+    .Some(BlockCoord.new(dim, floor_f64_i32(at.x), floor_f64_i32(at.y + 0.5f64), floor_f64_i32(at.z)))
+}
+
+priv fn trail_radius(rank: u8, expanded: u8, base: f64) -> f64 {
+    if rank == 0u8 { return 0.0f64 }
+    std.num.min(16.0f64, base + rank.to_f64() + expanded.to_f64())
+}
+
+// Movement arms no timers. Re-read the boots at a block crossing, since a
+// player may have unequipped or broken them since the last trait refresh.
+priv fn leave_trail(mut st: TcLiveState, pid: u32, center: BlockCoord, at: marrow.Vec3d) needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite } {
+    let .Some(v) = marrow.WorldRead.player_vitals(pid) else { return }
+    if v.health <= 0.0f32 || (v.flags & (marrow.PLAYER_FLAG_ON_GROUND | marrow.PLAYER_FLAG_DEAD)) != marrow.PLAYER_FLAG_ON_GROUND { return }
+    let creative = v.game_mode == marrow.GAME_MODE_CREATIVE
+    if !creative && v.game_mode != marrow.GAME_MODE_SURVIVAL { return }
+    let boots = sh_to_stack(st.cat, marrow.WorldRead.player_slot_get(pid, 36u16))
+    let .Some(ti) = st.cat.tool_by_hash.lookup(boots.item_hash) else { return }
+    let td = read_tool_meta(st.cat, ti, boots.meta_id)
+    if boots.count != 1i32 || !active_armor_piece(st.cat, ti, td, 36u16) { return }
+    let expanded = tool_mod_level(st.cat, ti, td, st.cat.m_expanded)
+    let snow = trail_radius(tool_mod_level(st.cat, ti, td, find_mod_or_none(st.cat.mod_by_hash, "snowdrift")), expanded, 0.5f64)
+    let fire = trail_radius(tool_mod_level(st.cat, ti, td, find_mod_or_none(st.cat.mod_by_hash, "flamewake")), expanded, 1.5f64)
+    let glow = trail_radius(tool_mod_level(st.cat, ti, td, st.cat.m_glowing), expanded, 2.0f64)
+    let width = floor_f64_i32(std.num.max(snow, std.num.max(fire, glow)))
+    if width == 0i32 { return }
+    let flakes = if snow > 0.0f64 { marrow.WorldRead.block_state_id("minecraft:snow[layers=1]") ?? 0u32 } else { 0u32 }
+    let dy = center.y.to_f64() + 0.5f64 - at.y
+    let z = -width
+    while z <= width && !td.broken {
+        let dz = (center.z + z).to_f64() + 0.5f64 - at.z
+        let x = -width
+        while x <= width && !td.broken {
+            let p = center.offset(x, 0i32, z)
+            x += 1i32
+            let dx = p.x.to_f64() + 0.5f64 - at.x
+            let d = dx * dx + dy * dy + dz * dz
+            if d >= snow * snow && d >= fire * fire && d >= glow * glow { continue }
+            if !mining_loaded(p) || marrow.WorldRead.get_block(p.dim, p.x, p.y, p.z) != 0u32 || st.world.find(p).is_some() { continue }
+            if !marrow.WorldRead.player_may_interact(pid, p.dim, p.x, p.y, p.z) { continue }
+            let edit = FieldEdit { pos: p, before: 0u32, after: flakes, seed: 0u64 }
+            if d < snow * snow && supported_placement(p, flakes) {
+                if set_field(edit, false) { invalidate_vessels(mut st.world, p) }
+                continue
+            }
+            if d < fire * fire {
+                if surface_fire(p) is .Some(flame) {
+                    edit.after = flame
+                    if !apply_field_edit(mut st, edit, pid, 36u16, ti, mut boots, mut td, 1i32, false, creative) { return }
+                    play_snd(p, "minecraft:item.flintandsteel.use", 1.0f32, 1.0f32)
+                    continue
+                }
+            }
+            if d < glow * glow {
+                let (light, _) = marrow.WorldRead.light_at(p.dim, p.x, p.y, p.z)
+                if light >= 3u8 { continue }
+                let .Some(state) = glow_target(p, 1u8) else { continue }
+                edit.after = state
+                if !apply_field_edit(mut st, edit, pid, 36u16, ti, mut boots, mut td, 5i32, false, creative) { return }
+                play_snd(p, "minecraft:block.wool.place", 1.0f32, 1.0f32)
+                // Allow one light per step while the light engine catches up.
+                glow = 0.0f64
+                if snow == 0.0f64 && fire == 0.0f64 { return }
+            }
+        }
+        z += 1i32
+    }
+}
+
+priv fn tick_boot_trails(mut st: TcLiveState) needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite } {
+    if st.trail_cells.is_empty() || st.save_blocked { return }
+    let i = 0u64
+    while i < st.players.len() {
+        let pid = st.players[i]
+        i += 1u64
+        let .Some(last) = st.trail_cells.lookup(pid) else { continue }
+        let at = marrow.WorldRead.player_pos(pid)
+        let .Some(next) = foot_cell(marrow.WorldRead.player_dim(pid), at) else { continue }
+        if next == last { continue }
+        st.trail_cells.insert(pid, next)
+        if next.dim == last.dim { leave_trail(mut st, pid, next, at) }
+    }
+}
