@@ -1,0 +1,223 @@
+namespace tinkersconstruct
+
+/// A quote holds material identities until collection. The client never supplies
+/// component handles or decides how much stock to consume.
+@derive(Copy, Eq)
+pub enum BuilderDetail {
+    Plain
+    Part {
+        index: u16
+        material: u16
+        quality: u8
+    }
+    Stencil { index: u16 }
+    Design { index: u16 }
+}
+
+@derive(Copy, Eq)
+pub struct BuilderProduct {
+    pub item_hash: u64
+    pub count: i32
+    pub detail: BuilderDetail
+}
+
+@budget(max_heap_allocs: 0)
+priv fn product(item: u64, count: i32, detail: BuilderDetail) -> BuilderProduct {
+    BuilderProduct { item_hash: item, count, detail }
+}
+
+pub fn BuilderProduct.stack(p: BuilderProduct, cat: TcCatalog) -> TcStack needs { marrow.WorldWrite } {
+    if p.item_hash == 0u64 || p.count <= 0i32 { return TcStack.empty() }
+    let mid = match p.detail {
+        .Plain => { return TcStack.new(p.item_hash, 0u32, cat.max_stack_of(p.item_hash), p.count) },
+        .Design { index } => intern_stencil(cat.tools[index.to_u64()].item_hash, cat.tools[index.to_u64()].name),
+        .Stencil { index } => intern_stencil(cat.parts[index.to_u64()].item_hash, cat.parts[index.to_u64()].name),
+        .Part { index, material, quality } => intern_part_meta_quality(cat, index, material, quality),
+    }
+    if mid == 0u32 || mid == META_INVALID { return TcStack.empty() }
+    TcStack.new(p.item_hash, mid, cat.max_stack_of(p.item_hash), p.count)
+}
+
+@derive(Copy, Eq)
+pub struct PartBuilderEval {
+    pub ok: bool
+    pub output: BuilderProduct
+    pub leftover: BuilderProduct
+    pub cons_pattern: i32
+    pub cons_mat: i32
+}
+
+@budget(max_heap_allocs: 0)
+priv fn builder_plan(output: BuilderProduct, pattern: i32, material: i32) -> PartBuilderEval {
+    PartBuilderEval {
+        ok: output.item_hash != 0u64 && output.count > 0i32, output, leftover: product(0u64, 0i32, .Plain),
+        cons_pattern: pattern, cons_mat: material,
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn no_build() -> PartBuilderEval {
+    builder_plan(product(0u64, 0i32, .Plain), 0i32, 0i32)
+}
+
+/// Static shapes are grouped once at catalog load. Recycling depends on the
+/// materials of the actual piece of equipment in the second slot.
+@derive(Copy)
+pub struct BuilderMenu {
+    pub count: u64
+    pub group: Option<u64>
+    pub recovery: Option<Recovery>
+}
+
+@budget(max_heap_allocs: 0)
+pub fn builder_menu(cat: TcCatalog, pattern: TcStack) -> BuilderMenu {
+    let key = if pattern.is_empty() { tc_hash("pattern") } else { pattern.item_hash }
+    let group = cat.builder_groups.lookup(key)
+    let shapes = if key == tc_hash("pattern") { cat.part_builder.len() } else { 0u64 }
+    let fixed = if group is .Some(g) { cat.builder_items[g].len() } else { 0u64 }
+    BuilderMenu { count: shapes + fixed, group, recovery: .None }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn BuilderMenu.fixed(menu: BuilderMenu, cat: TcCatalog, slot: u64) -> Option<ItemPartRecipe> {
+    let .Some(g) = menu.group else { return .None }
+    let start = menu.count - cat.builder_items[g].len()
+    if slot < start || slot >= menu.count { return .None }
+    .Some(cat.builder_items[g][slot - start])
+}
+
+@budget(max_heap_allocs: 0)
+pub fn ItemPartRecipe.units(r: ItemPartRecipe, cat: TcCatalog) -> i32 {
+    if r.shape != IDX_NONE_U16 { cat.parts[r.shape.to_u64()].cost } else { r.cost }
+}
+
+priv fn builder_choices(cat: TcCatalog, node: TcNode) -> BuilderMenu needs { marrow.WorldRead } {
+    let pat = node.items[0u64]
+    if pat.item_hash == tc_hash("venom_bottle") {
+        let r = recoverable_parts(cat, node.items[1u64])
+        return BuilderMenu { count: r.shapes, group: .None, recovery: .Some(r) }
+    }
+    builder_menu(cat, pat)
+}
+
+@budget(max_heap_allocs: 0)
+pub fn BuilderMenu.icon(menu: BuilderMenu, cat: TcCatalog, slot: u64) -> u64 {
+    if slot >= menu.count { return 0u64 }
+    if menu.recovery is .Some(r) { return r.parts[r.indices[slot]].item_hash }
+    if menu.fixed(cat, slot) is .Some(r) { return r.result_hash }
+    cat.part_builder[slot].result_hash
+}
+
+pub fn BuilderMenu.description(menu: BuilderMenu, cat: TcCatalog, slot: u64) -> str {
+    if menu.recovery is .Some(r) {
+        if r.parts[r.indices[slot]].detail is .Part { index, material, quality } {
+            return "Recover ${cat.materials[material.to_u64()].name} ${cat.parts[index.to_u64()].name}"
+        }
+        return "Recover ingredient".clone()
+    }
+    if menu.fixed(cat, slot) is .Some(recipe) {
+        if recipe.material != IDX_NONE_U16 { return "Needs ${recipe.units(cat)} ${cat.materials[recipe.material.to_u64()].name}" }
+        return "Makes ${recipe.result_count}"
+    }
+    "Cost: ${cat.part_builder[slot].cost}"
+}
+
+@budget(max_heap_allocs: 0)
+pub fn eval_part_builder(cat: TcCatalog, pat: TcStack, mat: TcStack, sel_idx: u32) -> PartBuilderEval {
+    if pat.is_empty() { return no_build() }
+    let slot = sel_idx.to_u64()
+    let menu = builder_menu(cat, pat)
+    if slot >= menu.count { return no_build() }
+    let fixed = menu.fixed(cat, slot)
+    if fixed is .Some(r) && r.material == IDX_NONE_U16 {
+        return builder_plan(product(r.result_hash, r.result_count, .Plain), 1i32, 0i32)
+    }
+    if mat.is_empty() { return no_build() }
+    let .Some(i) = cat.mat_item_by_hash.lookup(mat.item_hash) else { return no_build() }
+    let stock = cat.mat_items[i.to_u64()]
+    let cost = 0i32
+    let plan = no_build()
+    if fixed is .Some(r) {
+        if stock.mat_idx != r.material { return no_build() }
+        cost = r.units(cat)
+        let payment = if pat.item_hash == tc_hash("pattern") { 1i32 } else { 0i32 }
+        plan = builder_plan(product(r.result_hash, r.result_count, .Plain), payment, 0i32)
+    } else {
+        let shape = cat.part_builder[slot]
+        if !cat.accepts_part(stock.mat_idx, shape.part_idx) || (cat.materials[stock.mat_idx.to_u64()].flags & 1u32) == 0u32 { return no_build() }
+        cost = shape.cost
+        let part = product(shape.result_hash, shape.result_count, .Part { index: shape.part_idx, material: stock.mat_idx, quality: 0u8 })
+        plan = builder_plan(part, 1i32, 0i32)
+    }
+    let batches = (cost + stock.value - 1i32) / stock.value
+    plan.cons_mat = batches * stock.needed
+    if mat.count < plan.cons_mat { return no_build() }
+    let spare = batches * stock.value - cost
+    if spare > 0i32 && stock.leftover_hash != 0u64 {
+        plan.leftover = product(stock.leftover_hash, spare * std.num.max(1i32, stock.leftover_count), .Plain)
+    }
+    plan
+}
+
+/// An attached station adds stencil cutting. Stored and loose stencils use
+/// the same quote as a blank, so neither can bypass casting or reduce its cost.
+pub fn quote_builder(cat: TcCatalog, w: TcWorld, ni: u64) -> PartBuilderEval needs { marrow.WorldRead } {
+    let pat = w.nodes[ni].items[0u64]
+    let mat = w.nodes[ni].items[1u64]
+    let sel = w.nodes[ni].sel_idx
+    let blank = tc_hash("pattern")
+    if pat.item_hash == tc_hash("venom_bottle") {
+        return recoverable_parts(cat, mat).quote(sel.to_u64(), w.rng)
+    }
+    if !pat.is_empty() && pat.item_hash != blank { return eval_part_builder(cat, pat, mat, sel) }
+    let reusable = pat.is_empty() || pat.meta_id != 0u32
+    if pat.is_empty() {
+        if mat.is_empty() || sel.to_u64() >= cat.part_builder.len() { return no_build() }
+        if !workshop_has_stencil(w, w.nodes[ni].pos, cat.part_builder[sel.to_u64()].result_hash) { return no_build() }
+    } else if reusable {
+        let .Some(idx) = builder_shape(cat, stencil_key(pat)) else { return no_build() }
+        sel = idx
+    } else if mat.is_empty() {
+        if sel.to_u64() >= cat.part_builder.len() || !can_cut_stencil(w, w.nodes[ni].pos) { return no_build() }
+        let index = cat.part_builder[sel.to_u64()].part_idx
+        return builder_plan(product(blank, 1i32, .Stencil { index }), 1i32, 0i32)
+    } else if design_for_ingredient(cat, mat.item_hash) is .Some(index) {
+        if !can_cut_stencil(w, w.nodes[ni].pos) { return no_build() }
+        return builder_plan(product(blank, 1i32, .Design { index }), 1i32, 0i32)
+    }
+    let result = eval_part_builder(cat, TcStack.new(blank, 0u32, 64u16, 1i32), mat, sel)
+    if reusable { result.cons_pattern = 0i32 }
+    result
+}
+
+/// Resolve both products before changing the cursor, inventory or workshop.
+/// The caller has already checked the session, selection and input snapshots.
+priv fn collect_builder(mut st: TcLiveState, ni: u64, mut inv: [TcStack; 36], mut dirty: u64,
+    mut cursor: TcStack, action: u8, mut drops: Vec<TcStack>) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    let plan = quote_builder(st.cat, st.world, ni)
+    if !plan.ok { return false }
+    let out = st.screen.station_preview
+    if out.item_hash != plan.output.item_hash || out.count != plan.output.count { return false }
+    let spare = plan.leftover.stack(st.cat)
+    if plan.leftover.item_hash != 0u64 && spare.is_empty() { return false }
+    if !receive_result(mut inv, mut dirty, mut cursor, out, action) { return false }
+    let pattern = st.world.nodes[ni].items[0u64]
+    let stock = st.world.nodes[ni].items[1u64]
+    let left = pattern.with_count(pattern.count - plan.cons_pattern)
+    if pattern.item_hash == tc_hash("venom_bottle") {
+        let _ = rng_next(mut st.world.rng)
+        let glass = TcStack.new(full_hash("minecraft:glass_bottle"), 0u32, 64u16, 1i32)
+        if left.is_empty() { left = glass }
+        else if !inv_insert(mut inv, glass, mut dirty).is_empty() { drops.push(glass) }
+    }
+    st.world.nodes[ni].items[0u64] = left
+    st.world.nodes[ni].items[1u64] = stock.with_count(stock.count - plan.cons_mat)
+    if !spare.is_empty() {
+        let old = st.world.nodes[ni].items[2u64]
+        if old.is_empty() { st.world.nodes[ni].items[2u64] = spare }
+        else if old.same_kind(spare) && old.count + spare.count <= old.max_stack.to_i32() {
+            st.world.nodes[ni].items[2u64] = old.with_count(old.count + spare.count)
+        } else { drops.push(spare) }
+    }
+    true
+}
