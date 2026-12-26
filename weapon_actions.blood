@@ -1,0 +1,65 @@
+namespace tinkersconstruct
+
+/// Grounded movement belongs to the equipment family. Pack derivatives inherit
+/// the direction, strength in hundredths of a block per tick and recovery time.
+@derive(Copy, Eq)
+pub struct WeaponDash {
+    pub direction: i32
+    pub speed: u16
+    pub ticks: u16
+}
+
+pub fn WeaponDash.for_family(id: str) -> WeaponDash {
+    if id == "longsword" { return WeaponDash { direction: 1i32, speed: 120u16, ticks: 30u16 } }
+    if id == "rapier" { return WeaponDash { direction: -1i32, speed: 95u16, ticks: 20u16 } }
+    WeaponDash { direction: 0i32, speed: 0u16, ticks: 0u16 }
+}
+
+pub fn WeaponDash.set(mut dash: WeaponDash, field: str, n: u64) -> bool {
+    if dash.direction == 0i32 { return false }
+    if field == "dash_speed" && n <= 200u64 { dash.speed = n.to_u16(); return true }
+    if field == "dash_cooldown_ticks" && n >= 5u64 && n <= 1200u64 { dash.ticks = n.to_u16(); return true }
+    false
+}
+
+pub fn WeaponDash.hint(dash: WeaponDash, requirement: str) -> str {
+    if dash.speed == 0u16 || !requirement.is_empty() { return requirement.clone() }
+    let action = if dash.direction > 0i32 { "lunge" } else { "retreat" }
+    "Use on ground to ${action}. Recover in ${dash.ticks} ticks."
+}
+
+/// Ignore pitch. Looking straight up must never turn a dash into a jump.
+@budget(max_heap_allocs: 0)
+priv fn dash_vector(dash: WeaponDash, vit: marrow.PlayerVitals, yaw: f32) -> Option<(f32, f32)> {
+    let blocked = marrow.PLAYER_FLAG_FLYING | marrow.PLAYER_FLAG_FALL_FLYING
+        | marrow.PLAYER_FLAG_SWIMMING | marrow.PLAYER_FLAG_IN_WATER | marrow.PLAYER_FLAG_IN_LAVA
+        | marrow.PLAYER_FLAG_ON_CLIMBABLE | marrow.PLAYER_FLAG_SLEEPING | marrow.PLAYER_FLAG_DEAD
+        | marrow.PLAYER_FLAG_FULLY_FROZEN | marrow.PLAYER_FLAG_JUMPING
+    if dash.speed == 0u16 || !std.f32.is_finite(yaw) || vit.health <= 0.0f32
+        || vit.game_mode == marrow.GAME_MODE_SPECTATOR || vit.vehicle.bits != 0u64
+        || (vit.flags & (blocked | marrow.PLAYER_FLAG_ON_GROUND)) != marrow.PLAYER_FLAG_ON_GROUND { return .None }
+    let rad = yaw.to_f64() * 0.017453292519943295f64
+    let scale = dash.direction.to_f64() * dash.speed.to_f64() / 100.0f64
+    .Some(((-std.f64.sin(rad) * scale).to_f32(), (std.f64.cos(rad) * scale).to_f32()))
+}
+
+/// Vanilla supplies the item cooldown and HUD. The server also checks the
+/// player's last accepted dash to prevent chaining different stacks or hands.
+priv fn try_weapon_dash(mut st: TcLiveState, pid: u32, held: TcStack) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    let .Some(ti) = st.cat.tool_by_hash.lookup(held.item_hash) else { return false }
+    let dash = st.cat.tools[ti.to_u64()].dash
+    if dash.speed == 0u16 || (st.dash_ready.lookup(pid) ?? 0u64) > st.server_tick { return false }
+    if marrow.WorldRead.player_item_cooldown(pid, held.item_hash) > 0.0f32 { return false }
+    let .Some(vitals) = marrow.WorldRead.player_vitals(pid) else { return false }
+    let .Some((_, yaw, _)) = marrow.WorldRead.player_pose(pid) else { return false }
+    let .Some((x, z)) = dash_vector(dash, vitals, yaw) else { return false }
+    let td = read_tool_meta(st.cat, ti, held.meta_id)
+    if td.broken || td.unreadable || tool_has_missing_ids(td) { return false }
+    if !marrow.WorldWrite.player_set_item_cooldown(pid, held.item_hash, dash.ticks.to_i32()) { return false }
+    if !marrow.player_add_impulse(pid, x, 0.0f32, z) {
+        let _ = marrow.WorldWrite.player_set_item_cooldown(pid, held.item_hash, 0i32)
+        return false
+    }
+    st.dash_ready.insert(pid, st.server_tick + dash.ticks.to_u64())
+    true
+}

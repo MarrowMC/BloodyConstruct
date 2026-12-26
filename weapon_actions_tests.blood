@@ -1,0 +1,116 @@
+namespace tinkersconstruct
+
+test "Blade actions use unique station recipes, layered previews, repair, marks and modifier costs" {
+    let cat = TcCatalog.build()
+    let ids = ["longsword", "rapier"]
+    let i = 0u64
+    while i < 2u64 {
+        let .Some(ti) = cat.tool_by_hash.lookup(tc_hash(ids[i])) else { assert false; return }
+        let tool = cat.tools[ti.to_u64()]
+        let j = 0u64
+        while j < cat.tools.len() {
+            if j != ti.to_u64() { assert !same_station_recipe(tool, cat.tools[j]) }
+            j += 1u64
+        }
+        let td = ToolData.default_for(cat, ti)
+        let .Ok(quote) = quote_guide(cat, TcConfig.defaults(), ti, td.mats, true) else { assert false; return }
+        assert quote.anvil == (i == 0u64)
+        assert quote.plan.row_count() == 4u64 && quote.layers.len() >= 3u64
+        assert !quote.plan.note.is_empty()
+        td.mark = 0x8000000000000001u64
+        assert tool_add_mod(mut td, cat.m_haste, 1u8)
+        td.damage = 7i32
+        assert repair_tool(cat, ti, mut td, 7i32) == 7i32
+        let .Some(saved) = decode_tool_bytes(cat, encode_tool_bytes(cat, td).view_of()) else { assert false; return }
+        assert saved.mark == td.mark && saved.damage == 0i32 && saved.mods[0u64].mod_idx == cat.m_haste
+        i += 1u64
+    }
+}
+
+test "Blade actions move only along grounded yaw and never grant flight" {
+    let vit = marrow.player_vitals_empty()
+    vit.health = 20.0f32
+    vit.game_mode = marrow.GAME_MODE_SURVIVAL
+    let forward = WeaponDash.for_family("longsword")
+    let back = WeaponDash.for_family("rapier")
+    assert dash_vector(forward, vit, 0.0f32) is .None
+    vit.flags = marrow.PLAYER_FLAG_ON_GROUND
+    let .Some((x, z)) = dash_vector(forward, vit, 90.0f32) else { assert false; return }
+    assert x == -1.2f32 && z < 0.0001f32 && z > -0.0001f32
+    let .Some((rx, rz)) = dash_vector(back, vit, 0.0f32) else { assert false; return }
+    assert rx == 0.0f32 && rz == -0.95f32
+    vit.flags |= marrow.PLAYER_FLAG_FLYING
+    assert dash_vector(back, vit, 0.0f32) is .None
+    vit.flags = marrow.PLAYER_FLAG_ON_GROUND | marrow.PLAYER_FLAG_ON_CLIMBABLE
+    assert dash_vector(forward, vit, 0.0f32) is .None
+}
+
+test "Blade actions share recovery across stacks, reject broken gear and trigger the native sweep" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let _ = marrow.sim_add_player(sim, 1u32, 0i32, marrow.Vec3d { x: 0.5, y: 64.0, z: 0.5 })
+    let vit = marrow.player_vitals_empty()
+    vit.health = 20.0f32
+    vit.game_mode = marrow.GAME_MODE_SURVIVAL
+    vit.flags = marrow.PLAYER_FLAG_ON_GROUND
+    marrow.sim_set_player_vitals(sim, 1u32, .Some(vit))
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        on_init()
+        let .Some(lease) = hk_claim() else { assert false; return }
+        let sl = std.Box.view_of_mut<TcLiveState>(mut lease.value)
+        let .Some(ti) = sl[0u64].cat.tool_by_hash.lookup(tc_hash("longsword")) else { assert false; return }
+        let td = ToolData.default_for(sl[0u64].cat, ti)
+        let blade = TcStack.new(tc_hash("longsword"), intern_tool_meta(sl[0u64].cat, ti, td), 1u16, 1i32)
+        td.broken = true
+        let damaged = TcStack.new(blade.item_hash, intern_tool_meta(sl[0u64].cat, ti, td), 1u16, 1i32)
+        assert !try_weapon_dash(mut sl[0u64], 1u32, damaged)
+        assert marrow.WorldRead.player_item_cooldown(1u32, blade.item_hash) == 0.0f32
+        assert marrow.WorldWrite.set_player_slot(1u32, 0u16, stack_to_sh(blade))
+        marrow.state_release<std.Box<TcLiveState>>(move lease)
+        let ev = marrow.event_context_empty()
+        ev.player_id = 1u32
+        ev.item_hash = blade.item_hash
+        marrow.sim_set_event_context(sim, ev)
+        on_item_action()
+        assert marrow.WorldRead.player_item_cooldown(1u32, blade.item_hash) == 1.0f32
+        let moved = std.sync.Shared.with_mutex<marrow.SimState, bool>(sim, |mut state: marrow.SimState| -> bool {
+            let p = state.players[0u64]
+            p.move_flags == marrow.MOVE_ADD_IMPULSE && p.thrust_y == 0.0f32 && p.thrust_z == 1.2f32
+        })
+        assert moved
+        let .Some(next) = hk_claim() else { assert false; return }
+        let state = std.Box.view_of_mut<TcLiveState>(mut next.value)
+        let second = TcStack.new(tc_hash("rapier"), 0u32, 1u16, 1i32)
+        state[0u64].server_tick += 29u64
+        assert !try_weapon_dash(mut state[0u64], 1u32, second)
+        state[0u64].server_tick += 1u64
+        assert !try_weapon_dash(mut state[0u64], 1u32, blade)
+        assert try_weapon_dash(mut state[0u64], 1u32, second)
+        assert marrow.WorldRead.player_item_cooldown(1u32, second.item_hash) == 1.0f32
+        marrow.state_release<std.Box<TcLiveState>>(move next)
+        reset_live_state()
+    }
+}
+
+test "Blade actions accept equipment overrides and reject unsafe recovery" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    marrow.sim_push_data_resource(sim, marrow.DATA_DOMAIN_SERVER, "field:bloodyconstruct/equipment/lunge.json",
+        "{\"id\":\"tconstruct:longsword\",\"dash_speed\":0}")
+    marrow.sim_push_data_resource(sim, marrow.DATA_DOMAIN_SERVER, "field:bloodyconstruct/equipment/step.json",
+        "{\"id\":\"tconstruct:rapier\",\"dash_speed\":60,\"dash_cooldown_ticks\":42}")
+    provide { marrow.SimHost(sim) } {
+        let .Ok(cat) = load_material_catalog() else { assert false; return }
+        let .Some(ti) = cat.tool_by_hash.lookup(tc_hash("rapier")) else { assert false; return }
+        let .Some(li) = cat.tool_by_hash.lookup(tc_hash("longsword")) else { assert false; return }
+        assert cat.tools[li.to_u64()].dash.speed == 0u16
+        assert cat.tools[ti.to_u64()].dash.speed == 60u16
+        let .Ok(quote) = quote_guide(cat, TcConfig.defaults(), ti, cat.tools[ti.to_u64()].def_mats, false) else { assert false; return }
+        assert quote.plan.note.contains("42 ticks")
+        marrow.sim_push_data_resource(sim, marrow.DATA_DOMAIN_SERVER, "field:bloodyconstruct/equipment/bad.json",
+            "{\"id\":\"tconstruct:longsword\",\"dash_cooldown_ticks\":0}")
+        let .Err(reason) = load_material_catalog() else { assert false; return }
+        assert reason.contains("dash_cooldown_ticks")
+    }
+}

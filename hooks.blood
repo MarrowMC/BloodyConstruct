@@ -74,6 +74,8 @@ pub struct TcLiveState {
     pub pending_inv: Vec<PendingInv>
     /// Per-player C2S rate limiters.
     pub rate: Vec<RateSlot>
+    /// Shared recovery window across hands, stacks and weapon families.
+    pub dash_ready: Map<u32, u64>
     /// Integrated-server C2S queue when `Net.send_server` returns `false`.
     pub local_c2s: Vec<(u32, TcC2s)>
     /// Coordinates undergoing internal `set_block` updates (suppresses recursive `on_block_place`).
@@ -135,6 +137,7 @@ pub fn TcLiveState.new_boxed() -> std.Box<TcLiveState> {
         local_pid: 0u32,
         pending_inv: Vec.new<PendingInv>(),
         rate: Vec.new<RateSlot>(),
+        dash_ready: Map.new<u32, u64>(),
         local_c2s: Vec.new<(u32, TcC2s)>(),
         suppress_pos: Vec.new<BlockCoord>(),
         in_aoe: false,
@@ -1423,6 +1426,7 @@ pub fn on_player_leave() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrit
     let .Some(lease) = hk_claim() else { return }
     defer marrow.state_release<std.Box<TcLiveState>>(move lease)
     let sl: [TcLiveState] = std.Box.view_of_mut<TcLiveState>(mut lease.value)
+    let _ = sl[0u64].dash_ready.remove(ev.player_id)
     practice_leave(mut sl[0u64], ev.player_id)
     if sl[0u64].screen.kind == .Node && sl[0u64].screen.player_id == ev.player_id {
         close_screen_server(mut sl[0u64])
@@ -2166,7 +2170,7 @@ pub fn on_block_interact() needs { marrow.Core, marrow.WorldRead, marrow.WorldWr
     }
 }
 
-/// Handles in-air item use: 6 guidebooks, 4 slime staffs (sling launch!), and 4 thrown gadgets.
+/// Dispatch plain item use after resolving the server-held stack.
 pub fn on_item_action() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Data, marrow.Net } {
     let ev: marrow.EventContext = marrow.Core.event_context()
     if !marrow.event_is_plain_item_use(ev) || ev.player_id == 0u32 { return }
@@ -2178,6 +2182,12 @@ pub fn on_item_action() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite
     let sel: u16 = if ev.hand == 1u8 { HK_OFFHAND_SLOT } else { marrow.WorldRead.player_selected_slot(pid.to_u64()).to_u16() }
     let held: TcStack = sh_to_stack(sl[0u64].cat, marrow.WorldRead.player_slot_get(pid, sel))
     let ih: u64 = if !held.is_empty() { held.item_hash } else { ev.item_hash }
+
+    if !held.is_empty() && (ev.item_hash == 0u64 || ev.item_hash == held.item_hash)
+        && try_weapon_dash(mut sl[0u64], pid, held) {
+        marrow.Core.cancel_event()
+        return
+    }
 
     // 6 guidebooks
     let bidx: i32 = if ih == tc_hash("materials_and_you") { 0i32 }
