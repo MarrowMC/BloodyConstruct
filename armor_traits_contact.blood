@@ -11,18 +11,32 @@ priv fn guarding_hand(st: TcLiveState, pid: u32, slot: u16, flags: u32, held: Tc
     .Some(active)
 }
 
-// Wetting changes the chance, never the size of a dose. Use the post-wear
-// stack as the base so paying for fluid and wear needs just one slot write.
-priv fn wetting_dose(mut st: TcLiveState, pid: u32, slot: u16, ti: u16, td: ToolData, held: TcStack,
-    hit: marrow.LivingDamagedEvent, raised: bool) -> u32 needs { marrow.WorldRead, marrow.WorldWrite, marrow.Data } {
-    if hit.attacker.bits == hit.victim.bits || (hit.flags & marrow.COMBAT_FLAG_BYPASSES_INVULN) != 0u32 { return 0u32 }
-    let rank = tool_mod_level(st.cat, ti, td, st.cat.m_wetting)
-    if rank == 0u8 || marrow.Data.tag_has(full_hash("minecraft:bypasses_effects"), resource.key_from_bits(hit.damage_type_hash)) { return 0u32 }
-    let fluid = read_fluid_item_meta(st.cat, held.meta_id)
-    if fluid.is_empty() { return 0u32 }
-    let chance = rank.to_f32() * (if raised { 0.5f32 } else { 0.25f32 })
-    if rng_fraction(mut st.world.rng) >= chance { return 0u32 }
-    spill_dose(mut st, pid, slot, held, fluid, 1i64, hit.victim, false)
+// A shield can carry both modifiers. Wetting targets the wearer first,
+// then Bursting can spend only the fluid left after that accepted write.
+priv fn fluid_counters(mut st: TcLiveState, pid: u32, slot: u16, ti: u16, td: ToolData, mut after: TcStack,
+    hit: marrow.LivingDamagedEvent, raised: bool, direct: bool) -> bool needs { marrow.WorldRead, marrow.WorldWrite, marrow.Data } {
+    if hit.attacker.bits == hit.victim.bits { return false }
+    let chance = if raised { 0.5f32 } else { 0.25f32 }
+    let paid = false
+    for self_target in [true, false] {
+        if self_target {
+            if slot == 38u16 || (hit.flags & marrow.COMBAT_FLAG_BYPASSES_INVULN) != 0u32 { continue }
+        } else if slot == 37u16 || !direct { continue }
+        let mi = if self_target { st.cat.m_wetting } else { st.cat.m_bursting }
+        let rank = tool_mod_level(st.cat, ti, td, mi)
+        if rank == 0u8 { continue }
+        if self_target && marrow.Data.tag_has(full_hash("minecraft:bypasses_effects"), resource.key_from_bits(hit.damage_type_hash)) { continue }
+        let fluid = read_fluid_item_meta(st.cat, after.meta_id)
+        if fluid.is_empty() { break }
+        if rng_fraction(mut st.world.rng) >= rank.to_f32() * chance { continue }
+        let target = if self_target { hit.victim } else { hit.attacker }
+        let next = spill_dose(mut st, pid, slot, after, fluid, 1i64, target, false)
+        if next != 0u32 {
+            after.meta_id = next
+            paid = true
+        }
+    }
+    paid
 }
 
 // A shield can counter a hit without receiving the wear or XP reserved
@@ -56,10 +70,9 @@ priv fn react_equipment_slot(mut st: TcLiveState, pid: u32, slot: u16, hit: marr
         after.meta_id = intern_tool_meta(st.cat, ti, td)
         if after.meta_id == 0u32 || after.meta_id == META_INVALID { return false }
     }
-    let wet = if slot == 37u16 || held { wetting_dose(mut st, pid, slot, ti, td, after, hit, raised) } else { 0u32 }
-    if wet != 0u32 {
-        after.meta_id = wet
-    } else if changed && !try_write_slot(mut st, pid, slot, after) { return false }
+    let paid = (held || slot == 37u16 || slot == 38u16)
+        && fluid_counters(mut st, pid, slot, ti, td, mut after, hit, raised, next.yaw.is_some())
+    if changed && !paid && !try_write_slot(mut st, pid, slot, after) { return false }
     counters = next
     if use_state is .Some(active) && after.meta_id != stack.meta_id {
         update_guard_use(mut st, pid, active, after.meta_id, td.broken)

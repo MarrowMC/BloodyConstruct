@@ -1,0 +1,141 @@
+namespace tinkersconstruct
+
+test "Unarmed payment accepts a chestplate and rejects the same ability on swords and leggings" {
+    let cat = TcCatalog.build()
+    let cfg = TcConfig.defaults()
+    let ability = find_mod_or_none(cat.mod_by_hash, "ambidextrous")
+    let blank = [IDX_NONE_U16; 6]
+    let slots = [TcStack.empty(); 6]
+    slots[1u64] = TcStack.new(full_hash("minecraft:leather"), 0u32, 64u16, 1i32)
+    slots[2u64] = TcStack.new(full_hash("minecraft:diamond"), 0u32, 64u16, 1i32)
+    slots[3u64] = slots[1u64]
+    slots[4u64] = TcStack.new(full_hash("minecraft:string"), 0u32, 64u16, 1i32)
+    slots[5u64] = slots[4u64]
+    for id in ["travelers_chestplate", "sword", "plate_leggings"] {
+        let .Some(ti) = cat.tool_by_hash.lookup(tc_hash(id)) else { assert false; return }
+        let td = ToolData.default_for(cat, ti)
+        slots[0u64] = TcStack.new(tc_hash(id), 1u32, 1u16, 1i32)
+        let offer = eval_tinker_station(cat, cfg, true, slots, td, blank, blank, "")
+        let chest = id == "travelers_chestplate"
+        assert offer.ok == chest
+        assert crystal_cost(cat, cfg.progression, ti, td, ability).is_some() == chest
+        if chest {
+            assert offer.tool_data.used_abl == 1i16 && tool_applied_level(offer.tool_data, ability) == 1u8
+            let pay = [TcStack.empty(); 6]
+            pay[0u64] = slots[0u64]
+            pay[1u64] = TcStack.new(full_hash("minecraft:glistering_melon_slice"), 0u32, 64u16, 2i32)
+            let start = eval_tinker_station(cat, cfg, true, pay, offer.tool_data, blank, blank, "")
+            assert start.ok && start.tool_data.used_upg == 1i16
+            assert funded_milli(cat, ti, start.tool_data, cat.m_smite) == 400u32
+            assert crystal_cost(cat, cfg.progression, ti, td, cat.m_sharpness).is_some()
+            assert crystal_cost(cat, cfg.progression, ti, td, find_mod_or_none(cat.mod_by_hash, "sweeping_edge")).is_none()
+        }
+    }
+}
+
+test "Unarmed attacks use chest modifiers only with a bare hand and spend no armor wear" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    marrow.sim_add_named_tag(sim, marrow.TAG_KIND_ENTITY_TYPE, "minecraft:sensitive_to_smite", [full_hash("minecraft:zombie")])
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        on_init()
+        on_world_load()
+        defer reset_live_state()
+        let cat = TcCatalog.build()
+        let .Some(ti) = cat.tool_by_hash.lookup(tc_hash("travelers_chestplate")) else { assert false; return }
+        let td = ToolData.default_for(cat, ti)
+        assert tool_add_mod(mut td, cat.m_smite, 1u8)
+        assert tool_add_mod(mut td, cat.m_fiery, 1u8)
+        armor_trait_slot(cat, ti, td, 38u16)
+        let chest = marrow.WorldRead.player_slot_get(1u32, 38u16)
+        let direct = marrow.COMBAT_FLAG_DIRECT
+        assert hit_creature(sim, "minecraft:zombie", direct) == 12.0f32
+        assert hit_creature(sim, "minecraft:zombie", direct | marrow.COMBAT_FLAG_PROJECTILE) == 5.0f32
+        assert hit_creature(sim, "minecraft:cow", direct) == 5.0f32
+        let hit = armor_hit()
+        hit.victim = marrow.sim_add_entity(sim, "minecraft:cow", 0i32, marrow.Vec3d { x: 8.5, y: 64.0, z: 6.5 }, 0.4f32, 1.8f32, 20.0f32)
+        hit.attacker = marrow.player_entity(1u32)
+        hit.direct_entity = hit.attacker
+        hit.flags = direct | marrow.COMBAT_FLAG_FULL_STRENGTH
+        hit.damage_type_hash = full_hash("minecraft:player_attack")
+        on_living_damaged(hit)
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut host: marrow.SimState| {
+            assert host.ei.fire_ticks.lookup(hit.victim.bits) == .Some(100i32)
+        })
+        assert marrow.WorldRead.player_slot_get(1u32, 38u16) == chest
+        let stick = TcStack.new(full_hash("minecraft:stick"), 0u32, 64u16, 1i32)
+        assert marrow.WorldWrite.set_player_slot(1u32, 0u16, stack_to_sh(stick))
+        assert hit_creature(sim, "minecraft:zombie", direct) == 5.0f32
+        assert marrow.WorldWrite.set_player_slot(1u32, 0u16, stack_to_sh(TcStack.empty()))
+        td.broken = true
+        armor_trait_slot(cat, ti, td, 38u16)
+        assert hit_creature(sim, "minecraft:zombie", direct) == 5.0f32
+    }
+}
+
+priv fn try_offhand_punch(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, ev: marrow.EntityInteractEvent) -> bool
+    needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Data } {
+    marrow.sim_set_entity_interact_event(sim, .Some(ev))
+    marrow.sim_set_event_cancelled(sim, false)
+    on_entity_interact()
+    marrow.sim_event_cancelled(sim)
+}
+
+test "Unarmed offhand uses its own cooldown and checks the live hand, target and permission" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    marrow.sim_set_player_eye_height(sim, 1u32, .Some(1.0f32))
+    let player = marrow.player_entity(1u32)
+    marrow.sim_set_entity_attr_base(sim, player, full_hash("minecraft:attack_damage"), 1.0f64)
+    let mob = marrow.sim_add_entity(sim, "minecraft:zombie", 0i32, marrow.Vec3d { x: 8.5, y: 64.0, z: 6.5 }, 0.4f32, 1.8f32, 20.0f32)
+    marrow.sim_set_entity_flags(sim, mob, marrow.ENTITY_FLAG_LIVING)
+    let ev = marrow.EntityInteractEvent {
+        kind: marrow.ENTITY_INTERACT_EV_INTERACT_ON, hand: marrow.HAND_OFF, flags: marrow.ENTITY_INTERACT_FLAG_TARGET_LIVING,
+        dim: 0i32, player_id: 1u32, target_id: mob, target_type_hash: full_hash("minecraft:zombie"),
+        item_hash: 0u64, item_meta_id: 0u32, item_count: 0i32, hit_pos: marrow.Vec3d { x: 8.5, y: 65.0, z: 6.5 },
+    }
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        on_init()
+        on_world_load()
+        defer reset_live_state()
+        let cat = TcCatalog.build()
+        let .Some(ti) = cat.tool_by_hash.lookup(tc_hash("travelers_chestplate")) else { assert false; return }
+        let td = ToolData.default_for(cat, ti)
+        armor_trait_slot(cat, ti, td, 38u16)
+        assert !try_offhand_punch(sim, ev)
+        assert tool_add_mod(mut td, find_mod_or_none(cat.mod_by_hash, "ambidextrous"), 1u8)
+        armor_trait_slot(cat, ti, td, 38u16)
+        let chest = marrow.WorldRead.player_slot_get(1u32, 38u16)
+        let _ = mining_equip(cat, "sword", 0i32)
+        let main = marrow.WorldRead.player_slot_get(1u32, 0u16)
+        assert marrow.WorldWrite.set_player_slot(1u32, HK_OFFHAND_SLOT, main)
+        assert !try_offhand_punch(sim, ev)
+        assert marrow.WorldWrite.set_player_slot(1u32, HK_OFFHAND_SLOT, stack_to_sh(TcStack.empty()))
+        marrow.sim_set_player_may_interact(sim, 1u32, 0i32, 8i32, 64i32, 6i32, false)
+        assert !try_offhand_punch(sim, ev)
+        marrow.sim_set_player_may_interact(sim, 1u32, 0i32, 8i32, 64i32, 6i32, true)
+        ev.flags |= marrow.ENTITY_INTERACT_FLAG_TARGET_PLAYER
+        assert !try_offhand_punch(sim, ev)
+        ev.flags = marrow.ENTITY_INTERACT_FLAG_TARGET_LIVING
+        assert try_offhand_punch(sim, ev)
+        assert !try_offhand_punch(sim, ev)
+        let .Some(lease) = hk_claim() else { assert false; return }
+        let sl = std.Box.view_of_mut<TcLiveState>(mut lease.value)
+        assert sl[0u64].offhand_ready.lookup(1u32) == .Some(sl[0u64].server_tick + 5u64)
+        sl[0u64].server_tick += 5u64
+        marrow.state_release<std.Box<TcLiveState>>(move lease)
+        assert try_offhand_punch(sim, ev)
+        assert marrow.WorldRead.player_slot_get(1u32, 0u16) == main
+        assert marrow.WorldRead.player_slot_get(1u32, 38u16) == chest
+        assert marrow.WorldRead.player_exhaustion(1u32) == .Some(0.2f32)
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut host: marrow.SimState| {
+            assert host.automation.damage_ex_calls.len() == 2u64
+            let first = host.automation.damage_ex_calls[0u64]
+            assert first.attacker.bits == player.bits && first.target.bits == mob.bits && first.amount == 1.0f32
+        })
+    }
+}

@@ -103,6 +103,8 @@ pub struct TcLiveState {
     pub rate: Vec<RateSlot>
     /// Shared recovery window across hands, stacks and weapon families.
     pub dash_ready: Map<u32, u64>
+    /// Separate offhand attack timer. It survives equipment changes.
+    pub offhand_ready: Map<u32, u64>
     pub weapon_use: Map<u32, WeaponUse>
     pub impact: Option<WeaponImpact>
     /// Accepted effect writes that have not reached Marrow's next tick snapshot.
@@ -113,8 +115,9 @@ pub struct TcLiveState {
     pub suppress_pos: Vec<BlockCoord>
     /// Re-entrancy guard for AoE mining.
     pub in_aoe: bool
-    /// KeyAction uses the position in this array on both hosts.
-    pub equipment_keys: [u64; 3]
+    /// Bindings for helmet, leggings, quiver and portable crafting.
+    pub equipment_keys: [u64; 4]
+    pub open_workbench: bool
     /// True if running with an integrated/local server in this process.
     pub has_server: bool
     /// Cached `tconstruct:sky_slime` / `ender_slime` / `terracube` positions for 3D render.
@@ -174,13 +177,15 @@ pub fn TcLiveState.new_boxed() -> std.Box<TcLiveState> {
         exchanges: Vec.new<PendingExchange>(),
         rate: Vec.new<RateSlot>(),
         dash_ready: Map.new<u32, u64>(),
+        offhand_ready: Map.new<u32, u64>(),
         weapon_use: Map.new<u32, WeaponUse>(),
         impact: .None,
         insatiable: Map.new<u32, (u8, u8)>(),
         local_c2s: Vec.new<(u32, TcC2s)>(),
         suppress_pos: Vec.new<BlockCoord>(),
         in_aoe: false,
-        equipment_keys: [tc_hash("helmet_interact"), tc_hash("leggings_interact"), tc_hash("cycle_ammunition")],
+        equipment_keys: [tc_hash("helmet_interact"), tc_hash("leggings_interact"), tc_hash("cycle_ammunition"), tc_hash("portable_crafting")],
+        open_workbench: false,
         has_server: false,
         slime_vis: Vec.new<(f64, f64, f64, u8)>(),
         ctab_ready: false,
@@ -464,8 +469,8 @@ priv fn try_write_slot(mut st: TcLiveState, pid: u32, slot: u16, s: TcStack) -> 
     if pid == 0u32 { return false }
     if !s.is_empty() && s.meta_id == META_INVALID { return false }
     if !marrow.WorldWrite.set_player_slot(pid, slot, stack_to_sh(s)) { return false }
-    // Leggings and chest storage also exchange items with the hands.
-    if slot < 36u16 || slot == HK_OFFHAND_SLOT || slot == 37u16 || slot == 38u16 {
+    // Equipment storage also exchanges items with the hands.
+    if slot < 36u16 || slot == HK_OFFHAND_SLOT || slot >= 37u16 && slot <= 39u16 {
         let exp: u64 = st.server_tick + 4u64
         let i: u64 = 0u64
         while i < st.pending_inv.len() {
@@ -1099,13 +1104,14 @@ priv fn handle_active_packet(mut st: TcLiveState, sender: u32, pkt: TcC2s) needs
         .KeyAction { kind } => {
             if sender == 0u32 { return }
             match kind {
-                0u8 => toggle_goggles(mut st, sender),
+                0u8 => interact_helmet(mut st, sender),
                 1u8 => swap_travel_belt(mut st, sender),
                 2u8 => cycle_quiver(mut st, sender),
                 3u8 => {
                     if selected_stack(st.cat, sender) is .Some(held) { fire_sinistral(mut st, sender, held) }
                 },
                 4u8 => use_sleeves(mut st, sender),
+                5u8 => open_portable_crafting(mut st, sender),
                 _ => {},
             }
             return
@@ -1550,6 +1556,7 @@ pub fn on_player_leave() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrit
     defer marrow.state_release<std.Box<TcLiveState>>(move lease)
     let sl: [TcLiveState] = std.Box.view_of_mut<TcLiveState>(mut lease.value)
     let _ = sl[0u64].dash_ready.remove(ev.player_id)
+    let _ = sl[0u64].offhand_ready.remove(ev.player_id)
     let _ = sl[0u64].weapon_use.remove(ev.player_id)
     let _ = sl[0u64].insatiable.remove(ev.player_id)
     let _ = sl[0u64].last_traits.remove(ev.player_id)
@@ -1724,6 +1731,13 @@ pub fn on_client_tick() needs { marrow.Core, marrow.Input, marrow.Ui, marrow.Sav
         save_tc_config(sl[0u64].cfg)
     }
 
+    if sl[0u64].open_workbench {
+        sl[0u64].open_workbench = false
+        if sl[0u64].screen.kind == .None && !marrow.Ui.gui_screen_open() {
+            let _ = marrow.Ui.open_vanilla_screen(marrow.VANILLA_SCREEN_INVENTORY)
+            return
+        }
+    }
     if service_remote_workshop(mut sl[0u64]) { return }
     if sl[0u64].screen.kind == .Book || sl[0u64].screen.kind == .Config {
         if sl[0u64].screen.close_req {
@@ -1741,10 +1755,12 @@ pub fn on_client_tick() needs { marrow.Core, marrow.Input, marrow.Ui, marrow.Sav
             sl[0u64].screen.close_req = true
         }
     } else {
+        if marrow.Ui.gui_screen_open() { return }
+        let actions = [0u8, 1u8, 2u8, PORTABLE_CRAFT_ACTION]
         let i = 0u64
         while i < sl[0u64].equipment_keys.len() {
             if marrow.Input.keybind_just_pressed(sl[0u64].equipment_keys[i]) {
-                let _ = send_equipment_action(mut sl[0u64], i.to_u8())
+                let _ = send_equipment_action(mut sl[0u64], actions[i])
             }
             i += 1u64
         }
@@ -2426,13 +2442,17 @@ priv fn hk_on_block_event(mut st: TcLiveState, bev: marrow.BlockHookEvent) needs
     }
 }
 
-/// Handles `piggy_backpack` entity pickup (mounts target entity onto player!).
-pub fn on_entity_interact() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite } {
+/// The offhand may punch a mob. The main hand can carry it with a backpack.
+pub fn on_entity_interact() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Data } {
     let .Some(ev) = marrow.WorldRead.entity_interact_event() else { return }
-    if ev.player_id == 0u32 || ev.hand != 0u8 { return }
+    if ev.player_id == 0u32 || ev.hand > marrow.HAND_OFF { return }
     let .Some(lease) = hk_claim() else { return }
     defer marrow.state_release<std.Box<TcLiveState>>(move lease)
     let sl: [TcLiveState] = std.Box.view_of_mut<TcLiveState>(mut lease.value)
+    if ev.hand == marrow.HAND_OFF {
+        if offhand_punch(mut sl[0u64], ev) { marrow.Core.cancel_event() }
+        return
+    }
     let sel: u16 = marrow.WorldRead.player_selected_slot(ev.player_id.to_u64()).to_u16()
     let held: TcStack = sh_to_stack(sl[0u64].cat, marrow.WorldRead.player_slot_get(ev.player_id, sel))
     if held.item_hash == tc_hash("piggy_backpack") {
@@ -2479,9 +2499,11 @@ priv fn refresh_respawned_player(mut st: TcLiveState, old: u32, pid: u32) needs 
     if pid == 0u32 { return }
     let _ = st.last_traits.remove(pid)
     let _ = st.insatiable.remove(pid)
+    let _ = st.offhand_ready.remove(pid)
     if old != 0u32 && old != pid {
         let _ = st.last_traits.remove(old)
         let _ = st.insatiable.remove(old)
+        let _ = st.offhand_ready.remove(old)
         if st.local_pid == old { st.local_pid = pid }
         if practice_slot(st, old) is .Some(k) && practice_slot(st, pid).is_none() {
             st.practice[k] = (pid, st.practice[k].1)
@@ -2684,6 +2706,7 @@ pub fn on_world_load() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite,
     sl[0u64].has_server = false
     sl[0u64].local_pid = 0u32
     sl[0u64].dash_ready.clear()
+    sl[0u64].offhand_ready.clear()
     sl[0u64].weapon_use.clear()
     sl[0u64].impact = .None
     sl[0u64].insatiable.clear()
@@ -2692,6 +2715,7 @@ pub fn on_world_load() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite,
     sl[0u64].rate.clear()
     sl[0u64].local_c2s.clear()
     sl[0u64].pending_inv.clear()
+    sl[0u64].open_workbench = false
     sl[0u64].soul_retry.clear()
     sl[0u64].exchanges.clear()
     sl[0u64].suppress_pos.clear()
@@ -2777,6 +2801,7 @@ pub fn on_hud_2d() needs { marrow.Core, marrow.Ui, marrow.Input, marrow.WorldRea
     if sl[0u64].screen.kind == .None {
         inspection_caption(sl[0u64].inspection, sl[0u64].cfg.still_inspect)
         draw_guide_hud(sl[0u64].guide)
+        draw_helmet_frames(sl[0u64])
         let us: marrow.PlayerUseState = marrow.WorldRead.local_player_use_state(0.0f32)
         let denom = if us.is_using && !marrow.Ui.gui_screen_open() { draw_duration(mut sl[0u64], us) } else {
             sl[0u64].draw_timing = .None
@@ -2891,6 +2916,8 @@ pub fn on_net_s2c() needs { marrow.Core, marrow.Net, marrow.Ui, marrow.WorldRead
         if marrow.Net.recv_seq(ch, meta.seq, mut buf).is_none() || len > 64u32 { continue }
         if len == 16u32 && buf[0u64] == S2C_PRACTICE && sl[0u64].screen.kind == .Book {
             if decode_practice_view(buf[0u64..16u64]) is .Some(page) { sl[0u64].screen.training = page }
+        } else if len == 1u32 && buf[0u64] == S2C_OPEN_WORKBENCH && sl[0u64].screen.kind == .None {
+            sl[0u64].open_workbench = true
         } else if len >= 1u32 && buf[0u64] == S2C_OPEN_CONFIG {
             let sc: TcScreen = TcScreen.closed()
             sc.kind = .Config; sc.cfg_draft = sl[0u64].cfg

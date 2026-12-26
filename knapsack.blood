@@ -3,10 +3,10 @@ namespace tinkersconstruct
 // The stack owns the inventory. Child component handles are valid only for
 // this interaction and must never enter a player record or a screen cache.
 @derive(Copy, Eq)
-priv enum StorageKind { Bag, Sleeves, Bow, Crossbow }
+priv enum StorageKind { Bag, Sleeves, Bow, Crossbow, Helmet }
 
-// The two quivers have independent addresses. Adding or removing a rank
-// must never change a reserve arrow into a priority shot.
+// Both compartments have stable addresses. Adding a rank must never
+// change a reserve arrow into a priority shot or a map into a display.
 @derive(Copy, Eq)
 priv struct StorageLayout {
     pub kind: StorageKind
@@ -18,7 +18,7 @@ priv const BULK_START: u64 = 15u64
 priv const STRAP_START: u64 = 36u64
 
 @budget(max_heap_allocs: 0)
-priv fn StorageLayout.reserve_start(layout: StorageLayout) -> u64 {
+priv fn reserve_start(layout: StorageLayout) -> u64 {
     if layout.kind == .Bag { STRAP_START } else { BULK_START }
 }
 
@@ -29,12 +29,12 @@ priv fn bag_layout(slots: u64) -> StorageLayout {
 
 @budget(max_heap_allocs: 0)
 priv fn StorageLayout.slot(layout: StorageLayout, index: u64) -> u64 {
-    if index < layout.main { index } else { layout.reserve_start() + index - layout.main }
+    if index < layout.main { index } else { reserve_start(layout) + index - layout.main }
 }
 
 @budget(max_heap_allocs: 0)
 priv fn StorageLayout.contains(layout: StorageLayout, slot: u64) -> bool {
-    let start = layout.reserve_start()
+    let start = reserve_start(layout)
     slot < layout.main || slot >= start && slot < start + layout.reserve
 }
 
@@ -44,6 +44,11 @@ priv fn StorageLayout.contains(layout: StorageLayout, slot: u64) -> bool {
 priv fn gear_storage(cat: TcCatalog, ti: u16, td: ToolData) -> StorageLayout {
     if td.mod_count == 0u8 || td.unreadable || tool_has_missing_ids(td) { return bag_layout(0u64) }
     let tool = cat.tools[ti.to_u64()]
+    if tool.armor_slot == 1u8 {
+        let display = tool_applied_level(td, find_mod_or_none(cat.mod_by_hash, "item_frame"))
+        let maps = tool_applied_level(td, find_mod_or_none(cat.mod_by_hash, "minimap"))
+        return StorageLayout { kind: .Helmet, main: std.num.min(5u8, display).to_u64() * 3u64, reserve: std.num.min(5u8, maps).to_u64() * 3u64 }
+    }
     if tool.armor_slot == 2u8 {
         let ranks = tool_applied_level(td, find_mod_or_none(cat.mod_by_hash, "sleeves"))
         return StorageLayout { kind: .Sleeves, main: std.num.min(3u8, ranks).to_u64() * 3u64, reserve: 0u64 }
@@ -69,7 +74,8 @@ priv fn detach_modifier(cat: TcCatalog, ti: u16, mut td: ToolData, mi: u16, all:
     if mi.to_u64() >= cat.modifiers.len() { return false }
     let id = cat.modifiers[mi.to_u64()].id
     if mi == cat.m_soulbound && tool_applied_level(td, find_mod_or_none(cat.mod_by_hash, "soul_belt")) > 0u8 { return false }
-    if td.source_meta != 0u32 && (id == "pockets" || id == "sleeves" || id == "shield_strap" || id == "trick_quiver" || id == "bulk_quiver") {
+    if td.source_meta != 0u32 && (id == "pockets" || id == "sleeves" || id == "shield_strap"
+        || id == "trick_quiver" || id == "bulk_quiver" || id == "item_frame" || id == "minimap") {
         let next = ToolData.clone_of(td)
         if !tool_remove_mod(mut next, mi, all) { return false }
         let rows = [marrow.container_slot_empty(); 41]
@@ -78,6 +84,13 @@ priv fn detach_modifier(cat: TcCatalog, ti: u16, mut td: ToolData, mi: u16, all:
         return true
     }
     tool_remove_mod(mut td, mi, all)
+}
+
+// Empty maps are a different item. A filled map must carry its own map ID.
+priv fn map_cell(item: u64, meta: u32, count: u32) -> bool needs { marrow.WorldRead } {
+    if count != 1u32 || item != full_hash("minecraft:filled_map") || meta == 0u32 || meta == META_INVALID { return false }
+    let probe = [0u8; 1]
+    marrow.WorldRead.component_read(meta, full_hash("minecraft:map_id"), mut probe) > 0i64
 }
 
 // Both the tooltip and the transaction read the same sparse rows. Never
@@ -105,6 +118,8 @@ priv fn storage_read(meta: u32, layout: StorageLayout, mut rows: [marrow.Contain
             || row.meta_id == META_INVALID || (row.flags & marrow.CONTAINER_SLOT_FLAG_DEPTH_LIMITED) != 0u16 {
             return .None
         }
+        if layout.kind == .Helmet && (row.count != 1u32
+            || row.slot.to_u64() >= reserve_start(layout) && (row.item_hash != full_hash("minecraft:filled_map") || row.meta_id == 0u32)) { return .None }
         i += 1u64
     }
     .Some(i)
@@ -184,14 +199,22 @@ priv fn storage_exchange(cat: TcCatalog, ev: marrow.EventContext, layout: Storag
         // Prefer the next free space in the first compatible compartment.
         // A large stack skips the 32-arrow cells without being split.
         let index = if quiver && c.other_count > 32u32 { layout.main } else { 0u64 }
+        let end = capacity
+        if layout.kind == .Helmet {
+            if c.other_count != 1u32 { return false }
+            if layout.reserve > 0u64 && c.other_item_hash == full_hash("minecraft:filled_map") {
+                if !map_cell(c.other_item_hash, c.other_meta_id, c.other_count) { return false }
+                index = layout.main
+            } else { end = layout.main }
+        }
         let r = 0u64
-        while index < capacity {
+        while index < end {
             let slot = layout.slot(index)
             while r < n && rows[r].slot.to_u64() < slot { r += 1u64 }
             if r == n || rows[r].slot.to_u64() != slot { break }
             index += 1u64
         }
-        if index == capacity { return false }
+        if index == end { return false }
         rows[n].slot = layout.slot(index).to_u16()
         rows[n].item_hash = c.other_item_hash
         rows[n].meta_id = c.other_meta_id

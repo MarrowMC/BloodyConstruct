@@ -1,0 +1,75 @@
+namespace tinkersconstruct
+
+// The chest slot acts as the unarmed weapon. Accept only the payments
+// used by that attack, so unrelated weapon recipes cannot fit armor.
+@budget(max_heap_allocs: 0)
+priv fn fist_payment(cat: TcCatalog, slot: u8, mi: u16) -> bool {
+    slot == 2u8 && (mi == cat.m_sharpness || mi == cat.m_smite || mi == cat.m_bane
+        || mi == cat.m_cooling || mi == cat.m_antiaquatic)
+}
+
+priv fn fist_equipment(st: TcLiveState, pid: u32, hand: u16) -> Option<(u16, ToolData)> needs { marrow.WorldRead } {
+    if !current_hand(st, pid, hand, TcStack.empty()) { return .None }
+    let chest = sh_to_stack(st.cat, marrow.WorldRead.player_slot_get(pid, 38u16))
+    if chest.count != 1i32 || !current_hand(st, pid, 38u16, chest) { return .None }
+    let .Some(ti) = st.cat.tool_by_hash.lookup(chest.item_hash) else { return .None }
+    let td = read_tool_meta(st.cat, ti, chest.meta_id)
+    if !active_armor_piece(st.cat, ti, td, 38u16) { return .None }
+    .Some((ti, td))
+}
+
+priv fn fist_bonus(cat: TcCatalog, ti: u16, td: ToolData, victim: ai.EntityId) -> f32 needs { marrow.WorldRead, marrow.Data } {
+    let stats = compute_tool_stats(cat, ti, td)
+    stats.atk_x100.to_f32() / 100.0f32 + creature_damage(cat, ti, td, victim)
+}
+
+// Called only after accepted damage. The attack does not spend chest
+// durability or create a second weapon use for the main-hand tracker.
+priv fn fist_contact(cat: TcCatalog, ti: u16, td: ToolData, pid: u32, victim: ai.EntityId)
+    needs { marrow.WorldRead, marrow.WorldWrite } {
+    let fire = (funded_milli(cat, ti, td, cat.m_fiery) * 5u32 + 500u32) / 1000u32
+    if fire > 0u32 { let _ = marrow.WorldWrite.entity_set_fire(victim, fire.to_i32() * 20i32) }
+    let boost = tool_mod_level(cat, ti, td, cat.m_knockback).to_f32() * 0.5f32
+    if boost <= 0.0f32 { return }
+    let extra = (0.4f32 + boost) * padded_scale(cat, ti, td).to_f32() / 1000.0f32 - 0.4f32
+    if extra <= 0.0f32 { return }
+    let .Some((_, yaw, _)) = marrow.WorldRead.player_pose(pid) else { return }
+    if !std.f32.is_finite(yaw) { return }
+    let dir = sling_aim(yaw, 0.0f32)
+    let _ = marrow.WorldWrite.entity_knockback(victim, extra, -dir.x, -dir.z)
+}
+
+priv fn offhand_punch(mut st: TcLiveState, ev: marrow.EntityInteractEvent) -> bool
+    needs { marrow.WorldRead, marrow.WorldWrite, marrow.Data } {
+    let pid = ev.player_id
+    let flags = marrow.ENTITY_INTERACT_FLAG_TARGET_PLAYER | marrow.ENTITY_INTERACT_FLAG_TARGET_TAMED
+        | marrow.ENTITY_INTERACT_FLAG_TARGET_LIVING
+    if ev.kind != marrow.ENTITY_INTERACT_EV_INTERACT_ON || ev.item_hash != 0u64 || ev.item_count != 0i32
+        || (ev.flags & flags) != marrow.ENTITY_INTERACT_FLAG_TARGET_LIVING || ev.target_id.bits == 0u64
+        || (st.offhand_ready.lookup(pid) ?? 0u64) > st.server_tick || marrow.WorldRead.player_dim(pid) != ev.dim { return false }
+    let hand = marrow.WorldRead.player_slot_get(pid, HK_OFFHAND_SLOT)
+    if hand.key.bits != 0u64 || hand.amount != 0i64 { return false }
+    let .Some((ti, td)) = fist_equipment(st, pid, HK_OFFHAND_SLOT) else { return false }
+    if tool_mod_level(st.cat, ti, td, find_mod_or_none(st.cat.mod_by_hash, "ambidextrous")) == 0u8
+        || marrow.WorldRead.player_item_cooldown(pid, st.cat.tools[ti.to_u64()].item_hash) > 0.0f32 { return false }
+    let .Some(v) = marrow.WorldRead.player_vitals(pid) else { return false }
+    if v.health <= 0.0f32 || v.game_mode == marrow.GAME_MODE_SPECTATOR
+        || (v.flags & (marrow.PLAYER_FLAG_DEAD | marrow.PLAYER_FLAG_SLEEPING | marrow.PLAYER_FLAG_USING_ITEM)) != 0u32 { return false }
+    let .Some((pos, yaw, pitch)) = marrow.WorldRead.player_pose(pid) else { return false }
+    if !marrow.entity_nav_pos_valid(pos) || !std.f32.is_finite(yaw) || !std.f32.is_finite(pitch) { return false }
+    let actor = marrow.player_entity(pid)
+    let reach = marrow.WorldRead.entity_attr_value(actor, full_hash("minecraft:entity_interaction_range")) ?? 3.0f64
+    if !std.f64.is_finite(reach) || reach <= 0.0f64 { return false }
+    let .Some(target) = facing_mob(pid, ev.dim, pos, sling_aim(yaw, pitch), std.num.min(64.0f64, reach).to_f32()) else { return false }
+    if target.bits != ev.target_id.bits { return false }
+    // A sword in the opposite hand must not lend its attack damage.
+    let base = marrow.WorldRead.entity_attr_base_value(actor, full_hash("minecraft:attack_damage")) ?? 1.0f64
+    let damage = base.to_f32() + fist_bonus(st.cat, ti, td, target)
+    if !std.f32.is_finite(damage) || damage <= 0.0f32 { return false }
+    if !marrow.WorldWrite.apply_damage_ex(target, full_hash("minecraft:player_attack"), damage, actor, 0u32, 0u8) { return false }
+    st.offhand_ready.insert(pid, st.server_tick + 5u64)
+    fist_contact(st.cat, ti, td, pid, target)
+    let _ = marrow.WorldWrite.player_swing(pid, marrow.HAND_OFF)
+    let _ = marrow.WorldWrite.player_add_exhaustion(pid, 0.1f32)
+    true
+}
