@@ -47,13 +47,29 @@ priv fn armor_enchantments(mut ench: str, cat: TcCatalog, ti: u16, td: ToolData,
     }
 }
 
+// SimHost publishes named tags. The runtime uses the registry-qualified
+// MTAG key for custom registries such as minecraft:damage_type.
+@budget(max_heap_allocs: 0)
+priv fn damage_tag_key(tag: u64) -> u64 {
+    let key = [0u8; 16]
+    wire.put_u64_le(mut key, 0u64, full_hash("minecraft:damage_type"))
+    wire.put_u64_le(mut key, 8u64, tag)
+    std.hash.xxh64(key, 0x4D54_4147u64)
+}
+
+priv fn damage_in_tag(source: u64, tag: str) -> bool needs { marrow.Data } {
+    if source == 0u64 { return false }
+    let id = full_hash(tag)
+    let key = resource.key_from_bits(source)
+    marrow.Data.tag_has(damage_tag_key(id), key) || marrow.Data.tag_has(id, key)
+}
+
 priv fn protection_bypassed(flags: u32, source: u64) -> bool needs { marrow.Data } {
     if (flags & marrow.COMBAT_FLAG_BYPASSES_INVULN) != 0u32 { return true }
     if source == 0u64 { return false }
-    let key = resource.key_from_bits(source)
     source == full_hash("minecraft:sonic_boom") || source == full_hash("minecraft:starve")
-        || marrow.Data.tag_has(full_hash("minecraft:bypasses_enchantments"), key)
-        || marrow.Data.tag_has(full_hash("minecraft:bypasses_effects"), key)
+        || damage_in_tag(source, "minecraft:bypasses_enchantments")
+        || damage_in_tag(source, "minecraft:bypasses_effects")
 }
 
 // Only confirmed damage can spend coating. Ordinary wear sees the balance
@@ -96,6 +112,33 @@ priv fn depth_protection(y: f64, ranks: u16) -> f32 {
     std.num.clamp(offset / 64.0f32, -1.0f32, 2.0f32) * 1.25f32 * ranks.to_f32()
 }
 
+// Marrow accepts the amount before armor. Apply our modifiers to the
+// damage that would pass through ordinary armor, then solve for the
+// input that will give that result when the host runs its armor rule.
+@budget(max_heap_allocs: 0)
+priv fn armor_damage_input(raw: f32, defense: u32, toughness: f64, points: f32, warded: u16) -> f32 {
+    if raw <= 0.0f32 || !std.f32.is_finite(raw) || !std.f32.is_finite(points) { return raw }
+    let armor = std.num.min(30u32, defense).to_f64()
+    let tough = if std.f64.is_finite(toughness) { std.num.clamp(toughness, 0.0f64, 20.0f64) } else { 0.0f64 }
+    let divisor = 2.0f64 + 0.25f64 * tough
+    let strength = std.num.clamp(armor - raw.to_f64() / divisor, armor * 0.2f64, 20.0f64)
+    let after = raw.to_f64() * (1.0f64 - strength / 25.0f64)
+    let target = after * (1.0f64 - std.num.clamp(points.to_f64(), -20.0f64, 20.0f64) / 25.0f64)
+    if warded != 0u16 && target > 1.0f64 { target = std.num.max(1.0f64, target - warded.to_f64()) }
+    if target == after { return raw }
+    if armor > 0.0f64 {
+        // In the linear armor band x² + b*x = c. The reciprocal form
+        // keeps small hits accurate. The two outer bands have fixed rates.
+        let b = (25.0f64 - armor) * divisor
+        let c = 25.0f64 * divisor * target
+        let root = std.f64.sqrt(b * b + 4.0f64 * c)
+        let x = if b > 0.0f64 { 2.0f64 * c / (root + b) } else { (root - b) * 0.5f64 }
+        target = std.num.clamp(x, target / (1.0f64 - armor / 125.0f64), target * 5.0f64)
+    }
+    let result = target.to_f32()
+    if std.f32.is_finite(result) { result } else { raw }
+}
+
 // Use the live health, height and creature registry for conditions the
 // native equipment predicates cannot express.
 priv fn defended_damage(mut st: TcLiveState, ci: marrow.CombatEventInfo, damage: f32)
@@ -106,6 +149,11 @@ priv fn defended_damage(mut st: TcLiveState, ci: marrow.CombatEventInfo, damage:
     if !std.f32.is_finite(v.health) || v.health <= 0.0f32 || v.game_mode == marrow.GAME_MODE_CREATIVE
         || v.game_mode == marrow.GAME_MODE_SPECTATOR || (v.flags & marrow.PLAYER_FLAG_DEAD) != 0u32 { return damage }
     let full = full_health(v.health, v.max_health)
+    let source = if marrow.WorldRead.combat_damage_extra() is .Some(extra) { extra.damage_type_hash } else { ci.weapon_hash }
+    let incoming = if source == full_hash("minecraft:freeze") || damage_in_tag(source, "minecraft:is_freezing") {
+        frost_absorb(mut st, pid, ci, damage)
+    } else { damage }
+    if incoming <= 0.0f32 { return 0.0f32 }
     let dodge = dodge_chance(ci, false, 1u8) > 0.0f32
     let warded = 0u16
     let vital = 0u16
@@ -120,7 +168,7 @@ priv fn defended_damage(mut st: TcLiveState, ci: marrow.CombatEventInfo, damage:
         if !active_armor_piece(st.cat, ti, td, slot) { continue }
         let ranks = [0u8; 5]
         protection_ranks(st.cat, ti, td, indices, mut ranks)
-        if dodge && ranks[3u64] > 0u8 && dodge_hit(mut st, ci, damage, pid, slot, gear, ti, mut td, ranks[3u64], .None) {
+        if dodge && ranks[3u64] > 0u8 && dodge_hit(mut st, ci, incoming, pid, slot, gear, ti, mut td, ranks[3u64], .None) {
             return 0.0f32
         }
         warded += ranks[0u64].to_u16()
@@ -130,8 +178,8 @@ priv fn defended_damage(mut st: TcLiveState, ci: marrow.CombatEventInfo, damage:
     }
     if dodge {
         let selected = marrow.WorldRead.player_selected_slot(pid.to_u64())
-        if selected < 9u32 && dodge_shield(mut st, ci, damage, pid, selected.to_u16(), v.flags) { return 0.0f32 }
-        if dodge_shield(mut st, ci, damage, pid, HK_OFFHAND_SLOT, v.flags) { return 0.0f32 }
+        if selected < 9u32 && dodge_shield(mut st, ci, incoming, pid, selected.to_u16(), v.flags) { return 0.0f32 }
+        if dodge_shield(mut st, ci, incoming, pid, HK_OFFHAND_SLOT, v.flags) { return 0.0f32 }
     }
     let points = std.num.clamp((11.0f32 - v.health) / 10.0f32, 0.0f32, 1.0f32) * 2.5f32 * vital.to_f32()
     if depth != 0u16 { points += depth_protection(marrow.WorldRead.player_pos(pid).y, depth) }
@@ -141,13 +189,12 @@ priv fn defended_damage(mut st: TcLiveState, ci: marrow.CombatEventInfo, damage:
             points += 1.25f32 * scorch.to_f32()
         }
     }
-    let result = damage
-    if points != 0.0f32 {
-        let source = if marrow.WorldRead.combat_damage_extra() is .Some(extra) { extra.damage_type_hash } else { ci.weapon_hash }
-        if !protection_bypassed(ci.flags, source) {
-            result *= 1.0f32 - 0.04f32 * std.num.min(20.0f32, points)
-        }
+    if points != 0.0f32 && protection_bypassed(ci.flags, source) { points = 0.0f32 }
+    if !full { warded = 0u16 }
+    if points == 0.0f32 && warded == 0u16 { return incoming }
+    let defense = if (ci.flags & marrow.COMBAT_FLAG_BYPASSES_ARMOR) == 0u32 { v.armor } else { 0u32 }
+    let toughness = if defense == 0u32 { 0.0f64 } else {
+        marrow.WorldRead.entity_attr_value(ai.EntityId { bits: ci.target_id }, full_hash("minecraft:armor_toughness")) ?? 0.0f64
     }
-    if full && warded > 0u16 { result = std.num.min(result, std.num.max(1.0f32, result - warded.to_f32())) }
-    result
+    armor_damage_input(incoming, defense, toughness, points, warded)
 }

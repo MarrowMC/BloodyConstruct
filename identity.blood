@@ -79,9 +79,8 @@ pub fn encode_tool_bytes(cat: TcCatalog, td: ToolData) -> Vec<u8> {
     encode_bound_record(cat, IDX_NONE_U16, td, .Equipment)
 }
 
-// A custom layout adds a v4 header to the ordinary v2/v3 record. Its 10
-// fixed bytes and at most five part keys fit with the 485-byte payload in
-// 535 bytes. Emit both into one buffer, without changing the native format.
+// A v4 custom layout wraps an ordinary v2, mining v3 or shielded v5
+// payload. The maximum is 50 header bytes plus 497 bytes of tool data.
 priv fn encode_bound_record(cat: TcCatalog, ti: u16, td: ToolData, kind: ToolRecord) -> Vec<u8> {
     if td.unreadable || td.mat_count > 5u8 || td.mod_count.to_u64() > MAX_TOOL_MODS || td.custom_name.len() > MAX_TOOL_NAME_BYTES {
         return Vec.new<u8>()
@@ -96,7 +95,9 @@ priv fn encode_bound_record(cat: TcCatalog, ti: u16, td: ToolData, kind: ToolRec
             if count == 0u8 || count > 5u8 { return Vec.new<u8>() }
         }
     }
-    let size = if td.pick_xp > 0u32 { 101u64 } else { 97u64 }
+    let shielded = td.shields != empty_shields()
+    if shielded && (kind != .Equipment || !valid_shields(td.shields)) { return Vec.new<u8>() }
+    let size = if shielded { 113u64 } else if td.pick_xp > 0u32 { 101u64 } else { 97u64 }
     if count > 0u8 { size += 10u64 + 8u64 * count.to_u64() }
     let b = std.bytes.Bytes.with_capacity(size + td.mod_count.to_u64() * 14u64 + td.custom_name.len())
     if count > 0u8 {
@@ -111,7 +112,7 @@ priv fn encode_bound_record(cat: TcCatalog, ti: u16, td: ToolData, kind: ToolRec
             slot += 1u64
         }
     }
-    b.push_byte(if td.pick_xp > 0u32 { 3u8 } else { 2u8 })
+    b.push_byte(if shielded { 5u8 } else if td.pick_xp > 0u32 { 3u8 } else { 2u8 })
     b.push_byte(td.mat_count)
     b.push_byte((if td.broken { 1u8 } else { 0u8 }) | (if td.mark.raised { 2u8 } else { 0u8 }))
     b.push_byte(td.mod_count)
@@ -130,7 +131,12 @@ priv fn encode_bound_record(cat: TcCatalog, ti: u16, td: ToolData, kind: ToolRec
     b.push_u16_le(td.level)
     b.push_u32_le(td.xp)
     b.push_u64_le(td.mark.bits)
-    if td.pick_xp > 0u32 { b.push_u32_le(td.pick_xp) }
+    if shielded || td.pick_xp > 0u32 { b.push_u32_le(td.pick_xp) }
+    if shielded {
+        b.push_u32_le(td.shields.bark.to_u32())
+        b.push_u32_le(td.shields.stone.to_u32())
+        b.push_u32_le(td.shields.frost.to_u32())
+    }
     if history {
         if td.damage != 0i32 || td.ammo_repairs > 100u8
             || td.ammo_credit.to_i32() >= AMMO_WEAR { return Vec.new<u8>() }
@@ -183,7 +189,7 @@ priv fn decode_bound_record(cat: TcCatalog, ti: u16, raw: [u8], expected: ToolRe
     let count = cat.tools[t].part_count
     let offset = 10u64 + 8u64 * count.to_u64()
     if count == 0u8 || count > 5u8 || raw.len() <= offset || raw[0u64] != 4u8 || raw[1u64] != count
-        || wire.get_u64_le(raw, 2u64) != cat.tools[t].item_hash || (raw[offset] != 2u8 && raw[offset] != 3u8) { return .None }
+        || wire.get_u64_le(raw, 2u64) != cat.tools[t].item_hash || (raw[offset] != 2u8 && raw[offset] != 3u8 && raw[offset] != 5u8) { return .None }
     let slot = 0u64
     while slot < count.to_u64() {
         let pi = cat.tools[t].parts[slot].to_u64()
@@ -194,13 +200,15 @@ priv fn decode_bound_record(cat: TcCatalog, ti: u16, raw: [u8], expected: ToolRe
 }
 
 priv fn decode_tool_record(cat: TcCatalog, raw: [u8], expected: ToolRecord) -> Option<ToolData> {
-    if raw.len() < 47u64 || raw[0u64] < 1u8 || raw[0u64] > 3u8 { return .None }
+    if raw.len() < 47u64 { return .None }
+    let shielded = raw[0u64] == 5u8 && expected == .Equipment
+    if !shielded && (raw[0u64] < 1u8 || raw[0u64] > 3u8) { return .None }
     let legacy: bool = raw[0u64] == 1u8
     if legacy && expected != .Equipment { return .None }
     let mc: u8 = raw[1u64]
     let mdc: u8 = raw[3u64]
     if mc > 5u8 || raw[2u64] > (if legacy { 1u8 } else { 3u8 }) || mdc.to_u64() > MAX_TOOL_MODS { return .None }
-    let stats: u64 = if legacy { 14u64 } else if raw[0u64] == 3u8 { 68u64 } else { 64u64 }
+    let stats: u64 = if legacy { 14u64 } else if shielded { 80u64 } else if raw[0u64] == 3u8 { 68u64 } else { 64u64 }
     let width: u64 = if legacy { 2u64 } else { 8u64 }
     let label: u64 = stats + 32u64 + mdc.to_u64() * (width + 6u64)
     if label >= raw.len() || raw[label].to_u64() > MAX_TOOL_NAME_BYTES || raw.len() != label + 1u64 + raw[label].to_u64() {
@@ -220,7 +228,15 @@ priv fn decode_tool_record(cat: TcCatalog, raw: [u8], expected: ToolRecord) -> O
         td.level = wire.get_u16_le(raw, 50u64)
         td.xp = wire.get_u32_le(raw, 52u64)
         td.mark = MakerMark { bits: wire.get_u64_le(raw, 56u64), raised: (raw[2u64] & 2u8) != 0u8 }
-        if raw[0u64] == 3u8 {
+        if shielded {
+            td.pick_xp = wire.get_u32_le(raw, 64u64)
+            td.shields = ToolShields {
+                bark: wire.get_u32_le(raw, 68u64).to_i32(),
+                stone: wire.get_u32_le(raw, 72u64).to_i32(),
+                frost: wire.get_u32_le(raw, 76u64).to_i32(),
+            }
+            if !valid_shields(td.shields) || td.shields == empty_shields() { return .None }
+        } else if raw[0u64] == 3u8 {
             td.pick_xp = wire.get_u32_le(raw, 64u64)
             if td.pick_xp == 0u32 { return .None }
         }

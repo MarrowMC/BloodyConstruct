@@ -1,0 +1,95 @@
+namespace tinkersconstruct
+
+/// Independent durability layers. Only charged equipment writes an extended record.
+@derive(Copy, Eq)
+pub struct ToolShields {
+    /// Bark shared by another tool.
+    pub bark: i32
+    /// Mined stone.
+    pub stone: i32
+    /// Absorbed cold damage.
+    pub frost: i32
+}
+
+@budget(max_heap_allocs: 0)
+priv fn empty_shields() -> ToolShields {
+    ToolShields { bark: 0i32, stone: 0i32, frost: 0i32 }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn valid_shields(s: ToolShields) -> bool {
+    s.bark >= 0i32 && s.bark <= 1_000_000i32 && s.stone >= 0i32 && s.stone <= 1_000_000i32
+        && s.frost >= 0i32 && s.frost <= 1_000_000i32
+}
+
+@budget(max_heap_allocs: 0)
+priv fn shield_limits(stone: i32, frost: i32, durability_x100: i64) -> ToolShields {
+    let unit = std.num.clamp(durability_x100, 0i64, 1_000_000i64)
+    ToolShields {
+        bark: unit.to_i32(),
+        stone: std.num.min(1_000_000i64, unit * stone.to_i64()).to_i32(),
+        frost: std.num.min(1_000_000i64, unit * frost.to_i64()).to_i32(),
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn fitted_shields(s: ToolShields, cap: ToolShields) -> ToolShields {
+    ToolShields {
+        bark: std.num.min(s.bark, cap.bark),
+        stone: std.num.min(s.stone, cap.stone),
+        frost: std.num.min(s.frost, cap.frost),
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn available_shields(s: ToolShields, cap: ToolShields) -> i32 {
+    let fitted = fitted_shields(s, cap)
+    fitted.bark + fitted.stone + fitted.frost
+}
+
+@budget(max_heap_allocs: 0)
+priv fn absorb_layers(mut s: ToolShields, cap: ToolShields, amount: i32) -> i32 {
+    if amount == 0i32 || s == empty_shields() { return 0i32 }
+    s = fitted_shields(s, cap)
+    let bark = std.num.min(s.bark, amount)
+    let stone = std.num.min(s.stone, amount - bark)
+    let frost = std.num.min(s.frost, amount - bark - stone)
+    s.bark -= bark
+    s.stone -= stone
+    s.frost -= frost
+    bark + stone + frost
+}
+
+priv fn shield_lines(mut out: Vec<(str, u32)>, s: ToolShields, cap: ToolShields) {
+    let active = fitted_shields(s, cap)
+    if active.bark > 0i32 { out.push(("Barkskin ${active.bark}/${cap.bark}", 0xB9B3_ACFFu32)) }
+    if active.stone > 0i32 { out.push(("Stoneshield ${active.stone}/${cap.stone}", 0xAAAA_AAFFu32)) }
+    if active.frost > 0i32 { out.push(("Frostshield ${active.frost}/${cap.frost}", 0xAAFF_FFFFu32)) }
+}
+
+// The damage hook has already checked the source and the wearer's mode.
+// Only the part of the hit actually stored on equipment can be prevented.
+priv fn frost_absorb(mut st: TcLiveState, pid: u32, ci: marrow.CombatEventInfo, damage: f32)
+    -> f32 needs { marrow.WorldRead, marrow.WorldWrite } {
+    if st.save_blocked || ci.target_id != marrow.player_entity(pid).bits || damage <= 0.0f32
+        || !std.f32.is_finite(damage) { return damage }
+    let left = damage
+    for slot in [36u16, 37u16, 38u16, 39u16] {
+        let held = sh_to_stack(st.cat, marrow.WorldRead.player_slot_get(pid, slot))
+        if held.count != 1i32 || !current_hand(st, pid, slot, held) { continue }
+        let .Some(ti) = st.cat.tool_by_hash.lookup(held.item_hash) else { continue }
+        let td = read_tool_meta(st.cat, ti, held.meta_id)
+        if !active_armor_piece(st.cat, ti, td, slot) || tool_mod_level(st.cat, ti, td, st.cat.m_frostshield) == 0u8 { continue }
+        let room = compute_tool_stats(st.cat, ti, td).shield_capacity.frost - td.shields.frost
+        if room <= 0i32 { continue }
+        let cost = std.num.min(left, room.to_f32())
+        let points = cost.to_i32() + (if cost > cost.to_i32().to_f32() { 1i32 } else { 0i32 })
+        td.shields.frost += points
+        let meta = intern_tool_meta(st.cat, ti, td)
+        if commit_tool_edit(mut st, pid, slot, held, meta) {
+            if cost >= left { return 0.0f32 }
+            left -= cost
+        }
+    }
+    left
+}
