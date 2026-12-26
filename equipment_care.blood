@@ -50,67 +50,146 @@ priv fn slime_value(cat: TcCatalog, item: u64) -> i32 {
     0i32
 }
 
-// Callers discard the preview when no items were used.
-priv fn restore_overslime(cat: TcCatalog, ti: u16, mut td: ToolData, per: i32, count: i32) -> i32 {
-    if per <= 0i32 || cat.m_overslime == IDX_NONE_U16 { return 0i32 }
-    if tool_mod_level(cat, ti, td, cat.m_overslime) == 0u8 {
-        if tool_applied_level(td, cat.m_overslime) != 0u8 || !tool_add_mod(mut td, cat.m_overslime, 1u8) { return 0i32 }
-    }
+// Only the station installs the first coat. A grid may refill native capacity
+// (including an innate trait) without adding another modifier.
+priv fn restore_overslime(cat: TcCatalog, ti: u16, mut td: ToolData, per: i32, count: i32, station: bool) -> i32 {
+    if per <= 0i32 || cat.m_overslime == IDX_NONE_U16 || (cat.tools[ti.to_u64()].flags & 64u32) != 0u32 { return 0i32 }
+    let level = tool_mod_level(cat, ti, td, cat.m_overslime)
+    if level == 0u8 && tool_applied_level(td, cat.m_overslime) != 0u8 { return 0i32 }
+    if station && level == 0u8 && !tool_add_mod(mut td, cat.m_overslime, 1u8) { return 0i32 }
     let cap = compute_tool_stats(cat, ti, td).overslime_cap
-    let (used, points) = restoration(cap - td.overslime, per.to_i64(), count)
+    let bonus = 1i64 + tool_mod_level(cat, ti, td, cat.m_overworked).to_i64()
+    let (used, points) = restoration(cap - td.overslime, per.to_i64() * bonus, count)
     td.overslime += points
     used
 }
 
-priv fn dye_armor(cat: TcCatalog, ti: u16, mut td: ToolData, color: u32) -> bool {
-    if color == 0u32 || (cat.tools[ti.to_u64()].flags & 2u32) == 0u32 { return false }
-    if cat.m_dyed != IDX_NONE_U16 && tool_applied_level(td, cat.m_dyed) == 0u8
-        && !tool_add_mod(mut td, cat.m_dyed, 1u8) { return false }
-    td.dye_rgb = color
-    true
+priv fn quote_coating(cat: TcCatalog, ti: u16, td: ToolData, slots: [TcStack; 6], limit: u64) -> Option<StationEval> {
+    let first = 1u64
+    while first <= limit && slots[first].is_empty() { first += 1u64 }
+    if first > limit { return .None }
+    let item = slots[first].item_hash
+    let per = slime_value(cat, item)
+    let slime = per > 0i32
+    if !slime && (cat.tools[ti.to_u64()].flags & DYEABLE) == 0u32 { return .None }
+    let mix = empty_pigment()
+    let count = 0i32
+    let consume = [0i32; 6]
+    consume[0u64] = 1i32
+    let i = first
+    while i <= limit {
+        let s = slots[i]
+        if !s.is_empty() {
+            if slime {
+                if s.item_hash != item { return .None }
+                count += s.count
+            } else {
+                let color = dye_rgb_of(s.item_hash)
+                if color == 0u32 { return .None }
+                mix_pigment(mut mix, color)
+                consume[i] = 1i32
+            }
+        }
+        i += 1u64
+    }
+    let updated = ToolData.clone_of(td)
+    if slime {
+        let left = restore_overslime(cat, ti, mut updated, per, count, true)
+        if left == 0i32 { return .None }
+        i = first
+        while i <= limit && left > 0i32 {
+            consume[i] = std.num.min(left, slots[i].count)
+            left -= consume[i]
+            i += 1u64
+        }
+    } else if !tint_equipment(cat, ti, mut updated, mix) { return .None }
+    .Some(StationEval {
+        ok: true, tool_idx: ti, tool_data: updated, out_count: 1i32, consume,
+        swap_return_part: IDX_NONE_U16, swap_return_mat: IDX_NONE_U16, swap_return_quality: 0u8,
+        message: if slime { "Restore Overslime".clone() } else { "Dye equipment".clone() },
+    })
 }
 
-// A crafting grid spends one item per occupied slot. The Tinker Station
-// instead quotes how many units a batch consumes from each stack.
-priv fn craft_equipment(cat: TcCatalog, kit_units: i32, ci: marrow.CraftInput) needs { marrow.WorldRead, marrow.WorldWrite } {
+@derive(Copy, Eq)
+priv enum Care {
+    Kit
+    Slime
+    Dye
+    Bacon
+}
+
+// The host consumes one item per occupied cell. Return excess ingredients
+// in their original positions, with the exact item and component identity.
+priv fn craft_equipment(cat: TcCatalog, kit_units: i32, ci: marrow.CraftInput, kind: Care) needs { marrow.WorldRead, marrow.WorldWrite } {
     let ti = IDX_NONE_U16
-    let meta = 0u32
-    let input = TcStack.empty()
+    let tool_slot = 0u64
+    let first = TcStack.empty()
+    let count = 0i32
+    let mix = empty_pigment()
     let i = 0u64
     while i < ci.slots.len() {
         let sh = ci.slots[i]
+        let pos = i
         i += 1u64
         if sh.key.bits == 0u64 && sh.amount == 0i64 { continue }
         if sh.key.bits == 0u64 || sh.amount <= 0i64 || sh.aux_val >= META_INVALID.to_u64() { return }
         if cat.tool_by_hash.lookup(sh.key.bits) is .Some(index) {
-            if ti != IDX_NONE_U16 || sh.amount != 1i64 || (cat.tools[index.to_u64()].flags & 64u32) != 0u32 { return }
+            if ti != IDX_NONE_U16 || sh.amount != 1i64 { return }
+            if kind != .Dye && (cat.tools[index.to_u64()].flags & 64u32) != 0u32 { return }
             ti = index
-            meta = sh.aux_val.to_u32()
+            tool_slot = pos
         } else {
-            if !input.is_empty() || sh.amount > cat.max_stack_of(sh.key.bits).to_i64() { return }
-            input = sh_to_stack(cat, sh)
+            if sh.amount > cat.max_stack_of(sh.key.bits).to_i64() { return }
+            if kind == .Dye {
+                let color = dye_rgb_of(sh.key.bits)
+                if color == 0u32 { return }
+                mix_pigment(mut mix, color)
+            } else if count == 0i32 { first = sh_to_stack(cat, sh) }
+            else if kind == .Kit || sh.key.bits != first.item_hash { return }
+            count += 1i32
         }
     }
-    if ti == IDX_NONE_U16 || input.is_empty() { return }
-    let td = read_tool_meta(cat, ti, meta)
+    if ti == IDX_NONE_U16 || count == 0i32 { return }
+    let td = read_tool_meta(cat, ti, ci.slots[tool_slot].aux_val.to_u32())
     if td.unreadable || tool_has_missing_ids(td) { return }
-    let rh = ci.recipe_hash
-    if rh == tc_hash("crafting_table_repair") {
-        if input.item_hash != tc_hash("repair_kit") { return }
-        let (material, _) = read_loose_id(cat, input.meta_id, false)
-        let limit = compute_tool_stats(cat, ti, td).max_dur
-        let amount = kit_repair(cat, ti, td, limit, input, material, kit_units)
-        if repair_stack(cat, ti, mut td, limit, amount, 1i32).0 == 0i32 { return }
-    } else if rh == tc_hash("crafting_overslime") {
-        if restore_overslime(cat, ti, mut td, slime_value(cat, input.item_hash), 1i32) == 0i32 { return }
-    } else if rh == tc_hash("armor_dyeing") {
-        if !dye_armor(cat, ti, mut td, dye_rgb_of(input.item_hash)) { return }
-    } else if rh == tc_hash("tasty_crafting_table") {
-        if input.item_hash != tc_hash("bacon") || tool_mod_level(cat, ti, td, cat.m_tasty) == 0u8
-            || repair_tool(cat, ti, mut td, 25i32) == 0i32 { return }
-    } else { return }
+    let used = match kind {
+        .Kit => {
+            if first.item_hash != tc_hash("repair_kit") { return }
+            let (material, _) = read_loose_id(cat, first.meta_id, false)
+            let limit = compute_tool_stats(cat, ti, td).max_dur
+            let amount = kit_repair(cat, ti, td, limit, first, material, kit_units)
+            repair_stack(cat, ti, mut td, limit, amount, 1i32).0
+        },
+        .Slime => restore_overslime(cat, ti, mut td, slime_value(cat, first.item_hash), count, false),
+        .Dye => {
+            if !tint_equipment(cat, ti, mut td, mix) { return }
+            count
+        },
+        .Bacon => {
+            if first.item_hash != tc_hash("bacon") { return }
+            let per = tool_mod_level(cat, ti, td, cat.m_tasty).to_i32() * 25i32
+            let limit = compute_tool_stats(cat, ti, td).max_dur
+            repair_stack(cat, ti, mut td, limit, per, count).0
+        },
+    }
+    if used == 0i32 { return }
     let mid = intern_tool_meta(cat, ti, td)
     if mid == 0u32 || mid == META_INVALID { return }
-    let result = TcStack.new(cat.tools[ti.to_u64()].item_hash, mid, 1u16, 1i32)
-    let _ = marrow.WorldWrite.set_craft_output(stack_to_sh(result), [])
+    let item = cat.tools[ti.to_u64()].item_hash
+    let result = stack_to_sh(TcStack.new(item, mid, cat.max_stack_of(item), 1i32))
+    if used == count {
+        let _ = marrow.WorldWrite.set_craft_output(result, [])
+        return
+    }
+    let rem = [marrow.stack_handle_empty(); 9]
+    let left = used
+    i = 0u64
+    while i < ci.slots.len() {
+        if i != tool_slot && ci.slots[i].amount > 0i64 {
+            if left > 0i32 { left -= 1i32 }
+            else { rem[i] = ci.slots[i]; rem[i].amount = 1i64 }
+        }
+        i += 1u64
+    }
+    let _ = marrow.WorldWrite.set_craft_output(result, rem[0u64..ci.slots.len()])
 }

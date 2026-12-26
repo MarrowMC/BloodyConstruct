@@ -91,6 +91,7 @@ pub struct TcLiveState {
     /// Shared recovery window across hands, stacks and weapon families.
     pub dash_ready: Map<u32, u64>
     pub weapon_use: Map<u32, WeaponUse>
+    pub shot_severing: Option<ShotSevering>
     /// Integrated-server C2S queue when `Net.send_server` returns `false`.
     pub local_c2s: Vec<(u32, TcC2s)>
     /// Coordinates undergoing internal `set_block` updates (suppresses recursive `on_block_place`).
@@ -156,6 +157,7 @@ pub fn TcLiveState.new_boxed() -> std.Box<TcLiveState> {
         rate: Vec.new<RateSlot>(),
         dash_ready: Map.new<u32, u64>(),
         weapon_use: Map.new<u32, WeaponUse>(),
+        shot_severing: .None,
         local_c2s: Vec.new<(u32, TcC2s)>(),
         suppress_pos: Vec.new<BlockCoord>(),
         in_aoe: false,
@@ -2541,20 +2543,10 @@ pub fn on_living_death() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrit
     else if ev.entity_type_hash == full_hash("minecraft:wither_skeleton") && sl[0u64].cfg.wither_bone_drop {
         if rng_next(mut rng) % 2u64 == 0u64 { drop_vec(ev.dim, ev.pos, tc_hash("necrotic_bone"), 1i32) }
     }
-    // Severing modifier
-    if marrow.entity_player_id(ev.attacker_id) is .Some(aid) {
-        let sel: u32 = marrow.WorldRead.player_selected_slot(aid.to_u64())
-        if sel <= 8u32 {
-            let held: TcStack = sh_to_stack(sl[0u64].cat, marrow.WorldRead.player_slot_get(aid, sel.to_u16()))
-            if sl[0u64].cat.tool_by_hash.lookup(held.item_hash) is .Some(ti) {
-                let td: ToolData = read_tool_meta(sl[0u64].cat, ti, held.meta_id)
-                let sev: u8 = tool_mod_level(sl[0u64].cat, ti, td, sl[0u64].cat.m_severing)
-                if sev > 0u8 && (rng_next(mut rng) % 100u64) < (sev.to_u64() * 10u64) {
-                    if sl[0u64].cat.find_severing(ev.entity_type_hash) is .Some(sr) {
-                        drop_vec(ev.dim, ev.pos, sr.result_hash, sr.count)
-                    }
-                }
-            }
+    let sev = death_severing(mut sl[0u64], ev)
+    if sev > 0u8 && (rng_next(mut rng) % 100u64) < (sev.to_u64() * 10u64) {
+        if sl[0u64].cat.find_severing(ev.entity_type_hash) is .Some(sr) {
+            drop_vec(ev.dim, ev.pos, sr.result_hash, sr.count)
         }
     }
     sl[0u64].world.rng = rng
@@ -2676,23 +2668,6 @@ pub fn on_craft_eval() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite 
     }
 }
 
-priv fn evaluate_craft(cat: TcCatalog, kit_units: i32, ci: marrow.CraftInput) needs { marrow.WorldRead, marrow.WorldWrite } {
-    let rh: u64 = ci.recipe_hash
-
-    if rh == tc_hash("crafting_table_repair") || rh == tc_hash("crafting_overslime")
-        || rh == tc_hash("armor_dyeing") || rh == tc_hash("tasty_crafting_table") {
-        craft_equipment(cat, kit_units, ci)
-        return
-    }
-    let compress = rh == tc_hash("fake_ingot_to_block")
-    if compress || rh == tc_hash("fake_block_to_ingots") {
-        craft_material_storage(cat, ci, compress)
-        return
-    }
-    if craft_traveler(cat, ci) { return }
-    craft_worktable(cat, ci)
-}
-
 /// Accept an item or fluid transfer from the game or another mod.
 pub fn on_port_io() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Save } {
     let .Some(req) = marrow.WorldWrite.port_io_request() else { return }
@@ -2731,6 +2706,7 @@ pub fn on_world_load() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite,
     sl[0u64].local_pid = 0u32
     sl[0u64].dash_ready.clear()
     sl[0u64].weapon_use.clear()
+    sl[0u64].shot_severing = .None
     sl[0u64].draw_timing = .None
     sl[0u64].rate.clear()
     sl[0u64].local_c2s.clear()
@@ -3587,18 +3563,26 @@ pub fn on_projectile_event(ev: marrow.ProjectileEvent) needs { marrow.Core, marr
         let _ = marrow.WorldWrite.explode(ev.dim, ev.pos.x, ev.pos.y, ev.pos.z, 1.5f32, marrow.EXPLODE_FIRE, ev.owner)
         return
     }
-    if ev.kind == marrow.PROJ_EV_HIT_ENTITY && ev.target.bits != 0u64 {
+    if (ev.kind == marrow.PROJ_EV_HIT_ENTITY || ev.kind == marrow.PROJ_EV_POST_HURT) && ev.target.bits != 0u64 {
         if eh == tc_hash("arrow") || eh == tc_hash("glass_arrow") || eh == tc_hash("bolt") || eh == tc_hash("crystalshot") || eh == tc_hash("thrown_shuriken") || eh == tc_hash("thrown_tool") {
             let .Some(lease) = hk_claim() else { return }
             defer marrow.state_release<std.Box<TcLiveState>>(move lease)
             let sl: [TcLiveState] = std.Box.view_of_mut<TcLiveState>(mut lease.value)
+            if ev.kind == marrow.PROJ_EV_POST_HURT {
+                if sl[0u64].shot_severing is .Some(shot) && shot.projectile == ev.projectile.bits {
+                    sl[0u64].shot_severing = .None
+                }
+                return
+            }
             let wh: u64 = if ev.weapon_hash != 0u64 { ev.weapon_hash } else { ev.item_hash }
             let wm: u32 = if ev.weapon_hash != 0u64 { ev.weapon_meta_id } else { ev.item_meta_id }
             let bonus = ammo_bonus(sl[0u64].cat, ev)
+            let severing = 0u8
             if sl[0u64].cat.tool_by_hash.lookup(wh) is .Some(ti) {
                 let td: ToolData = read_tool_meta(sl[0u64].cat, ti, wm)
                 if !td.broken && !td.unreadable && !tool_has_missing_ids(td) {
                     bonus += compute_tool_stats(sl[0u64].cat, ti, td).projectile_x100.to_f32() / 100.0f32
+                    severing = tool_mod_level(sl[0u64].cat, ti, td, sl[0u64].cat.m_severing)
                 }
                 if tool_mod_level(sl[0u64].cat, ti, td, sl[0u64].cat.m_enderference) > 0u8 {
                     let _ = marrow.WorldWrite.entity_effect_ex(ev.target.bits, tc_hash("enderference"), 100i32, 0u8, 0u8)
@@ -3612,6 +3596,7 @@ pub fn on_projectile_event(ev: marrow.ProjectileEvent) needs { marrow.Core, marr
                     let _ = marrow.WorldWrite.entity_set_fire(ev.target, fl.to_i32() * 100i32)
                 }
             }
+            remember_severing(mut sl[0u64], ev, severing)
             if bonus != 0.0f32 { marrow.WorldWrite.set_damage_out(std.num.max(0.0f32, ev.damage + bonus)) }
         }
     }
@@ -3620,6 +3605,7 @@ pub fn on_projectile_event(ev: marrow.ProjectileEvent) needs { marrow.Core, marr
 /// Handles post-mitigation living damage (`thorns` reflection via `apply_damage_ex`).
 pub fn on_living_damaged(ev: marrow.LivingDamagedEvent) needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Data } {
     if ev.damage <= 0.0f32 || ev.victim.bits == 0u64 { return }
+    confirm_shot_damage(ev)
     spill_on_hit(ev)
     if ev.damage >= 2.0f32 && (ev.flags & marrow.COMBAT_FLAG_IS_EXPLOSION) != 0u32 {
         if marrow.WorldRead.entity_get(ev.victim) is .Some(target) && target.type_hash == full_hash("minecraft:ender_dragon") {

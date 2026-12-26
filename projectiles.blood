@@ -1,5 +1,69 @@
 namespace tinkersconstruct
 
+/// Marrow calls hit, damage, death and post-hurt synchronously. Only hit has
+/// the fired stack. Keep one pending rank and discard it on a nested impact.
+@derive(Copy)
+pub struct ShotSevering {
+    pub tick: u64
+    pub dim: i32
+    pub projectile: u64
+    pub owner: u64
+    pub target: u64
+    pub level: u8
+    pub damage_type: u64
+}
+
+priv fn remember_severing(mut st: TcLiveState, ev: marrow.ProjectileEvent, level: u8) {
+    st.shot_severing = .None
+    if level == 0u8 || ev.projectile.bits == 0u64 || ev.owner.bits == 0u64
+        || ev.owner.bits == ev.projectile.bits || ev.owner.bits == ev.target.bits { return }
+    st.shot_severing = .Some(ShotSevering {
+        tick: st.server_tick, dim: ev.dim, projectile: ev.projectile.bits,
+        owner: ev.owner.bits, target: ev.target.bits, level: level, damage_type: 0u64,
+    })
+}
+
+/// A hit can be cancelled, blocked or absorbed. Only real lethal health loss
+/// can authorize the ensuing death, even for untagged custom damage types.
+priv fn confirm_shot_damage(ev: marrow.LivingDamagedEvent) needs { marrow.Core } {
+    if ev.direct_entity.bits == 0u64 || ev.direct_entity.bits == ev.attacker.bits { return }
+    let .Some(lease) = hk_claim() else { return }
+    defer marrow.state_release<std.Box<TcLiveState>>(move lease)
+    let sl = std.Box.view_of_mut<TcLiveState>(mut lease.value)
+    let .Some(pending) = sl[0u64].shot_severing else { return }
+    if pending.projectile != ev.direct_entity.bits { return }
+    sl[0u64].shot_severing = .None
+    if pending.tick != sl[0u64].server_tick || pending.dim != ev.dim || pending.target != ev.victim.bits
+        || pending.owner != ev.attacker.bits || pending.damage_type != 0u64 || ev.damage_type_hash == 0u64
+        || (ev.flags & (marrow.COMBAT_FLAG_DIRECT | marrow.COMBAT_FLAG_IS_EXPLOSION)) != 0u32
+        || ev.health_before <= 0.0f32 || ev.damage != ev.health_before { return }
+    let confirmed = pending
+    confirmed.damage_type = ev.damage_type_hash
+    sl[0u64].shot_severing = .Some(confirmed)
+}
+
+priv fn death_severing(mut st: TcLiveState, ev: marrow.LivingDeathEvent) -> u8 needs { marrow.WorldRead } {
+    if ev.direct_id.bits != ev.attacker_id.bits {
+        let .Some(shot) = st.shot_severing else { return 0u8 }
+        if shot.projectile != ev.direct_id.bits { return 0u8 }
+        st.shot_severing = .None
+        if shot.tick != st.server_tick || shot.dim != ev.dim || shot.target != ev.entity_id.bits
+            || shot.owner != ev.attacker_id.bits || shot.damage_type == 0u64 || shot.damage_type != ev.damage_type_hash
+            || (ev.flags & (marrow.LIVING_DEATH_FLAG_DIRECT | marrow.LIVING_DEATH_FLAG_IS_EXPLOSION)) != 0u32
+            || marrow.entity_player_id(ev.attacker_id).is_none() { return 0u8 }
+        return shot.level
+    }
+    if (ev.flags & (marrow.LIVING_DEATH_FLAG_DIRECT | marrow.LIVING_DEATH_FLAG_PROJECTILE | marrow.LIVING_DEATH_FLAG_IS_EXPLOSION))
+        != marrow.LIVING_DEATH_FLAG_DIRECT || ev.damage_type_hash != full_hash("minecraft:player_attack") { return 0u8 }
+    let .Some(aid) = marrow.entity_player_id(ev.attacker_id) else { return 0u8 }
+    let sel = marrow.WorldRead.player_selected_slot(aid.to_u64())
+    if sel > 8u32 { return 0u8 }
+    let held = sh_to_stack(st.cat, marrow.WorldRead.player_slot_get(aid, sel.to_u16()))
+    let .Some(ti) = st.cat.tool_by_hash.lookup(held.item_hash) else { return 0u8 }
+    let td = read_tool_meta(st.cat, ti, held.meta_id)
+    tool_mod_level(st.cat, ti, td, st.cat.m_severing)
+}
+
 /// A template selects the motion and entity. The original provider owns the
 /// carried item and both metadata references throughout flight and recovery.
 priv fn try_throw_tool(mut st: TcLiveState, pid: u32, sel: u16, held: TcStack, creative: bool) -> bool needs { marrow.WorldRead, marrow.WorldWrite, marrow.Data } {
@@ -18,7 +82,7 @@ priv fn try_throw_tool(mut st: TcLiveState, pid: u32, sel: u16, held: TcStack, c
     let spec: marrow.ProjectileSpawnSpec = marrow.projectile_spawn_spec_default()
     spec.dim = dim
     spec.entity_type_hash = if javelin || knife { tc_hash("thrown_tool") } else { tc_hash("thrown_shuriken") }
-    spec.owner_eid = pid.to_u64()
+    spec.owner_eid = marrow.player_entity(pid).bits
     spec.pos = marrow.Vec3d { x: pp.x, y: pp.y + 1.5f64, z: pp.z }
     spec.vel = marrow.Vec3d { x: -std.f64.sin(yr) * cp * spd, y: -std.f64.sin(pr) * spd, z: std.f64.cos(yr) * cp * spd }
     spec.item_hash = ih
