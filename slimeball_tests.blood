@@ -191,6 +191,126 @@ test "Sliver impacts scale with speed and apply Sky freezing only on a confirmed
     }
 }
 
+test "Firebreath reserves one charge and the actual helmet before firing and rejects repeated input" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        on_init()
+        on_world_load()
+        defer reset_live_state()
+        let cat = TcCatalog.build()
+        let .Some(ti) = cat.tool_by_hash.lookup(tc_hash("plate_helmet")) else { assert false; return }
+        let td = ToolData.default_for(cat, ti)
+        assert tool_add_mod(mut td, find_mod_or_none(cat.mod_by_hash, "firebreath"), 1u8)
+        assert tool_add_mod(mut td, find_mod_or_none(cat.mod_by_hash, "multishot"), 2u8)
+        armor_trait_slot(cat, ti, td, 39u16)
+        let head = marrow.WorldRead.player_slot_get(1u32, 39u16)
+        let cooldown = tc_hash("fireball_cooldown")
+        helmet_packet(sim, 0u8)
+        assert marrow.sim_player_effect_get(sim, 1u64, cooldown).is_none()
+        let ammo = stack_to_sh(TcStack.new(full_hash("minecraft:fire_charge"), 0u32, 64u16, 4i32))
+        assert marrow.WorldWrite.set_player_slot(1u32, HK_OFFHAND_SLOT, ammo)
+        assert marrow.WorldWrite.set_player_slot(1u32, 0u16, ammo)
+        marrow.sim_set_faults(sim, marrow.SimFaultConfig.fail_after(marrow.SIM_FAULT_SET_PLAYER_SLOT, 1u16, 1u16))
+        helmet_packet(sim, 0u8)
+        assert marrow.WorldRead.player_slot_get(1u32, 39u16) == head
+        assert marrow.WorldRead.player_slot_get(1u32, HK_OFFHAND_SLOT) == ammo
+        assert marrow.sim_player_effect_get(sim, 1u64, cooldown).is_none()
+        helmet_packet(sim, 0u8)
+        helmet_packet(sim, 0u8)
+        assert marrow.WorldRead.player_slot_get(1u32, HK_OFFHAND_SLOT).amount == 3i64
+        assert marrow.WorldRead.player_slot_get(1u32, 0u16) == ammo
+        let paid = read_tool_meta(cat, ti, marrow.WorldRead.player_slot_get(1u32, 39u16).aux_val.to_u32())
+        assert paid.damage == 1i32 && paid.xp == 1u32
+        let .Some(wait) = marrow.sim_player_effect_get(sim, 1u64, cooldown) else { assert false; return }
+        assert wait.duration_ticks == sling_duration(draw_stats(cat, ti, td, 1u32), true).to_i32()
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut host: marrow.SimState| {
+            assert host.entity_combat.projectiles.len() == 1u64
+            let shot = host.entity_combat.projectiles[0u64].spec
+            assert shot.entity_type_hash == tc_hash("fireball") && shot.item_hash == ammo.key.bits
+            assert shot.weapon_hash == head.key.bits && shot.weapon_meta_id == head.aux_val.to_u32()
+            assert shot.damage_type_hash == tc_hash("fluid_fire_ranged") && shot.base_damage == 2.0f32
+            assert shot.pickup_mode == marrow.PROJ_PICKUP_DISALLOWED
+        })
+    }
+}
+
+test "Firebreath shares the helmet key with Night Vision and respects tagged creative ammunition" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    let tagged = full_hash("arc:ember")
+    marrow.sim_add_tag(sim, tc_hash("fireballs"), resource.key_from_bits(tagged))
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        on_init()
+        on_world_load()
+        defer reset_live_state()
+        let cat = TcCatalog.build()
+        let .Some(ti) = cat.tool_by_hash.lookup(tc_hash("plate_helmet")) else { assert false; return }
+        let td = ToolData.default_for(cat, ti)
+        assert tool_add_mod(mut td, find_mod_or_none(cat.mod_by_hash, "firebreath"), 1u8)
+        assert tool_add_mod(mut td, find_mod_or_none(cat.mod_by_hash, "night_vision"), 1u8)
+        armor_trait_slot(cat, ti, td, 39u16)
+        let .Some(v) = marrow.WorldRead.player_vitals(1u32) else { assert false; return }
+        v.game_mode = marrow.GAME_MODE_CREATIVE
+        marrow.sim_set_player_vitals(sim, 1u32, .Some(v))
+        let ammo = stack_to_sh(TcStack.new(tagged, 0u32, 64u16, 3i32))
+        assert marrow.WorldWrite.set_player_slot(1u32, 3u16, ammo)
+        helmet_packet(sim, 0u8)
+        helmet_packet(sim, HELMET_RELEASE)
+        let head = marrow.WorldRead.player_slot_get(1u32, 39u16)
+        assert !night_vision_active(cat, ti, read_tool_meta(cat, ti, head.aux_val.to_u32()))
+        assert marrow.sim_player_effect_get(sim, 1u64, tc_hash("fireball_cooldown")).is_none()
+        helmet_packet(sim, 0u8)
+        seed_contact(9u64, 5u64)
+        helmet_packet(sim, HELMET_RELEASE)
+        assert marrow.WorldRead.player_slot_get(1u32, 3u16) == ammo
+        assert marrow.WorldRead.player_slot_get(1u32, 39u16) == head
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut host: marrow.SimState| {
+            assert host.entity_combat.projectiles.len() == 1u64
+            assert host.entity_combat.projectiles[0u64].spec.item_hash == tagged
+        })
+    }
+}
+
+test "Firebreath scales damage by speed and ignites only on confirmed contact without an explosion" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let mob = offhand_zombie(sim)
+    let pos = marrow.Vec3d { x: 8.5, y: 64.0, z: 6.5 }
+    let ball = marrow.sim_add_entity(sim, "tconstruct:fireball", 0i32, pos, 0.2f32, 0.2f32, 1.0f32)
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        on_init()
+        defer reset_live_state()
+        let spec = marrow.projectile_spawn_spec_default()
+        spec.entity_type_hash = tc_hash("fireball")
+        spec.item_hash = full_hash("minecraft:fire_charge")
+        spec.owner_eid = marrow.player_entity(1u32).bits
+        let hit = shot_hit(spec, mob.target_id, pos)
+        let spawned = hit.projectile
+        hit.projectile = ball
+        hit.damage = 2.0f32
+        assert marrow.WorldWrite.entity_set_velocity(ball, 1.5f32, 0.0f32, 0.0f32)
+        marrow.sim_set_damage_out(sim, hit.damage)
+        on_projectile_event(hit)
+        assert marrow.sim_damage_out(sim) == 8.0f32
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut host: marrow.SimState| {
+            assert host.ei.fire_ticks.lookup(mob.target_id.bits).is_none()
+        })
+        hit.kind = marrow.PROJ_EV_POST_HURT
+        hit.projectile = spawned
+        on_projectile_event(hit)
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut host: marrow.SimState| {
+            assert host.ei.fire_ticks.lookup(mob.target_id.bits) == .Some(100i32)
+            assert host.entity_combat.projectiles[0u64].discarded && host.entity_combat.explosions.is_empty()
+        })
+    }
+}
+
 test "Sliver bounces once before the final magma explosion and expired shots discard silently" {
     let sim = marrow.sim_new()
     defer marrow.sim_close(move sim)
