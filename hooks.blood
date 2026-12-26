@@ -368,14 +368,15 @@ priv fn drop_at_player_q(mut st: TcLiveState, pid: u32, s: TcStack) needs { marr
     }
 }
 
-priv fn flush_pending_drops(mut st: TcLiveState) needs { marrow.WorldWrite } {
+priv fn flush_pending_drops(mut st: TcLiveState) needs { marrow.WorldRead, marrow.WorldWrite } {
     if st.world.pending_drops.is_empty() { return }
     let i: u64 = 0u64
     let tried: u32 = 0u32
     while i < st.world.pending_drops.len() && tried < 16u32 {
         tried += 1u32
         let pd: PendingDrop = st.world.pending_drops[i]
-        if try_drop_at(pd.pos, pd.stack) {
+        let .Some(item) = live_stack(st.meta_cache, pd.stack) else { i += 1u64; continue }
+        if try_drop_at(pd.pos, item) {
             let last: u64 = st.world.pending_drops.len() - 1u64
             if i != last { st.world.pending_drops[i] = st.world.pending_drops[last] }
             let _ = try { st.world.pending_drops.pop()? } catch { NotFound { .. } => pd }
@@ -940,26 +941,41 @@ priv fn refresh_screen_preview(mut st: TcLiveState) needs { marrow.Core, marrow.
     }
 }
 
+// Return a cursor once, including when the player switches workshops.
+// Leave room for the unpaid remainder before any player inventory write.
+priv fn return_cursor(mut st: TcLiveState) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    let held = st.screen.carried
+    if held.is_empty() { return true }
+    if st.world.pending_drops.len() >= TC_SAVE_MAX_DROPS.to_u64() {
+        flush_pending_drops(mut st)
+        if st.world.pending_drops.len() >= TC_SAVE_MAX_DROPS.to_u64() { return false }
+    }
+    let pid = st.screen.player_id
+    if live_stack(st.meta_cache, held) is .Some(item) && admit_component(mut st, item.meta_id) {
+        give_or_drop(mut st, pid, item)
+    } else {
+        // The host can refuse to re-intern a cached item temporarily. Queue
+        // its original ID and let the same drop retry path remap it later.
+        if !st.meta_cache.patches.contains(held.meta_id) { return false }
+        queue_pending_drop(mut st.world, st.screen.pos, held)
+    }
+    st.screen.carried = TcStack.empty()
+    true
+}
+
 priv fn close_screen_server(mut st: TcLiveState) needs { marrow.WorldRead, marrow.WorldWrite } {
     if st.screen.kind == .None { return }
+    if !return_cursor(mut st) { return }
     let pid: u32 = st.screen.player_id
-    let car: TcStack = st.screen.carried
     let was_node: bool = st.screen.kind == .Node
     st.screen = TcScreen.closed()
-    if !car.is_empty() && pid != 0u32 {
-        give_or_drop(mut st, pid, car)
-    }
     if was_node && pid != 0u32 {
         let _ = marrow.WorldWrite.close_screen(pid)
     }
 }
 
 priv fn open_active_node(mut st: TcLiveState, pid: u32, pos: BlockCoord) needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite } {
-    if st.screen.kind == .Node && !st.screen.carried.is_empty() {
-        let car: TcStack = st.screen.carried
-        st.screen.carried = TcStack.empty()
-        give_or_drop(mut st, st.screen.player_id, car)
-    }
+    if st.screen.kind == .Node && !return_cursor(mut st) { return }
     let sid: u32 = st.next_sid
     st.next_sid += 1u32
     if st.next_sid == 0u32 { st.next_sid = 1u32 }
@@ -1104,7 +1120,7 @@ priv fn handle_active_packet(mut st: TcLiveState, sender: u32, pkt: TcC2s) needs
         },
         .WorktableAct { session_id, mode, mod_slot } => {
             if session_id != st.screen.session_id || st.world.nodes[ni].kind != .ModifierWorktable { return }
-            let ts: TcStack = st.world.nodes[ni].items[0u64]
+            let .Some(ts) = live_stack(st.meta_cache, st.world.nodes[ni].items[0u64]) else { return }
             let .Some(ti) = st.cat.tool_by_hash.lookup(ts.item_hash) else { return }
             let td: ToolData = read_tool_meta(st.cat, ti, ts.meta_id)
             if mod_slot >= td.mod_count || td.unreadable || tool_has_missing_ids(td) { return }
@@ -1133,10 +1149,11 @@ priv fn handle_active_packet(mut st: TcLiveState, sender: u32, pkt: TcC2s) needs
                 td.mods[j - 1u64] = me
             } else { return }
             let nmid = intern_tool_meta(st.cat, ti, td)
-            if nmid == 0u32 || nmid == META_INVALID { return }
+            if nmid == 0u32 || !admit_component(mut st, nmid) { return }
+            if mode == 0u8 && (st.world.pending_drops.len() >= TC_SAVE_MAX_DROPS.to_u64()
+                || !admit_component(mut st, crystal)) { return }
             st.world.nodes[ni].items[0u64] = TcStack.new(ts.item_hash, nmid, 1u16, 1i32)
             if mode == 0u8 { give_or_drop(mut st, pid, TcStack.new(tc_hash("modifier_crystal"), crystal, 64u16, 1i32)) }
-            cache_node_metas(mut st, ni)
             st.world.revision += 1u64
             marrow.Save.mark_dirty()
             play_snd(pos, if mode <= 1u8 { "tconstruct:little_saw" } else { "minecraft:ui.button.click" }, 0.8f32, 1.0f32)
@@ -1150,12 +1167,17 @@ priv fn handle_active_packet(mut st: TcLiveState, sender: u32, pkt: TcC2s) needs
                     return
                 }
                 if st.screen.station_preview.is_empty() && st.screen.craft_preview.is_empty() { return }
+                if action != CLICK_SHIFT {
+                    let out = if st.screen.station_preview.is_empty() { st.screen.craft_preview } else { st.screen.station_preview }
+                    if !admit_component(mut st, out.meta_id) { refresh_screen_preview(mut st); return }
+                }
             }
             let orig_inv: [TcStack; 36] = read_player_inv(st, pid)
             let inv: [TcStack; 36] = orig_inv
             let orig_car: TcStack = st.screen.carried
+            let .Some(cursor) = live_stack(st.meta_cache, orig_car) else { return }
             if zone == ZONE_PLAYER && slot < 36u16 && !admit_component(mut st, inv[slot.to_u64()].meta_id) { return }
-            if (zone == ZONE_NODE || zone == ZONE_SIDE_CHEST) && !admit_component(mut st, orig_car.meta_id) { return }
+            if !admit_component(mut st, cursor.meta_id) { return }
             let orig_items: Vec<TcStack> = Vec.with_capacity<TcStack>(st.world.nodes[ni].items.len())
             let oi: u64 = 0u64
             while oi < st.world.nodes[ni].items.len() { orig_items.push(st.world.nodes[ni].items[oi]); oi += 1u64 }
@@ -1166,7 +1188,7 @@ priv fn handle_active_packet(mut st: TcLiveState, sender: u32, pkt: TcC2s) needs
                 while si0 < st.world.nodes[sni].items.len() { orig_side.push(st.world.nodes[sni].items[si0]); si0 += 1u64 }
             }
             let dirty: u64 = 0u64
-            let car: TcStack = st.screen.carried
+            let car: TcStack = cursor
             let k: NodeKind = st.world.nodes[ni].kind
             let changed: bool = false
             let click_drops: Vec<TcStack> = Vec.new<TcStack>()
@@ -1289,20 +1311,25 @@ priv fn handle_active_packet(mut st: TcLiveState, sender: u32, pkt: TcC2s) needs
                     let si: u64 = slot.to_u64()
                     if si < st.world.nodes[tni].items.len() {
                         let tk: NodeKind = st.world.nodes[tni].kind
-                        if action == CLICK_SHIFT && !st.world.nodes[tni].items[si].is_empty() {
-                            let cur: TcStack = st.world.nodes[tni].items[si]
+                        let stored = st.world.nodes[tni].items[si]
+                        let .Some(cur) = live_stack(st.meta_cache, stored) else { return }
+                        if action == CLICK_SHIFT && !cur.is_empty() {
                             let lo: TcStack = inv_insert(mut inv, cur, mut dirty)
                             if lo.count != cur.count {
-                                st.world.nodes[tni].items[si] = lo
+                                st.world.nodes[tni].items[si] = stored.with_count(lo.count)
                                 changed = true
                             }
                         } else {
-                            let sl: TcStack = st.world.nodes[tni].items[si]
+                            let sl: TcStack = cur
                             let lim = if car.is_empty() { 64i32 } else { insertion_limit(st.cat, st.world.nodes[tni], car) }
                             let can_p = car.is_empty() || (lim > 0i32 && node_accepts_item(st.cat, tk, si, car.item_hash)
                                 && (tk != .Furnace || st.world.nodes[tni].melt_prog[si] != COOKED))
                             let (ch, dr) = apply_basic_slot_click(mut sl, mut car, action, arg, lim, can_p)
-                            if ch { st.world.nodes[tni].items[si] = sl; changed = true }
+                            if ch {
+                                if !admit_component(mut st, car.meta_id) || !admit_component(mut st, dr.meta_id) { return }
+                                st.world.nodes[tni].items[si] = if sl.same_kind(cur) { stored.with_count(sl.count) } else { sl }
+                                changed = true
+                            }
                             if !dr.is_empty() { click_drops.push(dr) }
                         }
                         if changed && tk == .Duct {
