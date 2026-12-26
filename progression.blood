@@ -69,10 +69,68 @@ priv fn remaining_xp(xp: u32, penalty: u8) -> u32 {
     ((xp.to_u64() * keep + 50u64) / 100u64).to_u32()
 }
 
-// A mining level belongs to the pick, independent of its modifier slots and
-// the player's practice. Misses and ineffective harvests never advance it.
-priv fn credit_pick(tool: ToolSpec, mut td: ToolData, ev: marrow.EventContext, slot: u32) -> bool needs { marrow.WorldRead } {
-    if td.pick_xp >= tool.pick_boost_xp || (ev.flags & marrow.EV_FLAG_CAN_HARVEST) == 0u32 { return false }
+/// Zero keeps the head at its full tier. Scaled prices use the head materials
+/// alone so a temporary speed bonus cannot take away an earned tier.
+@derive(Copy, Eq)
+pub enum MiningGoal {
+    Fixed { xp: u32 }
+    Scaled { tools: u16, boost: u16, growth: u16 }
+}
+
+pub fn MiningGoal.parse(value: std.json.DocNode) -> Option<MiningGoal> {
+    if value.as_u64() is .Some(n) {
+        if n > 1_000_000u64 { return .None }
+        return .Some(.Fixed { xp: n.to_u32() })
+    }
+    if !value.is_object() || value.len() != 3u64 { return .None }
+    let .Some(t) = value.get("tools_percent") else { return .None }
+    let .Some(b) = value.get("boost_percent") else { return .None }
+    let .Some(g) = value.get("tier_percent") else { return .None }
+    let tools = t.as_u64() ?? 0u64
+    let boost = b.as_u64() ?? 0u64
+    let growth = g.as_u64() ?? 0u64
+    if tools < 1u64 || tools > 999u64 || boost < 1u64 || boost > 999u64 || growth < 100u64 || growth > 999u64 { return .None }
+    .Some(.Scaled { tools: tools.to_u16(), boost: boost.to_u16(), growth: growth.to_u16() })
+}
+
+@budget(max_heap_allocs: 0)
+pub fn MiningGoal.required(goal: MiningGoal, family: str, tier: u8, heads: i64, speed: i64) -> u32 {
+    if goal is .Fixed { xp } { return xp }
+    if tier == 0u8 || heads == 0i64 { return 0u32 }
+    let .Scaled { tools, boost, growth } = goal else { return 0u32 }
+    let pending = tier - 1u8
+    let base = if pending == 0u8 { 65.0 } else if pending == 1u8 { 85.0 } else { 100.0 }
+    base += speed.to_f64() / (1.4 + heads.to_f64())
+    if family != "pickaxe" { base *= 5.1 }
+    let multiplier = growth.to_f64() / 100.0
+    if pending == 0u8 { base /= multiplier * multiplier }
+    if pending > 2u8 { base *= multiplier }
+    let xp = base * tools.to_f64() * boost.to_f64() / 10000.0
+    std.num.clamp(xp + 0.5, 1.0, 2147483647.0).to_u32()
+}
+
+/// Convert a fraction of a goal and deduct the penalty with one rounding.
+/// Above-goal progress from an older pack cannot fund an extra tier.
+@budget(max_heap_allocs: 0)
+priv fn transfer_xp(earned: u32, old: u32, next: u32, penalty: u8) -> u32 {
+    if old == 0u32 || next == 0u32 || penalty >= 100u8 { return 0u32 }
+    let product = std.num.min(earned, old).to_u64() * next.to_u64()
+    let denominator = old.to_u64()
+    let keep = 100u64 - penalty.to_u64()
+    // Split before multiplying by the percentage. Two full u32 goals fit
+    // in u64, but multiplying their product by 100 would overflow.
+    let hundredths = product / denominator * keep + (product % denominator) * keep / denominator
+    ((hundredths + 50u64) / 100u64).to_u32()
+}
+
+// Misses and ineffective harvests never advance the head.
+priv fn credit_pick(cat: TcCatalog, ti: u16, mut td: ToolData, ev: marrow.EventContext, slot: u32) -> bool needs { marrow.WorldRead } {
+    if (ev.flags & marrow.EV_FLAG_CAN_HARVEST) == 0u32 { return false }
+    let goal = match cat.tools[ti.to_u64()].pick_boost {
+        .Fixed { xp } => xp,
+        _ => compute_tool_stats(cat, ti, td).mining_goal,
+    }
+    if td.pick_xp >= goal { return false }
     let check = marrow.WorldRead.block_tool_check(ev.player_id, slot, ev.block_state_id)
     let required = marrow.TOOL_CHECK_KNOWN | marrow.TOOL_CHECK_CAN_HARVEST
     if (check & required) != required || (check & (marrow.TOOL_CHECK_FAST_TOOL | marrow.TOOL_CHECK_ITEM_CORRECT)) == 0u32 { return false }
