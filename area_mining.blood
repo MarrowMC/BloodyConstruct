@@ -402,13 +402,44 @@ priv fn effective_target(pid: u32, slot: u32, pos: BlockCoord, state: u32) -> bo
         && marrow.WorldRead.player_may_interact(pid, pos.dim, pos.x, pos.y, pos.z)
 }
 
-priv fn mining_rate(st: TcLiveState, ti: u16, td: ToolData, ts: ToolStats, pid: u32, slot: u32, dim: i32)
+@derive(Copy)
+priv struct Miner {
+    pid: u32
+    slot: u32
+    dim: i32
+    pos: marrow.Vec3d
+    underwater: bool
+    affinity: bool
+}
+
+priv fn hydraulic_bonus(miner: Miner) -> f32 needs { marrow.WorldRead } {
+    if miner.underwater {
+        if miner.affinity { return 8.0f32 }
+        let enchants = [marrow.item_enchantment_empty(); 64]
+        let count = marrow.WorldRead.player_item_enchantments(miner.pid, 39u16, mut enchants)
+        for e in enchants[0u64..count.to_u64()] {
+            if e.hash == full_hash("minecraft:aqua_affinity") && e.level > 0u32 { return 8.0f32 }
+        }
+        // Vanilla still applies its underwater factor of one fifth.
+        return 40.0f32
+    }
+    let p = miner.pos
+    if !marrow.entity_nav_pos_valid(p) { return 0.0f32 }
+    let .Some(weather) = marrow.WorldRead.biome_climate_at(miner.dim,
+        floor_f64_i32(p.x), floor_f64_i32(p.y), floor_f64_i32(p.z)) else { return 0.0f32 }
+    if (weather.flags & marrow.CLIMATE_FLAG_IS_RAINING_AT) != 0u8 { 4.0f32 } else { 0.0f32 }
+}
+
+priv fn mining_rate(st: TcLiveState, ti: u16, td: ToolData, ts: ToolStats, miner: Miner)
     -> Option<MiningRate> needs { marrow.WorldRead, marrow.Data } {
     if st.cat.tools[ti.to_u64()].eff_mask == 0u8 { return .None }
-    let strike = plan_mining_strike(st.cat, ti, td, pid, slot, true, .Some(ts))
-    let conditional = ts.searing_x100 > 0i32 || ts.climate.mining > 0.0f32
+    let dim = miner.dim
+    let strike = plan_mining_strike(st.cat, ti, td, miner.pid, miner.slot, true, .Some(ts))
+    let c = ts.climate
+    let conditional = ts.searing_x100 > 0i32 || c.mining > 0.0f32 || c.hydraulic > 0.0f32
+        || c.lightspeed > 0.0f32 || c.dwarven_mining > 0.0f32
     if strike.is_none() && !conditional { return .None }
-    let hit = mining_aim(pid, dim)?
+    let hit = mining_aim(miner.pid, dim)?
     let pos = BlockCoord.new(dim, hit.x, hit.y, hit.z)
     let mult = 1.0f32
     let accepted = false
@@ -417,13 +448,22 @@ priv fn mining_rate(st: TcLiveState, ti: u16, td: ToolData, ts: ToolStats, pid: 
         let seed = area.cuts[0u64]
         if seed.hardness > 0.05f32 { mult = std.num.clamp(seed.hardness / area.hardest, 0.05f32, 1.0f32) }
     }
-    if conditional && (accepted || effective_target(pid, slot, pos, hit.block_id)) {
+    if conditional && (accepted || effective_target(miner.pid, miner.slot, pos, hit.block_id)) {
         let added = 0.0f32
         if ts.searing_x100 > 0i32 && searing_target(st.cat, hit.block_id) { added += ts.searing_x100.to_f32() }
-        if ts.climate.mining > 0.0f32 && climate_offset(pos) is .Some(delta) {
-            added += std.num.max(0.0f32, -delta) * ts.climate.mining
+        if c.mining > 0.0f32 && climate_offset(pos) is .Some(delta) {
+            added += std.num.max(0.0f32, -delta) * c.mining
         }
-        mult *= 1.0f32 + added / ts.mspd_x100.to_f32()
+        if c.hydraulic > 0.0f32 { added += hydraulic_bonus(miner) * c.hydraulic }
+        if c.lightspeed > 0.0f32 {
+            let p = pos.step(hit.face)
+            let (light, _) = marrow.WorldRead.light_at(dim, p.x, p.y, p.z)
+            added += std.f64.pow(3.0f64, (light.to_f64() - 5.0f64) / 5.0f64).to_f32() * c.lightspeed
+        }
+        let base = ts.mspd_x100.to_f32()
+        let speed = 1.0f32 + added / base
+        if c.dwarven_mining > 0.0f32 { speed = dwarven_speed(dim, pos.y.to_f32(), speed, c.dwarven_mining / base) }
+        mult *= speed
     }
     if mult == 1.0f32 { return .None }
     .Some(MiningRate { pos, mult })

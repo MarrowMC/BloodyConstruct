@@ -1,9 +1,61 @@
 namespace tinkersconstruct
 
-priv fn has_boot_trail(cat: TcCatalog, ti: u16, td: ToolData) -> bool {
-    tool_mod_level(cat, ti, td, cat.m_glowing) > 0u8
-        || tool_mod_level(cat, ti, td, find_mod_or_none(cat.mod_by_hash, "snowdrift")) > 0u8
-        || tool_mod_level(cat, ti, td, find_mod_or_none(cat.mod_by_hash, "flamewake")) > 0u8
+@derive(Copy)
+pub struct BootStep {
+    cell: BlockCoord
+    rank: f32
+    boost: f64
+}
+
+// Scan once per equipment refresh. Only boots that modify the ground or
+// respond to block light need further work between refreshes.
+@budget(max_heap_allocs: 0)
+priv fn boot_actions(cat: TcCatalog, ti: u16, td: ToolData) -> (bool, f32) {
+    let trail = false
+    let rank = 0.0f32
+    let cursor = trait_cursor()
+    while true {
+        let .Some(e) = next_trait(cat, ti, td, mut cursor) else { break }
+        if e.mod_idx == cat.m_lightspeed { rank += paid_level(e) }
+        else if !trail && e.level > 0u8 && e.mod_idx.to_u64() < cat.modifiers.len() {
+            let id = cat.modifiers[e.mod_idx.to_u64()].id
+            trail = e.mod_idx == cat.m_glowing || id == "snowdrift" || id == "flamewake"
+        }
+    }
+    (trail, rank)
+}
+
+priv fn step_speed(mut step: BootStep, pid: u32, boost: f64) needs { marrow.WorldWrite } {
+    if step.boost == boost { return }
+    let eid = marrow.player_entity(pid)
+    let speed = full_hash("minecraft:movement_speed")
+    if boost == 0.0f64 {
+        let _ = marrow.WorldWrite.entity_attr_modifier_remove(eid, speed, "tconstruct:lightspeed")
+    } else if !marrow.WorldWrite.entity_attr_modifier_set(eid, speed, "tconstruct:lightspeed", boost, marrow.ATTR_OP_ADD_VALUE, false) {
+        return
+    }
+    step.boost = boost
+}
+
+priv fn stop_steps(mut st: TcLiveState, pid: u32) needs { marrow.WorldWrite } {
+    let .Some(last) = st.trail_cells.remove(pid) else { return }
+    step_speed(mut last, pid, 0.0f64)
+}
+
+priv fn track_steps(mut st: TcLiveState, pid: u32, dim: i32, at: marrow.Vec3d, actions: (bool, f32)) needs { marrow.WorldWrite } {
+    let (trail, rank) = actions
+    if !trail && rank == 0.0f32 {
+        if !st.trail_cells.is_empty() { stop_steps(mut st, pid) }
+        return
+    }
+    if st.trail_cells.lookup(pid) is .Some(previous) {
+        let last = previous
+        if last.rank == rank && last.cell.dim == dim { return }
+        step_speed(mut last, pid, 0.0f64)
+    }
+    if foot_cell(dim, at) is .Some(cell) {
+        st.trail_cells.insert(pid, BootStep { cell, rank, boost: 0.0f64 })
+    }
 }
 
 priv fn foot_cell(dim: i32, at: marrow.Vec3d) -> Option<BlockCoord> {
@@ -18,17 +70,57 @@ priv fn trail_radius(rank: u8, expanded: u8, base: f64) -> f64 {
     std.num.min(16.0f64, base + rank.to_f64() + expanded.to_f64())
 }
 
+priv fn wear_boots(mut st: TcLiveState, pid: u32, ti: u16, mut boots: TcStack, mut td: ToolData)
+    -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    let rng = st.world.rng
+    let gift = reserve_bark(mut st, pid, 36u16, ti, mut td, 1i32, mut rng)
+    let (worn, _) = held_damage(st.cat, ti, mut td, 1i32, pid, mut rng)
+    if worn || gift.is_some() {
+        let mid = intern_tool_meta(st.cat, ti, td)
+        if !commit_tool_edit(mut st, pid, 36u16, boots, mid) {
+            restore_bark(mut st, pid, gift)
+            return false
+        }
+        boots.meta_id = mid
+        td.source_meta = mid
+    }
+    st.world.rng = rng
+    true
+}
+
 // Movement arms no timers. Re-read the boots at a block crossing, since a
 // player may have unequipped or broken them since the last trait refresh.
-priv fn leave_trail(mut st: TcLiveState, pid: u32, center: BlockCoord, at: marrow.Vec3d) needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite } {
+priv fn leave_trail(mut st: TcLiveState, pid: u32, mut step: BootStep, at: marrow.Vec3d) needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite } {
     let .Some(v) = marrow.WorldRead.player_vitals(pid) else { return }
     if v.health <= 0.0f32 || (v.flags & (marrow.PLAYER_FLAG_ON_GROUND | marrow.PLAYER_FLAG_DEAD)) != marrow.PLAYER_FLAG_ON_GROUND { return }
     let creative = v.game_mode == marrow.GAME_MODE_CREATIVE
     if !creative && v.game_mode != marrow.GAME_MODE_SURVIVAL { return }
     let boots = sh_to_stack(st.cat, marrow.WorldRead.player_slot_get(pid, 36u16))
-    let .Some(ti) = st.cat.tool_by_hash.lookup(boots.item_hash) else { return }
+    let .Some(ti) = st.cat.tool_by_hash.lookup(boots.item_hash) else { step_speed(mut step, pid, 0.0f64); return }
     let td = read_tool_meta(st.cat, ti, boots.meta_id)
-    if boots.count != 1i32 || !active_armor_piece(st.cat, ti, td, 36u16) { return }
+    if boots.count != 1i32 || !active_armor_piece(st.cat, ti, td, 36u16) { step_speed(mut step, pid, 0.0f64); return }
+    let center = step.cell
+    let (trail, rank) = boot_actions(st.cat, ti, td)
+    step.rank = rank
+    let boost = 0.0f64
+    if rank > 0.0f32 {
+        let (light, _) = marrow.WorldRead.light_at(center.dim, center.x, center.y, center.z)
+        if light > 5u8 {
+            let scaled = light - 5u8
+            boost = scaled.to_f64() * 0.0009f64 * rank.to_f64()
+            // Rank increases speed. Wear depends only on the light.
+            if !creative && rng_fraction(mut st.world.rng) < 0.005f32 * scaled.to_f32() {
+                if !wear_boots(mut st, pid, ti, mut boots, mut td) { step_speed(mut step, pid, 0.0f64); return }
+                if td.broken { play_snd(center, "minecraft:entity.item.break", 0.9f32, 0.9f32) }
+            }
+        }
+    }
+    if trail && !td.broken { place_trail(mut st, pid, center, at, ti, mut boots, mut td, creative) }
+    step_speed(mut step, pid, if td.broken { 0.0f64 } else { boost })
+}
+
+priv fn place_trail(mut st: TcLiveState, pid: u32, center: BlockCoord, at: marrow.Vec3d,
+    ti: u16, mut boots: TcStack, mut td: ToolData, creative: bool) needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite } {
     let expanded = tool_mod_level(st.cat, ti, td, st.cat.m_expanded)
     let snow = trail_radius(tool_mod_level(st.cat, ti, td, find_mod_or_none(st.cat.mod_by_hash, "snowdrift")), expanded, 0.5f64)
     let fire = trail_radius(tool_mod_level(st.cat, ti, td, find_mod_or_none(st.cat.mod_by_hash, "flamewake")), expanded, 1.5f64)
@@ -87,8 +179,11 @@ priv fn tick_boot_trails(mut st: TcLiveState) needs { marrow.Core, marrow.WorldR
         let .Some(last) = st.trail_cells.lookup(pid) else { continue }
         let at = marrow.WorldRead.player_pos(pid)
         let .Some(next) = foot_cell(marrow.WorldRead.player_dim(pid), at) else { continue }
-        if next == last { continue }
-        st.trail_cells.insert(pid, next)
-        if next.dim == last.dim { leave_trail(mut st, pid, next, at) }
+        if next == last.cell { continue }
+        let same_dim = next.dim == last.cell.dim
+        last.cell = next
+        if same_dim { leave_trail(mut st, pid, mut last, at) }
+        else { step_speed(mut last, pid, 0.0f64) }
+        st.trail_cells.insert(pid, last)
     }
 }

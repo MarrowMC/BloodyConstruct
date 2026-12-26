@@ -112,6 +112,7 @@ pub struct TcLiveState {
     pub impact: Option<WeaponImpact>
     /// Accepted effect writes that have not reached Marrow's next tick snapshot.
     pub effect_writes: Map<u32, EffectWrites>
+    pub kinetic: Vec<Kinetic>
     /// Integrated-server C2S queue when `Net.send_server` returns `false`.
     pub local_c2s: Vec<(u32, TcC2s)>
     /// Coordinates undergoing internal `set_block` updates (suppresses recursive `on_block_place`).
@@ -150,8 +151,8 @@ pub struct TcLiveState {
     pub last_traits: Map<u32, EquipmentTraits>
     /// Skip the intervening armor pulse when nobody wears a magnet.
     pub has_magnets: bool
-    /// Last foot cell for each player wearing a trail modifier.
-    pub trail_cells: Map<u32, BlockCoord>
+    /// Foot cells and transient movement bonuses for active boots.
+    pub trail_cells: Map<u32, BootStep>
     /// Prevent overwriting a save that did not load completely.
     pub save_blocked: bool
 }
@@ -184,6 +185,7 @@ pub fn TcLiveState.new_boxed() -> std.Box<TcLiveState> {
         weapon_use: Map.new<u32, WeaponUse>(),
         impact: .None,
         effect_writes: Map.new<u32, EffectWrites>(),
+        kinetic: Vec.new<Kinetic>(),
         local_c2s: Vec.new<(u32, TcC2s)>(),
         suppress_pos: Vec.new<BlockCoord>(),
         in_aoe: false,
@@ -204,7 +206,7 @@ pub fn TcLiveState.new_boxed() -> std.Box<TcLiveState> {
         players: Vec.new<u32>(),
         last_traits: Map.new<u32, EquipmentTraits>(),
         has_magnets: false,
-        trail_cells: Map.new<u32, BlockCoord>(),
+        trail_cells: Map.new<u32, BootStep>(),
         save_blocked: true,
     })
 }
@@ -1550,6 +1552,7 @@ pub fn on_player_join() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite
         if sl[0u64].local_pid == 0u32 { sl[0u64].local_pid = ev.player_id }
         track_player(mut sl[0u64], ev.player_id)
         transfer_souls(mut sl[0u64], ev.player_id, false)
+        restore_kinetic(mut sl[0u64], ev.player_id)
         practice_join(mut sl[0u64], ev.player_id)
     }
 }
@@ -1564,8 +1567,9 @@ pub fn on_player_leave() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrit
     let _ = sl[0u64].offhand_ready.remove(ev.player_id)
     let _ = sl[0u64].weapon_use.remove(ev.player_id)
     let _ = sl[0u64].effect_writes.remove(ev.player_id)
+    forget_kinetic(mut sl[0u64], ev.player_id)
     let _ = sl[0u64].last_traits.remove(ev.player_id)
-    let _ = sl[0u64].trail_cells.remove(ev.player_id)
+    stop_steps(mut sl[0u64], ev.player_id)
     discard_exchanges(mut sl[0u64], ev.player_id)
     depart_workshop(mut sl[0u64], ev.player_id)
     prune_slot_writes(mut sl[0u64], ev.player_id)
@@ -1584,6 +1588,7 @@ pub fn on_server_tick() needs { marrow.Net, marrow.Core, marrow.WorldRead, marro
     finish_exchanges(mut sl[0u64])
     sl[0u64].impact = .None
     sl[0u64].effect_writes.clear()
+    tick_kinetic(mut sl[0u64])
     if sl[0u64].server_tick % 20u64 == 1u64 && marrow.Data.data_revision() != sl[0u64].catalog_revision {
         reload_catalog(mut sl[0u64], false)
     }
@@ -2509,7 +2514,9 @@ priv fn refresh_respawned_player(mut st: TcLiveState, old: u32, pid: u32) needs 
     let _ = st.last_traits.remove(pid)
     let _ = st.effect_writes.remove(pid)
     let _ = st.offhand_ready.remove(pid)
+    restore_kinetic(mut st, pid)
     if old != 0u32 && old != pid {
+        forget_kinetic(mut st, old)
         let _ = st.last_traits.remove(old)
         let _ = st.effect_writes.remove(old)
         let _ = st.offhand_ready.remove(old)
@@ -2544,8 +2551,9 @@ pub fn on_living_death() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrit
         return
     }
     if (ev.flags & marrow.LIVING_DEATH_FLAG_IS_PLAYER) != 0u32 {
+        forget_kinetic(mut sl[0u64], ev.player_id)
         let _ = sl[0u64].last_traits.remove(ev.player_id)
-        let _ = sl[0u64].trail_cells.remove(ev.player_id)
+        stop_steps(mut sl[0u64], ev.player_id)
         discard_exchanges(mut sl[0u64], ev.player_id)
         close_player_workshop(mut sl[0u64], ev.player_id)
         return
@@ -2735,6 +2743,7 @@ pub fn on_world_load() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite,
     sl[0u64].weapon_use.clear()
     sl[0u64].impact = .None
     sl[0u64].effect_writes.clear()
+    while !sl[0u64].kinetic.is_empty() { clear_kinetic(mut sl[0u64], 0u64) }
     sl[0u64].draw_timing = .None
     sl[0u64].sights = Sights.new()
     sl[0u64].rate.clear()
@@ -3403,7 +3412,7 @@ priv fn refresh_player_traits(mut st: TcLiveState, pid: u32, now: u64, broken: [
     }
     let magnetic = 0u16
     let entwined = [0u64; 5]
-    let trails = false
+    let steps = (false, 0.0f32)
     let xp_mult: f32 = 1.0f32
 
     let as_i: u16 = 36u16
@@ -3423,7 +3432,7 @@ priv fn refresh_player_traits(mut st: TcLiveState, pid: u32, now: u64, broken: [
             if active_armor_piece(st.cat, ati, atd, as_i) {
                 if as_i == 39u16 { night = night_vision_active(st.cat, ati, atd) }
                 if as_i == 36u16 {
-                    trails = has_boot_trail(st.cat, ati, atd)
+                    steps = boot_actions(st.cat, ati, atd)
                     if tool_mod_level(st.cat, ati, atd, st.cat.m_snow_boots) > 0u8 || tool_mod_level(st.cat, ati, atd, st.cat.m_rugged) > 0u8 {
                         set_m = set_m | marrow.TRAIT_WALK_ON_SNOW
                     }
@@ -3477,41 +3486,25 @@ priv fn refresh_player_traits(mut st: TcLiveState, pid: u32, now: u64, broken: [
                     let skill = if (mask & 8u8) != 0u8 { 1u64 } else { 0u64 }
                     mult += practice_bonus(st, pid, skill).to_f32() / 100.0f32
                 }
-                let dw: u8 = tool_mod_level(st.cat, ti, td, st.cat.m_dwarven)
-                if dw > 0u8 && pp.y < 64.0f64 {
-                    let depth: f32 = std.num.clamp((64.0f64 - pp.y).to_f32(), 0.0f32, 128.0f32)
-                    mult += (depth / 64.0f32) * 0.5f32 * dw.to_f32()
-                }
                 let mom: u8 = tool_mod_level(st.cat, ti, td, st.cat.m_momentum)
                 if mom > 0u8 {
                     let streak: u32 = get_momentum(st, pid, now)
                     mult += (streak.to_f32() / 32.0f32) * 0.25f32 * mom.to_f32()
                 }
-                let hyd: u8 = tool_mod_level(st.cat, ti, td, st.cat.m_hydraulic)
-                if hyd > 0u8 {
-                    set_m = set_m | marrow.TRAIT_NO_WATER_MINE_PENALTY
-                    let fsid: u32 = marrow.WorldRead.get_block(dim, pp.x.to_i32(), pp.y.to_i32(), pp.z.to_i32())
-                    if state_name_of(fsid).contains("water") { mult += 0.45f32 * hyd.to_f32() }
-                }
-                let ls: u8 = tool_mod_level(st.cat, ti, td, st.cat.m_lightspeed)
-                if ls > 0u8 {
-                    let (bl, _sl) = marrow.WorldRead.light_at(dim, pp.x.to_i32(), pp.y.to_i32() + 1i32, pp.z.to_i32())
-                    if bl >= 5u8 { mult += ((bl - 4u8).to_f32() / 11.0f32) * 0.35f32 * ls.to_f32() }
-                }
                 if tool_mod_level(st.cat, ti, td, st.cat.m_airborne) > 0u8 {
                     set_m = set_m | marrow.TRAIT_NO_AIR_MINE_PENALTY
                 }
-                aimed = mining_rate(st, ti, td, ts, pid, sel, dim)
+                aimed = mining_rate(st, ti, td, ts, Miner {
+                    pid, slot: sel, dim, pos: pp,
+                    underwater: (vitals.flags & marrow.PLAYER_FLAG_UNDER_WATER) != 0u32,
+                    affinity: (set_m & marrow.TRAIT_NO_WATER_MINE_PENALTY) != 0u32,
+                })
             }
         }
     }
 
     if magnetic > 0u16 { st.has_magnets = true }
-    if !trails {
-        let _ = st.trail_cells.remove(pid)
-    } else if !st.trail_cells.contains(pid) {
-        if foot_cell(dim, pp) is .Some(cell) { st.trail_cells.insert(pid, cell) }
-    }
+    track_steps(mut st, pid, dim, pp, steps)
     publish_equipment_traits(mut st.last_traits, pid, EquipmentTraits {
         magnetic: std.num.min(MAGNET_LIMIT.to_u16(), magnetic).to_u8(),
         entwined,
