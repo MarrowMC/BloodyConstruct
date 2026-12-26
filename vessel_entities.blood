@@ -1,0 +1,80 @@
+namespace tinkersconstruct
+
+// Items entering through the top use the same single-item slots as a chute.
+// Reserve the component patch and space before splitting the live stack.
+priv fn take_vessel_item(mut st: TcLiveState, ni: u64, id: ai.EntityId, cell: BlockCoord, mut next: u64)
+    needs { marrow.WorldRead, marrow.WorldWrite } {
+    let slots = st.world.nodes[ni].items.len()
+    while next < slots && !st.world.nodes[ni].items[next].is_empty() { next += 1u64 }
+    if next == slots { return }
+    let raw = marrow.WorldRead.entity_item(id, marrow.ENTITY_HAND_MAIN)
+    if raw.aux_val >= META_INVALID.to_u64() || marrow.stack_handle_is_empty(raw) { return }
+    let offer = sh_to_stack(st.cat, raw)
+    let .Some(patch) = validate_component(st.world, offer.meta_id) else { return }
+    let room = 0i32
+    let i = next
+    while i < slots && room < offer.count {
+        if st.world.nodes[ni].items[i].is_empty() { room += 1i32 }
+        i += 1u64
+    }
+    let taken = sh_to_stack(st.cat, marrow.WorldWrite.entity_item_take(id, room.to_u32()))
+    if taken.is_empty() { return }
+    if !taken.same_kind(offer) || taken.count > room {
+        drop_or_queue(mut st, cell, taken)
+        return
+    }
+    remember_component(mut st.world, taken.meta_id, move patch)
+    let left = taken.count
+    while next < slots && left > 0i32 {
+        if st.world.nodes[ni].items[next].is_empty() {
+            st.world.nodes[ni].items[next] = taken.with_count(1i32)
+            batch_changed(mut st.world.nodes[ni], next, TcStack.empty())
+            left -= 1i32
+        }
+        next += 1u64
+    }
+    st.world.nodes[ni].state_dirty = true
+    st.world.revision += 1u64
+}
+
+priv fn tick_vessel_entities(mut st: TcLiveState) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    if st.save_blocked { return false }
+    let before = st.world.revision
+    let ids = [ai.ENTITY_NULL; 64]
+    let i = 0u64
+    while i < st.world.nodes.len() {
+        let ni = i
+        i += 1u64
+        let kind = st.world.nodes[ni].kind
+        if (kind != .Smeltery && kind != .Foundry) || !st.world.nodes[ni].in_structure { continue }
+        let lo = st.world.nodes[ni].mb_min
+        let hi = st.world.nodes[ni].mb_max
+        let n = marrow.WorldRead.entity_query_box(lo.dim,
+            marrow.Vec3d { x: lo.x.to_f64(), y: lo.y.to_f64(), z: lo.z.to_f64() },
+            marrow.Vec3d { x: hi.x.to_f64() + 1.0, y: hi.y.to_f64() + 1.0, z: hi.z.to_f64() + 1.0 }, mut ids)
+        let next = 0u64
+        for id in ids[0u64..std.num.min(n.to_u64(), ids.len())] {
+            let .Some(body) = marrow.WorldRead.entity_get(id) else { continue }
+            if body.dim != lo.dim || !marrow.entity_nav_pos_valid(body.pos) { continue }
+            let cell = BlockCoord.new(body.dim, floor_f64_i32(body.pos.x), floor_f64_i32(body.pos.y), floor_f64_i32(body.pos.z))
+            if !st.world.nodes[ni].contains_cell(cell) { continue }
+            if body.type_hash == full_hash("minecraft:item") {
+                take_vessel_item(mut st, ni, id, cell, mut next)
+                continue
+            }
+            if st.world.nodes[ni].fuel_ticks <= 0i32 { continue }
+            let .Some(det) = marrow.WorldRead.entity_details(id) else { continue }
+            if det.max_health <= 0.0f32 || det.health <= 0.0f32 { continue }
+            let (fluid, amount, damage) = match st.cat.find_entity_melting(det.type_hash) {
+                .Some(er) => (er.fluid_hash, er.amount, std.num.max(1.0f32, er.damage.to_f32())),
+                .None => (tc_hash("meat_soup"), 25i64, 2.0f32),
+            }
+            let _ = marrow.WorldWrite.apply_damage(id, tc_hash("smeltery_heat"), damage, ai.ENTITY_NULL)
+            let _ = marrow.WorldWrite.entity_set_fire(id, 40i32)
+            let _ = st.world.nodes[ni].tank.fill(fluid, amount, false)
+            st.world.nodes[ni].state_dirty = true
+            st.world.revision += 1u64
+        }
+    }
+    st.world.revision != before
+}

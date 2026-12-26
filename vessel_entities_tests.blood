@@ -1,0 +1,103 @@
+namespace tinkersconstruct
+
+// This slice has a wall at x=6 inside the controller's bounding box.
+priv fn chamber_fixture(mut st: TcLiveState, kind: NodeKind, slots: u32) -> u64 {
+    let ctrl = BlockCoord.new(0i32, 4i32, 64i32, 5i32)
+    let block = if kind == .Foundry { tc_hash("foundry_controller") } else { tc_hash("smeltery_controller") }
+    let n = TcNode.new(ctrl, block, kind, 2u8, 4000i64, kind == .Foundry, false)
+    n.in_structure = true
+    n.mb_min = BlockCoord.new(0i32, 5i32, 64i32, 5i32)
+    n.mb_max = BlockCoord.new(0i32, 7i32, 64i32, 5i32)
+    let rows = [0u16; 14]
+    rows[0u64] = 5u16
+    n.shape.levels.push(VesselLevel { rows, area: 2u16, depth: 1u16, rect_start: 0u32, rect_end: 0u32 })
+    n.shape.volume = 2u32
+    n.shape.dirty = false
+    let _ = resize_melting_slots(mut n, slots)
+    st.save_blocked = false
+    st.world.put(move n)
+}
+
+priv fn chamber_entity(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, name: str, x: f64) -> ai.EntityId {
+    marrow.sim_add_entity(sim, name, 0i32, marrow.Vec3d { x, y: 64.0, z: 5.5 }, 0.125f32, 0.25f32, 20.0f32)
+}
+
+test "Vessel intake splits a cold drop over free slots and preserves its component on reload" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let drop = chamber_entity(sim, "minecraft:item", 5.5)
+    provide { marrow.SimHost(sim) } {
+        let state = TcLiveState.new_boxed()
+        let live = std.Box.view_of_mut<TcLiveState>(mut state)
+        let ni = chamber_fixture(mut live[0u64], .Smeltery, 3u32)
+        let cat = TcCatalog.build()
+        let .Some(mi) = cat.material_index("ichor") else { assert false; return }
+        let h = tc_hash("repair_kit")
+        let .Some(pi) = cat.part_by_hash.lookup(h) else { assert false; return }
+        let mid = intern_part_meta(cat, pi, mi)
+        assert mid != 0u32 && mid != META_INVALID
+        let stack = TcStack.new(h, mid, 64u16, 3i32)
+        marrow.sim_set_entity_item(sim, drop, 0u8, stack_to_sh(stack))
+        let other = TcStack.new(full_hash("minecraft:iron_ingot"), 0u32, 64u16, 1i32)
+        live[0u64].world.nodes[ni].items[1u64] = other
+        live[0u64].world.nodes[ni].melt_prog[0u64] = 75i32
+        live[0u64].world.nodes[ni].melt_need[0u64] = 80i32
+        assert tick_vessel_entities(mut live[0u64])
+        assert live[0u64].world.nodes[ni].items[0u64].same_kind(stack)
+        assert live[0u64].world.nodes[ni].items[0u64].count == 1i32
+        assert live[0u64].world.nodes[ni].items[1u64] == other
+        assert live[0u64].world.nodes[ni].items[2u64] == live[0u64].world.nodes[ni].items[0u64]
+        assert live[0u64].world.nodes[ni].melt_prog[0u64] == 0i32
+        assert live[0u64].world.nodes[ni].melt_need[0u64] == 0i32
+        assert live[0u64].world.components.patches.contains(mid)
+        let rem = marrow.WorldRead.entity_item(drop, 0u8)
+        assert rem.amount == 1i64 && rem.aux_val == mid.to_u64()
+        assert !tick_vessel_entities(mut live[0u64])
+        live[0u64].world.nodes[ni].items[1u64] = TcStack.empty()
+        assert tick_vessel_entities(mut live[0u64])
+        assert marrow.stack_handle_is_empty(marrow.WorldRead.entity_item(drop, 0u8))
+        assert !tick_vessel_entities(mut live[0u64])
+        let .Some(metas) = export_inventory(live[0u64]) else { assert false; return }
+        assert metas.len() == 1u64
+        let blob = encode_world_save(live[0u64].world, metas)
+        let .Some(saved) = decode_world_save(blob.view_of()) else { assert false; return }
+        assert restore_inventory(cat, mut saved)
+        assert prepare_melting_inputs(mut saved.world, cat) == 3u64
+        assert saved.world.nodes[ni].part_inputs[1u64].1 == mi
+    }
+}
+
+test "Vessel intake respects foundry boundaries and refuses unsafe transfers" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let drop = chamber_entity(sim, "minecraft:item", 7.5)
+    let wall = chamber_entity(sim, "minecraft:item", 6.5)
+    let mob = chamber_entity(sim, "minecraft:zombie", 5.5)
+    let item = stack_to_sh(TcStack.new(full_hash("minecraft:gold_ingot"), 0u32, 64u16, 2i32))
+    marrow.sim_set_entity_item(sim, wall, 0u8, item)
+    marrow.sim_set_entity_item(sim, mob, 0u8, item)
+    marrow.sim_set_entity_item(sim, drop, 0u8, item)
+    provide { marrow.SimHost(sim) } {
+        let state = TcLiveState.new_boxed()
+        let live = std.Box.view_of_mut<TcLiveState>(mut state)
+        let ni = chamber_fixture(mut live[0u64], .Foundry, 4u32)
+        live[0u64].save_blocked = true
+        assert !tick_vessel_entities(mut live[0u64])
+        live[0u64].save_blocked = false
+        live[0u64].world.nodes[ni].in_structure = false
+        assert !tick_vessel_entities(mut live[0u64])
+        live[0u64].world.nodes[ni].in_structure = true
+        assert marrow.WorldRead.entity_item(drop, 0u8).amount == 2i64
+        let bad = item
+        bad.aux_val = META_INVALID.to_u64()
+        marrow.sim_set_entity_item(sim, drop, 0u8, bad)
+        assert !tick_vessel_entities(mut live[0u64])
+        assert marrow.WorldRead.entity_item(drop, 0u8).amount == 2i64
+        marrow.sim_set_entity_item(sim, drop, 0u8, item)
+        assert tick_vessel_entities(mut live[0u64])
+        assert marrow.stack_handle_is_empty(marrow.WorldRead.entity_item(drop, 0u8))
+        assert marrow.WorldRead.entity_item(wall, 0u8).amount == 2i64
+        assert marrow.WorldRead.entity_item(mob, 0u8).amount == 2i64
+        assert live[0u64].world.nodes[ni].items[2u64].is_empty()
+    }
+}
