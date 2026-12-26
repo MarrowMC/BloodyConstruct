@@ -1,0 +1,158 @@
+namespace tinkersconstruct
+
+priv fn try_trim(cat: TcCatalog, ti: u16, td: ToolData, pattern: str, material: str) -> StationEval {
+    let slots = [TcStack.empty(); 6]
+    let empty = [IDX_NONE_U16; 6]
+    slots[0u64] = TcStack.new(cat.tools[ti.to_u64()].item_hash, 0u32, 1u16, 1i32)
+    slots[1u64] = TcStack.new(full_hash(material), 0u32, 64u16, 4i32)
+    slots[3u64] = TcStack.new(full_hash(pattern), 0u32, 64u16, 2i32)
+    quote_station(cat, TcConfig.defaults(), false, slots, td, empty, empty, "  Tide  ", StationChoice.automatic())
+}
+
+test "Station trim earns one defense slot and never duplicates it when changing patterns" {
+    let cat = TcCatalog.build()
+    let pattern = "minecraft:tide_armor_trim_smithing_template"
+    for id in ["travelers_helmet", "plate_boots"] {
+        let .Some(ti) = cat.tool_by_hash.lookup(tc_hash(id)) else { assert false; return }
+        let td = ToolData.default_for(cat, ti)
+        let before = compute_tool_stats(cat, ti, td)
+        let a = try_trim(cat, ti, td, pattern, "tconstruct:cobalt_ingot")
+        assert a.ok && a.consume == [1i32, 1i32, 0i32, 1i32, 0i32, 0i32]
+        assert a.tool_data.custom_name == "Tide" && a.tool_data.mats == td.mats
+        assert a.tool_data.art == EquipmentArt.Trim { pattern: full_hash("minecraft:tide"), material: tc_hash("cobalt") }
+        assert compute_tool_stats(cat, ti, a.tool_data).free_def == before.free_def + 1i16
+        let layers = build_tool_item_layers(cat, ti, a.tool_data, false)
+        assert layers.len() >= 2u64
+        let paint = layers[layers.len() - 2u64]
+        assert paint.sprite.starts_with("minecraft:trims/items/") && paint.argb_tint == 0xFF2376DDu32
+        assert layers[layers.len() - 1u64].sprite == "tconstruct:item/mark/blood"
+        assert !try_trim(cat, ti, a.tool_data, pattern, "tconstruct:cobalt_ingot").ok
+        let b = try_trim(cat, ti, a.tool_data, "minecraft:bolt_armor_trim_smithing_template", "minecraft:resin_brick")
+        assert b.ok && b.tool_data.mod_count == a.tool_data.mod_count
+        assert tool_mod_level(cat, ti, b.tool_data, cat.m_trim) == 1u8
+        assert compute_tool_stats(cat, ti, b.tool_data).free_def == before.free_def + 1i16
+    }
+}
+
+test "Station trim and a physical Slimecage trim expose one extra core trait together" {
+    let cat = TcCatalog.build()
+    let .Some(ti) = cat.tool_by_hash.lookup(tc_hash("slimy_chestplate")) else { assert false; return }
+    let .Some(bone) = cat.material_index("bone") else { assert false; return }
+    let .Some(wood) = cat.material_index("wood") else { assert false; return }
+    let td = ToolData.default_for(cat, ti)
+    td.mats[0u64] = bone
+    let a = try_trim(cat, ti, td, "minecraft:bolt_armor_trim_smithing_template", "minecraft:gold_ingot")
+    assert a.ok && tool_mod_level(cat, ti, a.tool_data, cat.m_pierce) == 2u8
+    assert compute_tool_stats(cat, ti, a.tool_data).free_def == compute_tool_stats(cat, ti, td).free_def
+    let disabled = ToolData.clone_of(a.tool_data)
+    disabled.disabled_mask = 1u32
+    assert tool_mod_level(cat, ti, disabled, cat.m_pierce) == 1u8
+    let b = fit_suit_part(cat, ti, a.tool_data, "armor_trim", wood, 1u8)
+    assert b.ok && tool_mod_level(cat, ti, b.tool_data, cat.m_pierce) == 2u8
+    assert b.tool_data.art == a.tool_data.art && armor_trim(cat, ti.to_u64(), b.tool_data) == wood
+}
+
+test "Station trim components survive merges and cannot be removed against paid defense" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    provide { marrow.SimHost(sim) } {
+        let cat = TcCatalog.build()
+        let .Some(ti) = cat.tool_by_hash.lookup(tc_hash("plate_boots")) else { assert false; return }
+        let td = ToolData.default_for(cat, ti)
+        let a = try_trim(cat, ti, td, "minecraft:bolt_armor_trim_smithing_template", "minecraft:gold_ingot")
+        assert a.ok
+        let mid = intern_tool_meta(cat, ti, a.tool_data)
+        assert mid != 0u32 && mid != META_INVALID
+        let worn = read_tool_meta(cat, ti, mid)
+        assert !worn.unreadable && worn.art == a.tool_data.art
+        let buf = [0u8; 256]
+        let key = full_hash(component.KEY_TRIM)
+        let n = marrow.WorldRead.component_read(mid, key, mut buf)
+        assert n > 0i64 && n <= 256i64
+        let doc = try { nbt.decode_nbt(buf[0u64..n.to_u64()], 4u32, 16u32)? } catch { err => { assert false; return } }
+        let .Some(pattern) = doc.get_field(doc.root, "pattern") else { assert false; return }
+        let .Some(material) = doc.get_field(doc.root, "material") else { assert false; return }
+        assert doc.as_str(pattern) == .Some("minecraft:bolt")
+        assert doc.as_str(material) == .Some("minecraft:gold")
+        worn.used_def = compute_tool_stats(cat, ti, worn).free_def
+        assert !detach_modifier(cat, ti, mut worn, cat.m_trim, false)
+        assert worn.art == a.tool_data.art
+        worn.used_def = 0i16
+        worn.disabled_mask = 1u32
+        let hidden = intern_tool_meta(cat, ti, worn)
+        assert hidden != 0u32 && hidden != META_INVALID
+        assert marrow.WorldRead.component_read(hidden, key, mut buf) <= 0i64
+        let enabled = read_tool_meta(cat, ti, hidden)
+        enabled.disabled_mask = 0u32
+        let restored = intern_tool_meta(cat, ti, enabled)
+        assert marrow.WorldRead.component_read(restored, key, mut buf) == n
+        let original = read_tool_meta(cat, ti, restored)
+        assert detach_modifier(cat, ti, mut original, cat.m_trim, false)
+        let clear = intern_tool_meta(cat, ti, original)
+        assert clear != 0u32 && clear != META_INVALID && marrow.WorldRead.component_read(clear, key, mut buf) <= 0i64
+        assert read_tool_meta(cat, ti, clear).art == .Plain
+    }
+}
+
+test "Station trim uses both ingredient roles and rejects malformed settings" {
+    let cat = TcCatalog.build()
+    let .Some(ti) = cat.tool_by_hash.lookup(tc_hash("plate_boots")) else { assert false; return }
+    let .Some(pick) = cat.tool_by_hash.lookup(tc_hash("pickaxe")) else { assert false; return }
+    let p = "minecraft:ward_armor_trim_smithing_template"
+    let td = ToolData.default_for(cat, ti)
+    assert !try_trim(cat, ti, td, p, p).ok
+    assert !try_trim(cat, pick, ToolData.default_for(cat, pick), p, "minecraft:gold_ingot").ok
+    let a = try_trim(cat, ti, td, p, "minecraft:gold_ingot")
+    assert a.ok
+    let raw = encode_tool_bytes(cat, a.tool_data)
+    assert raw.len() > 18u64 && raw[0u64] == 6u8 && raw[1u64] == 2u8
+    let .Some(saved) = decode_tool_bytes(cat, raw.view_of()) else { assert false; return }
+    assert saved.art == a.tool_data.art && encode_tool_bytes(cat, saved) == raw
+    let len = 0u64
+    while len < raw.len() {
+        assert decode_tool_bytes(cat, raw[0u64..len]).is_none()
+        len += 1u64
+    }
+    raw[1u64] = 128u8
+    assert decode_tool_bytes(cat, raw.view_of()).is_none()
+    raw[1u64] = 2u8
+    let i = 10u64
+    while i < 18u64 { raw[i] = 0u8; i += 1u64 }
+    assert decode_tool_bytes(cat, raw.view_of()).is_none()
+}
+
+test "Station trim pack overrides can reassign an item and remove a template" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let first = "pack:bloodyconstruct/trim/rose.json"
+    let second = "pack:bloodyconstruct/trim/ward.json"
+    marrow.sim_push_data_resource(sim, marrow.DATA_DOMAIN_SERVER, first,
+        "{\"id\":\"tconstruct:rose_gold_ingot\",\"material\":\"minecraft:copper\"}")
+    marrow.sim_push_data_resource(sim, marrow.DATA_DOMAIN_SERVER, second,
+        "{\"id\":\"minecraft:ward_armor_trim_smithing_template\",\"pattern\":\"\"}")
+    provide { marrow.SimHost(sim) } {
+        let .Ok(cat) = load_material_catalog() else { assert false; return }
+        assert cat.trim_rules.materials.lookup(tc_hash("rose_gold_ingot")) == .Some(full_hash("minecraft:copper"))
+        assert !cat.trim_rules.patterns.contains(full_hash("minecraft:ward_armor_trim_smithing_template"))
+        assert cat.rule_source("tconstruct:rose_gold_ingot", "station_trim").contains(first)
+        marrow.sim_push_data_resource(sim, marrow.DATA_DOMAIN_SERVER, first,
+            "{\"id\":\"tconstruct:rose_gold_ingot\",\"material\":\"minecraft:copper\",\"pattern\":\"minecraft:bolt\"}")
+        let .Err(err) = load_material_catalog() else { assert false; return }
+        assert err.contains(first) && err.contains("choose one")
+    }
+}
+
+test "Station trim defaults cover all templates and both sets of inlays" {
+    let cat = TcCatalog.build()
+    assert cat.trim_rules.patterns.len() == 18u64 && cat.trim_rules.materials.len() == 27u64
+    let count = 0u64
+    let i = 0u64
+    while i < cat.tools.len() {
+        if (cat.tools[i].flags & CAN_TRIM) != 0u32 {
+            assert cat.tools[i].armor_slot > 0u8 && cat.tools[i].armor_slot <= 4u8
+            count += 1u64
+        }
+        i += 1u64
+    }
+    assert count == 13u64
+}
