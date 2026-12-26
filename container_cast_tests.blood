@@ -179,3 +179,125 @@ test "Container casting leaves an unregistered provider fluid at its source" {
         assert w.nodes[ti].cast.kind == 0u8 && w.nodes[ti].tank.count == 0u8 && !w.nodes[fi].pouring
     }
 }
+
+test "Provider buckets carry declared metals through casting trays and filtered ports" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let fluid = full_hash("arc:liquid_star")
+    let bucket = full_hash("arc:metal_pail")
+    let empty = full_hash("minecraft:bucket")
+    marrow.sim_set_registry_ids(sim, full_hash("minecraft:item"), ["arc:bar", "arc:metal_pail"])
+    marrow.sim_set_registry_ids(sim, full_hash("minecraft:fluid"), ["arc:liquid_star"])
+    marrow.sim_push_data_resource(sim, marrow.DATA_DOMAIN_SERVER, "arc:bloodyconstruct/materials/star.json",
+        "{\"id\":\"arc:star\",\"template\":\"tconstruct:iron\",\"name\":\"Star\",\"ingots\":[\"arc:bar\"],\"fluid\":\"arc:liquid_star\",\"temperature\":920}")
+    marrow.sim_add_named_tag(sim, marrow.TAG_KIND_ITEM, "tconstruct:duct_containers", [empty])
+    let .Some(base) = marrow.vanilla_fluid_info(full_hash("minecraft:lava")) else { assert false; return }
+    let info = base
+    info.block_state_id = 0u32
+    info.bucket_item_hash = bucket
+    marrow.sim_set_fluid_info(sim, fluid, info)
+    let data = marrow.sim_item_details_new(1u32, 0u32, 0u32, 0u64, 0u32, "Star", "", [], [], "", "", [])
+    marrow.sim_set_item_details_for(sim, bucket, 0u32, move data)
+    provide { marrow.SimHost(sim) } {
+        let .Ok(cat) = load_material_catalog() else { assert false; return }
+        let .Some(index) = cat.fluid_by_hash.lookup(fluid) else { assert false; return }
+        assert cat.fluid_by_bucket.lookup(bucket) == .Some(index)
+        assert cat.fluids[index.to_u64()].bucket_hash == bucket
+        assert placeable_fluid(cat, bucket).is_none()
+        let input = marked_container(empty, 1i32)
+        let tank = MultiTank.new(2000i64, 1u8)
+        assert tank.fill(fluid, 1500i64, false) == 1500i64
+        let .Some(full) = tray_exchange(cat, input, mut tank) else { assert false; return }
+        assert full.item_hash == bucket && full.count == 1i32 && full.max_stack == 1u16
+        assert full.meta_id == input.meta_id && tank.total_mb() == 500i64
+        assert duct_filter(cat, full) == fluid
+        let .Some(returned) = tray_exchange(cat, full, mut tank) else { assert false; return }
+        assert returned == input && tank.bottom() == FluidStack.new(fluid, 1500i64)
+        let malformed = filled_container_meta(cat, input.meta_id, FluidStack.new(fluid, 90i64), MB_BUCKET, false)
+        let poisoned = TcStack.new(bucket, malformed, 1u16, 1i32)
+        assert duct_filter(cat, poisoned) == 0u64
+        assert tray_exchange(cat, poisoned, mut tank).is_none()
+        assert tank.total_mb() == 1500i64
+    }
+}
+
+test "Provider buckets reject shared missing reserved and mold identities without losing the liquid" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let liquids = ["arc:one", "arc:two", "arc:absent", "arc:water", "arc:loose", "arc:die"]
+    let shared = full_hash("arc:shared")
+    let die = full_hash("arc:mold")
+    let absent = full_hash("arc:missing")
+    let native = full_hash("minecraft:water_bucket")
+    let identifiers = [shared, shared, absent, native, 0u64, die]
+    marrow.sim_set_registry_ids(sim, full_hash("minecraft:item"), ["arc:shared", "arc:mold", "minecraft:water_bucket"])
+    marrow.sim_set_registry_ids(sim, full_hash("minecraft:fluid"), liquids)
+    marrow.sim_add_named_tag(sim, marrow.TAG_KIND_ITEM, "tconstruct:casts/multi_use/gem", [die])
+    let .Some(base) = marrow.vanilla_fluid_info(full_hash("minecraft:water")) else { assert false; return }
+    let members = [0u64; 6]
+    let index = 0u64
+    while index < liquids.len() {
+        members[index] = full_hash(liquids[index])
+        let info = base
+        info.bucket_item_hash = identifiers[index]
+        marrow.sim_set_fluid_info(sim, members[index], info)
+        index += 1u64
+    }
+    marrow.sim_add_named_tag(sim, marrow.TAG_KIND_FLUID, "c:creosote", members)
+    provide { marrow.SimHost(sim) } {
+        let .Ok(cat) = load_material_catalog() else { assert false; return }
+        let can = TcStack.new(tc_hash("copper_can"), 0u32, 16u16, 1i32)
+        let bucket = TcStack.new(full_hash("minecraft:bucket"), 0u32, 16u16, 1i32)
+        for fluid in members {
+            let .Some(fi) = cat.fluid_by_hash.lookup(fluid) else { assert false; return }
+            assert cat.fluids[fi.to_u64()].bucket_hash == 0u64
+            assert match_casting_job(cat, false, false, bucket, IDX_NONE_U16, fluid).kind == 0u8
+            assert match_casting_job(cat, false, false, can, IDX_NONE_U16, fluid).target_mb == CAP_COPPER_CAN
+        }
+        assert !cat.fluid_by_bucket.contains(shared) && !cat.fluid_by_bucket.contains(absent)
+        assert !cat.fluid_by_bucket.contains(die) && cat.cast_items.contains(die)
+        assert bucket_fluid(cat, native, FluidStack.empty()) == .Some(FluidStack.new(full_hash("minecraft:water"), MB_BUCKET))
+    }
+}
+
+test "Provider buckets suspend partial payment and cooled output until their registered result returns" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let liquid = full_hash("arc:resin")
+    let bucket = full_hash("arc:resin_pail")
+    marrow.sim_set_registry_ids(sim, full_hash("minecraft:item"), ["arc:resin_pail"])
+    marrow.sim_set_registry_ids(sim, full_hash("minecraft:fluid"), ["arc:resin"])
+    marrow.sim_add_named_tag(sim, marrow.TAG_KIND_FLUID, "c:creosote", [liquid])
+    let .Some(base) = marrow.vanilla_fluid_info(full_hash("minecraft:water")) else { assert false; return }
+    let info = base
+    info.bucket_item_hash = bucket
+    marrow.sim_set_fluid_info(sim, liquid, info)
+    provide { marrow.SimHost(sim) } {
+        let .Ok(cat) = load_material_catalog() else { assert false; return }
+        let at = BlockCoord.new(0i32, 8i32, 64i32, 8i32)
+        let w = TcWorld.new()
+        let table = w.put(TcNode.new(at, tc_hash("seared_table"), .CastingTable, 2u8, 0i64, false, false))
+        let original = marked_container(full_hash("minecraft:bucket"), 1i32)
+        w.nodes[table].items[0u64] = original
+        prepare_cast_input(mut w.nodes[table], cat)
+        assert world_fluid_fill(mut w, cat, at, liquid, 600i64, false) == 600i64
+        marrow.sim_set_registry_ids(sim, full_hash("minecraft:fluid"), [])
+        let .Ok(gone) = load_material_catalog() else { assert false; return }
+        assert !gone.fluid_by_hash.contains(liquid)
+        rebind_metallurgy(mut w, gone)
+        assert world_fluid_fill(mut w, gone, at, liquid, 400i64, false) == 0i64
+        assert world_fluid_drain(mut w, at, liquid, 600i64, true) == FluidStack.new(liquid, 600i64)
+        rebind_metallurgy(mut w, cat)
+        assert world_fluid_fill(mut w, cat, at, liquid, 400i64, false) == 400i64
+        w.nodes[table].cast.cool_ticks = 4i32
+        rebind_metallurgy(mut w, gone)
+        let _ = tick_smeltery_world(mut w, gone, TcConfig.defaults(), 1u64)
+        assert w.nodes[table].tank.total_mb() == MB_BUCKET && w.nodes[table].items[0u64] == original
+        assert w.nodes[table].items[1u64].is_empty()
+        rebind_metallurgy(mut w, cat)
+        let _ = tick_smeltery_world(mut w, cat, TcConfig.defaults(), 2u64)
+        let result = w.nodes[table].items[1u64]
+        assert result.item_hash == bucket && result.count == 1i32 && result.meta_id == original.meta_id
+        assert w.nodes[table].items[0u64].is_empty() && w.nodes[table].tank.total_mb() == 0i64
+    }
+}
