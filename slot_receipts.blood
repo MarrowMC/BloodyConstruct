@@ -1,0 +1,106 @@
+namespace tinkersconstruct
+
+@derive(Copy, Eq)
+pub struct SlotPrice {
+    pub kind: u8
+    pub cost: u8
+}
+
+// A row stays attached to its record even when a provider disappears.
+// Only pack-priced ranks need an explicit debit in the optional header.
+@derive(Copy, Eq)
+pub struct SlotReceipt {
+    pub row: u8
+    pub rank: u8
+    pub price: SlotPrice
+}
+
+@budget(max_heap_allocs: 0)
+priv fn quoted_slot(cat: TcCatalog, mi: u16, level: u8, kind: u8, cost: u8) -> SlotPrice {
+    if cat.bindings.slot_prices.get_view(mi) is .Some(prices) && !prices.is_empty() {
+        return prices[std.num.min(level.to_u64(), prices.len() - 1u64)]
+    }
+    SlotPrice { kind, cost }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn recorded_price(td: ToolData, row: u8, rank: u8) -> Option<SlotPrice> {
+    for debit in td.receipts.view_of() {
+        if debit.row == row && debit.rank == rank { return .Some(debit.price) }
+    }
+    .None
+}
+
+@budget(max_heap_allocs: 0)
+priv fn refund_price(cat: TcCatalog, td: ToolData, row: u8) -> Option<SalvageRecipe> {
+    let me = td.mods[row.to_u64()]
+    if me.progress > 0u16 || me.level == 0u8 { return .None }
+    if recorded_price(td, row, me.level) is .Some(price) {
+        return .Some(SalvageRecipe { mod_idx: me.mod_idx, slot_kind: price.kind, slot_cost: price.cost })
+    }
+    rank_receipt(cat, me)
+}
+
+// Reordering and removing a row have the same ownership rules as the
+// hidden and disabled bits. Removing one level drops only its receipt.
+@budget(max_heap_allocs: 0)
+priv fn remove_receipts(mut td: ToolData, row: u8, whole: bool) {
+    let keep = 0u64
+    let i = 0u64
+    while i < td.receipts.len() {
+        let debit = td.receipts[i]
+        i += 1u64
+        if debit.row == row && (whole || debit.rank >= td.mods[row.to_u64()].level) { continue }
+        if whole && debit.row > row { debit.row -= 1u8 }
+        td.receipts[keep] = debit
+        keep += 1u64
+    }
+    td.receipts.truncate(keep)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn swap_receipts(mut td: ToolData, a: u8, b: u8) {
+    let i = 0u64
+    while i < td.receipts.len() {
+        let row = td.receipts[i].row
+        if row == a { td.receipts[i].row = b }
+        else if row == b { td.receipts[i].row = a }
+        i += 1u64
+    }
+}
+
+priv const MAX_RECEIPTS: u64 = MAX_TOOL_MODS * 255u64
+
+// A row can only acquire ranks in increasing order. Reject duplicate
+// debits and claims for slots the item has never paid for.
+@budget(max_heap_allocs: 0)
+priv fn valid_receipts(td: ToolData) -> bool {
+    if td.receipts.is_empty() { return true }
+    if td.receipts.len() > MAX_RECEIPTS || td.mod_count.to_u64() > MAX_TOOL_MODS { return false }
+    let ranks = [0u8; 24]
+    let charged = [0i32; 5]
+    for debit in td.receipts.view_of() {
+        let row = debit.row.to_u64()
+        if debit.row >= td.mod_count || debit.rank <= ranks[row] { return false }
+        ranks[row] = debit.rank
+        let entry = td.mods[row]
+        if debit.rank > entry.level && (entry.progress == 0u16 || entry.progress >= entry.needed
+            || debit.rank.to_u16() != entry.level.to_u16() + 1u16) { return false }
+        let p = debit.price
+        if p.kind > SLOT_SOUL || (p.kind == SLOT_NONE) != (p.cost == 0u8) { return false }
+        charged[p.kind.to_u64()] += p.cost.to_i32()
+    }
+    charged[1u64] <= std.num.max(0i32, td.used_upg.to_i32())
+        && charged[2u64] <= std.num.max(0i32, td.used_abl.to_i32())
+        && charged[3u64] <= std.num.max(0i32, td.used_def.to_i32())
+        && charged[4u64] <= std.num.max(0i32, td.used_soul.to_i32())
+}
+
+// Keep the common stack buffer for ordinary records. A densely upgraded
+// item may need one larger read. The bound follows from its rank count.
+priv fn extended_tool_record(mid: u32, key: u64, size: i64) -> Option<Vec<u8>> needs { marrow.WorldRead } {
+    if size <= 0i64 || size.to_u64() > 581u64 + 2u64 + 3u64 * MAX_RECEIPTS { return .None }
+    let bytes = Vec.filled<u8>(size.to_u64(), 0u8)
+    if marrow.WorldRead.component_read(mid, key, mut bytes.view_of_mut()) != size { return .None }
+    .Some(move bytes)
+}

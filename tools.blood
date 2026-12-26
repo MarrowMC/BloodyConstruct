@@ -83,6 +83,8 @@ pub struct ToolData {
     pub buttons: u16
     /// Applied (non-trait) modifiers.
     pub mods: [ModEntry; 24]
+    /// Pack-priced ranks retain their debit after a pack or recipe change.
+    pub receipts: Vec<SlotReceipt>
     /// Count of valid `mods` (`0..=24`).
     pub mod_count: u8
     /// Optional player-chosen custom name (empty = auto material-prefixed name).
@@ -100,7 +102,7 @@ pub fn ToolData.clone_of(td: ToolData) -> ToolData {
         bonus_upg: td.bonus_upg, bonus_abl: td.bonus_abl, bonus_def: td.bonus_def, bonus_soul: td.bonus_soul,
         used_upg: td.used_upg, used_abl: td.used_abl, used_def: td.used_def, used_soul: td.used_soul,
         dye_rgb: td.dye_rgb, disabled_mask: td.disabled_mask, hidden_mask: td.hidden_mask, art: td.art, buttons: td.buttons,
-        mods: td.mods, mod_count: td.mod_count,
+        mods: td.mods, mod_count: td.mod_count, receipts: td.receipts.clone(),
         custom_name: td.custom_name.clone(),
     }
 }
@@ -117,7 +119,7 @@ pub fn ToolData.from_mats(mats: [u16; 5], mat_count: u8) -> ToolData {
         bonus_upg: 0i16, bonus_abl: 0i16, bonus_def: 0i16, bonus_soul: 0i16,
         used_upg: 0i16, used_abl: 0i16, used_def: 0i16, used_soul: 0i16,
         dye_rgb: 0u32, disabled_mask: 0u32, hidden_mask: 0u32, art: .Plain, buttons: 0u16,
-        mods: [empty_m; 24], mod_count: 0u8,
+        mods: [empty_m; 24], mod_count: 0u8, receipts: Vec.new<SlotReceipt>(),
         custom_name: "".clone(),
     }
 }
@@ -402,6 +404,7 @@ pub fn tool_remove_mod(mut td: ToolData, mod_idx: u16, all: bool) -> bool {
     let i: u64 = 0u64
     while i < td.mod_count.to_u64() && i < MAX_TOOL_MODS {
         if td.mods[i].mod_idx == mod_idx {
+            if !td.receipts.is_empty() { remove_receipts(mut td, i.to_u8(), all || td.mods[i].level <= 1u8) }
             if !all && td.mods[i].level > 1u8 {
                 td.mods[i].level -= 1u8
                 td.mods[i].progress = 0u16
@@ -1520,23 +1523,19 @@ pub fn read_tool_meta(cat: TcCatalog, tool_idx: u16, meta_id: u32) -> ToolData n
 priv fn read_tool_record(cat: TcCatalog, tool_idx: u16, meta_id: u32, expected: ToolRecord) -> ToolData needs { marrow.WorldRead } {
     if meta_id == 0u32 && expected == .Equipment && tool_idx.to_u64() < cat.tools.len()
         && !cat.tools[tool_idx.to_u64()].replaced_parts.is_some() { return ToolData.default_for(cat, tool_idx) }
-    let buf = tool_record_buffer()
-    let rc: i64 = marrow.WorldRead.component_read(meta_id, cat.k_tool, mut buf)
-    if rc > 0i64 && rc.to_u64() <= buf.len() {
-        if decode_bound_record(cat, tool_idx, buf[0u64..rc.to_u64()], expected) is .Some(td) {
-            td.source_meta = meta_id
-            if tool_idx.to_u64() < cat.tools.len() { normalize_suit(cat, cat.tools[tool_idx.to_u64()].behavior, mut td) }
-            // A carrier's bar counts shots and cannot establish a wear basis.
-            if expected == .Equipment && (td.damage > 0i32 || td.broken) && !tool_has_missing_ids(td) && tool_idx.to_u64() < cat.tools.len() {
-                let bar = [0u8; 4]
-                if marrow.WorldRead.component_read(meta_id, component.component_key_hash(KEY_BAR_MAX), mut bar) == 4i64 {
-                    let old = wire.get_u32_le(bar, 0u64)
-                    if old > 0u32 && old <= 10_000_000u32 { td.wear_basis = old.to_i32() }
-                }
-                adjust_saved_wear(mut td, compute_tool_stats(cat, tool_idx, td).max_dur)
+    if load_tool_record(cat, tool_idx, meta_id, expected) is .Some(td) {
+        td.source_meta = meta_id
+        if tool_idx.to_u64() < cat.tools.len() { normalize_suit(cat, cat.tools[tool_idx.to_u64()].behavior, mut td) }
+        // A carrier's bar counts shots and cannot establish a wear basis.
+        if expected == .Equipment && (td.damage > 0i32 || td.broken) && !tool_has_missing_ids(td) && tool_idx.to_u64() < cat.tools.len() {
+            let bar = [0u8; 4]
+            if marrow.WorldRead.component_read(meta_id, component.component_key_hash(KEY_BAR_MAX), mut bar) == 4i64 {
+                let old = wire.get_u32_le(bar, 0u64)
+                if old > 0u32 && old <= 10_000_000u32 { td.wear_basis = old.to_i32() }
             }
-            return td
+            adjust_saved_wear(mut td, compute_tool_stats(cat, tool_idx, td).max_dur)
         }
+        return td
     }
     let invalid: ToolData = ToolData.from_mats([IDX_NONE_U16; 5], 0u8)
     invalid.broken = true
@@ -2189,7 +2188,9 @@ priv fn station_recipe(
             if !has_free_slot(st, cost.slot_kind, cost.slot_cost) { return se_fail("No free modifier slot") }
             if install_recipe_mod(cat, mut td, mi, 0u8) {
                 spend_slot(mut td, cost.slot_kind, cost.slot_cost)
-                record_rank_slot(cat, mut td, mi, cost.slot_kind, cost.slot_cost)
+                if !swappable_modifier(cat, mi) || tool_applied_level(center_td, mi) == 0u8 {
+                    record_rank_slot(cat, mut td, mi, cost.slot_kind, cost.slot_cost)
+                }
                 if mi == cat.m_luck { record_luck_rank(mut td, mi, cost.slot_kind == SLOT_UPGRADE) }
                 cons[si] = 1i32
                 return StationEval {
@@ -2279,7 +2280,7 @@ priv fn station_recipe(
                 } else if cur_l >= mr.max_lvl && !exchange {
                     err_msg = "Max level reached".clone()
                 } else if !has_free_slot(st, mr.slot_kind, mr.slot_cost) {
-                    err_msg = "Needs ${mr.slot_cost} ${slot_kind_name(mr.slot_kind)} slot"
+                    err_msg = "Needs ${slot_requirement(mr.slot_kind, mr.slot_cost)}"
                 } else {
                     let td: ToolData = ToolData.clone_of(center_td)
                     if install_recipe_mod(cat, mut td, mr.mod_idx, variant) {
@@ -2288,7 +2289,7 @@ priv fn station_recipe(
                         }
                         if mr.mod_idx == cat.m_luck { record_luck_rank(mut td, mr.mod_idx, false) }
                         spend_slot(mut td, mr.slot_kind, mr.slot_cost)
-                        record_rank_slot(cat, mut td, mr.mod_idx, mr.slot_kind, mr.slot_cost)
+                        if !exchange { record_rank_slot(cat, mut td, mr.mod_idx, mr.slot_kind, mr.slot_cost) }
                         if !rn.is_empty() { td.custom_name = rn }
                         return StationEval {
                             ok: true, tool_idx: tidx, tool_data: td, out_count: 1i32, output: .Tool, consume: cons,
