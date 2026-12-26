@@ -1,0 +1,135 @@
+namespace tinkersconstruct
+
+test "Tool tank capacity follows native traits, enabled upgrades and flat grants" {
+    let cat = TcCatalog.build()
+    let .Some(sw) = cat.tool_by_hash.lookup(tc_hash("swasher")) else { assert false; return }
+    let .Some(pick) = cat.tool_by_hash.lookup(tc_hash("pickaxe")) else { assert false; return }
+    let .Some(rod) = cat.tool_by_hash.lookup(tc_hash("fishing_rod")) else { assert false; return }
+    let .Some(tank) = cat.mod_by_hash.lookup(full_hash("tank")) else { assert false; return }
+    let .Some(bucket) = cat.mod_by_hash.lookup(full_hash("bucketing")) else { assert false; return }
+    let .Some(spill) = cat.mod_by_hash.lookup(full_hash("spilling_rod")) else { assert false; return }
+    let td = ToolData.default_for(cat, sw)
+    assert tool_tank_capacity(cat, sw, td) == 2i64 * MB_BUCKET
+    assert tool_add_mod(mut td, tank, 2u8)
+    assert tool_tank_capacity(cat, sw, td) == 4i64 * MB_BUCKET
+    td.disabled_mask = 1u32
+    assert tool_tank_capacity(cat, sw, td) == 2i64 * MB_BUCKET
+    let plain = ToolData.default_for(cat, pick)
+    assert tool_tank_capacity(cat, pick, plain) == 0i64
+    assert tool_add_mod(mut plain, bucket, 3u8)
+    assert tool_add_mod(mut plain, spill, 1u8)
+    assert tool_tank_capacity(cat, pick, plain) == MB_BUCKET
+    let fishing = ToolData.default_for(cat, rod)
+    let before = tool_tank_capacity(cat, rod, fishing)
+    assert tool_add_mod(mut fishing, spill, 1u8)
+    assert tool_tank_capacity(cat, rod, fishing) == before + MB_BUCKET
+}
+
+test "Tool tank edits preserve equipment, wear, name and unrelated components in both directions" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    provide { marrow.SimHost(sim) } {
+        let cat = TcCatalog.build()
+        let .Some(ti) = cat.tool_by_hash.lookup(tc_hash("pickaxe")) else { assert false; return }
+        let .Some(tank) = cat.mod_by_hash.lookup(full_hash("tank")) else { assert false; return }
+        let td = ToolData.default_for(cat, ti)
+        assert tool_add_mod(mut td, tank, 1u8)
+        td.damage = 7i32
+        td.custom_name = "Foundry".clone()
+        td.mark = 42u64
+        let base = intern_tool_meta(cat, ti, td)
+        let fluid = FluidStack.new(tc_hash("molten_iron"), 750i64)
+        let filled = with_tool_fluid(cat, base, fluid)
+        assert filled != 0u32 && filled != META_INVALID && filled != base
+        assert read_fluid_item_meta(cat, filled) == fluid
+        let bar = [KEY_BAR_VAL, KEY_BAR_MAX, KEY_BAR_COL]
+        let i = 0u64
+        while i < bar.len() {
+            let key = component.component_key_hash(bar[i])
+            let before = [0u8; 4]
+            let after = [0u8; 4]
+            assert marrow.WorldRead.component_read(base, key, mut before) == 4i64
+            assert marrow.WorldRead.component_read(filled, key, mut after) == 4i64
+            assert before == after
+            i += 1u64
+        }
+        let edited = read_tool_meta(cat, ti, filled)
+        assert edited.mark == 42u64 && edited.custom_name == "Foundry" && edited.damage == 7i32
+        assert tool_mod_level(cat, ti, edited, tank) == 1u8
+        edited.damage += 1i32
+        let worn = intern_tool_meta(cat, ti, edited)
+        assert read_fluid_item_meta(cat, worn) == fluid
+        let drained = with_tool_fluid(cat, worn, FluidStack.empty())
+        assert drained != 0u32 && read_fluid_item_meta(cat, drained).is_empty()
+        let final_tool = read_tool_meta(cat, ti, drained)
+        assert final_tool.damage == 8i32 && final_tool.custom_name == "Foundry" && final_tool.mark == 42u64
+        assert with_tool_fluid(cat, 0u32, fluid) == 0u32
+        assert with_tool_fluid(cat, base, FluidStack.new(42u64, 1i64)) == 0u32
+    }
+}
+
+test "Swasher block use fills from the active tank, previews contents and only pours accepted volume" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        on_init()
+        defer reset_live_state()
+        let pos = BlockCoord.new(0i32, 8i32, 64i32, 8i32)
+        let iron = tc_hash("molten_iron")
+        let .Some(lease) = hk_claim() else { assert false; return }
+        let live = std.Box.view_of_mut<TcLiveState>(mut lease.value)
+        let source = live[0u64].world.put(TcNode.new(pos, tc_hash("seared_fuel_tank"), .Tank, 2u8, 4000i64, false, true))
+        let target = live[0u64].world.put(TcNode.new(pos.step(5u8), tc_hash("seared_fuel_tank"), .Tank, 2u8, 550i64, false, true))
+        assert live[0u64].world.nodes[source].tank.fill(iron, 2800i64, false) == 2800i64
+        let _ = mining_equip(live[0u64].cat, "swasher", 0i32)
+        marrow.state_release<std.Box<TcLiveState>>(move lease)
+        let ev = marrow.event_context_empty()
+        ev.player_id = 1u32
+        ev.item_hash = tc_hash("swasher")
+        ev.x = pos.x
+        ev.y = pos.y
+        ev.z = pos.z
+        marrow.sim_set_event_context(sim, ev)
+        let original = marrow.WorldRead.player_slot_get(1u32, 0u16)
+        marrow.sim_set_player_may_interact(sim, 1u32, pos.dim, pos.x, pos.y, pos.z, false)
+        on_block_interact()
+        assert marrow.WorldRead.player_slot_get(1u32, 0u16) == original
+        marrow.sim_set_player_may_interact(sim, 1u32, pos.dim, pos.x, pos.y, pos.z, true)
+        marrow.sim_set_faults(sim, marrow.SimFaultConfig.fail_after(marrow.SIM_FAULT_SET_PLAYER_SLOT, 0u16, 1u16))
+        on_block_interact()
+        assert marrow.WorldRead.player_slot_get(1u32, 0u16) == original
+        on_block_interact()
+        let full = marrow.WorldRead.player_slot_get(1u32, 0u16)
+        assert full.key.bits == ev.item_hash && full.amount == 1i64 && full.aux_val != original.aux_val
+        let ctx = marrow.tooltip_context_empty()
+        ctx.item_hash = ev.item_hash
+        ctx.meta_id = full.aux_val.to_u32()
+        ctx.count = 1u32
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut st: marrow.SimState| {
+            marrow.sim_set_tooltip_context(mut st, .Some(ctx))
+        })
+        on_item_tooltip()
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut st: marrow.SimState| {
+            assert st.tooltip.lines[0u64].text.contains("2000 / 2000 mB")
+        })
+        ev.flags = HK_SNEAK
+        ev.x = pos.step(5u8).x
+        marrow.sim_set_event_context(sim, ev)
+        marrow.sim_set_faults(sim, marrow.SimFaultConfig.fail_after(marrow.SIM_FAULT_SET_PLAYER_SLOT, 0u16, 1u16))
+        on_block_interact()
+        assert marrow.WorldRead.player_slot_get(1u32, 0u16) == full
+        on_block_interact()
+        let .Some(done) = hk_claim() else { assert false; return }
+        defer marrow.state_release<std.Box<TcLiveState>>(move done)
+        let v = std.Box.view_of_mut<TcLiveState>(mut done.value)
+        let now = sh_to_stack(v[0u64].cat, marrow.WorldRead.player_slot_get(1u32, 0u16))
+        assert read_fluid_item_meta(v[0u64].cat, now.meta_id) == FluidStack.new(iron, 1450i64)
+        assert v[0u64].world.nodes[source].tank.total_mb() == 800i64
+        assert v[0u64].world.nodes[target].tank.total_mb() == 550i64
+        let stale = sh_to_stack(v[0u64].cat, original)
+        assert try_tool_tank(mut v[0u64], 1u32, 0u16, stale, pos, false)
+        assert v[0u64].world.nodes[source].tank.total_mb() == 800i64
+    }
+}

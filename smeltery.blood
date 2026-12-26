@@ -64,6 +64,8 @@ pub enum NodeKind {
     TinkerTank
     /// Uses wall fuel to smelt batches against the host furnace recipe table.
     Furnace
+    /// One sealed stack retains a placed storage block's material and quality.
+    MaterialBlock
 }
 
 @budget(max_heap_allocs: 0)
@@ -71,7 +73,7 @@ priv fn vessel_controller(kind: NodeKind) -> bool {
     kind == .Furnace || kind == .TinkerTank || kind == .Smeltery || kind == .Foundry
 }
 
-/// Converts `NodeKind` to a compact wire byte (`0..=27`).
+/// Converts `NodeKind` to a compact wire byte (`0..=28`).
 @budget(max_heap_allocs: 0)
 pub fn node_kind_code(k: NodeKind) -> u8 {
     match k {
@@ -103,6 +105,7 @@ pub fn node_kind_code(k: NodeKind) -> u8 {
         .DryingRack => 25u8,
         .TinkerTank => 26u8,
         .Furnace => 27u8,
+        .MaterialBlock => 28u8,
     }
 }
 
@@ -138,6 +141,7 @@ pub fn node_kind_from_code(c: u8) -> Option<NodeKind> {
         25u8 => .Some(.DryingRack),
         26u8 => .Some(.TinkerTank),
         27u8 => .Some(.Furnace),
+        28u8 => .Some(.MaterialBlock),
         _ => .None,
     }
 }
@@ -145,6 +149,7 @@ pub fn node_kind_from_code(c: u8) -> Option<NodeKind> {
 /// Classifies a `tconstruct:*` block hash into `(NodeKind, tank_capacity, is_scorched, is_fuel_tank)`.
 @budget(max_heap_allocs: 0)
 pub fn classify_node_block(h: u64) -> Option<(NodeKind, i64, bool, bool)> {
+    if h == tc_hash("fake_storage_block") { return .Some((.MaterialBlock, 0i64, false, false)) }
     if h == tc_hash("drying_rack") { return .Some((.DryingRack, 0i64, false, false)) }
     if h == tc_hash("crafting_station") { return .Some((.CraftingStation, 0i64, false, false)) }
     if h == tc_hash("part_builder") { return .Some((.PartBuilder, 0i64, false, false)) }
@@ -470,7 +475,7 @@ pub fn TcNode.new(pos: BlockCoord, block_hash: u64, kind: NodeKind, facing: u8, 
         .ModifierWorktable => 3u64,
         .TinkersChest | .PartChest | .CastChest => 64u64,
         .Melter => 3u64,
-        .Heater | .DryingRack => 1u64,
+        .Heater | .DryingRack | .MaterialBlock => 1u64,
         .CastingTank => 2u64,
         .Duct => 1u64,
         .CastingTable | .CastingBasin => 2u64,
@@ -511,6 +516,13 @@ pub fn TcNode.new(pos: BlockCoord, block_hash: u64, kind: NodeKind, facing: u8, 
     }
 }
 
+priv fn valid_material_block(n: TcNode) -> bool {
+    if n.block_hash != tc_hash("fake_storage_block") || n.items.len() != 1u64 || !n.retex_id.is_empty()
+        || n.tank.capacity != 0i64 || n.tank.count != 0u8 || n.cast.kind != 0u8 || n.has_master { return false }
+    let block = n.items[0u64]
+    block.item_hash == n.block_hash && block.count == 1i32 && block.meta_id != 0u32 && block.meta_id != META_INVALID
+}
+
 /// Returns the per-slot max stack limit for `node`.
 @budget(max_heap_allocs: 0)
 pub fn node_slot_limit(kind: NodeKind, item_max: u16) -> i32 {
@@ -519,7 +531,7 @@ pub fn node_slot_limit(kind: NodeKind, item_max: u16) -> i32 {
         .TinkersChest | .Furnace => std.num.min(im, 16i32),
         .PartChest => std.num.min(im, 8i32),
         .CastChest => std.num.min(im, 4i32),
-        .Melter | .Smeltery | .Foundry | .CastingTable | .CastingBasin | .Duct | .DryingRack => 1i32,
+        .Melter | .Smeltery | .Foundry | .CastingTable | .CastingBasin | .Duct | .DryingRack | .MaterialBlock => 1i32,
         _ => im,
     }
 }
@@ -532,7 +544,7 @@ pub fn node_accepts_item(cat: TcCatalog, kind: NodeKind, slot: u64, item_hash: u
         .PartChest => cat.part_by_hash.contains(item_hash) || item_hash == tc_hash("pattern"),
         .CastChest => cat.cast_items.contains(item_hash),
         .Heater => solid_fuel_ticks(item_hash) > 0i32,
-        .Skillet | .DryingRack => false,
+        .Skillet | .DryingRack | .MaterialBlock => false,
         .CastingTable | .CastingBasin => slot == 0u64,
         .Duct => cat.fluid_by_bucket.contains(item_hash) || item_hash == tc_hash("copper_can"),
         .PartBuilder => slot < 2u64,
@@ -544,6 +556,7 @@ pub fn node_accepts_item(cat: TcCatalog, kind: NodeKind, slot: u64, item_hash: u
 @budget(max_heap_allocs: 0)
 pub fn node_comparator(n: TcNode) -> u8 {
     match n.kind {
+        .MaterialBlock => 0u8,
         .Skillet => skillet_comparator(n),
         .DryingRack => drying_comparator(n),
         .Tank | .CastingTank | .Melter | .Alloyer | .Smeltery | .Foundry | .TinkerTank =>
@@ -719,6 +732,17 @@ pub fn find_connected_stations(w: TcWorld, start: BlockCoord) -> Vec<(BlockCoord
     out
 }
 
+/// Keep generic blocks and their nine ingots on the same material and price
+/// schedule, including packs which adjust the cost of the ingot form.
+@budget(max_heap_allocs: 0)
+priv fn material_form(cat: TcCatalog, item: u64) -> Option<(u16, i32)> {
+    let block = item == tc_hash("fake_storage_block")
+    let shape = if block { tc_hash("fake_ingot") } else { item }
+    let .Some(pi) = cat.part_by_hash.lookup(shape) else { return .None }
+    let cost = cat.parts[pi.to_u64()].cost
+    .Some((pi, if block { cost * 9i32 } else { cost }))
+}
+
 /// Resolves a casting recipe for `(is_basin, is_scorched, cast_stack, cast_part_mat, fluid_hash)`.
 @budget(max_heap_allocs: 0)
 pub fn match_casting_job(
@@ -775,12 +799,10 @@ pub fn match_casting_job(
         while i < cat.mat_cast.len() {
             let mc: MatCastRecipe = cat.mat_cast[i]
             if mc.is_basin == is_basin && mc.cast_hash == ch {
-                let ok: bool = if cat.part_by_hash.lookup(mc.result_hash) is .Some(pi) {
-                    cat.accepts_part(mf.output_mat, pi)
-                } else { true }
-                if ok {
-                    let amt: i64 = mf.amount * mc.item_cost.to_i64()
-                    let cool: i32 = std.num.clamp(20i32 + (mf.temp_c * mc.item_cost) / 25i32, 20i32, 300i32)
+                if material_form(cat, mc.result_hash) is .Some((pi, units)) && cat.accepts_part(mf.output_mat, pi) {
+                    let cost = if mc.result_hash == tc_hash("fake_storage_block") { units } else { mc.item_cost }
+                    let amt: i64 = mf.amount * cost.to_i64()
+                    let cool: i32 = std.num.clamp(20i32 + (mf.temp_c * cost) / 25i32, 20i32, 300i32)
                     return CastJob {
                         kind: 2u8, consume_cast: mc.consume_cast, switch_slots: false,
                         fluid_hash, target_mb: amt, result_hash: mc.result_hash, result_count: 1i32,
@@ -858,7 +880,8 @@ pub fn prepare_melting_inputs(mut w: TcWorld, cat: TcCatalog) -> u64 needs { mar
             let s: u64 = 0u64
             while s < w.nodes[i].items.len() {
                 let it: TcStack = w.nodes[i].items[s]
-                if !it.is_empty() && it.meta_id != 0u32 && it.meta_id != META_INVALID && cat.part_by_hash.contains(it.item_hash) {
+                if !it.is_empty() && it.meta_id != 0u32 && it.meta_id != META_INVALID
+                    && (it.item_hash == tc_hash("fake_storage_block") || cat.part_by_hash.contains(it.item_hash)) {
                     while w.nodes[i].part_inputs.len() <= s {
                         w.nodes[i].part_inputs.push((0u32, IDX_NONE_U16))
                     }
@@ -880,12 +903,11 @@ pub fn prepare_melting_inputs(mut w: TcWorld, cat: TcCatalog) -> u64 needs { mar
 @budget(max_heap_allocs: 0)
 priv fn melt_recipe(n: TcNode, cat: TcCatalog, slot: u64) -> Option<MeltingRecipe> {
     let it: TcStack = n.items[slot]
-    let .Some(part) = cat.part_by_hash.lookup(it.item_hash) else { return cat.find_melting(it.item_hash) }
+    let .Some((part, cost)) = material_form(cat, it.item_hash) else { return cat.find_melting(it.item_hash) }
     if slot >= n.part_inputs.len() || it.meta_id == 0u32 || it.meta_id != n.part_inputs[slot].0 { return .None }
     let mat: u16 = n.part_inputs[slot].1
     if !cat.accepts_part(mat, part) { return .None }
     let .Some(recipe) = cat.find_mat_melting(mat) else { return .None }
-    let cost: i32 = cat.parts[part.to_u64()].cost
     if cost <= 0i32 || cost > 10000i32 || recipe.amount <= 0i64 || recipe.bp_amount < 0i64 { return .None }
     if std.num.max(recipe.amount, recipe.bp_amount) > 1_000_000_000i64 / cost.to_i64() { return .None }
     .Some(MeltingRecipe {
@@ -1499,8 +1521,12 @@ priv fn valid_plate_shield(cat: TcCatalog, cast: TcStack, core: u16, plating: u1
 
 priv fn cast_metadata(n: TcNode, cat: TcCatalog) -> u32 needs { marrow.WorldRead, marrow.WorldWrite } {
     if n.pending_cast_meta == 1u8 {
-        let .Some(pi) = cat.part_by_hash.lookup(n.cast.result_hash) else { return 0u32 }
+        let .Some((pi, _)) = material_form(cat, n.cast.result_hash) else { return 0u32 }
         if !cat.accepts_part(n.pending_cast_mat, pi) { return 0u32 }
+        if n.cast.result_hash == tc_hash("fake_storage_block") {
+            if n.kind != .CastingBasin || n.cast.kind != 2u8 || n.cast.result_count != 1i32 { return 0u32 }
+            return intern_material_block(cat, n.pending_cast_mat, n.pending_cast_quality)
+        }
         return intern_part_meta_quality(cat, pi, n.pending_cast_mat, n.pending_cast_quality)
     }
     if n.pending_cast_meta == 2u8 {

@@ -1,0 +1,148 @@
+namespace tinkersconstruct
+
+@budget(max_heap_allocs: 0)
+priv fn has_spawn_rule(id: str) -> bool {
+    id == "war_pick" || id == "melting_pan" || id == "battlesign" || id == "swasher"
+}
+
+// These tools have material slots without corresponding assembly recipes.
+// Some slots can only be recovered as a repair kit, so their stat role is
+// independent of the shape returned at the Part Builder.
+@budget(max_heap_allocs: 0)
+priv fn ancient_slot(family: str, slot: u64) -> (u32, str) {
+    if slot >= 3u64 { return (0u32, "") }
+    match family {
+        "war_pick" => [(1u32, "pick_head"), (8u32, "bow_limb"), (32u32, "bowstring")][slot],
+        "melting_pan" => [(64u32, "repair_kit"), (8u32, "bow_limb"), (0u32, "")][slot],
+        "battlesign" => [(1u32, "large_plate"), (64u32, "repair_kit"), (0u32, "")][slot],
+        "swasher" => [(1u32, "small_blade"), (2u32, "tool_handle"), (16u32, "bow_grip")][slot],
+        "minotaur_axe" => [(1u32, "small_axe_head"), (1u32, "repair_kit"), (2u32, "tool_handle")][slot],
+        _ => (0u32, ""),
+    }
+}
+
+@derive(Copy)
+priv enum HandMatch {
+    Any
+    Empty
+    Gold
+}
+
+priv struct SpawnGear {
+    tool: u16
+    hand: u8
+    held: HandMatch
+    choices: Vec<Vec<u16>>
+    fluids: Vec<u64>
+}
+
+/// Build once per data revision. A zombie villager can roll for both hands.
+pub struct MobEquipment {
+    masks: Map<u64, u8>
+    rules: Vec<SpawnGear>
+}
+
+pub fn MobEquipment.empty() -> MobEquipment {
+    MobEquipment { masks: Map.new<u64, u8>(), rules: Vec.new<SpawnGear>() }
+}
+
+priv fn load_spawn_equipment(mut cat: TcCatalog) -> Option<str> needs { marrow.Data } {
+    let members = [0u64; 512]
+    for row in [
+        ("battle_sign", "battlesign", 0u8, HandMatch.Gold),
+        ("swasher/drowned", "swasher", 0u8, HandMatch.Empty),
+        ("swasher/wither_skeleton", "swasher", 0u8, HandMatch.Any),
+        ("melting_pan", "melting_pan", 1u8, HandMatch.Any),
+        ("war_pick", "war_pick", 0u8, HandMatch.Any),
+    ] {
+        let (name, tool, hand, held) = row
+        let .Some(ti) = cat.tool_by_hash.lookup(tc_hash(tool)) else { continue }
+        if cat.tools[ti.to_u64()].mob_chance == 0u8 { continue }
+        let key = tc_hash("spawns_with/${name}")
+        let n = marrow.Data.tag_entries(marrow.TAG_KIND_ENTITY_TYPE, key, mut members)
+        if n < 0i64 || n > members.len().to_i64() { return .Some("invalid or oversized spawns_with/${name} tag") }
+        if n == 0i64 { continue }
+        let rule = SpawnGear { tool: ti, hand, held, choices: Vec.new<Vec<u16>>(), fluids: Vec.new<u64>() }
+        let slot = 0u64
+        while slot < 3u64 {
+            let role = ancient_slot(tool, slot).0
+            if role == 0u32 { break }
+            let pool = Vec.new<u16>()
+            let i = 0u64
+            while i < cat.materials.len() {
+                if (cat.materials[i].flags & MATERIAL_NO_LOOT) == 0u32 && (cat.materials[i].stat_mask & role) != 0u32 {
+                    pool.push(i.to_u16())
+                }
+                i += 1u64
+            }
+            if pool.is_empty() { rule.choices.clear(); break }
+            rule.choices.push(move pool)
+            slot += 1u64
+        }
+        if rule.choices.is_empty() { continue }
+        let bit = 1u8 << cat.spawn_equipment.rules.len().to_u8()
+        for hash in members[0u64..n.to_u64()] {
+            let old = cat.spawn_equipment.masks.lookup(hash) ?? 0u8
+            cat.spawn_equipment.masks.insert(hash, old | bit)
+        }
+        if tool == "swasher" {
+            let count = marrow.Data.tag_entries(marrow.TAG_KIND_FLUID, tc_hash(name), mut members)
+            if count < 0i64 || count > members.len().to_i64() { return .Some("invalid or oversized ${name} fluid tag") }
+            for hash in members[0u64..count.to_u64()] {
+                if cat.fluid_by_hash.contains(hash) { rule.fluids.push(hash) }
+            }
+        }
+        cat.spawn_equipment.rules.push(move rule)
+    }
+    .None
+}
+
+priv fn spawn_gear_meta(cat: TcCatalog, rule: SpawnGear, mut rng: u64) -> u32 needs { marrow.WorldWrite } {
+    let td = ToolData.from_mats([IDX_NONE_U16; 5], rule.choices.len().to_u8())
+    let i = 0u64
+    while i < rule.choices.len() {
+        td.mats[i] = rule.choices[i][rng_next(mut rng) % rule.choices[i].len()]
+        i += 1u64
+    }
+    let mid = intern_tool_meta(cat, rule.tool, td)
+    if mid == 0u32 || mid == META_INVALID || rule.fluids.is_empty() { return mid }
+    let cap = tool_tank_capacity(cat, rule.tool, td)
+    if cap <= 0i64 { return mid }
+    let amount = rng_next(mut rng) % (cap.to_u64() + 1u64)
+    if amount == 0u64 { return mid }
+    let fluid = rule.fluids[rng_next(mut rng) % rule.fluids.len()]
+    with_tool_fluid(cat, mid, FluidStack.new(fluid, amount.to_i64()))
+}
+
+priv fn equip_ancient(ev: marrow.EntitySpawnEvent) needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite } {
+    let mob = marrow.spawn_event_entity_id(ev)
+    if ai.EntityId.is_null(mob) { return }
+    let .Some(lease) = hk_claim() else { return }
+    defer marrow.state_release<std.Box<TcLiveState>>(move lease)
+    let sl = std.Box.view_of_mut<TcLiveState>(mut lease.value)
+    let .Some(mask) = sl[0u64].cat.spawn_equipment.masks.lookup(ev.entity_type_hash) else { return }
+    if marrow.entity_type(mob) != .Some(ev.entity_type_hash) { return }
+    let done = 0u8
+    let i = 0u64
+    while i < sl[0u64].cat.spawn_equipment.rules.len() {
+        let idx = i
+        i += 1u64
+        if (mask & (1u8 << idx.to_u8())) == 0u8 { continue }
+        let rule = sl[0u64].cat.spawn_equipment.rules[idx]
+        let hand = 1u8 << rule.hand
+        if (done & hand) != 0u8 { continue }
+        let ti = rule.tool.to_u64()
+        let roll = rng_next(mut sl[0u64].world.rng)
+        if roll % 100u64 >= sl[0u64].cat.tools[ti].mob_chance.to_u64() { continue }
+        let old = marrow.WorldRead.entity_item(mob, rule.hand)
+        match rule.held {
+            .Empty => { if !marrow.stack_handle_is_empty(old) { continue } },
+            .Gold => { if old.key.bits != full_hash("minecraft:golden_sword") && old.key.bits != full_hash("minecraft:golden_axe") { continue } },
+            .Any => {},
+        }
+        let local = roll
+        let mid = spawn_gear_meta(sl[0u64].cat, rule, mut local)
+        if mid == 0u32 || mid == META_INVALID { continue }
+        if marrow.WorldWrite.entity_equip_set(mob, rule.hand, sl[0u64].cat.tools[ti].item_hash, mid, 1u32) { done |= hand }
+    }
+}
