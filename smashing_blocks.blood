@@ -1,0 +1,61 @@
+namespace tinkersconstruct
+
+// Native placement uses the clicked face and an offset local to the cell
+// being filled. It has no stack-component argument and cannot authorize
+// a second cell for the other half of a bed, door or double plant.
+priv fn single_cell(name: str) -> bool {
+    !name.is_empty() && !name.contains("half=lower") && !name.contains("half=upper")
+        && !name.contains("part=foot") && !name.contains("part=head")
+}
+
+priv fn place_ichor(mut st: TcLiveState, pid: u32, ev: marrow.ProjectileEvent, p: BlockCoord, creative: bool)
+    -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    if st.world.find(p).is_some() || marrow.WorldRead.get_block(p.dim, p.x, p.y, p.z) != 0u32 { return false }
+    let selected = marrow.WorldRead.player_selected_slot(pid.to_u64())
+    if selected > 8u32 { return false }
+    // The first BlockItem wins, even if it cannot be placed. Never let
+    // an unsuccessful offhand attempt consume a different main-hand item.
+    for slot in [HK_OFFHAND_SLOT, selected.to_u16()] {
+        let raw = marrow.WorldRead.player_slot_get(pid, slot)
+        let stock = sh_to_stack(st.cat, raw)
+        if !current_hand(st, pid, slot, stock) { return false }
+        if stock.is_empty() || marrow.WorldRead.item_to_block(stock.item_hash).is_none() { continue }
+        if raw.aux_val != 0u64 || raw.amount > 99i64 || classify_node_block(raw.key.bits).is_some() { return false }
+        let .Some(state) = marrow.WorldRead.block_placement_state(pid, p.dim, p.x, p.y, p.z, ev.face,
+            std.num.clamp(ev.pos.x - p.x.to_f64(), 0.0f64, 1.0f64).to_f32(),
+            std.num.clamp(ev.pos.y - p.y.to_f64(), 0.0f64, 1.0f64).to_f32(),
+            std.num.clamp(ev.pos.z - p.z.to_f64(), 0.0f64, 1.0f64).to_f32(), stock.item_hash) else { return false }
+        if state == 0u32 || state == marrow.BLOCK_UNLOADED || !single_cell(state_name_of(state))
+            || marrow.WorldRead.player_slot_get(pid, slot) != raw { return false }
+        return place_stock(mut st, pid, slot, stock, creative, p, state)
+    }
+    false
+}
+
+// The SDK exposes collision boxes, replaceability and crop status but no
+// blocksMotion predicate. Restrict water to dry, non-colliding vegetation
+// with no protected state. A rejected loot roll restores the original cell.
+priv fn wash_block(mut st: TcLiveState, pid: u32, p: BlockCoord, state: u32)
+    -> bool needs { marrow.WorldRead, marrow.WorldWrite, marrow.Data } {
+    if state == 0u32 || st.world.find(p).is_some() { return false }
+    let facts = [marrow.block_facts_empty()]
+    if marrow.WorldRead.block_facts([state], mut facts) != 1u32 { return false }
+    let f = facts[0u64]
+    let blocked = marrow.BLOCK_ENTITY | marrow.BLOCK_AIR | marrow.BLOCK_NEEDS_TOOL
+        | marrow.BLOCK_FLUID_ANY | marrow.BLOCK_FLUID_WATER | marrow.BLOCK_FLUID_LAVA
+    if (f.flags & (blocked | marrow.BLOCK_KNOWN)) != marrow.BLOCK_KNOWN || f.box_count != 0u32
+        || (f.flags & (marrow.BLOCK_REPLACEABLE | marrow.BLOCK_CROP)) == 0u32
+        || !std.f32.is_finite(f.hardness) || f.hardness < 0.0f32 { return false }
+    let name = state_name_of(state)
+    if !single_cell(name) { return false }
+    let hash = full_hash(state_block_id(name))
+    if classify_node_block(hash).is_some() || mining_membership(hash, "tconstruct:unreplacable_by_liquid") != .Some(false)
+        || mining_storage(p, pid) { return false }
+    let edit = FieldEdit { pos: p, before: state, after: 0u32, seed: 0u64 }
+    if !set_field(edit, false) { return false }
+    let flags = marrow.DROP_LOOT_CHECK_MAY_INTERACT | marrow.DROP_LOOT_SPAWN_AFTER_BREAK | marrow.DROP_LOOT_DROP_XP
+    if !marrow.WorldWrite.drop_block_loot(p.dim, p.x, p.y, p.z, state, pid, marrow.TOOL_SLOT_NONE, 0u64, 0u32, flags)
+        && set_field(edit, true) { return false }
+    invalidate_vessels(mut st.world, p)
+    true
+}

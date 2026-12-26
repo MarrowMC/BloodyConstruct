@@ -13,18 +13,25 @@ priv fn smashing_dose(cat: TcCatalog, ti: u16, td: ToolData) -> i64 {
 // A piercing arrow stays in flight after its first useful dose. Record the
 // expenditure before publishing effects so later victims receive no refill.
 // On landing the spent arrow must disappear before it can be picked up.
-priv fn release_smashing(ev: marrow.ProjectileEvent, fluid: FluidStack, piercing: bool)
-    -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+priv fn release_smashing(mut st: TcLiveState, ev: marrow.ProjectileEvent, fluid: FluidStack, piercing: bool)
+    -> bool needs { marrow.WorldRead, marrow.WorldWrite, marrow.Data } {
     if !expendable_shot(ev.entity_type_hash) || !marrow.entity_nav_pos_valid(ev.pos) || fluid.is_empty() { return false }
+    let block = ev.kind == marrow.PROJ_EV_HIT_BLOCK
+    if block && st.save_blocked { return false }
     let state = 0u16
-    if piercing {
+    if piercing || block {
         let .Some(bits) = shot_state(ev.projectile) else { return false }
-        if (bits & SMASH_SPENT) != 0u16 { return ev.kind == marrow.PROJ_EV_HIT_BLOCK }
+        if (bits & SMASH_SPENT) != 0u16 { return block }
         state = bits
     }
     let .Some(pid) = marrow.entity_player_id(ev.owner) else { return false }
-    if ev.kind == marrow.PROJ_EV_HIT_BLOCK {
-        if !venom_cloud(pid, ev, fluid) { return false }
+    if block {
+        if !block_dose(fluid.fluid_hash) || !write_shot_state(ev.projectile, state | SMASH_SPENT) { return false }
+        if !smash_face(mut st, pid, ev, fluid) {
+            // A refused write must leave the glass point reusable. If the
+            // marker itself cannot be restored, retire the spent arrow.
+            return !write_shot_state(ev.projectile, state)
+        }
     } else {
         if ev.kind != marrow.PROJ_EV_POST_HURT { return false }
         let .Some((target, effects)) = entity_dose(pid, ev.target, ev.dim, fluid) else { return false }
@@ -35,17 +42,22 @@ priv fn release_smashing(ev: marrow.ProjectileEvent, fluid: FluidStack, piercing
         }
     }
     marrow.WorldWrite.play_sound(full_hash("minecraft:entity.splash_potion.break"), 0u64, ev.dim, ev.pos, 1.0f32, 1.0f32, 0u16)
-    ev.kind == marrow.PROJ_EV_HIT_BLOCK || !piercing
+    block || !piercing
+}
+
+@budget(max_heap_allocs: 0)
+priv fn block_dose(id: u64) -> bool {
+    id == tc_hash("venom") || id == tc_hash("ichor") || id == full_hash("minecraft:water")
 }
 
 // A fuse supplies the projectile's own block and horizontal facing. It
-// spends the shot regardless of whether its offset can receive a cloud.
-priv fn release_fused_smashing(cat: TcCatalog, ti: u16, td: ToolData, ev: marrow.ProjectileEvent)
-    needs { marrow.WorldRead, marrow.WorldWrite } {
-    let dose = smashing_dose(cat, ti, td)
+// spends the shot regardless of whether the block accepts its dose.
+priv fn release_fused_smashing(mut st: TcLiveState, ti: u16, td: ToolData, ev: marrow.ProjectileEvent)
+    needs { marrow.WorldRead, marrow.WorldWrite, marrow.Data } {
+    let dose = smashing_dose(st.cat, ti, td)
     if dose <= 0i64 { return }
-    let fluid = read_fluid_item_meta(cat, ev.item_meta_id)
-    if fluid.fluid_hash != tc_hash("venom") || fluid.amount != dose { return }
+    let fluid = read_fluid_item_meta(st.cat, ev.item_meta_id)
+    if !block_dose(fluid.fluid_hash) || fluid.amount != dose { return }
     let .Some(arrow) = marrow.WorldRead.entity_get(ev.projectile) else { return }
     if arrow.dim != ev.dim || !marrow.entity_nav_pos_valid(arrow.pos) || !std.f32.is_finite(arrow.yaw) { return }
     let hit = ev
@@ -54,20 +66,34 @@ priv fn release_fused_smashing(cat: TcCatalog, ti: u16, td: ToolData, ev: marrow
     hit.bx = floor_f64_i32(arrow.pos.x)
     hit.by = floor_f64_i32(arrow.pos.y)
     hit.bz = floor_f64_i32(arrow.pos.z)
+    hit.block_state_id = marrow.WorldRead.get_block(ev.dim, hit.bx, hit.by, hit.bz)
     let faces = [3u8, 4u8, 2u8, 5u8]
     let quarter = floor_f64_i32(arrow.yaw.to_f64() / 90.0f64 + 0.5f64) & 3i32
     hit.face = faces[quarter.to_u64()]
-    let _ = release_smashing(hit, fluid, true)
+    let _ = release_smashing(mut st, hit, fluid, true)
 }
 
-priv fn venom_cloud(pid: u32, ev: marrow.ProjectileEvent, fluid: FluidStack)
-    -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
-    if fluid.fluid_hash != tc_hash("venom") || ev.face > 5u8 || marrow.WorldRead.player_dim(pid) != ev.dim { return false }
+priv fn smash_face(mut st: TcLiveState, pid: u32, ev: marrow.ProjectileEvent, fluid: FluidStack)
+    -> bool needs { marrow.WorldRead, marrow.WorldWrite, marrow.Data } {
+    if ev.face > 5u8 || marrow.WorldRead.player_dim(pid) != ev.dim
+        || std.f64.abs(ev.pos.x - ev.bx.to_f64()) > 2.0f64 || std.f64.abs(ev.pos.y - ev.by.to_f64()) > 2.0f64
+        || std.f64.abs(ev.pos.z - ev.bz.to_f64()) > 2.0f64 { return false }
+    let .Some(v) = marrow.WorldRead.player_vitals(pid) else { return false }
+    let creative = v.game_mode == marrow.GAME_MODE_CREATIVE
+    if (!creative && v.game_mode != marrow.GAME_MODE_SURVIVAL) || (v.flags & marrow.PLAYER_FLAG_DEAD) != 0u32
+        || !std.f32.is_finite(v.health) || v.health <= 0.0f32 { return false }
     let hit = BlockCoord.new(ev.dim, ev.bx, ev.by, ev.bz)
     let to = hit.step(ev.face)
     if !mining_loaded(hit) || !mining_loaded(to)
         || !marrow.WorldRead.player_may_interact(pid, hit.dim, hit.x, hit.y, hit.z)
         || !marrow.WorldRead.player_may_interact(pid, to.dim, to.x, to.y, to.z) { return false }
+    let current = marrow.WorldRead.get_block(hit.dim, hit.x, hit.y, hit.z)
+    if current == marrow.BLOCK_UNLOADED || current != ev.block_state_id { return false }
+    if fluid.fluid_hash == full_hash("minecraft:water") { return wash_block(mut st, pid, hit, current) }
+    if fluid.fluid_hash == tc_hash("ichor") {
+        let target = if current == 0u32 { hit } else { to }
+        return place_ichor(mut st, pid, ev, target, creative)
+    }
     let state = marrow.WorldRead.get_block(to.dim, to.x, to.y, to.z)
     if state == marrow.BLOCK_UNLOADED { return false }
     if state != 0u32 {
