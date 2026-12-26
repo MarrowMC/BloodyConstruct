@@ -11,7 +11,7 @@ test "Metal spills bind optional ingots on reload and use registered fire immuni
             if offline.fluids[i].spill.is_some() { count += 1u64 }
             i += 1u64
         }
-        assert count == 30u64
+        assert count == 35u64
         let .Ok(before) = load_material_catalog() else { assert false; return }
         let nickel = tc_hash("molten_nickel")
         assert spill_unit(before, nickel) == 0i64
@@ -136,5 +136,83 @@ test "Metal spills fill every glass point with one exact recipe dose" {
         assert read_fluid_item_meta(v[0u64].cat, stack.meta_id) == FluidStack.new(gold, 10i64)
         assert v[0u64].world.nodes[ni].tank.total_mb() == 99i64
         assert payload_capacity(v[0u64].cat, ti, td, gold) == 10i64
+    }
+}
+
+test "Metal spills price breath by the actual change, including a partially filled player air bar" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    let peer = marrow.sim_add_player(sim, 42u32, 0i32, marrow.Vec3d { x: 9.5, y: 64.0, z: 5.0 })
+    provide { marrow.SimHost(sim) } {
+        let state = TcLiveState.new_boxed()
+        let v = std.Box.view_of_mut<TcLiveState>(mut state)
+        let _ = mining_equip(v[0u64].cat, "swasher", 0i32)
+        let held = sh_to_stack(v[0u64].cat, marrow.WorldRead.player_slot_get(1u32, 0u16))
+        let target = marrow.player_entity(42u32)
+        let .Some(body) = marrow.WorldRead.entity_get(target) else { assert false; return }
+        let _ = v[0u64].cat.fire_immune_types.insert(body.type_hash)
+        let .Some(vitals) = marrow.WorldRead.player_vitals(1u32) else { assert false; return }
+        vitals.max_air = 300i32
+        vitals.air = 285i32
+        marrow.sim_set_player_vitals(sim, 42u32, .Some(vitals))
+        let copper = FluidStack.new(tc_hash("molten_copper"), 24i64)
+        assert spill_remaining(mut v[0u64], held, target, copper, 1i64) == 22i64
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut host: marrow.SimState| {
+            assert host.world_ops.entity_ctrl.air_supply.lookup(peer.bits) == .Some(300i32)
+        })
+        vitals.air = 300i32
+        marrow.sim_set_player_vitals(sim, 42u32, .Some(vitals))
+        assert spill_remaining(mut v[0u64], held, target, copper, 1i64) == 24i64
+        let cadmium = FluidStack.new(tc_hash("molten_cadmium"), 7i64)
+        assert spill_remaining(mut v[0u64], held, target, cadmium, 1i64) == 0i64
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut host: marrow.SimState| {
+            assert host.world_ops.entity_ctrl.air_supply.lookup(peer.bits) == .Some(237i32)
+            assert host.automation.damage_ex_calls.is_empty()
+        })
+    }
+}
+
+test "Metal spills share the hunger and removal paths and apply Insomnia to the victim" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    let _ = marrow.sim_add_player(sim, 42u32, 0i32, marrow.Vec3d { x: 9.5, y: 64.0, z: 5.0 })
+    provide { marrow.SimHost(sim) } {
+        let state = TcLiveState.new_boxed()
+        let v = std.Box.view_of_mut<TcLiveState>(mut state)
+        let _ = mining_equip(v[0u64].cat, "swasher", 0i32)
+        let held = sh_to_stack(v[0u64].cat, marrow.WorldRead.player_slot_get(1u32, 0u16))
+        let target = marrow.player_entity(42u32)
+        let .Some(vitals) = marrow.WorldRead.player_vitals(1u32) else { assert false; return }
+        vitals.food = 6u32
+        vitals.saturation = 0.0f32
+        marrow.sim_set_player_vitals(sim, 42u32, .Some(vitals))
+        let pig = FluidStack.new(tc_hash("molten_pig_iron"), 15i64)
+        assert spill_remaining(mut v[0u64], held, target, pig, 2i64) == 0i64
+        let .Some(fed) = marrow.WorldRead.player_vitals(42u32) else { assert false; return }
+        assert fed.food == 9u32 && std.f32.abs(fed.saturation - 4.2f32) < 0.0001f32
+        let wither = marrow.EntityEffect { effect_hash: full_hash("minecraft:wither"), amplifier: 1i32, duration_ticks: 40i32, flags: 0u32 }
+        marrow.sim_set_entity_effects(sim, target, [wither])
+        assert marrow.WorldWrite.entity_effect_ex(target.bits, wither.effect_hash, 40i32, 1u8, 0u8)
+        let silver = FluidStack.new(tc_hash("molten_silver"), 9i64)
+        assert spill_remaining(mut v[0u64], held, target, silver, 1i64) == 0i64
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut host: marrow.SimState| {
+            assert host.entity_combat.entity_effects_ex.len() == 1u64
+        })
+        silver.amount = 30i64
+        assert spill_remaining(mut v[0u64], held, target, silver, 2i64) == 10i64
+        let bronze = FluidStack.new(tc_hash("molten_amethyst_bronze"), 5i64)
+        assert spill_remaining(mut v[0u64], held, target, bronze, 1i64) == 0i64
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut host: marrow.SimState| {
+            assert host.entity_combat.entity_effects_ex.is_empty()
+            assert host.automation.damage_ex_calls.len() == 4u64
+            assert host.automation.damage_ex_calls[0u64].amount == 4.5f32
+            assert host.automation.damage_ex_calls[2u64].amount == 4.0f32
+            assert host.player_ops.stats.len() == 1u64
+            let stat = host.player_ops.stats[0u64]
+            assert stat.player_id == 42u32 && stat.amount == 3000i32
+            assert stat.stat_type == marrow.STAT_CUSTOM && stat.target_hash == full_hash("minecraft:time_since_rest")
+        })
     }
 }
