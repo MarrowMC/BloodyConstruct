@@ -266,3 +266,124 @@ test "Material heating uses only the primary volume and rebinds cost and tempera
         assert d.amount == 180i64 && d.time == 85i32
     }
 }
+
+test "Melting fuels power a Melter and Overburn from the same provider after disabling fresh charges" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    marrow.sim_set_world_info(sim, 0i32, marrow.world_info_empty())
+    let fuel = full_hash("arc:ember")
+    let pail = full_hash("arc:canister")
+    let path = "arc:bloodyconstruct/metallurgy/ember.json"
+    marrow.sim_set_registry_ids(sim, full_hash("minecraft:item"), ["arc:canister"])
+    marrow.sim_set_registry_ids(sim, full_hash("minecraft:fluid"), ["arc:ember"])
+    let .Some(base) = marrow.vanilla_fluid_info(full_hash("minecraft:lava")) else { assert false; return }
+    let props = base
+    props.bucket_item_hash = pail
+    marrow.sim_set_fluid_info(sim, fuel, props)
+    marrow.sim_push_data_resource(sim, marrow.DATA_DOMAIN_SERVER, path,
+        "{\"type\":\"melting_fuel\",\"id\":\"arc:ember\",\"layer\":\"provider\",\"amount\":45,\"duration\":32,\"rate\":20,\"temperature\":1250}")
+    provide { marrow.SimHost(sim) } {
+        let .Ok(cat) = load_material_catalog() else { assert false; return }
+        let .Some(price) = cat.find_fuel(fuel) else { assert false; return }
+        assert price.amount == 45i64 && price.duration == 32i32 && price.rate == 20i32 && price.temp_c == 1250i32
+        let cfg = TcConfig.defaults()
+        let w = TcWorld.new()
+        let at = BlockCoord.new(0i32, 7i32, 64i32, 7i32)
+        let ni = w.put(TcNode.new(at, tc_hash("seared_melter"), .Melter, 2u8, 2160i64, false, false))
+        let fi = w.put(TcNode.new(at.step(0u8), tc_hash("seared_fuel_tank"), .Tank, 2u8, CAP_FUEL_TANK, false, true))
+        let input = TcStack.new(full_hash("minecraft:iron_ingot"), 0u32, 64u16, 1i32)
+        w.nodes[ni].items[0u64] = input
+        let full = TcStack.new(pail, 0u32, 1u16, 1i32)
+        let .Some(empty) = tray_exchange(cat, full, mut w.nodes[fi].tank) else { assert false; return }
+        assert empty.item_hash == full_hash("minecraft:bucket") && w.nodes[fi].tank.total_mb() == MB_BUCKET
+        let .Some(quoted) = available_fuel_source(w, cat, ni) else { assert false; return }
+        assert quoted.source == fi && quoted.burn == price
+        let _ = budget_tick_once(mut w, cat, cfg, 0u64)
+        assert w.nodes[ni].fuel_ticks == 32i32 && w.nodes[ni].fuel_fluid == fuel
+        assert w.nodes[fi].tank.total_mb() == 955i64
+        let metas = Vec.new<(u32, Vec<u8>)>()
+        let saved = encode_world_save(w, metas)
+        let .Some(restored) = decode_world_save(saved.view_of()) else { assert false; return }
+
+        let .Some(ti) = cat.tool_by_hash.lookup(tc_hash("pickaxe")) else { assert false; return }
+        let td = ToolData.default_for(cat, ti)
+        assert tool_add_mod(mut td, cat.m_overburn, 1u8)
+        assert tool_add_mod(mut td, cat.m_overslime, 1u8)
+        let mid = intern_tool_meta(cat, ti, td)
+        td.source_meta = with_tool_fluid(cat, mid, FluidStack.new(fuel, 90i64))
+        let interval = burn_interval(1u8)
+        assert overburn_rate(cat, ti, mut td, 1u32, interval) == 20u16
+        assert read_fluid_item_meta(cat, td.source_meta) == FluidStack.new(fuel, 45i64)
+        let receipt = td.burn
+        assert receipt.expires == 1024u64
+
+        marrow.sim_push_data_resource(sim, marrow.DATA_DOMAIN_SERVER, path,
+            "{\"type\":\"melting_fuel\",\"id\":\"arc:ember\",\"amount\":0}")
+        let .Ok(disabled) = load_material_catalog() else { assert false; return }
+        assert disabled.find_fuel(fuel).is_none() && disabled.fluid_by_bucket.contains(pail)
+        assert overburn_rate(disabled, ti, mut td, 1u32, interval) == 20u16 && td.burn == receipt
+        let clock = marrow.world_info_empty()
+        clock.game_time = 1025i64
+        marrow.sim_set_world_info(sim, 0i32, clock)
+        assert overburn_rate(disabled, ti, mut td, 1u32, interval) == 0u16
+        assert read_fluid_item_meta(disabled, td.source_meta) == FluidStack.new(fuel, 45i64)
+        rebind_metallurgy(mut restored.world, disabled)
+        assert available_fuel_source(restored.world, disabled, ni).is_none()
+        let tick = 1u64
+        while tick < 128u64 {
+            let _ = budget_tick_once(mut restored.world, disabled, cfg, tick)
+            tick += 1u64
+        }
+        assert restored.world.nodes[ni].tank.bottom() == FluidStack.new(tc_hash("molten_iron"), MB_INGOT)
+        assert restored.world.nodes[ni].fuel_ticks == 0i32 && restored.world.nodes[ni].items[0u64].is_empty()
+        restored.world.nodes[ni].items[0u64] = input
+        let _ = budget_tick_once(mut restored.world, disabled, cfg, 128u64)
+        assert restored.world.nodes[fi].tank.total_mb() == 955i64 && restored.world.nodes[ni].fuel_ticks == 0i32
+    }
+}
+
+test "Melting fuels override a built in liquid without claiming an absent or undescribed provider" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    marrow.sim_set_registry_ids(sim, full_hash("minecraft:fluid"), ["arc:no_properties"])
+    marrow.sim_push_data_resource(sim, marrow.DATA_DOMAIN_SERVER, "arc:bloodyconstruct/metallurgy/lava.json",
+        "{\"type\":\"melting_fuel\",\"id\":\"minecraft:lava\",\"amount\":15,\"duration\":80,\"rate\":10,\"temperature\":1300}")
+    for id in ["missing", "no_properties"] {
+        marrow.sim_push_data_resource(sim, marrow.DATA_DOMAIN_SERVER, "arc:bloodyconstruct/metallurgy/${id}.json",
+            "{\"type\":\"melting_fuel\",\"id\":\"arc:${id}\",\"amount\":50,\"duration\":100,\"rate\":10,\"temperature\":1000}")
+    }
+    provide { marrow.SimHost(sim) } {
+        let .Ok(cat) = load_material_catalog() else { assert false; return }
+        assert cat.fuels.len() == 3u64
+        let .Some(lava) = cat.find_fuel(full_hash("minecraft:lava")) else { assert false; return }
+        assert lava.amount == 15i64 && lava.duration == 80i32 && lava.rate == 10i32 && lava.temp_c == 1300i32
+        assert cat.find_fuel(0u64).is_none() && cat.fuels.contains(0u64)
+        for id in ["arc:missing", "arc:no_properties"] {
+            assert !cat.fluid_by_hash.contains(full_hash(id)) && cat.find_fuel(full_hash(id)).is_none()
+        }
+        let adjusted = cat.metallurgy.adjust_fuel(2u8, lava)
+        assert adjusted.duration == 96i32 && adjusted.rate == 12i32 && adjusted.temp_c == 1500i32
+    }
+}
+
+test "Melting fuels reject invalid payments before replacing a catalog and bound enhanced durations" {
+    let policy = MetallurgyPolicy.defaults()
+    policy.duration_percent = 200i32
+    let longest = FuelRecipe {
+        fluid_hash: full_hash("minecraft:lava"), amount: 1i64, duration: 429_496_729i32, rate: 10000i32, temp_c: 10000i32,
+    }
+    assert policy.adjust_fuel(2u8, longest).duration == 2_147_483_645i32
+    for fields in ["\"amount\":0,\"duration\":1", "\"amount\":1,\"duration\":1,\"temperature\":700",
+                   "\"amount\":40,\"duration\":429496730,\"rate\":1,\"temperature\":1",
+                   "\"amount\":50,\"duration\":40,\"rate\":10001,\"temperature\":1000"] {
+        let sim = marrow.sim_new()
+        defer marrow.sim_close(move sim)
+        marrow.sim_push_data_resource(sim, marrow.DATA_DOMAIN_SERVER, "arc:bloodyconstruct/metallurgy/invalid.json",
+            "{\"type\":\"melting_fuel\",\"id\":\"minecraft:lava\",${fields}}")
+        provide { marrow.SimHost(sim) } {
+            let result = load_material_catalog()
+            assert result is .Err(_)
+        }
+    }
+}
