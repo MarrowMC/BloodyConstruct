@@ -54,6 +54,8 @@ pub struct TcLiveState {
     pub wg: TcWgCache
     /// Session-only active GUI state (never persisted!).
     pub screen: TcScreen
+    /// Other players with an open station on this server.
+    pub visitors: Vec<TcScreen>
     /// Client-local Echo preview and the current player's project book.
     pub guide: GuideDesk
     /// Monotonic screen session token.
@@ -126,7 +128,7 @@ pub fn TcLiveState.new_boxed() -> std.Box<TcLiveState> {
         ports: Vec.new<TcPortEp>(),
         render: TcRenderCache.new(),
         wg: TcWgCache.empty(),
-        screen: TcScreen.closed(),
+        screen: TcScreen.closed(), visitors: Vec.new<TcScreen>(),
         guide: GuideDesk.new(),
         next_sid: 1u32,
         server_tick: 0u64,
@@ -861,7 +863,7 @@ priv fn close_screen_server(mut st: TcLiveState) needs { marrow.WorldRead, marro
     }
 }
 
-priv fn open_node_screen(mut st: TcLiveState, pid: u32, pos: BlockCoord) needs { marrow.WorldRead, marrow.WorldWrite } {
+priv fn open_active_node(mut st: TcLiveState, pid: u32, pos: BlockCoord) needs { marrow.WorldRead, marrow.WorldWrite } {
     if st.screen.kind == .Node && !st.screen.carried.is_empty() {
         let car: TcStack = st.screen.carried
         st.screen.carried = TcStack.empty()
@@ -876,7 +878,6 @@ priv fn open_node_screen(mut st: TcLiveState, pid: u32, pos: BlockCoord) needs {
     sc.player_id = pid
     sc.pos = pos
     st.screen = sc
-    st.local_pid = pid
     refresh_screen_preview(mut st)
     let _ = marrow.WorldWrite.open_screen(pid, TC_SCREEN_NODE, pos.dim, pos.x, pos.y, pos.z)
 }
@@ -909,7 +910,7 @@ priv fn in_reach(pid: u32, pos: BlockCoord) -> bool needs { marrow.WorldRead } {
     dx*dx + dy*dy + dz*dz <= HK_REACH_SQ
 }
 
-priv fn handle_c2s(mut st: TcLiveState, sender: u32, pkt: TcC2s) needs { marrow.WorldRead, marrow.WorldWrite, marrow.Save, marrow.Net } {
+priv fn handle_active_packet(mut st: TcLiveState, sender: u32, pkt: TcC2s) needs { marrow.WorldRead, marrow.WorldWrite, marrow.Save, marrow.Net } {
     let pid: u32 = if sender != 0u32 { sender } else { st.screen.player_id }
     if pid == 0u32 || !check_rate(mut st, pid) { return }
 
@@ -1394,7 +1395,7 @@ pub fn on_shutdown() needs { marrow.Core, marrow.Gpu, marrow.WorldRead, marrow.W
     let .Some(lease) = hk_claim() else { return }
     defer marrow.state_release<std.Box<TcLiveState>>(move lease)
     let sl: [TcLiveState] = std.Box.view_of_mut<TcLiveState>(mut lease.value)
-    close_screen_server(mut sl[0u64])
+    close_workshops(mut sl[0u64], .None)
     portbus_unregister_all(mut sl[0u64].ports)
     release_inspection_hand(mut sl[0u64].inspection)
     sl[0u64].render.destroy()
@@ -1415,7 +1416,7 @@ pub fn on_player_join() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite
     defer marrow.state_release<std.Box<TcLiveState>>(move lease)
     let sl: [TcLiveState] = std.Box.view_of_mut<TcLiveState>(mut lease.value)
     if ev.player_id != 0u32 {
-        sl[0u64].local_pid = ev.player_id
+        if sl[0u64].local_pid == 0u32 { sl[0u64].local_pid = ev.player_id }
         track_player(mut sl[0u64], ev.player_id)
         practice_join(mut sl[0u64], ev.player_id)
     }
@@ -1428,9 +1429,15 @@ pub fn on_player_leave() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrit
     defer marrow.state_release<std.Box<TcLiveState>>(move lease)
     let sl: [TcLiveState] = std.Box.view_of_mut<TcLiveState>(mut lease.value)
     let _ = sl[0u64].dash_ready.remove(ev.player_id)
+    close_player_workshop(mut sl[0u64], ev.player_id)
     practice_leave(mut sl[0u64], ev.player_id)
-    if sl[0u64].screen.kind == .Node && sl[0u64].screen.player_id == ev.player_id {
-        close_screen_server(mut sl[0u64])
+    if sl[0u64].local_pid == ev.player_id {
+        sl[0u64].local_pid = 0u32
+        if !sl[0u64].visitors.is_empty() {
+            let next = take_visitor(mut sl[0u64], 0u64)
+            sl[0u64].local_pid = next.player_id
+            sl[0u64].screen = move next
+        }
     }
 }
 
@@ -1778,9 +1785,7 @@ pub fn on_block_break() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite
             }
             marrow.Core.suppress_vanilla_drops()
         }
-        if sl[0u64].screen.kind == .Node && sl[0u64].screen.pos == pos {
-            close_screen_server(mut sl[0u64])
-        }
+        close_workshops(mut sl[0u64], .Some(pos))
         let _ = sl[0u64].world.remove(pos)
         portbus_unregister_pos(mut sl[0u64].ports, pos)
         marrow.WorldWrite.comparator_set(pos.dim, pos.x, pos.y, pos.z, 0u8)
@@ -1820,7 +1825,7 @@ pub fn on_block_break() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite
 }
 
 /// Handles right-click interactions on all Tinkers' blocks (stations, smeltery, tanks, faucets, channels, casting, cakes, gauges, buckets).
-pub fn on_block_interact() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Save } {
+pub fn on_block_interact() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Save, marrow.Net } {
     let ev: marrow.EventContext = marrow.Core.event_context()
     if ev.hand != 0u8 || ev.player_id == 0u32 { return }
     let pid: u32 = ev.player_id
@@ -1830,7 +1835,7 @@ pub fn on_block_interact() needs { marrow.Core, marrow.WorldRead, marrow.WorldWr
     let .Some(lease) = hk_claim() else { return }
     defer marrow.state_release<std.Box<TcLiveState>>(move lease)
     let sl: [TcLiveState] = std.Box.view_of_mut<TcLiveState>(mut lease.value)
-    sl[0u64].local_pid = pid
+    if sl[0u64].local_pid == 0u32 { sl[0u64].local_pid = pid }
     track_player(mut sl[0u64], pid)
 
     let sel: u16 = marrow.WorldRead.player_selected_slot(pid.to_u64()).to_u16()
@@ -1847,13 +1852,7 @@ pub fn on_block_interact() needs { marrow.Core, marrow.WorldRead, marrow.WorldWr
                 if sneak && held.is_empty() {
                     let _ = marrow.WorldWrite.lectern_set(pos.dim, pos.x, pos.y, pos.z, marrow.LECTERN_OP_TAKE_BOOK, 0u32, pid)
                 } else {
-                    let sc: TcScreen = TcScreen.closed()
-                    sc.kind = .Book
-                    sc.book_idx = bidx.to_u8()
-                    sc.book_page = li.page
-                    sc.pending_local_open = 1u8
-                    sc.pending_local_id = TC_SCREEN_BOOK
-                    sl[0u64].screen = sc
+                    show_handbook(mut sl[0u64], pid, bidx.to_u8(), li.page)
                 }
                 marrow.Core.cancel_event()
                 return
@@ -2186,23 +2185,9 @@ pub fn on_item_action() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite
         return
     }
 
-    // 6 guidebooks
-    let bidx: i32 = if ih == tc_hash("materials_and_you") { 0i32 }
-        else if ih == tc_hash("puny_smelting") { 1i32 }
-        else if ih == tc_hash("mighty_smelting") { 2i32 }
-        else if ih == tc_hash("tinkers_gadgetry") { 3i32 }
-        else if ih == tc_hash("fantastic_foundry") { 4i32 }
-        else if ih == tc_hash("encyclopedia") { 5i32 }
-        else { -1i32 }
+    let bidx = book_index_of(ih)
     if bidx >= 0i32 {
-        let sc: TcScreen = TcScreen.closed()
-        sc.kind = .Book
-        sc.book_idx = bidx.to_u8()
-        sc.pending_local_open = 1u8
-        sc.pending_local_id = TC_SCREEN_BOOK
-        sl[0u64].screen = sc
-        let pkt: [u8; 2] = [S2C_OPEN_BOOK, bidx.to_u8()]
-        let _ = marrow.Net.send_player(pid, sl[0u64].net_ch, pkt)
+        show_handbook(mut sl[0u64], pid, bidx.to_u8(), 0u32)
         marrow.Core.cancel_event()
         return
     }
@@ -2461,9 +2446,7 @@ pub fn on_living_death() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrit
     defer marrow.state_release<std.Box<TcLiveState>>(move lease)
     let sl: [TcLiveState] = std.Box.view_of_mut<TcLiveState>(mut lease.value)
     if (ev.flags & marrow.LIVING_DEATH_FLAG_IS_PLAYER) != 0u32 {
-        if sl[0u64].screen.kind == .Node && sl[0u64].screen.player_id == ev.player_id {
-            close_screen_server(mut sl[0u64])
-        }
+        close_player_workshop(mut sl[0u64], ev.player_id)
         return
     }
 
@@ -2739,6 +2722,10 @@ pub fn on_world_load() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite,
     sl[0u64].inspection.active = false
     sl[0u64].save_blocked = true
     sl[0u64].screen = TcScreen.closed()
+    sl[0u64].visitors.clear()
+    sl[0u64].local_pid = 0u32
+    sl[0u64].dash_ready.clear()
+    sl[0u64].rate.clear()
     sl[0u64].local_c2s.clear()
     sl[0u64].pending_inv.clear()
     sl[0u64].suppress_pos.clear()
@@ -2922,10 +2909,8 @@ pub fn on_net_s2c() needs { marrow.Core, marrow.Net, marrow.Ui } {
             sc.pending_local_open = 2u8; sc.pending_local_id = TC_SCREEN_CONFIG
             sl[0u64].screen = sc
         } else if len >= 2u32 && buf[0u64] == S2C_OPEN_BOOK && buf[1u64] <= 5u8 {
-            let sc: TcScreen = TcScreen.closed()
-            sc.kind = .Book; sc.book_idx = buf[1u64]
-            sc.pending_local_open = 1u8; sc.pending_local_id = TC_SCREEN_BOOK
-            sl[0u64].screen = sc
+            let page = if len == 6u32 { wire.get_u32_le(buf, 2u64) } else { 0u32 }
+            open_book_screen(mut sl[0u64], buf[1u64], page)
         }
         n += 1u32
     }
@@ -2958,7 +2943,8 @@ pub fn on_command_exec() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrit
         return
     }
     if sub == "config" {
-        if sl[0u64].has_server {
+        close_player_workshop(mut sl[0u64], pid)
+        if sl[0u64].has_server && (pid == sl[0u64].local_pid || sl[0u64].local_pid == 0u32) {
             let sc: TcScreen = TcScreen.closed()
             sc.kind = .Config; sc.cfg_draft = sl[0u64].cfg
             sc.pending_local_open = 2u8; sc.pending_local_id = TC_SCREEN_CONFIG
@@ -3872,7 +3858,7 @@ priv fn reload_catalog(mut st: TcLiveState, initial: bool) needs { marrow.Core, 
         st.guide.tool = IDX_NONE_U16
         st.guide.dirty = true
         rebind_metallurgy(mut st.world, st.cat)
-        if st.screen.kind == .Node { refresh_screen_preview(mut st) }
+        refresh_workshops(mut st)
     }
     st.ctab_ready = false
     st.ctab_pushed = false
