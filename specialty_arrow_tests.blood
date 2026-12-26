@@ -1,0 +1,101 @@
+namespace tinkersconstruct
+
+test "Quivers fire tipped and spectral arrows with the original pickup components and one payment each" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    let tipped = full_hash("minecraft:tipped_arrow")
+    let spectral = full_hash("minecraft:spectral_arrow")
+    let rocket = full_hash("minecraft:firework_rocket")
+    let pos = marrow.Vec3d { x: 8.5, y: 64.0, z: 7.0 }
+    let cow = marrow.sim_add_entity(sim, "minecraft:cow", 0i32, pos, 0.4f32, 1.8f32, 20.0f32)
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        on_init()
+        defer reset_live_state()
+        let cat = TcCatalog.build()
+        let ev = quiver_bow(sim, cat, "shortbow", true, true)
+        let mid = marrow.WorldWrite.component_intern_snbt(0u32, marrow.SNBT_ITEM_COMPONENTS,
+            "{\"minecraft:potion_contents\":{potion:\"minecraft:poison\"},\"minecraft:potion_duration_scale\":0.25f}")
+        assert mid != 0u32 && mid != META_INVALID
+        empty_gear_inventory(sim, mid)
+        bag_fixture(sim, tipped, mid, 64u32, 0u32)
+        bag_fixture(sim, spectral, 0u32, 64u32, 0u32)
+        bag_fixture(sim, rocket, 0u32, 64u32, 0u32)
+        assert bag_action(sim, gear_click(ev.item_hash, ev.meta_id, rocket, 1u32)).is_none()
+        let click = gear_click(ev.item_hash, ev.meta_id, tipped, 1u32)
+        click.other_meta_id = mid
+        let .Some(first) = bag_action(sim, click) else { assert false; return }
+        let .Some(next) = bag_action(sim, gear_click(ev.item_hash, first.self_meta_id, spectral, 40u32)) else { assert false; return }
+        ev.meta_id = next.self_meta_id
+        assert marrow.WorldWrite.set_player_slot(1u32, 0u16, stack_to_sh(TcStack.new(ev.item_hash, ev.meta_id, 1u16, 1i32)))
+        for remaining in [40u32, 39u32] {
+            assert press_bow(sim, ev) && release_bow(sim, ev, 20u32)
+            ev.meta_id = marrow.WorldRead.player_slot_get(1u32, 0u16).aux_val.to_u32()
+            let rows = [marrow.container_slot_empty(); 25]
+            assert marrow.WorldRead.item_container_slots(ev.meta_id, 0u32, mut rows) == 1u32
+            assert rows[0u64].slot.to_u64() == BULK_START && rows[0u64].count == remaining
+        }
+        let shots = std.sync.Shared.with_mutex<marrow.SimState, [marrow.ProjectileSpawnSpec; 2]>(sim,
+            |mut host: marrow.SimState| -> [marrow.ProjectileSpawnSpec; 2] {
+                assert host.entity_combat.projectiles.len() == 2u64
+                [host.entity_combat.projectiles[0u64].spec, host.entity_combat.projectiles[1u64].spec]
+            })
+        assert shots[0u64].item_hash == tipped && shots[0u64].meta_id == mid
+        assert shots[1u64].item_hash == spectral && shots[1u64].meta_id == 0u32
+        for spec in shots {
+            assert spec.entity_type_hash == tc_hash("arrow") && spec.pickup_mode == marrow.PROJ_PICKUP_ALLOWED
+            let hit = shot_hit(spec, cow, pos)
+            on_projectile_event(hit)
+            // SimHost records Blood effects only. The native arrow owns
+            // the potion payload, including its component duration scale.
+            std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut host: marrow.SimState| {
+                assert host.entity_combat.entity_effects_ex.is_empty()
+            })
+            hit.kind = marrow.PROJ_EV_POST_HURT
+            on_projectile_event(hit)
+        }
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut host: marrow.SimState| {
+            assert host.entity_combat.entity_effects_ex.len() == 1u64
+            let effect = host.entity_combat.entity_effects_ex[0u64]
+            assert effect.entity_id == cow.bits && effect.effect_hash == full_hash("minecraft:glowing")
+            assert effect.duration_ticks == 200i32 && effect.amplifier == 0u8
+        })
+    }
+}
+
+test "Quivers preserve the stronger Spectral rank on a spectral arrow and leave loose arrows native" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    let spectral = full_hash("minecraft:spectral_arrow")
+    marrow.sim_add_tag(sim, full_hash("minecraft:arrows"), resource.key_from_bits(spectral))
+    let pos = marrow.Vec3d { x: 8.5, y: 64.0, z: 7.0 }
+    let cow = marrow.sim_add_entity(sim, "minecraft:cow", 0i32, pos, 0.4f32, 1.8f32, 20.0f32)
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        on_init()
+        defer reset_live_state()
+        let cat = TcCatalog.build()
+        let loose = TcStack.new(spectral, 0u32, 64u16, 1i32)
+        assert marrow.WorldWrite.set_player_slot(1u32, HK_OFFHAND_SLOT, stack_to_sh(loose))
+        assert first_ammo(cat, 1u32, 0u16, false) is .Native
+        let .Some(ti) = cat.tool_by_hash.lookup(tc_hash("crossbow")) else { assert false; return }
+        let td = ToolData.default_for(cat, ti)
+        assert tool_add_mod(mut td, cat.m_spectral, 2u8)
+        let spec = marrow.projectile_spawn_spec_default()
+        spec.entity_type_hash = arrow_entity(cat, spectral, true, true)
+        spec.owner_eid = marrow.player_entity(1u32).bits
+        spec.item_hash = spectral
+        spec.weapon_hash = tc_hash("crossbow")
+        spec.weapon_meta_id = intern_tool_meta(cat, ti, td)
+        let hit = shot_hit(spec, cow, pos)
+        on_projectile_event(hit)
+        hit.kind = marrow.PROJ_EV_POST_HURT
+        on_projectile_event(hit)
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut host: marrow.SimState| {
+            assert host.entity_combat.entity_effects_ex.len() == 1u64
+            assert host.entity_combat.entity_effects_ex[0u64].duration_ticks == 400i32
+        })
+    }
+}
