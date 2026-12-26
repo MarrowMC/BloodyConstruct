@@ -1,0 +1,131 @@
+namespace tinkersconstruct
+
+@derive(Copy)
+priv struct FieldEdit {
+    pos: BlockCoord
+    before: u32
+    after: u32
+    seed: u64
+}
+
+priv fn field_edit(st: TcLiveState, p: BlockCoord, pid: u32, soil: u32) -> Option<FieldEdit> needs { marrow.WorldRead } {
+    if !mining_loaded(p) || st.world.find(p).is_some() { return .None }
+    let state = marrow.WorldRead.get_block(p.dim, p.x, p.y, p.z)
+    if state == 0u32 || state == marrow.BLOCK_UNLOADED { return .None }
+    let after = soil
+    let seed = 0u64
+    if soil == 0u32 {
+        let crop = marrow.WorldRead.block_plant_info(state)?
+        if crop.kind != marrow.PLANT_CROP && crop.kind != marrow.PLANT_NETHER_WART { return .None }
+        if !crop.is_mature || crop.clone_item_hash == 0u64 || crop.block_hash == 0u64 { return .None }
+        after = crop.replant_state_id
+        seed = crop.clone_item_hash
+        if after == 0u32 || after == state || after == marrow.BLOCK_UNLOADED { return .None }
+        let young = marrow.WorldRead.block_plant_info(after)?
+        if young.is_mature || young.block_hash != crop.block_hash || young.age >= crop.age { return .None }
+    } else {
+        let hash = state_block_hash(state)
+        if hash != full_hash("minecraft:dirt") && hash != full_hash("minecraft:grass_block") { return .None }
+        if marrow.WorldRead.get_block(p.dim, p.x, p.y + 1i32, p.z) != 0u32 { return .None }
+    }
+    if !marrow.WorldRead.player_may_interact(pid, p.dim, p.x, p.y, p.z) { return .None }
+    let required = marrow.BLOCK_CHECK_LOADED | marrow.BLOCK_CHECK_IN_BOUNDS | marrow.BLOCK_CHECK_CAN_SURVIVE
+    if (marrow.WorldRead.block_can_survive(p.dim, p.x, p.y, p.z, after) & required) != required { return .None }
+    if mining_storage(p, pid) { return .None }
+    .Some(FieldEdit { pos: p, before: state, after, seed })
+}
+
+priv fn set_field(edit: FieldEdit, reverse: bool) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    let p = edit.pos
+    let to = if reverse { edit.before } else { edit.after }
+    // The block mirror can still show the original state immediately after a
+    // synchronous server write. Never overwrite an unrelated third state.
+    let live = marrow.WorldRead.get_block(p.dim, p.x, p.y, p.z)
+    if live != edit.before && !(reverse && live == edit.after) { return false }
+    marrow.WorldWrite.set_block_flags(p.dim, p.x, p.y, p.z, to, marrow.SET_BLOCK_UPDATE_CLIENTS | marrow.SET_BLOCK_UPDATE_NEIGHBORS)
+}
+
+/// Each position commits independently. Only the first successful edit earns XP.
+/// The loot request must be last because an accepted roll cannot be recalled.
+priv fn apply_field_edit(
+    mut st: TcLiveState, edit: FieldEdit, pid: u32, slot: u16, ti: u16,
+    mut held: TcStack, mut td: ToolData, first: bool, creative: bool
+) -> bool needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite } {
+    let p = edit.pos
+    let rng = st.world.rng
+    let mid = held.meta_id
+    if !creative {
+        let earned = first && earn_use(mut td, st.cfg.progression, 1u32)
+        let (worn, _broken) = damage_tool(st.cat, ti, mut td, 1i32, mut rng)
+        if earned || worn {
+            mid = intern_tool_meta(st.cat, ti, td)
+            if mid == 0u32 || mid == META_INVALID { return false }
+        }
+    }
+    if !set_field(edit, false) { return false }
+    let changed = mid != held.meta_id
+    let paid = !changed || commit_tool_edit(mut st, pid, slot, held, mid)
+    if !paid || (!creative && edit.seed != 0u64 && !marrow.WorldWrite.drop_block_loot(
+        p.dim, p.x, p.y, p.z, edit.before, pid, slot, edit.seed, 1u32, marrow.DROP_LOOT_CHECK_MAY_INTERACT
+    )) {
+        if !set_field(edit, true) {
+            marrow.Core.log(marrow.LogLevel.Error, "Could not restore crop or soil at ${p.x},${p.y},${p.z}")
+        }
+        if paid && changed && !try_write_slot(mut st, pid, slot, held) {
+            marrow.Core.log(marrow.LogLevel.Error, "Could not restore cultivation tool for player ${pid}")
+        }
+        return false
+    }
+    held.meta_id = mid
+    st.world.rng = rng
+    invalidate_vessels(mut st.world, p)
+    if td.broken { play_snd(p, "minecraft:entity.item.break", 0.9f32, 0.9f32) }
+    true
+}
+
+/// Harvest the center first. A rejected or unripe center never authorizes a sweep.
+priv fn try_cultivate(
+    mut st: TcLiveState, ev: marrow.EventContext, pos: BlockCoord, slot: u16,
+    stack: TcStack, ti: u16, data: ToolData, name: str
+) -> bool needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite } {
+    if slot > 8u16 || stack.count != 1i32 || (ev.item_hash != 0u64 && ev.item_hash != stack.item_hash) { return false }
+    let soil = 0u32
+    let sound = "minecraft:entity.player.attack.sweep"
+    if name == "minecraft:dirt" || name == "minecraft:grass_block" || name.starts_with("minecraft:grass_block[") {
+        if ev.face == 0u8 || ev.face > 5u8 { return false }
+        if tool_mod_level(st.cat, ti, data, st.cat.m_tilling) > 0u8 {
+            soil = marrow.WorldRead.block_state_id("minecraft:farmland[moisture=0]") ?? 0u32
+            sound = "minecraft:item.hoe.till"
+        } else if tool_mod_level(st.cat, ti, data, st.cat.m_pathing) > 0u8 {
+            soil = marrow.WorldRead.block_state_id("minecraft:dirt_path") ?? 0u32
+            sound = "minecraft:item.shovel.flatten"
+        }
+        if soil == 0u32 { return false }
+    } else if tool_mod_level(st.cat, ti, data, find_mod_or_none(st.cat.mod_by_hash, "harvest")) == 0u8 {
+        return false
+    }
+    let pid = ev.player_id
+    let .Some(v) = marrow.WorldRead.player_vitals(pid) else { return false }
+    let creative = v.game_mode == marrow.GAME_MODE_CREATIVE
+    if !creative && v.game_mode != marrow.GAME_MODE_SURVIVAL { return false }
+    if creative != ((ev.flags & HK_CREATIVE) != 0u32) || !in_reach(pid, pos) { return false }
+    let .Some(center) = field_edit(st, pos, pid, soil) else { return false }
+    let held = stack
+    let td = ToolData.clone_of(data)
+    if !apply_field_edit(mut st, center, pid, slot, ti, mut held, mut td, true, creative) { return false }
+    if !creative { practice_use(mut st, pid) }
+    if soil == 0u32 && st.cat.tools[ti.to_u64()].aoe_kind == 1u8 && (ev.flags & HK_SNEAK) == 0u32
+        && (v.flags & marrow.PLAYER_FLAG_SNEAKING) == 0u32 {
+        let i = 0i32
+        while i < 9i32 && !td.broken {
+            let p = BlockCoord.new(pos.dim, pos.x + i / 3i32 - 1i32, pos.y, pos.z + i % 3i32 - 1i32)
+            i += 1i32
+            if p == pos { continue }
+            if field_edit(st, p, pid, 0u32) is .Some(edit) {
+                if !apply_field_edit(mut st, edit, pid, slot, ti, mut held, mut td, false, creative) { break }
+            }
+        }
+    }
+    play_snd(pos, sound, 1.0f32, 1.0f32)
+    true
+}
