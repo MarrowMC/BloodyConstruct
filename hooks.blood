@@ -45,6 +45,7 @@ priv struct EquipmentTraits {
     pub harmful_duration: f32
     pub beneficial_duration: f32
     pub gold_guard: u8
+    pub chrysophilite: u8
     /// Strong Bones helmet item and the expected end of its milk bonus.
     pub milk: Option<(u64, u64)>
     pub swim_speed: f32
@@ -114,6 +115,7 @@ pub struct TcLiveState {
     pub offhand_ready: Map<u32, u64>
     pub weapon_use: Map<u32, WeaponUse>
     pub helmets: Vec<HelmetUse>
+    pub braces: Vec<u32>
     pub helmet_key: Option<u64>
     pub impact: Option<WeaponImpact>
     /// Accepted effect writes that have not reached Marrow's next tick snapshot.
@@ -188,6 +190,7 @@ pub fn TcLiveState.new_boxed() -> std.Box<TcLiveState> {
         offhand_ready: Map.new<u32, u64>(),
         weapon_use: Map.new<u32, WeaponUse>(),
         helmets: Vec.new<HelmetUse>(), helmet_key: .None,
+        braces: Vec.new<u32>(),
         impact: .None,
         effect_writes: Map.new<u32, EffectWrites>(),
         kinetic: Vec.new<Kinetic>(),
@@ -1568,6 +1571,7 @@ pub fn on_shutdown() needs { marrow.Core, marrow.Gpu, marrow.WorldRead, marrow.W
     close_workshops(mut sl[0u64], .None)
     portbus_unregister_all(mut sl[0u64].ports)
     reset_helmets(mut sl[0u64])
+    clear_braces(mut sl[0u64])
     release_inspection_hand(mut sl[0u64].inspection)
     if sl[0u64].sights.applied != 1.0f32 { marrow.Gpu.set_fov(1.0f32) }
     sl[0u64].render.destroy()
@@ -1627,6 +1631,7 @@ pub fn on_server_tick() needs { marrow.Net, marrow.Core, marrow.WorldRead, marro
     let sl: [TcLiveState] = std.Box.view_of_mut<TcLiveState>(mut lease.value)
     sl[0u64].has_server = true
     sl[0u64].server_tick += 1u64
+    clear_braces(mut sl[0u64])
     finish_exchanges(mut sl[0u64])
     sl[0u64].impact = .None
     sl[0u64].effect_writes.clear()
@@ -2660,42 +2665,7 @@ pub fn on_loot_modify() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite
     let sel: u32 = marrow.WorldRead.player_selected_slot(pid.to_u64())
     if sel > 8u32 { return }
     let held: TcStack = sh_to_stack(sl[0u64].cat, marrow.WorldRead.player_slot_get(pid, sel.to_u16()))
-    let .Some(ti) = sl[0u64].cat.tool_by_hash.lookup(held.item_hash) else { return }
-    let td: ToolData = read_tool_meta(sl[0u64].cat, ti, held.meta_id)
-    if td.broken || (info.tool_hash != 0u64 && info.tool_hash != held.item_hash) { return }
-    let stone = 0u8
-    let smelt = false
-    let cursor = trait_cursor()
-    while true {
-        let .Some(entry) = next_trait(sl[0u64].cat, ti, td, mut cursor) else { break }
-        if entry.mod_idx == sl[0u64].cat.m_autosmelt && entry.level > 0u8 { smelt = true }
-        if entry.mod_idx == sl[0u64].cat.m_stoneshield {
-            stone = std.num.min(5u16, stone.to_u16() + entry.level.to_u16()).to_u8()
-        }
-    }
-    if !smelt && stone == 0u8 { return }
-    let lbuf: [marrow.LootStack; 16] = [marrow.loot_stack_empty(); 16]
-    let ln: u32 = marrow.WorldWrite.loot_stacks(mut lbuf)
-    if stone > 0u8 && ln > 0u32 && ln.to_u64() <= lbuf.len() {
-        gather_stone(mut sl[0u64], pid, sel.to_u16(), held, ti, mut td, stone, lbuf[0u64..ln.to_u64()])
-        if smelt { ln = marrow.WorldWrite.loot_stacks(mut lbuf) }
-    }
-    if !smelt { return }
-    let li: u64 = 0u64
-    let lmax: u64 = std.num.min(ln.to_u64(), 16u64)
-    while li < lmax {
-        let ls: marrow.LootStack = lbuf[li]
-        if ls.item_hash != 0u64 && ls.count > 0u32 {
-            if marrow.WorldRead.match_cooking(info.dim, 0u8, ls.item_hash, ls.meta_id) is .Some(cm) {
-                if cm.result.key.bits != 0u64 && cm.result.key.bits != ls.item_hash {
-                    let per: u32 = std.num.max(1i64, cm.result.amount).to_u32()
-                    let out_cnt: u32 = if per == 1u32 { 0u32 } else { std.num.min(4096u32, ls.count * per) }
-                    let _ = marrow.loot_replace(ls.item_hash, cm.result.key.bits, out_cnt)
-                }
-            }
-        }
-        li += 1u64
-    }
+    apply_mining_loot(mut sl[0u64], pid, sel.to_u16(), held, info)
 }
 
 /// Boosts XP pickup when the player holds an `experienced` tool.
@@ -2791,6 +2761,7 @@ pub fn on_world_load() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite,
     sl[0u64].draw_timing = .None
     sl[0u64].sights = Sights.new()
     reset_helmets(mut sl[0u64])
+    clear_braces(mut sl[0u64])
     sl[0u64].rate.clear()
     sl[0u64].local_c2s.clear()
     sl[0u64].pending_inv.clear()
@@ -3453,7 +3424,7 @@ priv fn refresh_player_traits(mut st: TcLiveState, pid: u32, broken: [bool; 4]) 
     let magnetic = 0u16
     let entwined = [0u64; 5]
     let steps = (false, 0.0f32)
-    let skull = SkullBenefits { boon: 0.0f32, balm: 0.0f32, piglin_safe: false, guard: false }
+    let skull = SkullBenefits { boon: 0.0f32, balm: 0.0f32, piglin_safe: false, guard: false, chrysophilite: false }
     let milk = milk_bonus(st, pid)
     let keep_milk = false
     let gold = 0u8
@@ -3563,6 +3534,7 @@ priv fn refresh_player_traits(mut st: TcLiveState, pid: u32, broken: [bool; 4]) 
         harmful_duration: std.num.clamp(wards.harmful * (1.0f32 - 0.05f32 * wards.magic.to_f32() - skull.balm), 0.0f32, 16.0f32),
         beneficial_duration: std.num.min(16.0f32, 1.0f32 + skull.boon),
         gold_guard: if skull.guard { 4u8 + 4u8 * gold } else { 0u8 },
+        chrysophilite: if skull.chrysophilite { 1u8 + gold } else { 0u8 },
         milk: if keep_milk { milk } else { .None },
         swim_speed: std.num.min(16.0f32, wards.grace * (1.0f32 + 0.1f32 * wards.turtle.to_f32())),
         // Convert the source's additive bonuses at 0.2 use speed and
@@ -3919,6 +3891,7 @@ priv fn reload_catalog(mut st: TcLiveState, initial: bool) needs { marrow.Core, 
     if !initial {
         st.wg.ready = false
         reset_helmets(mut st)
+        clear_braces(mut st)
         st.guide.previews.clear()
         st.guide.search.clear()
         st.guide.search_error = "".clone()

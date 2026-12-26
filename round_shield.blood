@@ -1,0 +1,84 @@
+namespace tinkersconstruct
+
+// Reborn uses the horizontal approach for the shield arc, then checks
+// the full incoming direction against the defender's aim.
+@budget(max_heap_allocs: 0)
+priv fn redirect_round(incoming: marrow.Vec3d, yaw: f32, pitch: f32, arc: u16) -> Option<marrow.Vec3d> {
+    let zero = marrow.Vec3d { x: 0.0, y: 0.0, z: 0.0 }
+    let from = marrow.Vec3d { x: -incoming.x, y: -incoming.y, z: -incoming.z }
+    if !std.f32.is_finite(pitch) || guard_direction(zero, yaw, 0.0f32, from, arc).is_none() { return .None }
+    let speed = std.f64.sqrt(from.x * from.x + from.y * from.y + from.z * from.z)
+    let look = sling_aim(yaw, pitch)
+    if !std.f64.is_finite(speed) || look.x * from.x + look.y * from.y + look.z * from.z < speed * 0.1f64 { return .None }
+    let boosted = speed + 0.2f64
+    .Some(marrow.Vec3d { x: look.x * boosted, y: look.y * boosted, z: look.z * boosted })
+}
+
+// Knockback is resolved after the damage hook. Hold only a transient
+// attribute for this tick, independently of the player's next held item.
+priv fn brace_guard(mut st: TcLiveState, pid: u32, precise: bool) needs { marrow.WorldWrite } {
+    if st.braces.len() >= 128u64 { return }
+    let i = 0u64
+    while i < st.braces.len() {
+        if st.braces[i] == pid { return }
+        i += 1u64
+    }
+    let resistance = if precise { 1.0f64 } else { 0.7f64 }
+    if marrow.WorldWrite.entity_attr_modifier_set(marrow.player_entity(pid), full_hash("minecraft:knockback_resistance"),
+        "tconstruct:shield_guard", resistance, marrow.ATTR_OP_ADD_VALUE, false) { st.braces.push(pid) }
+}
+
+priv fn clear_braces(mut st: TcLiveState) needs { marrow.WorldWrite } {
+    while !st.braces.is_empty() {
+        let .Ok(pid) = try st.braces.pop() else { return }
+        let _ = marrow.WorldWrite.entity_attr_modifier_remove(marrow.player_entity(pid), full_hash("minecraft:knockback_resistance"),
+            "tconstruct:shield_guard")
+    }
+}
+
+// Reborn's event handler requires more than two ticks of use. The four
+// ticks after preparation receive the precise block, even on a heavy hit.
+priv fn block_round(mut st: TcLiveState, pid: u32, ti: u16, slot: u16, held: TcStack, active: WeaponUse,
+    incoming: f32, ci: marrow.CombatEventInfo, source: u64, direct: ai.EntityId) -> f32
+    needs { marrow.WorldRead, marrow.WorldWrite } {
+    if st.save_blocked || active.action != .Standard || !guard_ready(st.cat.tools[ti.to_u64()], active.elapsed)
+        || (ci.flags & marrow.COMBAT_FLAG_PROJECTILE) != 0u32 || source == full_hash("minecraft:thorns")
+        || direct.bits == 0u64 || direct.bits == ci.target_id || weapon_use_slot(st, pid, active) != .Some(slot)
+        || marrow.WorldRead.player_item_cooldown(pid, held.item_hash) > 0.0f32 { return incoming }
+    let .Some(attacker) = marrow.WorldRead.entity_get(direct) else { return incoming }
+    let .Some((pos, yaw, _)) = marrow.WorldRead.player_pose(pid) else { return incoming }
+    if attacker.dim != marrow.WorldRead.player_dim(pid)
+        || guard_direction(pos, yaw, 0.0f32, attacker.pos, guard_half_angle(st.cat.tools[ti.to_u64()])).is_none() { return incoming }
+    let td = read_tool_meta(st.cat, ti, held.meta_id)
+    let amount = guard_amount(st.cat, ti, td)
+    if amount == 0i32 || td.unreadable || tool_has_missing_ids(td) { return incoming }
+    let precise = active.elapsed <= 6u32
+    let stagger = !precise && incoming >= 12.0f32
+    let reduction = if precise { 0.9f32 } else if stagger { amount.to_f32() / 20000.0f32 } else { amount.to_f32() / 10000.0f32 }
+    let through = incoming * (1.0f32 - reduction)
+    let hits = std.num.max(1i32, (std.num.min(incoming, 1000000.0f32) * 0.5f32 + 0.5f32).to_i32())
+    let wear = if stagger { hits * 2i32 } else { hits * 3i32 / 2i32 + (if precise { 2i32 } else { 0i32 }) }
+    let rng = st.world.rng
+    let .Some((mid, _)) = reserve_guard(mut st, pid, slot, held, ti, mut td, wear, mut rng) else { return incoming }
+    st.world.rng = rng
+    update_guard_use(mut st, pid, active, mid, td.broken || stagger)
+    if stagger {
+        let _ = marrow.WorldWrite.player_set_item_cooldown(pid, held.item_hash, 25i32)
+    } else {
+        brace_guard(mut st, pid, precise)
+        let _ = marrow.WorldWrite.apply_damage_ex(direct, full_hash("minecraft:thorns"), through * 0.5f32,
+            marrow.player_entity(pid), 0u32, 0u8)
+        if precise {
+            let _ = marrow.WorldWrite.player_effect(pid.to_u64(), full_hash("minecraft:speed"), 100i32, 0u8, false, true)
+            let _ = marrow.WorldWrite.player_effect(pid.to_u64(), full_hash("minecraft:strength"), 100i32, 0u8, false, true)
+            if (attacker.flags & marrow.ENTITY_FLAG_MOB) != 0u32 {
+                let flags = marrow.EFFECT_APPLY_SHOW_PARTICLES | marrow.EFFECT_APPLY_SHOW_ICON
+                let _ = marrow.WorldWrite.entity_effect_ex(direct.bits, full_hash("minecraft:slowness"), 40i32, 2u8, flags)
+                let _ = marrow.WorldWrite.entity_effect_ex(direct.bits, full_hash("minecraft:weakness"), 40i32, 2u8, flags)
+            }
+        }
+    }
+    let sound = if stagger || td.broken { "minecraft:item.shield.break" } else { "minecraft:item.shield.block" }
+    marrow.WorldWrite.play_sound(full_hash(sound), 0u64, attacker.dim, pos, 1.0f32, if precise { 1.6f32 } else { 1.0f32 }, 0u16)
+    through
+}

@@ -5,9 +5,15 @@ namespace tinkersconstruct
 @budget(max_heap_allocs: 0)
 priv fn guard_half_angle(tool: ToolSpec) -> u16 {
     if tool.behavior == "travelers_shield" { 45u16 }
+    else if tool.behavior == "round_shield" { 55u16 }
     else if tool.behavior == "plate_shield" { 90u16 }
     else if tool.behavior == "earth_staff" { 70u16 }
     else { 60u16 }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn guard_ready(tool: ToolSpec, elapsed: u32) -> bool {
+    if tool.behavior == "round_shield" { elapsed > 2u32 } else { elapsed >= 5u32 }
 }
 
 @budget(max_heap_allocs: 0)
@@ -24,11 +30,13 @@ priv fn guard_amount(cat: TcCatalog, ti: u16, td: ToolData) -> i32 {
     let stat = cat.tools[ti.to_u64()].base_blk
     let base = if stat > 0i32 { stat } else { 500i32 }
     let bonus = funded_milli(cat, ti, td, cat.m_blockade)
-    std.num.min(204800i64, base.to_i64() * (1000i64 + bonus.to_i64()) / 1000i64).to_i32()
+    let limit = if cat.tools[ti.to_u64()].behavior == "round_shield" { 9000i64 } else { 204800i64 }
+    std.num.min(limit, base.to_i64() * (1000i64 + bonus.to_i64()) / 1000i64).to_i32()
 }
 
 priv fn guard_upgrade_error(cat: TcCatalog, ti: u16, td: ToolData, mi: u16) -> Option<str> {
     let tool = cat.tools[ti.to_u64()]
+    if mi == cat.m_reflecting && tool.behavior == "round_shield" { return .Some("Round Shields already reflect projectiles") }
     if mi == cat.m_parrying && tool.behavior != "dagger" { return .Some("Parrying requires a dagger") }
     if mi == cat.m_wetting && tool.armor_slot != 3u8 && (tool.flags & 4u32) == 0u32 {
         return .Some("Wetting requires leggings or a shield")
@@ -89,6 +97,23 @@ priv fn reflected_axis(axis: f64, speed: f64, spread: f64, mut rng: u64) -> f64 
     (axis + spread * (a - b).to_f64()) * speed
 }
 
+// A melee guard and a reflected shot share the same payment. The caller
+// can still undo both changes if the host rejects a projectile redirect.
+priv fn reserve_guard(mut st: TcLiveState, pid: u32, slot: u16, held: TcStack, ti: u16, mut td: ToolData,
+    wear: i32, mut rng: u64) -> Option<(u32, Option<BarkGift>)> needs { marrow.WorldRead, marrow.WorldWrite } {
+    let mid = held.meta_id
+    let gift = reserve_bark(mut st, pid, slot, ti, mut td, wear, mut rng)
+    let (changed, _) = held_damage(st.cat, ti, mut td, wear, pid, mut rng)
+    if changed || gift.is_some() {
+        mid = intern_tool_meta(st.cat, ti, td)
+        if !commit_tool_edit(mut st, pid, slot, held, mid) {
+            restore_bark(mut st, pid, gift)
+            return .None
+        }
+    }
+    .Some((mid, gift))
+}
+
 // Redirect the original projectile before any impact action. This keeps
 // its payload, pickup mode and fuse. Marrow retains the original owner.
 priv fn reflect_impact(ev: marrow.ProjectileEvent) -> bool needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Data } {
@@ -100,9 +125,11 @@ priv fn reflect_impact(ev: marrow.ProjectileEvent) -> bool needs { marrow.Core, 
     let live = std.Box.view_of_mut<TcLiveState>(mut lease.value)
     let .Some(active) = live[0u64].weapon_use.lookup(pid) else { return false }
     let now = live[0u64].server_tick
-    if now < active.tick || now - active.tick > 1u64 || active.elapsed < 5u32 { return false }
+    if live[0u64].save_blocked || now < active.tick || now - active.tick > 1u64 || active.action != .Standard
+        || marrow.WorldRead.player_item_cooldown(pid, active.item) > 0.0f32 { return false }
     let .Some(ti) = live[0u64].cat.tool_by_hash.lookup(active.item) else { return false }
-    if (live[0u64].cat.tools[ti.to_u64()].flags & 4u32) == 0u32 || marrow.WorldRead.player_dim(pid) != ev.dim
+    if !guard_ready(live[0u64].cat.tools[ti.to_u64()], active.elapsed)
+        || (live[0u64].cat.tools[ti.to_u64()].flags & 4u32) == 0u32 || marrow.WorldRead.player_dim(pid) != ev.dim
         || marrow.Data.tag_has(tc_hash("reflecting/blacklist"), resource.key_from_bits(ev.entity_type_hash)) { return false }
     let .Some(vit) = marrow.WorldRead.player_vitals(pid) else { return false }
     if vit.game_mode == marrow.GAME_MODE_SPECTATOR || vit.health <= 0.0f32
@@ -110,31 +137,35 @@ priv fn reflect_impact(ev: marrow.ProjectileEvent) -> bool needs { marrow.Core, 
     let .Some(slot) = weapon_use_slot(live[0u64], pid, active) else { return false }
     let held = TcStack.new(active.item, active.meta, 1u16, 1i32)
     let td = read_tool_meta(live[0u64].cat, ti, active.meta)
-    let rank = tool_mod_level(live[0u64].cat, ti, td, live[0u64].cat.m_reflecting)
-    if td.broken || active.elapsed >= 40u32 * rank.to_u32() || !has_guard(live[0u64].cat, ti, td) { return false }
+    if td.broken || td.unreadable || tool_has_missing_ids(td) || !has_guard(live[0u64].cat, ti, td) { return false }
+    let round = live[0u64].cat.tools[ti.to_u64()].behavior == "round_shield"
+    if !round && active.elapsed >= 40u32 * tool_mod_level(live[0u64].cat, ti, td, live[0u64].cat.m_reflecting).to_u32() { return false }
     let .Some((pos, yaw, pitch)) = marrow.WorldRead.player_pose(pid) else { return false }
     let arc = guard_half_angle(live[0u64].cat.tools[ti.to_u64()])
-    let .Some(look) = guard_direction(pos, yaw, pitch, ev.pos, arc) else { return false }
-    let stats = compute_tool_stats(live[0u64].cat, ti, td)
-    let speed = stats.vel_x100.to_f64() * 0.011f64
-    let spread = 0.0172275f64 * 3.0f64 * (100.0f64 / stats.acc_x100.to_f64() - 1.0f64)
     let rng = live[0u64].world.rng
-    let velocity = marrow.Vec3d {
-        x: reflected_axis(look.x, speed, spread, mut rng),
-        y: reflected_axis(look.y, speed, spread, mut rng),
-        z: reflected_axis(look.z, speed, spread, mut rng),
+    let wear = 3i32
+    let velocity = if round {
+        let .Some(shot) = marrow.WorldRead.entity_get(ev.projectile) else { return false }
+        if shot.dim != ev.dim || !std.f32.is_finite(ev.damage) || ev.damage < 0.0f32 { return false }
+        let .Some(v) = redirect_round(shot.vel, yaw, pitch, arc) else { return false }
+        wear = std.num.min(1000000.0f32, ev.damage).to_i32()
+        v
+    } else {
+        let .Some(look) = guard_direction(pos, yaw, pitch, ev.pos, arc) else { return false }
+        let stats = compute_tool_stats(live[0u64].cat, ti, td)
+        let speed = stats.vel_x100.to_f64() * 0.011f64
+        let spread = 0.0172275f64 * 3.0f64 * (100.0f64 / stats.acc_x100.to_f64() - 1.0f64)
+        marrow.Vec3d {
+            x: reflected_axis(look.x, speed, spread, mut rng),
+            y: reflected_axis(look.y, speed, spread, mut rng),
+            z: reflected_axis(look.z, speed, spread, mut rng),
+        }
     }
     let gift: Option<BarkGift> = .None
     if vit.game_mode != marrow.GAME_MODE_CREATIVE {
-        gift = reserve_bark(mut live[0u64], pid, slot, ti, mut td, 3i32, mut rng)
-        let (changed, _) = held_damage(live[0u64].cat, ti, mut td, 3i32, pid, mut rng)
-        if changed || gift.is_some() {
-            active.meta = intern_tool_meta(live[0u64].cat, ti, td)
-            if !commit_tool_edit(mut live[0u64], pid, slot, held, active.meta) {
-                restore_bark(mut live[0u64], pid, gift)
-                return false
-            }
-        }
+        let .Some((mid, grant)) = reserve_guard(mut live[0u64], pid, slot, held, ti, mut td, wear, mut rng) else { return false }
+        active.meta = mid
+        gift = grant
     }
     if !marrow.WorldWrite.projectile_set_state(ev.projectile.bits, marrow.PROJ_STATE_VELOCITY, 0u32, velocity, 0u64) {
         restore_bark(mut live[0u64], pid, gift)

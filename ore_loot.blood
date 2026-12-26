@@ -1,0 +1,205 @@
+namespace tinkersconstruct
+
+// Each bit joins a block tag to its retained item tag and nugget output.
+// The first three entries precede the modifier hook in global_loot_modifiers.
+priv const EARLY_ORES: u32 = 7u32
+priv const CHRYSOPHILITE: u32 = 1u32 << 16u32
+priv const KEEP_RAW: u32 = 1u32 << 18u32
+priv const NO_SMELT_BONUS: u32 = 1u32 << 19u32
+
+pub struct OreLoot {
+    blocks: Map<u64, u32>
+    drops: Map<u64, u32>
+    nuggets: [u64; 18]
+    lustrous: u16
+}
+
+priv fn empty_ore_loot() -> OreLoot {
+    OreLoot { blocks: Map.new<u64, u32>(), drops: Map.new<u64, u32>(), nuggets: [0u64; 18], lustrous: IDX_NONE_U16 }
+}
+
+priv fn bind_ore_members(mut map: Map<u64, u32>, kind: u8, tag: str, bit: u32)
+    -> Option<str> needs { marrow.Data } {
+    let members = [0u64; 512]
+    let n = marrow.Data.tag_entries(kind, full_hash(tag), mut members)
+    if n < 0i64 || n > members.len().to_i64() { return .Some("invalid or oversized tag ${tag}") }
+    for id in members[0u64..n.to_u64()] {
+        let mask = map.lookup(id) ?? 0u32
+        map.insert(id, mask | bit)
+    }
+    .None
+}
+
+priv fn bind_ore_loot(mut cat: TcCatalog, items: Map<u64, str>) -> Option<str> needs { marrow.Data } {
+    let rules = empty_ore_loot()
+    rules.lustrous = find_mod_or_none(cat.mod_by_hash, "lustrous")
+    let metals = ["platinum", "tungsten", "nickel", "uranium", "iron", "copper", "aluminum", "chromium",
+        "tin", "cadmium", "netherite_scrap", "lead", "zinc", "silver", "cobalt", "gold", "chrysophilite", "osmium"]
+    let members = [0u64; 512]
+    let i = 0u64
+    while i < metals.len() {
+        let index = i
+        i += 1u64
+        let metal = metals[index]
+        let bit = 1u32 << index.to_u32()
+        let tag = if bit == CHRYSOPHILITE { "tconstruct:chrysophilite_ores".clone() } else { "c:ores/${metal}" }
+        if bit == CHRYSOPHILITE {
+            rules.nuggets[index] = full_hash("minecraft:gold_nugget")
+        } else {
+            let form = "c:nuggets/${metal}"
+            let n = marrow.Data.tag_entries(marrow.TAG_KIND_ITEM, full_hash(form), mut members)
+            if n < 0i64 || n > members.len().to_i64() { return .Some("invalid or oversized tag ${form}") }
+            for id in members[0u64..n.to_u64()] {
+                if id != 0u64 && !cat.bindings.excluded.contains(id) && (items.contains(id) || cat.item_max_stack.contains(id)) {
+                    rules.nuggets[index] = id
+                    break
+                }
+            }
+            if rules.nuggets[index] == 0u64 { continue }
+        }
+        if bind_ore_members(mut rules.blocks, marrow.TAG_KIND_BLOCK, tag, bit) is .Some(err) { return .Some(err) }
+        if bind_ore_members(mut rules.drops, marrow.TAG_KIND_ITEM, tag, bit) is .Some(err) { return .Some(err) }
+    }
+    if bind_ore_members(mut rules.drops, marrow.TAG_KIND_ITEM, "tconstruct:autosmelt_blacklist", KEEP_RAW) is .Some(err) { return .Some(err) }
+    if bind_ore_members(mut rules.drops, marrow.TAG_KIND_ITEM, "c:autosmelt_plus_blacklist", NO_SMELT_BONUS) is .Some(err) { return .Some(err) }
+    cat.bindings.ore_loot = move rules
+    .None
+}
+
+// Both source functions omit the first rank before applying OreDrops.
+// Fortune has already affected the host's original roll.
+priv fn ore_nuggets(gold: bool, rank: u8, mut rng: u64) -> u32 {
+    let sides = if gold { 5u64 } else { 3u64 }
+    let count = 2u32 + (rng_next(mut rng) % sides).to_u32()
+    if rank <= 1u8 { return count }
+    count * std.num.max(1u32, (rng_next(mut rng) % (rank.to_u64() + 1u64)).to_u32())
+}
+
+priv fn reward_ores(rules: OreLoot, eligible: u32, gold: u8, lustrous: u8, drops: [marrow.LootStack], mut rng: u64)
+    needs { marrow.WorldWrite } {
+    if eligible == 0u32 { return }
+    let mask = eligible
+    // Silk Touch normally retains the ore. Packs may keep a different
+    // member of the same tag or turn the ore into another item entirely.
+    for drop in drops {
+        if drop.count == 0u32 { continue }
+        mask = mask & (~(rules.drops.lookup(drop.item_hash) ?? 0u32))
+        if mask == 0u32 { return }
+    }
+    let i = 0u64
+    while i < rules.nuggets.len() {
+        let bit = 1u32 << i.to_u32()
+        if (mask & bit) != 0u32 {
+            let rank = if bit == CHRYSOPHILITE { gold } else { lustrous }
+            let seed = rng
+            let count = ore_nuggets(bit == CHRYSOPHILITE, rank, mut seed)
+            if marrow.loot_add(rules.nuggets[i], count, 0u32) { rng = seed }
+        }
+        i += 1u64
+    }
+}
+
+// One replacement edits every stack of that item. Never substitute a
+// recipe chosen for different components, or cook the same result twice.
+priv fn autosmelt_drops(rules: OreLoot, dim: i32, rank: u8, mut drops: [marrow.LootStack], mut rng: u64)
+    needs { marrow.WorldRead, marrow.WorldWrite } {
+    let done = [false; 256]
+    let i = 0u64
+    while i < drops.len() {
+        let first = i
+        i += 1u64
+        let input = drops[first]
+        if done[first] || input.count == 0u32 || input.item_hash == 0u64
+            || ((rules.drops.lookup(input.item_hash) ?? 0u32) & KEEP_RAW) != 0u32 { continue }
+        let .Some(recipe) = marrow.WorldRead.match_cooking(dim, marrow.COOKING_SMELTING, input.item_hash, input.meta_id) else { continue }
+        let output = recipe.result.key.bits
+        if output == 0u64 || output == input.item_hash || recipe.result.amount <= 0i64 || recipe.result.amount > 4096i64 { continue }
+        let total = 0u64
+        let copies = 0u32
+        let mixed = false
+        let j = 0u64
+        while j < drops.len() {
+            let other = drops[j]
+            if other.item_hash == input.item_hash && other.count != 0u32 {
+                if done[j] || other.meta_id != input.meta_id { mixed = true; break }
+                copies += 1u32
+                total += other.count.to_u64()
+            }
+            j += 1u64
+        }
+        if mixed || total == 0u64 || total > 4096u64 { continue }
+        let extra = total * (recipe.result.amount.to_u64() - 1u64)
+        if extra + total > 4096u64 { continue }
+        let seed = rng
+        if rank > 1u8 && ((rules.drops.lookup(output) ?? 0u32) & NO_SMELT_BONUS) == 0u32 {
+            let attempts = total * (rank.to_u64() - 1u64)
+            while attempts > 0u64 && total + extra < 4096u64 {
+                if rng_fraction(mut seed) < 0.2f32 { extra += 1u64 }
+                attempts -= 1u64
+            }
+        }
+        // With multiple stacks, preserve their individual counts and append
+        // the surplus once. A single input uses one atomic replacement.
+        let meta = recipe.result.aux_val.to_u32()
+        let count = if copies == 1u32 { (total + extra).to_u32() } else { 0u32 }
+        if !marrow.WorldWrite.loot_edit(marrow.LootEdit {
+            op: marrow.LOOT_EDIT_REPLACE, count, meta_id: meta, flags: 0u32, a_hash: input.item_hash, b_hash: output,
+        }) { continue }
+        if copies == 1u32 || extra == 0u64 || marrow.loot_add(output, extra.to_u32(), meta) { rng = seed }
+        j = first
+        while j < drops.len() {
+            if drops[j].item_hash == input.item_hash {
+                drops[j].item_hash = output
+                done[j] = true
+            }
+            j += 1u64
+        }
+    }
+}
+
+priv fn apply_mining_loot(mut st: TcLiveState, pid: u32, slot: u16, held: TcStack, info: marrow.LootContextInfo)
+    needs { marrow.WorldRead, marrow.WorldWrite, marrow.Data } {
+    if info.stack_count == 0u16 || info.stack_count > 256u16 || (info.tool_hash != 0u64 && info.tool_hash != held.item_hash) { return }
+    let ores = st.cat.bindings.ore_loot.blocks.lookup(info.block_hash) ?? 0u32
+    let gold = 0u8
+    if (ores & CHRYSOPHILITE) != 0u32 {
+        if !st.last_traits.contains(pid) { refresh_player_traits(mut st, pid, [false; 4]) }
+        if st.last_traits.lookup(pid) is .Some(traits) { gold = traits.chrysophilite }
+        if gold == 0u8 { ores = ores & (~CHRYSOPHILITE) }
+    }
+    let smelt = 0u8
+    let lustrous = 0u8
+    let stone = 0u8
+    let payment: Option<(u16, ToolData)> = .None
+    if st.cat.tool_by_hash.lookup(held.item_hash) is .Some(ti) {
+        let td = read_tool_meta(st.cat, ti, held.meta_id)
+        if td.broken { return }
+        let cursor = trait_cursor()
+        while true {
+            let .Some(entry) = next_trait(st.cat, ti, td, mut cursor) else { break }
+            if entry.mod_idx == st.cat.m_autosmelt {
+                smelt = std.num.min(255u16, smelt.to_u16() + entry.level.to_u16()).to_u8()
+            } else if entry.mod_idx == st.cat.m_stoneshield {
+                stone = std.num.min(5u16, stone.to_u16() + entry.level.to_u16()).to_u8()
+            } else if entry.mod_idx == st.cat.bindings.ore_loot.lustrous {
+                lustrous = std.num.min(255u16, lustrous.to_u16() + entry.level.to_u16()).to_u8()
+            }
+        }
+        if stone > 0u8 { payment = .Some((ti, move td)) }
+    }
+    if lustrous == 0u8 { ores = ores & CHRYSOPHILITE }
+    if stone == 0u8 && smelt == 0u8 && ores == 0u32 { return }
+    let drops = [marrow.loot_stack_empty(); 256]
+    let n = info.stack_count.to_u64()
+    if marrow.WorldWrite.loot_stacks(mut drops[0u64..n]).to_u64() != n { return }
+    let rng = st.world.rng
+    reward_ores(st.cat.bindings.ore_loot, ores & EARLY_ORES, gold, lustrous, drops[0u64..n], mut rng)
+    if payment is .Some((ti, td)) {
+        st.world.rng = rng
+        gather_stone(mut st, pid, slot, held, ti, mut td, stone, mut drops[0u64..n])
+        rng = st.world.rng
+    }
+    if smelt > 0u8 { autosmelt_drops(st.cat.bindings.ore_loot, info.dim, smelt, mut drops[0u64..n], mut rng) }
+    reward_ores(st.cat.bindings.ore_loot, ores & (~EARLY_ORES), gold, lustrous, drops[0u64..n], mut rng)
+    st.world.rng = rng
+}
