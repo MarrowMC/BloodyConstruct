@@ -1,0 +1,105 @@
+namespace tinkersconstruct
+
+// Equipment, direct item recipes and ore recipes all end up in the same
+// index. Only an actual material override should change the melting point.
+priv fn recycling_profile(cat: TcCatalog, fields: Vec<str>, item: u64) -> MeltingRecipe {
+    let recipe = melting_fields(fields, item)
+    if cat.find_mat_fluid(recipe.fluid_hash, IDX_NONE_U16) is .Some(metal) && metal.amount == MB_INGOT {
+        recipe.temp_c = metal.temp_c
+    }
+    recipe
+}
+
+priv fn register_gear_melt(mut cat: TcCatalog, recipe: MeltingRecipe, id: str, source: str) {
+    let item = recipe.item_hash
+    if cat.melting_by_item.contains(item) || cat.bindings.excluded.contains(item) || cat.mat_item_by_hash.contains(item)
+        || cat.part_by_hash.contains(item) || cat.tool_by_hash.contains(item) { return }
+    if !cat.fluid_by_hash.contains(recipe.fluid_hash)
+        || (recipe.bp_fluid != 0u64 && !cat.fluid_by_hash.contains(recipe.bp_fluid)) { return }
+    cat.item_id_by_hash.insert(item, id.clone())
+    cat.bindings.origins.insert(item, source.clone())
+    index_melting(mut cat, recipe)
+}
+
+// Only used for explicit items and missing tags. A present empty tag disables
+// all its vanilla defaults. Optional entries require a real registry member.
+priv fn default_recycling(mut cat: TcCatalog, fields: Vec<str>) {
+    let selector = fields[0u64]
+    if selector.starts_with("#") {
+        if fields.len() <= 11u64 { return }
+        let ids = fields[11u64].split(",")
+        for id in ids {
+            let recipe = recycling_profile(cat, fields, full_hash(id))
+            register_gear_melt(mut cat, recipe, id, selector)
+        }
+    } else {
+        let recipe = recycling_profile(cat, fields, full_hash(selector))
+        register_gear_melt(mut cat, recipe, selector, selector)
+    }
+}
+
+// Aliases with identical results are harmless. Delay the writes so two
+// incompatible material claims cannot depend on tag iteration order.
+priv struct RecyclingClaim {
+    recipe: MeltingRecipe
+    source: str
+}
+
+priv fn bind_recycling(mut cat: TcCatalog, items: Map<u64, str>) -> Option<str> needs { marrow.Data, marrow.Core } {
+    let members = [0u64; 512]
+    let claims = Vec.new<RecyclingClaim>()
+    let known = Map.new<u64, u64>()
+    let ceramics: Option<bool> = .None
+    for row in recycling_rows(true) {
+        let fields = row.split("|")
+        let selector = fields[0u64]
+        if !selector.starts_with("#") {
+            if !selector.starts_with("minecraft:") && !items.contains(full_hash(selector)) { continue }
+            if selector.starts_with("ceramics:") {
+                if ceramics.is_none() { ceramics = .Some(has_loaded_mod("ceramics")) }
+                if ceramics != .Some(true) { continue }
+            }
+            default_recycling(mut cat, fields)
+            continue
+        }
+        let tag = selector[1u64..selector.len()]
+        let tags = Vec.new<str>()
+        tags.push(tag.clone())
+        if tag.starts_with("forge:") {
+            let suffix = tag[6u64..tag.len()]
+            tags.push("c:${suffix}")
+        }
+        let found = false
+        let profile = recycling_profile(cat, fields, 0u64)
+        for name in tags {
+            let size = match item_tag_override(name, mut members) {
+                .Err(reason) => return .Some(reason.clone()),
+                .Ok(.None) => continue,
+                .Ok(.Some(count)) => count,
+            }
+            found = true
+            for item in members[0u64..size] {
+                if !items.contains(item) || cat.bindings.excluded.contains(item) || cat.melting_by_item.contains(item) { continue }
+                let recipe = profile
+                recipe.item_hash = item
+                if known.lookup(item) is .Some(index) {
+                    let old = claims[index].recipe
+                    if old.item_hash != 0u64 && old != recipe {
+                        let id = items.get_cloned(item) ?? "".clone()
+                        cat.bindings.warnings.push("Conflicting recycling tags for ${id} in ${claims[index].source} and ${name}")
+                        claims[index].recipe.item_hash = 0u64
+                    }
+                } else {
+                    known.insert(item, claims.len())
+                    claims.push(RecyclingClaim { recipe, source: name.clone() })
+                }
+            }
+        }
+        if !found { default_recycling(mut cat, fields) }
+    }
+    for claim in claims {
+        let .Some(id) = items.get_cloned(claim.recipe.item_hash) else { continue }
+        register_gear_melt(mut cat, claim.recipe, id, claim.source)
+    }
+    .None
+}
