@@ -104,18 +104,20 @@ priv fn pb_reply_empty(op: u8) needs { marrow.WorldWrite } {
     }
 }
 
-/// Admit component-bearing stacks before touching any machine inventory.
-/// Borrow the world and catalog here, inside the owning state lease.
+// A simulation and a rejected insertion must leave the component budget intact.
 priv fn dispatch_port_io(mut st: TcLiveState, req: marrow.PortIoRequest) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
-    if req.op == marrow.PORT_IO_OP_INSERT && !admit_component(mut st, req.meta_id) {
-        pb_reply_empty(req.op)
-        return false
+    if req.domain == marrow.PORT_DOMAIN_ITEM && req.op == marrow.PORT_IO_OP_INSERT && req.meta_id != 0u32 {
+        let .Some(raw) = validate_component(st, req.meta_id) else { pb_reply_empty(req.op); return false }
+        if !handle_port_io(req, mut st.world, st.cat, st.meta_cache) { return false }
+        remember_component(mut st, req.meta_id, move raw)
+        return true
     }
-    handle_port_io(req, mut st.world, st.cat)
+    handle_port_io(req, mut st.world, st.cat, st.meta_cache)
 }
 
-/// Handles one synchronous `.PortIo` request. Returns `true` if `w` was mutated.
-pub fn handle_port_io(req: marrow.PortIoRequest, mut w: TcWorld, cat: TcCatalog) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+/// Returns true only if the synchronous transfer changed the workshop.
+priv fn handle_port_io(req: marrow.PortIoRequest, mut w: TcWorld, cat: TcCatalog, cache: InventoryComponents)
+    -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
     let pos: BlockCoord = BlockCoord.new(req.dim, req.x, req.y, req.z)
     if req.domain == marrow.PORT_DOMAIN_FLUID {
         // MultiTank stores plain fluid. Never erase a component on ingress
@@ -178,7 +180,7 @@ pub fn handle_port_io(req: marrow.PortIoRequest, mut w: TcWorld, cat: TcCatalog)
         let page: Vec<marrow.PortSlotView> = Vec.new<marrow.PortSlotView>()
         let i: u64 = start
         while i < slen && page.len() < want {
-            let .Some(s) = stored_item(cat, w.nodes[ni], i) else { pb_reply_empty(req.op); return false }
+            let .Some(s) = stored_item(cat, cache, w.nodes[ni], i) else { pb_reply_empty(req.op); return false }
             let lim: i64 = node_slot_limit(kind, if s.is_empty() { 64u16 } else { s.max_stack }).to_i64()
             page.push(marrow.PortSlotView {
                 resource_hash: if s.is_empty() { 0u64 } else { s.item_hash },
@@ -273,14 +275,19 @@ pub fn handle_port_io(req: marrow.PortIoRequest, mut w: TcWorld, cat: TcCatalog)
                 _ => true,
             }
             if allow {
-                let .Some(cur) = stored_item(cat, w.nodes[ni], i) else { pb_reply_empty(req.op); return false }
-                if !cur.is_empty() && (req.resource_hash == 0u64 || (cur.item_hash == req.resource_hash && cur.meta_id == req.meta_id)) {
+                let before = w.nodes[ni].items[i]
+                if before.is_empty() || (req.resource_hash != 0u64 && req.resource_hash != before.item_hash) {
+                    i += 1u64
+                    continue
+                }
+                let .Some(cur) = stored_item(cat, cache, w.nodes[ni], i) else { break }
+                if req.resource_hash == 0u64 || cur.meta_id == req.meta_id {
                     let take: i64 = if rem < cur.count.to_i64() { rem } else { cur.count.to_i64() }
                     if !req.simulate {
                         if kind == .ProxyTank { clear_proxy(mut w.nodes[ni]) }
                         else {
-                            w.nodes[ni].items[i] = cur.with_count(cur.count - take.to_i32())
-                            batch_changed(mut w.nodes[ni], i, cur)
+                            w.nodes[ni].items[i] = before.with_count(before.count - take.to_i32())
+                            batch_changed(mut w.nodes[ni], i, before)
                         }
                     }
                     rem -= take
