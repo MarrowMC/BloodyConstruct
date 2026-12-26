@@ -126,3 +126,122 @@ test "Provider casts preserve exact creosote identity and suspend a paid plank o
         assert w.nodes[ni].items[1u64].item_hash == treated
     }
 }
+
+test "Molten providers cast the same products and reprice parts without mixing tank identities" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let fluid = full_hash("atelier:ferrous")
+    let other = full_hash("forgeworks:iron")
+    let canonical = tc_hash("molten_iron")
+    let bucket = full_hash("atelier:iron_pail")
+    marrow.sim_set_registry_ids(sim, full_hash("minecraft:item"), ["atelier:iron_pail"])
+    marrow.sim_set_registry_ids(sim, full_hash("minecraft:fluid"), ["atelier:ferrous", "forgeworks:iron"])
+    marrow.sim_add_named_tag(sim, marrow.TAG_KIND_FLUID, "c:molten_iron", [fluid, other])
+    marrow.sim_add_named_tag(sim, marrow.TAG_KIND_FLUID, "forge:molten_iron", [fluid])
+    let .Some(base) = marrow.vanilla_fluid_info(full_hash("minecraft:lava")) else { assert false; return }
+    let info = base
+    info.bucket_item_hash = bucket
+    marrow.sim_set_fluid_info(sim, fluid, info)
+    info.bucket_item_hash = 0u64
+    marrow.sim_set_fluid_info(sim, other, info)
+    marrow.sim_push_data_resource(sim, marrow.DATA_DOMAIN_SERVER, "atelier:bloodyconstruct/materials/iron.json",
+        "{\"id\":\"tconstruct:iron\",\"temperature\":950,\"part_costs\":{\"tconstruct:pick_head\":3}}")
+    provide { marrow.SimHost(sim) } {
+        let .Ok(cat) = load_material_catalog() else { assert false; return }
+        let .Some(iron) = cat.material_index("iron") else { assert false; return }
+        let .Some(slot) = cat.fluid_by_bucket.lookup(bucket) else { assert false; return }
+        assert cat.fluids[slot.to_u64()].hash == fluid
+        let ingot = TcStack.new(tc_hash("ingot_cast"), 0u32, 64u16, 1i32)
+        let head = TcStack.new(tc_hash("pick_head_cast"), 0u32, 64u16, 1i32)
+        for metal in [canonical, fluid, other] {
+            let solid = match_casting_job(cat, false, false, ingot, IDX_NONE_U16, metal)
+            assert solid.fluid_hash == metal && solid.target_mb == MB_INGOT && solid.result_hash == full_hash("minecraft:iron_ingot")
+            let block = match_casting_job(cat, true, false, TcStack.empty(), IDX_NONE_U16, metal)
+            assert block.fluid_hash == metal && block.target_mb == 810i64 && block.result_hash == full_hash("minecraft:iron_block")
+            let cast = match_casting_job(cat, false, false, head, IDX_NONE_U16, metal)
+            assert cast.fluid_hash == metal && cast.result_key == material_id_key(cat, iron)
+            assert cast.target_mb == 270i64 && cast.cool_total == part_heating_time(950i32, 270i64)
+        }
+        let at = BlockCoord.new(0i32, 4i32, 64i32, 2i32)
+        let w = TcWorld.new()
+        let table = w.put(TcNode.new(at, tc_hash("seared_table"), .CastingTable, 2u8, 0i64, false, false))
+        w.nodes[table].items[0u64] = head
+        assert world_fluid_fill(mut w, cat, at, fluid, 120i64, false) == 120i64
+        assert world_fluid_fill(mut w, cat, at, canonical, 150i64, false) == 0i64
+        assert world_fluid_fill(mut w, cat, at, other, 150i64, false) == 0i64
+        assert world_fluid_drain(mut w, at, 0u64, 200i64, true) == FluidStack.new(fluid, 120i64)
+        assert world_fluid_fill(mut w, cat, at, fluid, 150i64, false) == 150i64
+        let cfg = TcConfig.defaults()
+        let quote = w.nodes[table].cast
+        w.nodes[table].cast.cool_ticks = quote.cool_total - 1i32
+        let ev = tick_smeltery_world(mut w, cat, cfg, 1u64)
+        complete_casts(mut w, cat, mut ev)
+        let part = w.nodes[table].items[1u64]
+        let .Some(pi) = cat.part_by_hash.lookup(part.item_hash) else { assert false; return }
+        assert read_part_meta(cat, pi, part.meta_id) == iron
+        assert w.nodes[table].items[0u64] == head && w.nodes[table].tank.total_mb() == 0i64
+
+        let helmet = tc_hash("plate_helmet")
+        let .Some(ti) = cat.tool_by_hash.lookup(helmet) else { assert false; return }
+        let td = ToolData.default_for(cat, ti)
+        let input = TcStack.new(helmet, intern_tool_meta(cat, ti, td), 1u16, 1i32)
+        w.nodes[table].items[0u64] = input
+        w.nodes[table].items[1u64] = TcStack.empty()
+        prepare_cast_input(mut w.nodes[table], cat)
+        assert world_fluid_fill(mut w, cat, at, other, 270i64, false) == 270i64
+        let paid = w.nodes[table].cast
+        assert recasting(paid.kind) && paid.fluid_hash == other
+        w.nodes[table].cast.cool_ticks = paid.cool_total - 1i32
+        marrow.sim_set_registry_ids(sim, full_hash("minecraft:fluid"), [])
+        let .Ok(removed) = load_material_catalog() else { assert false; return }
+        rebind_metallurgy(mut w, removed)
+        let suspended = tick_smeltery_world(mut w, removed, cfg, 2u64)
+        complete_casts(mut w, removed, mut suspended)
+        assert w.nodes[table].tank.bottom() == FluidStack.new(other, 270i64) && w.nodes[table].items[0u64] == input
+        rebind_metallurgy(mut w, cat)
+        let accepted = tick_smeltery_world(mut w, cat, cfg, 3u64)
+        complete_casts(mut w, cat, mut accepted)
+        let output = w.nodes[table].items[1u64]
+        assert output.item_hash == helmet && read_tool_meta(cat, ti, output.meta_id).mats[0u64] == iron
+    }
+}
+
+test "Molten providers stamp the real gold payment and preserve an explicit metal over conflicting families" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let fluid = full_hash("arc:gold")
+    let ambiguous = full_hash("arc:ambiguous")
+    let declared = full_hash("arc:star")
+    marrow.sim_set_registry_ids(sim, full_hash("minecraft:item"), ["arc:star_bar"])
+    marrow.sim_set_registry_ids(sim, full_hash("minecraft:fluid"), ["arc:gold", "arc:ambiguous", "arc:star", "arc:no_info"])
+    marrow.sim_add_named_tag(sim, marrow.TAG_KIND_FLUID, "c:molten_gold", [fluid, ambiguous, declared])
+    marrow.sim_add_named_tag(sim, marrow.TAG_KIND_FLUID, "forge:molten_iron", [ambiguous, full_hash("arc:no_info")])
+    let .Some(base) = marrow.vanilla_fluid_info(full_hash("minecraft:lava")) else { assert false; return }
+    for item in [fluid, ambiguous, declared] { marrow.sim_set_fluid_info(sim, item, base) }
+    marrow.sim_push_data_resource(sim, marrow.DATA_DOMAIN_SERVER, "arc:bloodyconstruct/materials/star.json",
+        "{\"id\":\"arc:star\",\"name\":\"Star\",\"template\":\"tconstruct:iron\",\"fluid\":\"arc:star\",\"ingots\":[\"arc:star_bar\"],\"temperature\":900}")
+    marrow.sim_push_data_resource(sim, marrow.DATA_DOMAIN_SERVER, "arc:bloodyconstruct/metallurgy/gold.json",
+        "{\"type\":\"cast_metal\",\"id\":\"tconstruct:molten_gold\",\"amount\":180,\"cooling\":70,\"consume_pattern\":true}")
+    provide { marrow.SimHost(sim) } {
+        let .Ok(cat) = load_material_catalog() else { assert false; return }
+        assert !cat.fluid_by_hash.contains(ambiguous) && !cat.fluid_by_hash.contains(full_hash("arc:no_info"))
+        assert !cat.cast_fluids.contains(declared)
+        let ambiguous_notices = 0u64
+        let declared_notices = 0u64
+        for warning in cat.bindings.warnings.view_of() {
+            if warning.contains("arc:ambiguous") { ambiguous_notices += 1u64 }
+            if warning.contains("arc:star") && warning.contains("molten_gold") { declared_notices += 1u64 }
+        }
+        assert ambiguous_notices == 1u64 && declared_notices == 1u64
+        let die = TcStack.new(tc_hash("ingot_cast"), 0u32, 64u16, 1i32)
+        let star = match_casting_job(cat, false, false, die, IDX_NONE_U16, declared)
+        assert star.result_hash == full_hash("arc:star_bar") && star.target_mb == MB_INGOT
+        let model = TcStack.new(full_hash("minecraft:iron_ingot"), 0u32, 64u16, 1i32)
+        let job = match_casting_job(cat, false, false, model, IDX_NONE_U16, fluid)
+        assert job.fluid_hash == fluid && job.target_mb == 180i64 && job.cool_total == 70i32
+        let paid = intern_mold_stock(cat, job)
+        assert paid != 0u32 && mold_stock(job.result_hash, paid) == .Some(FluidStack.new(fluid, 180i64))
+        let original = match_casting_job(cat, false, false, die, IDX_NONE_U16, fluid)
+        assert original.result_hash == full_hash("minecraft:gold_ingot") && original.target_mb == MB_INGOT
+    }
+}
