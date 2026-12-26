@@ -1,12 +1,16 @@
 namespace tinkersconstruct
 
-priv fn slime_plant_events(path: str, flags: u32) -> u32 {
+priv fn slime_plant_events(path: str, flags: u32, rooted: bool) -> u32 {
+    let supported = content.MBLX_PLACE_CHECK | content.MBLX_NEIGHBOR_EVENT
+    if rooted {
+        let growth = if path == "blood_slime_sapling" || path == "ichor_slime_sapling" {
+            flags & (~content.MBLX_RANDOM_TICKS)
+        } else { flags }
+        return growth | supported
+    }
     match path {
-        "sky_slime_vine" | "ender_slime_vine" => flags | content.MBLX_RANDOM_TICKS | content.MBLX_PLACE_CHECK | content.MBLX_NEIGHBOR_EVENT,
+        "sky_slime_vine" | "ender_slime_vine" => flags | content.MBLX_RANDOM_TICKS | supported,
         "ender_slime_leaves" => flags | content.MBLX_BONEMEALABLE,
-        "ender_slime_sapling" => flags | content.MBLX_PLACE_CHECK | content.MBLX_NEIGHBOR_EVENT,
-        "earth_slime_sapling" | "sky_slime_sapling" => flags | content.MBLX_PLACE_CHECK,
-        "blood_slime_sapling" | "ichor_slime_sapling" => (flags & (~content.MBLX_RANDOM_TICKS)) | content.MBLX_PLACE_CHECK,
         _ => flags,
     }
 }
@@ -53,35 +57,37 @@ priv fn hanging_enderbark(cat: TcCatalog, ev: marrow.BlockHookEvent, pid: u32, p
     }
 }
 
-priv fn supports_slime_plant(cat: TcCatalog, p: BlockCoord, fungus: bool) -> bool needs { marrow.WorldRead } {
-    let state = marrow.WorldRead.get_block(p.dim, p.x, p.y - 1i32, p.z)
+priv fn supports_slime_plant(cat: TcCatalog, state: u32, plant: SlimeCover) -> bool needs { marrow.WorldRead } {
     let .Some(surface) = surface_of(cat, state) else { return false }
-    if fungus { return (surface.roles & SLIMY_SOIL) != 0u8 }
+    if plant is .Sapling { plant: family } {
+        if family == 2u8 || family == 3u8 { return (surface.roles & SLIMY_SOIL) != 0u8 }
+    } else if plant is .Herb {
+        // Pack soils used by bonemeal must also sustain the grass it creates.
+        if (surface.roles & (SLIMY_GRASS | SLIMY_NYLIUM)) != 0u8 { return true }
+    }
     match surface.cover {
         .Bare { soil } => soil != 0u8,
         .Grown { .. } => true,
-        .Other => false,
+        _ => false,
     }
 }
 
 priv fn slime_plant_event(mut st: TcLiveState, ev: marrow.BlockHookEvent, p: BlockCoord) -> bool
     needs { marrow.WorldRead, marrow.WorldWrite, marrow.Data } {
-    let vine = is_slime_vine(ev.block_hash)
-    let leaf = ev.block_hash == tc_hash("ender_slime_leaves")
-    let plant = if ev.block_hash == tc_hash("earth_slime_sapling") { 0u8 }
-        else if ev.block_hash == tc_hash("sky_slime_sapling") { 1u8 }
-        else if ev.block_hash == tc_hash("blood_slime_sapling") { 2u8 }
-        else if ev.block_hash == tc_hash("ichor_slime_sapling") { 3u8 }
-        else if leaf || ev.block_hash == tc_hash("ender_slime_sapling") { 4u8 }
-        else if vine { 5u8 }
-        else { return false }
+    let .Some(surface) = st.cat.slime_surfaces.lookup(ev.block_hash) else { return false }
+    match surface.cover {
+        .Grown { soil, plant } => return slime_cover_event(mut st, ev, p, soil, plant),
+        .Other => return false,
+        .Bare { .. } => return false,
+        _ => {},
+    }
     let placing = ev.kind == marrow.BEV_PLACE_CHECK
     let .Some(pid) = growth_event_actor(ev, p) else { return true }
-    if vine {
+    if surface.cover is .Vine {
         vine_event(st.cat, ev, pid, p, mut st.world.rng)
         return true
     }
-    if leaf {
+    if surface.cover is .PropaguleLeaf {
         let below = p.step(0u8)
         if !slime_growth_allowed(pid, below) || marrow.WorldRead.get_block(p.dim, p.x, p.y - 1i32, p.z) != 0u32 {
             reject_plant(ev)
@@ -90,7 +96,7 @@ priv fn slime_plant_event(mut st: TcLiveState, ev: marrow.BlockHookEvent, p: Blo
         }
         return true
     }
-    if plant == 4u8 && !placing {
+    if ev.block_hash == tc_hash("ender_slime_sapling") && !placing {
         let name = state_name_of(ev.state)
         if hanging_age(name) is .Some(age) {
             hanging_enderbark(st.cat, ev, pid, p, age)
@@ -98,10 +104,16 @@ priv fn slime_plant_event(mut st: TcLiveState, ev: marrow.BlockHookEvent, p: Blo
         }
         if !name.contains("hanging=false") { reject_plant(ev); return true }
     }
-    if ev.kind == marrow.BEV_NEIGHBOR_CHANGED { return true }
+    let below = marrow.WorldRead.get_block(p.dim, p.x, p.y - 1i32, p.z)
+    if below == marrow.BLOCK_UNLOADED { reject_plant(ev); return true }
+    if !supports_slime_plant(st.cat, below, surface.cover) {
+        reject_plant(ev)
+        if ev.kind == marrow.BEV_NEIGHBOR_CHANGED { drop_unsupported_block(p, ev.state) }
+        return true
+    }
+    let .Sapling { plant } = surface.cover else { return true }
+    if placing || ev.kind == marrow.BEV_BONEMEAL_CHECK || ev.kind == marrow.BEV_NEIGHBOR_CHANGED { return true }
     let fungus = plant == 2u8 || plant == 3u8
-    if !supports_slime_plant(st.cat, p, fungus) { reject_plant(ev); return true }
-    if placing || ev.kind == marrow.BEV_BONEMEAL_CHECK { return true }
     if ev.kind == marrow.BEV_RANDOM_TICK {
         if fungus { return true }
         if plant != 4u8 {
