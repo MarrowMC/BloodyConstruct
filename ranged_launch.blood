@@ -44,7 +44,7 @@ priv fn draw_duration(mut st: TcLiveState, use_state: marrow.PlayerUseState) -> 
     }
     let .Some(ti) = st.cat.tool_by_hash.lookup(item) else { return 0.0f32 }
     let family = st.cat.tools[ti.to_u64()].behavior
-    if !bow_family(family) {
+    if !bow_family(family) && !throwing_family(family) {
         if family == "throwing_knife" { return KNIFE_WINDUP.to_f32() }
         if family == "war_pick" { return 25.0f32 }
         if family == "javelin" { return 20.0f32 }
@@ -59,7 +59,11 @@ priv fn draw_duration(mut st: TcLiveState, use_state: marrow.PlayerUseState) -> 
     let ticks = if last is .Some(saved) && saved.meta == meta { saved.ticks } else {
         let td = read_tool_meta(st.cat, ti, meta)
         if td.broken || td.unreadable || tool_has_missing_ids(td) { return 0.0f32 }
-        bow_ticks(family, compute_tool_stats(st.cat, ti, td).draw_x100)
+        let stats = compute_tool_stats(st.cat, ti, td)
+        if throwing_family(family) {
+            if !has_throwing(st.cat, ti, td) { return 0.0f32 }
+            throw_ticks(st.cat, ti, stats)
+        } else { bow_ticks(family, stats.draw_x100) }
     }
     st.draw_timing = .Some(DrawTiming {
         player: pid, hand: use_state.hand, item, meta, revision: st.catalog_revision, tick: st.client_tick, ticks,
@@ -98,6 +102,7 @@ priv fn native_crossbow_loaded(meta: u32) -> bool needs { marrow.WorldRead } {
 priv enum AmmoSupply {
     Bound { bundle: AmmoBundle }
     Glass { shots: i32 }
+    Crystal
 }
 
 priv struct RangedAmmo {
@@ -107,6 +112,11 @@ priv struct RangedAmmo {
     pub entity: u64
     pub tool: u16
     pub supply: Option<AmmoSupply>
+}
+
+@budget(max_heap_allocs: 0)
+priv fn external_ammo(ammo: RangedAmmo) -> bool {
+    !ammo.quiver && !(ammo.supply is .Some(.Crystal))
 }
 
 priv enum AmmoChoice {
@@ -257,13 +267,14 @@ priv fn launch_spec(
     spec.meta_id = shot.meta_id
     spec.weapon_hash = bow.item_hash
     spec.weapon_meta_id = bow.meta_id
-    spec.pickup_mode = if glass { marrow.PROJ_PICKUP_DISALLOWED }
+    spec.pickup_mode = if ammo.supply is .Some(.Crystal) { marrow.PROJ_PICKUP_CREATIVE_ONLY }
+        else if glass { marrow.PROJ_PICKUP_DISALLOWED }
         else if creative { marrow.PROJ_PICKUP_CREATIVE_ONLY } else { marrow.PROJ_PICKUP_ALLOWED }
     spec.flags = if !cross && power >= 1.0f32 { marrow.PROJ_SPAWN_CRIT } else { 0u8 }
     // Native arrows multiply base damage by impact speed. Convert the
     // flat limb bonus to a per-speed value at the nominal full draw.
     let bolt = ammo.entity == tc_hash("bolt")
-    let base = if bolt { 2.5f32 } else if glass { 10.0f32 } else { 2.0f32 }
+    let base = if bolt || ammo.entity == tc_hash("crystalshot") { 2.5f32 } else if glass { 10.0f32 } else { 2.0f32 }
     if !thrown {
         spec.base_damage = std.num.max(0.0f32, base + stats.limb_damage_x100.to_f32() / (100.0f32 * nominal))
     }
@@ -291,7 +302,8 @@ priv fn commit_shot(
     let shot = spec
     let refund = 1i32
     let after = ammo.stack.with_count(ammo.stack.count - 1i32)
-    if !creative && ammo.supply is .Some(supply) {
+    let external = external_ammo(ammo)
+    if external && !creative && ammo.supply is .Some(supply) {
         let (mid, count, whole) = match supply {
             .Bound { bundle } => {
                 let extra = if st.cfg.ammo_wear == .Reborn { insatiable_wear(st, pid, bundle.ti, bundle.td) } else { 0i32 }
@@ -302,6 +314,7 @@ priv fn commit_shot(
                 (next, spent, std.num.min(spent, cost / AMMO_WEAR))
             },
             .Glass { shots } => (replace_shot_bar(ammo.stack.meta_id, shots - 1i32, GLASS_ARROWS), 1i32, 1i32),
+            .Crystal => return false,
         }
         if mid == 0u32 || mid == META_INVALID || (count > 0i32 && mid == ammo.stack.meta_id) { return false }
         refund = whole
@@ -314,10 +327,10 @@ priv fn commit_shot(
     let paid = TcStack.new(shot.item_hash, shot.meta_id, st.cat.max_stack_of(shot.item_hash), refund)
     if ammo.quiver {
         if !creative && (updated == bow.meta_id || st.world.pending_drops.len() >= TC_SAVE_MAX_DROPS.to_u64()) { return false }
-    } else if !reserve_stack_change(mut st, pid, ammo.slot, ammo.stack, after, unchanged) { return false }
+    } else if external && !reserve_stack_change(mut st, pid, ammo.slot, ammo.stack, after, unchanged) { return false }
     let changed = updated != bow.meta_id
     if changed && !try_write_slot(mut st, pid, slot, TcStack.new(bow.item_hash, updated, 1u16, 1i32)) {
-        if !ammo.quiver { refund_stack_change(mut st, pid, ammo.slot, ammo.stack, paid, unchanged) }
+        if external { refund_stack_change(mut st, pid, ammo.slot, ammo.stack, paid, unchanged) }
         return false
     }
     if marrow.WorldWrite.spawn_projectile_ex(shot) == 0u64 {
@@ -325,7 +338,7 @@ priv fn commit_shot(
             if ammo.quiver && !creative { drop_at_player_q(mut st, pid, paid) }
             msg_player(pid, "Shot failed. Check your launcher.", true)
         }
-        if !ammo.quiver { refund_stack_change(mut st, pid, ammo.slot, ammo.stack, paid, unchanged) }
+        if external { refund_stack_change(mut st, pid, ammo.slot, ammo.stack, paid, unchanged) }
         return false
     }
     st.world.rng = rng
@@ -365,7 +378,7 @@ priv fn fire_sinistral(mut st: TcLiveState, pid: u32, expected: TcStack) needs {
         msg_player(pid, "Use a bolt or arrow, or sneak and use to relax the string.", true)
         return
     }
-    if !ammo.quiver && !current_hand(st, pid, ammo.slot, ammo.stack) { return }
+    if external_ammo(ammo) && !current_hand(st, pid, ammo.slot, ammo.stack) { return }
     let stats = compute_tool_stats(st.cat, ti, td)
     shoot_bow(mut st, pid, slot, expected, ti, mut td, stats, mut ammo, 1.0f32, vital.game_mode == marrow.GAME_MODE_CREATIVE)
 }
@@ -411,7 +424,7 @@ priv fn bow_action(mut st: TcLiveState, ev: marrow.EventContext, ti: u16, draw: 
     if !release { let _ = st.weapon_use.remove(pid) }
     let choice = bow_ammo(st.cat, pid, slot, ti, td)
     let .Ready { ammo } = choice else {
-        if draw is .Some(active) && active.payload.is_some() {
+        if draw is .Some(active) && active.action != .Standard {
             marrow.Core.cancel_event()
         } else if drawn {
             marrow.Core.cancel_event()
@@ -419,16 +432,11 @@ priv fn bow_action(mut st: TcLiveState, ev: marrow.EventContext, ti: u16, draw: 
         } else if choice is .Refuse { marrow.Core.cancel_event() }
         return
     }
-    if !ammo.quiver && !current_hand(st, pid, ammo.slot, ammo.stack) { marrow.Core.cancel_event(); return }
+    if external_ammo(ammo) && !current_hand(st, pid, ammo.slot, ammo.stack) { marrow.Core.cancel_event(); return }
     if !release && !drawn {
         if ammo.entity == tc_hash("thrown_tool") {
             marrow.Core.cancel_event()
-            if marrow.WorldWrite.player_start_using_item(pid, ev.hand) {
-                st.weapon_use.insert(pid, WeaponUse {
-                    hand: ev.hand, item: ev.item_hash, meta: ev.meta_id, tick: st.server_tick,
-                    elapsed: 0u32, remaining: 0u32, payload: .Some((ammo.slot, ammo.stack)),
-                })
-            }
+            let _ = start_draw(mut st, ev, .Ballista { slot: ammo.slot, stack: ammo.stack })
         } else if ammo.quiver || ammo.supply.is_some() {
             marrow.Core.cancel_event()
             let _ = marrow.WorldWrite.player_start_using_item(pid, ev.hand)
@@ -439,8 +447,8 @@ priv fn bow_action(mut st: TcLiveState, ev: marrow.EventContext, ti: u16, draw: 
     // veto before calling vanilla. Failures below must never fall through.
     marrow.Core.cancel_event()
     if draw is .Some(active) {
-        let payload: Option<(u16, TcStack)> = if ammo.entity == tc_hash("thrown_tool") { .Some((ammo.slot, ammo.stack)) } else { .None }
-        if payload != active.payload { return }
+        let action: DrawAction = if ammo.entity == tc_hash("thrown_tool") { .Ballista { slot: ammo.slot, stack: ammo.stack } } else { .Standard }
+        if action != active.action { return }
     }
     let creative = vital.game_mode == marrow.GAME_MODE_CREATIVE || (ev.flags & HK_CREATIVE) != 0u32
     let stats = compute_tool_stats(st.cat, ti, td)
@@ -469,6 +477,8 @@ priv fn shoot_bow(mut st: TcLiveState, pid: u32, slot: u16, initial: TcStack, ti
     let cross = st.cat.tools[ti.to_u64()].behavior == "crossbow"
     let .Some(spec) = launch_spec(st.cat, pid, ti, bow, td, stats, ammo, power, creative) else { return }
     let plan = quote_volley(st, pid, slot, ti, td, ammo, creative)
+    let crystal = ammo.supply is .Some(.Crystal)
+    let variant = if crystal { crystal_variant(st.cat, td) } else { 0u8 }
     let rules = st.cfg.progression.for_tool(st.cat.tools[ti.to_u64()])
     let index = 0u64
     while index < plan.count && !td.broken {
@@ -479,6 +489,7 @@ priv fn shoot_bow(mut st: TcLiveState, pid: u32, slot: u16, initial: TcStack, ti
             if index == 0u64 && !rules.damage_xp { let _ = earn_use(mut td, rules, 1u32) }
             let cost = if ammo.entity == tc_hash("thrown_tool") { 3i32 } else { 1i32 }
             let wear = cost + insatiable_wear(st, pid, ti, td)
+            if crystal { let _ = damage_tool(st.cat, ti, mut td, CRYSTAL_WEAR, mut rng) }
             let _ = damage_tool(st.cat, ti, mut td, wear, mut rng)
             next = intern_tool_meta(st.cat, ti, td)
             if next == 0u32 || next == META_INVALID { break }
@@ -489,6 +500,7 @@ priv fn shoot_bow(mut st: TcLiveState, pid: u32, slot: u16, initial: TcStack, ti
             if next == 0u32 || next == META_INVALID { break }
         }
         let shot = spec
+        if crystal && !crystal_projectile(variant, mut rng, mut shot) { break }
         shot.vel = volley_velocity(spec.vel, index, plan.count, cross)
         if index + 1u64 == plan.count && rules.damage_xp && !creative && !td.broken && rules.base_xp > 0u32 && td.level < rules.max_level {
             record_draw(mut shot, next, pid, bow_ticks(st.cat.tools[ti.to_u64()].behavior, stats.draw_x100))

@@ -1,5 +1,13 @@
 namespace tinkersconstruct
 
+/// An explicit draw cannot turn into a different action on release.
+@derive(Copy, Eq)
+pub enum DrawAction {
+    Standard,
+    Throw,
+    Ballista { slot: u16, stack: TcStack },
+}
+
 /// One active item use per player. Each tick comes from Marrow's server-side
 /// use lifecycle and names the actual hand and item, including its components.
 @derive(Copy, Eq)
@@ -10,8 +18,7 @@ pub struct WeaponUse {
     pub tick: u64
     pub remaining: u32
     pub elapsed: u32
-    /// Only a held Ballista tool is reserved by identity during a draw.
-    pub payload: Option<(u16, TcStack)>
+    pub action: DrawAction
 }
 
 priv const WEAPON_USE_TICKS: u32 = 72_000u32
@@ -27,19 +34,19 @@ priv fn current_weapon_use(previous: WeaponUse, ev: marrow.EventContext, now: u6
 @budget(max_heap_allocs: 0)
 priv fn next_weapon_use(previous: Option<WeaponUse>, ev: marrow.EventContext, now: u64) -> WeaponUse {
     let elapsed = 1u32
-    let payload: Option<(u16, TcStack)> = .None
+    let action: DrawAction = .Standard
     if previous is .Some(last) && current_weapon_use(last, ev, now) {
         if last.elapsed == 0u32 {
-            payload = last.payload
+            action = last.action
         } else if last.remaining == ev.block_state_id && last.tick == now { return last }
         else if last.remaining > 0u32 && last.remaining - 1u32 == ev.block_state_id && last.tick < now {
             elapsed = std.num.min(last.elapsed + 1u32, WEAPON_USE_TICKS)
-            payload = last.payload
+            action = last.action
         }
     }
     WeaponUse {
         item: ev.item_hash, meta: ev.meta_id, hand: ev.hand, tick: now,
-        remaining: ev.block_state_id, elapsed, payload,
+        remaining: ev.block_state_id, elapsed, action,
     }
 }
 
@@ -61,6 +68,15 @@ priv fn still_wielded(st: TcLiveState, pid: u32, ti: u16, active: WeaponUse) -> 
     !td.broken && !td.unreadable && !tool_has_missing_ids(td)
 }
 
+priv fn start_draw(mut st: TcLiveState, ev: marrow.EventContext, action: DrawAction) -> bool needs { marrow.WorldWrite } {
+    if !marrow.WorldWrite.player_start_using_item(ev.player_id, ev.hand) { return false }
+    st.weapon_use.insert(ev.player_id, WeaponUse {
+        hand: ev.hand, item: ev.item_hash, meta: ev.meta_id, tick: st.server_tick,
+        elapsed: 0u32, remaining: 0u32, action,
+    })
+    true
+}
+
 /// The charge count is observed, never reconstructed from a client duration.
 /// A release consumes the record before effects are issued, even on refusal.
 priv fn weapon_use_event(ev: marrow.EventContext) needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Data } {
@@ -74,6 +90,13 @@ priv fn weapon_use_event(ev: marrow.EventContext) needs { marrow.Core, marrow.Wo
     let tool = sl[0u64].cat.tool_by_hash.lookup(ev.item_hash)
     if stage == marrow.EV_FLAG_ITEM_USE_TICK && tool is .Some(ti) {
         let t = ti.to_u64()
+        if last is .Some(active) && active.action == .Throw {
+            let next = next_weapon_use(last, ev, sl[0u64].server_tick)
+            if next.action == .Throw {
+                sl[0u64].weapon_use.insert(pid, next)
+                return
+            }
+        }
         if (sl[0u64].cat.tools[t].flags & 4u32) != 0u32 || sl[0u64].cat.tools[t].behavior == "dagger" {
             let guard = next_weapon_use(last, ev, sl[0u64].server_tick)
             guard_use_tick(mut sl[0u64], pid, ti, guard)
@@ -104,6 +127,17 @@ priv fn weapon_use_event(ev: marrow.EventContext) needs { marrow.Core, marrow.Wo
     }
     if elapsed == 0u32 { return }
     let .Some(active) = last else { return }
+    if active.action == .Throw {
+        if elapsed > 10u32 && !sl[0u64].save_blocked {
+            let .Some(slot) = weapon_use_slot(sl[0u64], pid, active) else { return }
+            let .Some(vit) = sling_ready(pid, active.item) else { return }
+            let held = TcStack.new(active.item, active.meta, 1u16, 1i32)
+            if try_throw_tool(mut sl[0u64], pid, slot, held, vit.game_mode == marrow.GAME_MODE_CREATIVE, elapsed) {
+                marrow.Core.cancel_event()
+            }
+        }
+        return
+    }
     if (sl[0u64].cat.tools[t].flags & 32u32) != 0u32 {
         if release_staff(mut sl[0u64], pid, ti, active) { marrow.Core.cancel_event() }
         return
@@ -313,7 +347,7 @@ priv fn melee_source(hit: marrow.CombatEventInfo, weapon: u64) -> bool needs { m
     source.damage_type_hash == attack && source.direct_entity.bits == hit.attacker_id
 }
 
-priv fn attack_with_tool(mut st: TcLiveState, ci: marrow.CombatEventInfo) needs { marrow.WorldRead, marrow.WorldWrite, marrow.Data } {
+priv fn attack_with_tool(mut st: TcLiveState, ci: marrow.CombatEventInfo) needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Data } {
     if ci.damage_in <= 0.0f32 || ci.target_id == 0u64 || ci.target_id == ci.attacker_id
         || (ci.flags & (marrow.COMBAT_FLAG_DIRECT | marrow.COMBAT_FLAG_PROJECTILE)) != marrow.COMBAT_FLAG_DIRECT { return }
     let attacker = ai.EntityId { bits: ci.attacker_id }
@@ -328,6 +362,14 @@ priv fn attack_with_tool(mut st: TcLiveState, ci: marrow.CombatEventInfo) needs 
     if !melee_source(ci, held.item_hash) { return }
     let td = read_tool_meta(st.cat, ti, held.meta_id)
     if td.broken || td.unreadable || tool_has_missing_ids(td) { return }
+    if tool_mod_level(st.cat, ti, td, find_mod_or_none(st.cat.mod_by_hash, "blunted")) > 0u8 {
+        marrow.WorldWrite.set_damage_out(0.0f32)
+        marrow.Core.cancel_event()
+        let pos = marrow.WorldRead.player_pos(aid)
+        play_snd(BlockCoord.new(marrow.WorldRead.player_dim(aid), floor_f64_i32(pos.x), floor_f64_i32(pos.y),
+            floor_f64_i32(pos.z)), "tconstruct:toy_squeak", 1.0f32, 1.0f32)
+        return
+    }
     let nec: u8 = tool_mod_level(st.cat, ti, td, st.cat.m_necrotic)
     if nec > 0u8 {
         let _ = marrow.WorldWrite.player_heal(aid, ci.damage_in * 0.1f32 * nec.to_f32())

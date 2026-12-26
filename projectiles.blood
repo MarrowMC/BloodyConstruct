@@ -99,6 +99,40 @@ priv fn plain_throw_speed(item: u64) -> f32 {
     0.0f32
 }
 
+// Match the families that expose the native charged interaction. A
+// derivative keeps its provider ID and inherits its template's action.
+@budget(max_heap_allocs: 0)
+priv fn throwing_family(family: str) -> bool {
+    match family {
+        "pickaxe" | "sledge_hammer" | "vein_hammer" | "mattock" | "pickadze" | "shovel" | "excavator"
+            | "hand_axe" | "broad_axe" | "minotaur_axe" | "kama" | "scythe" | "dagger" | "sword"
+            | "cleaver" | "frying_pan" | "melting_pan" | "swasher" => true,
+        _ => false,
+    }
+}
+
+priv fn has_throwing(cat: TcCatalog, ti: u16, td: ToolData) -> bool {
+    !td.broken && !td.unreadable && !tool_has_missing_ids(td)
+        && tool_mod_level(cat, ti, td, find_mod_or_none(cat.mod_by_hash, "throwing")) != 0u8
+}
+
+@budget(max_heap_allocs: 0)
+priv fn throw_ticks(cat: TcCatalog, ti: u16, stats: ToolStats) -> u32 {
+    let attack = if (cat.tools[ti.to_u64()].flags & 16u32) != 0u32 { stats.aspd_x100 } else { 100i32 }
+    let speed = std.num.max(1i32, stats.draw_x100).to_u64() * std.num.max(1i32, attack).to_u64()
+    ((200000u64 + speed - 1u64) / speed).to_u32()
+}
+
+priv fn begin_throw(mut st: TcLiveState, ev: marrow.EventContext, ti: u16, slot: u16, held: TcStack)
+    -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    if st.save_blocked || ev.hand > 1u8 || (ev.hand == 0u8 && slot > 8u16) || held.count != 1i32
+        || held.item_hash != ev.item_hash || held.meta_id != ev.meta_id || held.meta_id == META_INVALID
+        || !current_hand(st, ev.player_id, slot, held) { return false }
+    let td = read_tool_meta(st.cat, ti, held.meta_id)
+    if !has_throwing(st.cat, ti, td) || sling_ready(ev.player_id, held.item_hash).is_none() { return false }
+    start_draw(mut st, ev, .Throw)
+}
+
 priv fn instant_throw(cat: TcCatalog, item: u64) -> bool {
     if plain_throw_speed(item) > 0.0f32 { return true }
     let .Some(ti) = cat.tool_by_hash.lookup(item) else { return false }
@@ -113,23 +147,32 @@ priv fn thrown_spec(cat: TcCatalog, pid: u32, item: TcStack, creative: bool, ela
     let family = cat.tools[ti.to_u64()].behavior
     let javelin = family == "javelin"
     let knife = family == "throwing_knife"
-    if !javelin && !knife && family != "throwing_axe" && family != "shuriken" { return .None }
+    let charged = throwing_family(family)
+    if charged {
+        if elapsed <= 10u32 { return .None }
+    } else if !javelin && !knife && family != "throwing_axe" && family != "shuriken" { return .None }
     if knife && elapsed * 5u32 < KNIFE_WINDUP * 3u32 { return .None }
     let td = read_tool_meta(cat, ti, item.meta_id)
     if td.broken || td.unreadable || tool_has_missing_ids(td) { return .None }
+    if charged && !has_throwing(cat, ti, td) { return .None }
     let ts = compute_tool_stats(cat, ti, td)
     let yr: f64 = yaw.to_f64() * 0.0174532925f64
     let pr: f64 = pitch.to_f64() * 0.0174532925f64
     let cp: f64 = std.f64.cos(pr)
     // Only shuriken and throwing axes use the thrown-ammunition stats.
     // In particular, a javelin's limb velocity applies when fired by a bow.
-    let spd = if javelin || knife { 2.2f64 } else {
+    let spd = if charged {
+        let ticks = throw_ticks(cat, ti, ts)
+        let time = std.num.min(elapsed, ticks).to_f64() / ticks.to_f64()
+        let power = time * (time + 2.0f64) / 3.0f64
+        std.num.min(16.0f64, power * ts.vel_x100.to_f64() / 50.0f64)
+    } else if javelin || knife { 2.2f64 } else {
         let neutral = if family == "shuriken" { 150.0f64 } else { 75.0f64 }
         std.num.min(16.0f64, 1.85f64 * (ts.vel_x100.to_f64() / neutral))
     }
     let spec: marrow.ProjectileSpawnSpec = marrow.projectile_spawn_spec_default()
     spec.dim = dim
-    spec.entity_type_hash = if javelin || knife { tc_hash("thrown_tool") } else { tc_hash("thrown_shuriken") }
+    spec.entity_type_hash = if charged || javelin || knife { tc_hash("thrown_tool") } else { tc_hash("thrown_shuriken") }
     spec.owner_eid = marrow.player_entity(pid).bits
     spec.pos = marrow.Vec3d { x: pp.x, y: pp.y + 1.5f64, z: pp.z }
     spec.vel = marrow.Vec3d { x: -std.f64.sin(yr) * cp * spd, y: -std.f64.sin(pr) * spd, z: std.f64.cos(yr) * cp * spd }
