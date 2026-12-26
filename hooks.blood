@@ -37,6 +37,7 @@ priv struct EquipmentTraits {
     pub fortune: i16
     pub looting: i16
     pub break_speed: f32
+    pub aimed: Option<MiningRate>
     pub bounce: f32
     pub jumps: f32
     pub experience: f32
@@ -48,6 +49,7 @@ priv struct EquipmentTraits {
     pub knockback: f32
     pub protection_cap: f32
     pub magnetic: u8
+    pub entwined: [u64; 5]
 }
 
 /// Boxed persistent runtime state for `tinkersconstruct`.
@@ -2482,25 +2484,14 @@ pub fn on_combat_damage() needs { marrow.Core, marrow.WorldRead, marrow.WorldWri
     defer marrow.state_release<std.Box<TcLiveState>>(move lease)
     let sl: [TcLiveState] = std.Box.view_of_mut<TcLiveState>(mut lease.value)
 
+    let damage = ci.damage_in
     if (ci.flags & marrow.COMBAT_FLAG_IS_FALL) != 0u32 {
-        let .Some(tid) = marrow.entity_player_id(ai.EntityId { bits: ci.target_id }) else { return }
-        let boots = sh_to_stack(sl[0u64].cat, marrow.WorldRead.player_slot_get(tid, 36u16))
-        if boots.count != 1i32 { return }
-        let .Some(ti) = sl[0u64].cat.tool_by_hash.lookup(boots.item_hash) else { return }
-        let td = read_tool_meta(sl[0u64].cat, ti, boots.meta_id)
-        if !active_armor_piece(sl[0u64].cat, ti, td, 36u16) { return }
-        let bounce = tool_mod_level(sl[0u64].cat, ti, td, sl[0u64].cat.m_bouncy) > 0u8
-        if !bounce && (tool_mod_level(sl[0u64].cat, ti, td, sl[0u64].cat.m_long_fall) == 0u8
-            || feather_ranks(sl[0u64].cat, ti, td) < LONG_FALL_RANKS) { return }
-        marrow.WorldWrite.set_damage_out(0.0f32)
-        marrow.Core.cancel_event()
-        if !bounce { return }
-        let _ = slime_impulse(tid, 0.0f32, 0.65f32, 0.0f32)
-        let p = marrow.WorldRead.player_pos(tid)
-        play_snd(BlockCoord.new(marrow.WorldRead.player_dim(tid), p.x.to_i32(), p.y.to_i32(), p.z.to_i32()), "tconstruct:slimy_bounce", 0.8f32, 1.0f32)
-        return
+        if prevent_fall(sl[0u64], ci.target_id) { return }
+    } else {
+        attack_with_tool(mut sl[0u64], ci, mut damage)
     }
-    attack_with_tool(mut sl[0u64], ci)
+    let result = defended_damage(sl[0u64], ci, damage)
+    if result != ci.damage_in { marrow.WorldWrite.set_damage_out(result) }
 }
 
 /// A respawn replaces the entity even when the inventory and ID survive.
@@ -2780,7 +2771,9 @@ pub fn on_world_render_instanced() needs { marrow.Core, marrow.WorldRead, marrow
             if sl[0u64].cat.tool_by_hash.lookup(held.item_hash) is .Some(ti) {
                 if sl[0u64].cat.tools[ti.to_u64()].eff_mask != 0u8 {
                     let td = read_tool_meta(sl[0u64].cat, ti, held.meta_id)
-                    if mining_preview(sl[0u64], ti, td, pid, sel, dim, false) is .Some(area) {
+                    if mining_strike(sl[0u64].cat, ti, td, pid, sel, false) is .Some(strike)
+                        && mining_aim(pid, dim) is .Some(hit)
+                        && mining_preview(sl[0u64], strike, dim, hit) is .Some(area) {
                         let i = 0u64
                         while i < area.count {
                             aoe.push(area.cuts[i].pos)
@@ -3312,11 +3305,18 @@ priv fn publish_equipment_traits(mut cache: Map<u32, EquipmentTraits>, pid: u32,
     let full = previous.is_none()
     let old = previous ?? next
     let eid = marrow.player_entity(pid)
+    if !full && old.entwined != next.entwined { remove_entwined(eid, old.entwined, next.entwined) }
     let ok = true
     if full || old.mask != next.mask || old.fortune != next.fortune || old.looting != next.looting {
         let managed = marrow.TRAIT_NO_AIR_MINE_PENALTY | marrow.TRAIT_NO_WATER_MINE_PENALTY
             | marrow.TRAIT_PIGLIN_SAFE | marrow.TRAIT_GAZE_DISGUISED | marrow.TRAIT_REPEL_CREEPERS | marrow.TRAIT_NO_FREEZE
         ok = marrow.WorldWrite.entity_set_traits(eid, next.mask, managed & (~next.mask), next.fortune, next.looting)
+    }
+    if full || old.aimed != next.aimed {
+        // Marrow keeps one position per player and mod. A unit rate clears it.
+        let rate = next.aimed ?? MiningRate { pos: BlockCoord.new(0i32, 0i32, 0i32, 0i32), mult: 1.0f32 }
+        let p = rate.pos
+        if !marrow.WorldWrite.player_set_break_speed_mult(eid, p.dim, p.x, p.y, p.z, rate.mult) { ok = false }
     }
     let scalars = [
         (marrow.TRAIT_STAT_BREAK_SPEED_MULT, old.break_speed, next.break_speed),
@@ -3361,11 +3361,11 @@ priv fn tick_player_traits(mut st: TcLiveState, now: u64) needs { marrow.WorldRe
 priv fn refresh_player_traits(mut st: TcLiveState, pid: u32, now: u64, broken: [bool; 4]) needs { marrow.WorldRead, marrow.WorldWrite, marrow.Data } {
     let .Some(vitals) = marrow.WorldRead.player_vitals(pid) else { return }
     if vitals.health <= 0.0f32 { return }
-    let eid = marrow.player_entity(pid)
     let dim: i32 = marrow.WorldRead.player_dim(pid)
     let pp: marrow.Vec3d = marrow.WorldRead.player_pos(pid)
     let set_m: u32 = 0u32
     let mult: f32 = 1.0f32
+    let aimed: Option<MiningRate> = .None
     let bouncy: f32 = 0.0f32
     let jumps: f32 = 0.0f32
     let night = false
@@ -3376,15 +3376,24 @@ priv fn refresh_player_traits(mut st: TcLiveState, pid: u32, now: u64, broken: [
         projectile: 0u8, ricochet: 0u16, cap_bonus: 0.0f32,
     }
     let magnetic = 0u16
+    let entwined = [0u64; 5]
     let trails = false
     let xp_mult: f32 = 1.0f32
 
     let as_i: u16 = 36u16
     while as_i <= 39u16 {
-        if broken[(as_i - 36u16).to_u64()] { as_i += 1u16; continue }
+        let index = (as_i - 36u16).to_u64()
+        if broken[index] {
+            if st.last_traits.lookup(pid) is .Some(previous) { entwined[index] = previous.entwined[index] }
+            as_i += 1u16
+            continue
+        }
         let arm: TcStack = sh_to_stack(st.cat, marrow.WorldRead.player_slot_get(pid, as_i))
         if arm.count == 1i32 && (st.cat.tool_by_hash.lookup(arm.item_hash) is .Some(ati)) {
             let atd: ToolData = read_tool_meta(st.cat, ati, arm.meta_id)
+            if st.cat.tools[ati.to_u64()].armor_slot.to_u16() == 40u16 - as_i {
+                entwined[index] = entwined_piece(st.cat, ati, atd)
+            }
             if active_armor_piece(st.cat, ati, atd, as_i) {
                 if as_i == 39u16 { night = night_vision_active(st.cat, ati, atd) }
                 if as_i == 36u16 { trails = has_boot_trail(st.cat, ati, atd) }
@@ -3421,6 +3430,7 @@ priv fn refresh_player_traits(mut st: TcLiveState, pid: u32, now: u64, broken: [
         let held: TcStack = sh_to_stack(st.cat, marrow.WorldRead.player_slot_get(pid, sel.to_u16()))
         if !held.is_empty() && (st.cat.tool_by_hash.lookup(held.item_hash) is .Some(ti)) {
             let td: ToolData = read_tool_meta(st.cat, ti, held.meta_id)
+            if (st.cat.tools[ti.to_u64()].flags & 2u32) == 0u32 { entwined[4u64] = entwined_piece(st.cat, ti, td) }
             if td.broken || td.unreadable || tool_has_missing_ids(td) {
                 mult = 0.05f32
             } else {
@@ -3457,13 +3467,7 @@ priv fn refresh_player_traits(mut st: TcLiveState, pid: u32, now: u64, broken: [
                 if tool_mod_level(st.cat, ti, td, st.cat.m_airborne) > 0u8 {
                     set_m = set_m | marrow.TRAIT_NO_AIR_MINE_PENALTY
                 }
-                if mining_preview(st, ti, td, pid, sel, dim, true) is .Some(area) {
-                    let seed = area.cuts[0u64]
-                    if seed.hardness > 0.05f32 {
-                        let ratio = std.num.clamp(seed.hardness / area.hardest, 0.05f32, 1.0f32)
-                        let _ = marrow.WorldWrite.player_set_break_speed_mult(eid, dim, seed.pos.x, seed.pos.y, seed.pos.z, ratio)
-                    }
-                }
+                aimed = mining_rate(st, ti, td, ts, pid, sel, dim)
             }
         }
     }
@@ -3476,7 +3480,8 @@ priv fn refresh_player_traits(mut st: TcLiveState, pid: u32, now: u64, broken: [
     }
     publish_equipment_traits(mut st.last_traits, pid, EquipmentTraits {
         magnetic: std.num.min(MAGNET_LIMIT.to_u16(), magnetic).to_u8(),
-        mask: set_m, fortune, looting, break_speed: mult, bounce: bouncy, jumps, experience: xp_mult,
+        entwined,
+        mask: set_m, fortune, looting, break_speed: mult, aimed, bounce: bouncy, jumps, experience: xp_mult,
         night_vision: if night { 1.0f32 } else { 0.0f32 },
         harmful_duration: 1.0f32 - 0.05f32 * std.num.min(20u8, wards.magic).to_f32(),
         swim_speed: std.num.min(16.0f32, wards.grace * (1.0f32 + 0.1f32 * wards.turtle.to_f32())),
@@ -3648,15 +3653,14 @@ pub fn on_projectile_event(ev: marrow.ProjectileEvent) needs { marrow.Core, marr
             }
             let wh: u64 = if ev.weapon_hash != 0u64 { ev.weapon_hash } else { ev.item_hash }
             let wm: u32 = if ev.weapon_hash != 0u64 { ev.weapon_meta_id } else { ev.item_meta_id }
-            let (bonus, insatiable, spectral) = ammo_bonus(sl[0u64].cat, ev)
+            let bonus = ammo_bonus(sl[0u64].cat, ev)
             let severing = 0u8
             if sl[0u64].cat.tool_by_hash.lookup(wh) is .Some(ti) {
                 let td: ToolData = read_tool_meta(sl[0u64].cat, ti, wm)
                 if !td.broken && !td.unreadable && !tool_has_missing_ids(td) {
-                    bonus += projectile_power(sl[0u64].cat, ti, td, compute_tool_stats(sl[0u64].cat, ti, td), ev)
+                    bonus.damage += projectile_power(sl[0u64].cat, ti, td, compute_tool_stats(sl[0u64].cat, ti, td), ev)
                     severing = tool_mod_level(sl[0u64].cat, ti, td, sl[0u64].cat.m_severing)
-                    insatiable += tool_mod_level(sl[0u64].cat, ti, td, sl[0u64].cat.m_insatiable).to_u16()
-                    spectral += tool_mod_level(sl[0u64].cat, ti, td, sl[0u64].cat.m_spectral).to_u16()
+                    collect_shot_traits(sl[0u64].cat, ti, td, mut bonus)
                 }
                 if tool_mod_level(sl[0u64].cat, ti, td, sl[0u64].cat.m_enderference) > 0u8 {
                     let _ = marrow.WorldWrite.entity_effect_ex(ev.target.bits, tc_hash("enderference"), 100i32, 0u8, 0u8)
@@ -3670,13 +3674,17 @@ pub fn on_projectile_event(ev: marrow.ProjectileEvent) needs { marrow.Core, marr
                     let _ = marrow.WorldWrite.entity_set_fire(ev.target, fl.to_i32() * 100i32)
                 }
             }
-            bonus += projectile_impact(mut sl[0u64], ev, severing, insatiable)
-            if spectral > 0u16 {
-                let _ = marrow.WorldWrite.entity_effect_ex(ev.target.bits, full_hash("minecraft:glowing"),
-                    spectral.to_i32() * 200i32, 0u8, marrow.EFFECT_APPLY_SHOW_PARTICLES | marrow.EFFECT_APPLY_SHOW_ICON)
+            bonus.damage += projectile_impact(mut sl[0u64], ev, severing, bonus.insatiable)
+            if slime && slime_shot(ev.item_hash) == .Some(.Ender) { bonus.clearance += 1u16 }
+            if bonus.clearance > 0u16 && marrow.entity_player_id(ev.owner) is .Some(pid) {
+                enderclearance(pid, ev.target, bonus.clearance, mut sl[0u64].world.rng)
             }
-            if slime { marrow.WorldWrite.set_damage_out(slime_damage(ev, ev.damage + bonus)) }
-            else if bonus != 0.0f32 { marrow.WorldWrite.set_damage_out(std.num.max(0.0f32, ev.damage + bonus)) }
+            if bonus.spectral > 0u16 {
+                let _ = marrow.WorldWrite.entity_effect_ex(ev.target.bits, full_hash("minecraft:glowing"),
+                    bonus.spectral.to_i32() * 200i32, 0u8, marrow.EFFECT_APPLY_SHOW_PARTICLES | marrow.EFFECT_APPLY_SHOW_ICON)
+            }
+            if slime { marrow.WorldWrite.set_damage_out(slime_damage(ev, ev.damage + bonus.damage)) }
+            else if bonus.damage != 0.0f32 { marrow.WorldWrite.set_damage_out(std.num.max(0.0f32, ev.damage + bonus.damage)) }
         }
     }
 }
