@@ -1,0 +1,188 @@
+namespace tinkersconstruct
+
+priv fn arm_volley(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, cat: TcCatalog,
+    family: str, rank: u8) -> marrow.EventContext needs { marrow.WorldRead, marrow.WorldWrite } {
+    let ev = armed_use(sim, cat, family)
+    let .Some(ti) = cat.tool_by_hash.lookup(ev.item_hash) else { assert false; return ev }
+    let td = ToolData.default_for(cat, ti)
+    assert tool_add_mod(mut td, find_mod_or_none(cat.mod_by_hash, "multishot"), rank)
+    ev.meta_id = intern_tool_meta(cat, ti, td)
+    assert marrow.WorldWrite.set_player_slot(1u32, 0u16, stack_to_sh(TcStack.new(ev.item_hash, ev.meta_id, 1u16, 1i32)))
+    ev
+}
+
+test "Multishot draws identical arrows across stacks and charges one use but three wear events" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    let item = tc_hash("arrow")
+    marrow.sim_add_tag(sim, full_hash("minecraft:arrows"), resource.key_from_bits(item))
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        on_init()
+        defer reset_live_state()
+        let cat = TcCatalog.build()
+        let ev = arm_volley(sim, cat, "shortbow", 1u8)
+        let .Some(ti) = cat.tool_by_hash.lookup(ev.item_hash) else { assert false; return }
+        let .Some(ai) = cat.tool_by_hash.lookup(item) else { assert false; return }
+        let mid = intern_tool_meta(cat, ai, ToolData.default_for(cat, ai))
+        let arrow = TcStack.new(item, mid, 64u16, 1i32)
+        assert marrow.WorldWrite.set_player_slot(1u32, HK_OFFHAND_SLOT, stack_to_sh(arrow))
+        assert marrow.WorldWrite.set_player_slot(1u32, 1u16, stack_to_sh(TcStack.new(item, 0u32, 64u16, 9i32)))
+        assert marrow.WorldWrite.set_player_slot(1u32, 3u16, stack_to_sh(arrow.with_count(3i32)))
+        assert release_bow(sim, ev, 12u32)
+        assert marrow.stack_handle_is_empty(marrow.WorldRead.player_slot_get(1u32, HK_OFFHAND_SLOT))
+        assert marrow.WorldRead.player_slot_get(1u32, 1u16).amount == 9i64
+        assert marrow.WorldRead.player_slot_get(1u32, 3u16).amount == 1i64
+        let bow = read_tool_meta(cat, ti, marrow.WorldRead.player_slot_get(1u32, 0u16).aux_val.to_u32())
+        assert bow.damage == 3i32 && bow.xp == 1u32
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut host: marrow.SimState| {
+            assert host.entity_combat.projectiles.len() == 3u64
+            let first = host.entity_combat.projectiles[0u64].spec
+            let high = host.entity_combat.projectiles[1u64].spec
+            let low = host.entity_combat.projectiles[2u64].spec
+            assert first.meta_id == mid && high.meta_id == mid && low.meta_id == mid
+            assert first.vel.y == 0.0f64 && high.vel.y > 0.0f64 && low.vel.y == -high.vel.y
+            assert high.vel.x == low.vel.x && high.vel.z == low.vel.z && high.vel.z < first.vel.z
+        })
+    }
+}
+
+test "Multishot uses the actual bundle balance and relaxes a drawn crossbow once" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        on_init()
+        defer reset_live_state()
+        let cat = TcCatalog.build()
+        let ev = arm_volley(sim, cat, "crossbow", 2u8)
+        let .Some(ti) = cat.tool_by_hash.lookup(ev.item_hash) else { assert false; return }
+        let carrier = launch_supply(cat, "bolt", 2i32)
+        assert marrow.WorldWrite.set_player_slot(1u32, 2u16, stack_to_sh(carrier))
+        assert release_bow(sim, ev, 60u32)
+        ev.meta_id = marrow.WorldRead.player_slot_get(1u32, 0u16).aux_val.to_u32()
+        assert crossbow_drawn(ev.meta_id) && press_bow(sim, ev)
+        let mid = marrow.WorldRead.player_slot_get(1u32, 0u16).aux_val.to_u32()
+        let fired = read_tool_meta(cat, ti, mid)
+        assert !crossbow_drawn(mid) && fired.damage == 2i32 && fired.xp == 1u32
+        let .Some(stock) = load_bundle(cat, sh_to_stack(cat, marrow.WorldRead.player_slot_get(1u32, 2u16))) else { assert false; return }
+        assert stock.shots == 0i32
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut host: marrow.SimState| {
+            assert host.entity_combat.projectiles.len() == 2u64
+            let a = host.entity_combat.projectiles[0u64].spec
+            let b = host.entity_combat.projectiles[1u64].spec
+            assert a.vel.x > 0.0f64 && a.vel.x == -b.vel.x && a.vel.z == b.vel.z
+            assert a.vel.y == 0.0f64 && b.vel.y == 0.0f64
+            assert a.meta_id == b.meta_id && a.meta_id != carrier.meta_id
+            assert a.armor_pierce_pct == 0.2f32 && b.armor_pierce_pct == 0.2f32
+        })
+    }
+}
+
+test "Multishot keeps the first paid arrow and rolls back a rejected second bow write" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        on_init()
+        defer reset_live_state()
+        let cat = TcCatalog.build()
+        let ev = arm_volley(sim, cat, "longbow", 1u8)
+        let .Some(ti) = cat.tool_by_hash.lookup(ev.item_hash) else { assert false; return }
+        let carrier = launch_supply(cat, "arrow", 4i32)
+        assert marrow.WorldWrite.set_player_slot(1u32, 2u16, stack_to_sh(carrier))
+        marrow.sim_set_faults(sim, marrow.SimFaultConfig.fail_after(marrow.SIM_FAULT_SET_PLAYER_SLOT, 3u16, 1u16))
+        assert release_bow(sim, ev, 60u32)
+        let .Some(stock) = load_bundle(cat, sh_to_stack(cat, marrow.WorldRead.player_slot_get(1u32, 2u16))) else { assert false; return }
+        assert stock.shots == 3i32 && marrow.sim_dropped_items_ex(sim).is_empty()
+        let used = read_tool_meta(cat, ti, marrow.WorldRead.player_slot_get(1u32, 0u16).aux_val.to_u32())
+        assert used.damage == 1i32 && used.xp == 1u32
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut host: marrow.SimState| {
+            assert host.entity_combat.projectiles.len() == 1u64
+        })
+    }
+}
+
+test "Multishot creative draws need one supply and allow only creative pickup" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        on_init()
+        defer reset_live_state()
+        let cat = TcCatalog.build()
+        let ev = arm_volley(sim, cat, "shortbow", 255u8)
+        let .Some(vitals) = marrow.WorldRead.player_vitals(1u32) else { assert false; return }
+        vitals.game_mode = marrow.GAME_MODE_CREATIVE
+        marrow.sim_set_player_vitals(sim, 1u32, .Some(vitals))
+        let carrier = launch_supply(cat, "arrow", 1i32)
+        assert marrow.WorldWrite.set_player_slot(1u32, 2u16, stack_to_sh(carrier))
+        assert release_bow(sim, ev, 12u32)
+        assert marrow.WorldRead.player_slot_get(1u32, 0u16).aux_val == ev.meta_id.to_u64()
+        assert sh_to_stack(cat, marrow.WorldRead.player_slot_get(1u32, 2u16)) == carrier
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut host: marrow.SimState| {
+            assert host.entity_combat.projectiles.len() == 11u64
+            let i = 0u64
+            while i < 11u64 {
+                assert host.entity_combat.projectiles[i].spec.pickup_mode == marrow.PROJ_PICKUP_CREATIVE_ONLY
+                i += 1u64
+            }
+        })
+    }
+}
+
+test "Multishot honors Barebow, debits quiver cells and carries one final draw receipt" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    let pos = marrow.Vec3d { x: 8.5, y: 64.0, z: 7.0 }
+    let target = marrow.sim_add_entity(sim, "minecraft:cow", 0i32, pos, 0.4f32, 1.9f32, 20.0f32)
+    let plain = full_hash("minecraft:arrow")
+    marrow.sim_add_tag(sim, full_hash("minecraft:arrows"), resource.key_from_bits(plain))
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        marrow.Save.cfg_set("tinkersconstruct.damage_xp", "true")
+        on_init()
+        defer reset_live_state()
+        let cat = TcCatalog.build()
+        let ev = quiver_bow(sim, cat, "shortbow", false, true)
+        let .Some(ti) = cat.tool_by_hash.lookup(ev.item_hash) else { assert false; return }
+        let td = read_tool_meta(cat, ti, ev.meta_id)
+        assert tool_add_mod(mut td, find_mod_or_none(cat.mod_by_hash, "multishot"), 1u8)
+        ev.meta_id = intern_tool_meta(cat, ti, td)
+        empty_gear_inventory(sim, ev.meta_id)
+        bag_fixture(sim, plain, 0u32, 64u32, 0u32)
+        let .Some(stock) = bag_action(sim, gear_click(ev.item_hash, ev.meta_id, plain, 2u32)) else { assert false; return }
+        ev.meta_id = stock.self_meta_id
+        assert marrow.WorldWrite.set_player_slot(1u32, 0u16, stack_to_sh(TcStack.new(ev.item_hash, ev.meta_id, 1u16, 1i32)))
+        assert marrow.WorldWrite.set_player_slot(1u32, 2u16, stack_to_sh(TcStack.new(plain, 0u32, 64u16, 8i32)))
+        assert release_bow(sim, ev, 12u32)
+        let after = marrow.WorldRead.player_slot_get(1u32, 0u16).aux_val.to_u32()
+        let bow = read_tool_meta(cat, ti, after)
+        assert bow.damage == 2i32 && bow.xp == 0u32
+        let rows = [marrow.container_slot_empty(); 25]
+        assert marrow.WorldRead.item_container_slots(after, 0u32, mut rows) == 0u32
+        assert marrow.WorldRead.player_slot_get(1u32, 2u16).amount == 8i64
+        let specs = std.sync.Shared.with_mutex<marrow.SimState, [marrow.ProjectileSpawnSpec; 2]>(sim,
+            |mut host: marrow.SimState| -> [marrow.ProjectileSpawnSpec; 2] {
+                assert host.entity_combat.projectiles.len() == 2u64
+                [host.entity_combat.projectiles[0u64].spec, host.entity_combat.projectiles[1u64].spec]
+            })
+        let probe = [0u8; 6]
+        let i = 0u64
+        while i < 2u64 {
+            let size = marrow.WorldRead.component_read(specs[i].weapon_meta_id, component.component_key_hash(DRAW_XP), mut probe)
+            assert size == (if i == 0u64 { -1i64 } else { 6i64 })
+            let hit = shot_hit(specs[i], target, pos)
+            on_projectile_event(hit)
+            on_living_damaged(shot_damage(hit))
+            let result = read_tool_meta(cat, ti, marrow.WorldRead.player_slot_get(1u32, 0u16).aux_val.to_u32())
+            assert result.xp == i.to_u32() * 3u32 && result.damage == 2i32
+            i += 1u64
+        }
+    }
+}
