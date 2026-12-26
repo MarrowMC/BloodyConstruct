@@ -647,7 +647,7 @@ priv fn ensure_node_from_world(mut st: TcLiveState, pos: BlockCoord) -> Option<u
     let fac: u8 = state_facing_of(nm, 2u8)
     let nd: TcNode = TcNode.new(pos, bh, kind, fac, cap, sc, ft)
     let idx: u64 = st.world.put(move nd)
-    portbus_publish(mut st.ports, pos, kind)
+    publish_workshop_ports(mut st, idx)
     .Some(idx)
 }
 
@@ -1928,8 +1928,8 @@ pub fn on_block_place() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite
         portbus_unregister_pos(mut sl[0u64].ports, pos)
         marrow.WorldWrite.comparator_set(pos.dim, pos.x, pos.y, pos.z, 0u8)
     }
-    let _ = sl[0u64].world.put(move nd)
-    portbus_publish(mut sl[0u64].ports, pos, kind)
+    let ni = sl[0u64].world.put(move nd)
+    publish_workshop_ports(mut sl[0u64], ni)
     if vessel_controller(kind) {
         scan_multiblock(mut sl[0u64], pos)
     }
@@ -2127,9 +2127,10 @@ pub fn on_block_interact() needs { marrow.Core, marrow.WorldRead, marrow.WorldWr
             install_anvil(mut sl[0u64], ni, pid, sel, held, creative, bh)
             return
         }
-        if k == .CastingTank && casting_tray_hit(ev.face) {
+        if (k == .CastingTank && casting_tray_hit(ev.face))
+            || (k == .Tank && !sl[0u64].world.nodes[ni].items.is_empty() && cannon_stock_hit(sl[0u64].world.nodes[ni].facing, ev.face)) {
             if sneak && !held.is_empty() { return }
-            use_casting_tray(mut sl[0u64], ni, ev, sel, held)
+            use_tank_slot(mut sl[0u64], ni, ev, sel, held)
             marrow.Core.cancel_event()
             return
         }
@@ -2410,40 +2411,12 @@ priv fn hk_on_block_event(mut st: TcLiveState, bev: marrow.BlockHookEvent) needs
 
     if bev.kind == marrow.BEV_NEIGHBOR_CHANGED {
         if st.world.find(pos) is .Some(ni) {
-            if st.world.nodes[ni].kind == .CastingTank {
-                let powered = marrow.WorldRead.redstone_get(pos.dim, pos.x, pos.y, pos.z) > 0u8
-                tray_power(mut st.world, ni, powered)
+            if st.world.nodes[ni].kind == .CastingTank || st.world.nodes[ni].kind == .Tank {
+                tank_power(mut st.world, ni)
             } else if st.world.nodes[ni].kind == .Faucet {
                 let pwr: bool = marrow.WorldRead.redstone_get(pos.dim, pos.x, pos.y, pos.z) > 0u8
                 if pwr && !st.world.nodes[ni].last_powered {
                     st.world.nodes[ni].pouring = true
-                }
-                st.world.nodes[ni].last_powered = pwr
-            } else if st.world.nodes[ni].block_hash == tc_hash("seared_fluid_cannon")
-                || st.world.nodes[ni].block_hash == tc_hash("scorched_fluid_cannon")
-                || st.world.nodes[ni].block_hash == tc_hash("end_fluid_cannon") {
-                let pwr: bool = marrow.WorldRead.redstone_get(pos.dim, pos.x, pos.y, pos.z) > 0u8
-                if pwr && !st.world.nodes[ni].last_powered {
-                    let got: FluidStack = st.world.nodes[ni].tank.drain(0u64, 50i64, false)
-                    if !got.is_empty() {
-                        let fac: u8 = st.world.nodes[ni].facing
-                        let fp: BlockCoord = pos.step(fac)
-                        let dx: f64 = (fp.x - pos.x).to_f64()
-                        let dy: f64 = (fp.y - pos.y).to_f64()
-                        let dz: f64 = (fp.z - pos.z).to_f64()
-                        let spec: marrow.ProjectileSpawnSpec = marrow.projectile_spawn_spec_default()
-                        spec.dim = pos.dim
-                        spec.entity_type_hash = tc_hash("fluid_spit")
-                        spec.pos = marrow.Vec3d { x: pos.x.to_f64() + 0.5f64 + dx * 0.65f64, y: pos.y.to_f64() + 0.5f64 + dy * 0.65f64, z: pos.z.to_f64() + 0.5f64 + dz * 0.65f64 }
-                        let spd: f64 = if st.world.nodes[ni].block_hash == tc_hash("end_fluid_cannon") { 2.0f64 } else { 1.4f64 }
-                        spec.vel = marrow.Vec3d { x: dx * spd, y: dy * spd + 0.1f64, z: dz * spd }
-                        spec.pickup_mode = marrow.PROJ_PICKUP_DISALLOWED
-                        if st.cat.fluid_temp_c(got.fluid_hash) >= 400i32 { spec.fire_secs = 5u16 }
-                        let _ = marrow.WorldWrite.spawn_projectile_ex(spec)
-                        st.world.nodes[ni].state_dirty = true
-                        st.world.revision += 1u64
-                        play_snd(pos, "minecraft:entity.llama.spit", 0.9f32, 0.8f32)
-                    }
                 }
                 st.world.nodes[ni].last_powered = pwr
             }
@@ -3242,8 +3215,8 @@ priv fn tick_workshop_cooking(mut st: TcLiveState) needs { marrow.WorldRead, mar
     let n: u64 = st.world.nodes.len()
     let i: u64 = 0u64
     while i < n {
-        if st.world.nodes[i].kind == .CastingTank {
-            tick_tray(mut st.world, st.cat, i)
+        if st.world.nodes[i].pulse_ticks > 0u8 {
+            tick_tank_pulse(mut st.world, st.cat, i)
         } else if st.world.nodes[i].kind == .Furnace {
             if st.server_tick % 4u64 == 0u64 { tick_furnace(mut st.world, st.cat, i) }
         } else if st.world.nodes[i].kind == .Skillet && mining_loaded(st.world.nodes[i].pos) {
@@ -3613,8 +3586,9 @@ pub fn on_projectile_event(ev: marrow.ProjectileEvent) needs { marrow.Core, marr
     }
     let eh: u64 = ev.entity_type_hash
     let ball = is_fireball(eh)
-    if eh == tc_hash("fluid_spit") && ev.kind == marrow.PROJ_EV_HIT_ENTITY && ev.item_meta_id != 0u32 {
+    if eh == tc_hash("fluid_spit") && (ev.kind == marrow.PROJ_EV_HIT_ENTITY || ev.kind == marrow.PROJ_EV_HIT_BLOCK) {
         marrow.WorldWrite.set_damage_out(0.0f32)
+        marrow.Core.cancel_event()
         let .Some(lease) = hk_claim() else { return }
         defer marrow.state_release<std.Box<TcLiveState>>(move lease)
         let sl = std.Box.view_of_mut<TcLiveState>(mut lease.value)
@@ -3826,9 +3800,8 @@ priv fn install_anvil(mut st: TcLiveState, ni: u64, pid: u32, sel: u16, held: Tc
     set_block_quiet(mut st, pos, state)
     let _ = upgrade_station(mut st.world, ni, held.item_hash)
     place_table_finish(mut st.world.nodes[ni], st.cat, held.meta_id)
-    let upgraded = st.world.nodes[ni].kind
     portbus_unregister_pos(mut st.ports, pos)
-    portbus_publish(mut st.ports, pos, upgraded)
+    publish_workshop_ports(mut st, ni)
     marrow.Save.mark_dirty()
     play_snd(pos, "minecraft:block.anvil.use", 0.8f32, 1.0f32)
 }

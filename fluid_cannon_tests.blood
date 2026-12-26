@@ -1,0 +1,160 @@
+namespace tinkersconstruct
+
+test "Fluid cannon has a native impact carrier and distinct shot profiles with bounded payment" {
+    let raw = build_content_defs()
+    let .Ok(view) = content.ContentPackView.open(raw.view_of()) else { assert false; return }
+    let .Some(idx) = content.find_index(raw.view_of(), content.TBL_ENTITY, tc_hash("fluid_spit")) else { assert false; return }
+    let .Some(base) = view.entity_base(raw.view_of(), idx) else { assert false; return }
+    assert base.kind == content.ENT_BASE_THROWN_WEAPON && base.hit_damage == 0.0f32
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    let center = marrow.Vec3d { x: 8.5, y: 64.0, z: 5.0 }
+    let blaze = marrow.sim_add_entity(sim, "minecraft:blaze", 0i32, center, 0.6f32, 1.8f32, 25.0f32)
+    provide { marrow.SimHost(sim) } {
+        let state = TcLiveState.new_boxed()
+        let v = std.Box.view_of_mut<TcLiveState>(mut state)
+        let water = full_hash("minecraft:water")
+        let p = BlockCoord.new(0i32, 8i32, 64i32, 8i32)
+        for row in [("seared_fluid_cannon", 50i64, 1.1f64, 4.5f32),
+                    ("scorched_fluid_cannon", 100i64, 1.5f64, 6.0f32),
+                    ("end_fluid_cannon", 75i64, 3.0f64, 3.0f32)] {
+            let item = tc_hash(row.0)
+            let .Some((kind, capacity, scorched, fuel)) = classify_node_block(item) else { assert false; return }
+            let n = TcNode.new(p, item, kind, 2u8, capacity, scorched, fuel)
+            assert n.items.len() == 1u64
+            assert n.tank.fill(water, row.1 + 9i64, false) == row.1 + 9i64
+            let w = TcWorld.new()
+            let ni = w.put(move n)
+            assert fire_cannon(mut w, v[0u64].cat, ni)
+            assert w.nodes[ni].tank.total_mb() == 9i64
+            let shot = std.sync.Shared.with_mutex<marrow.SimState, marrow.ProjectileSpawnSpec>(sim, |mut s: marrow.SimState| -> marrow.ProjectileSpawnSpec {
+                s.entity_combat.projectiles[s.entity_combat.projectiles.len() - 1u64].spec
+            })
+            assert shot.weapon_hash == item && shot.owner_eid == 0u64 && shot.pickup_mode == marrow.PROJ_PICKUP_DISALLOWED
+            assert shot.pos.z == 7.8f64 && shot.vel.z < 0.0f64 && shot.vel.y > 0.0f64
+            let speed = std.f64.sqrt(shot.vel.z * shot.vel.z + shot.vel.y * shot.vel.y)
+            assert std.f64.abs(speed - row.2) < 0.0001f64 && shot.inaccuracy == row.3
+            assert read_fluid_item_meta(v[0u64].cat, shot.meta_id) == FluidStack.new(water, row.1)
+            let hit = shot_hit(shot, blaze, center)
+            spit_contact(mut v[0u64], hit)
+            assert fire_cannon(mut w, v[0u64].cat, ni)
+            assert w.nodes[ni].tank.total_mb() == 0i64
+            assert !fire_cannon(mut w, v[0u64].cat, ni)
+        }
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut host: marrow.SimState| {
+            assert host.automation.damage_ex_calls.len() == 3u64
+            assert host.automation.damage_ex_calls[0u64].amount == 2.0f32
+            assert host.automation.damage_ex_calls[1u64].amount == 4.0f32
+            assert host.automation.damage_ex_calls[2u64].amount == 3.0f32
+            assert host.automation.damage_ex_calls[0u64].attacker.bits == 0u64
+            assert host.entity_combat.projectiles[1u64].discarded
+        })
+    }
+}
+
+test "Fluid cannon refuses blocked and unsupported shots and exposes a single stock slot through PortBus" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    let boxes = [0.0f32, 0.0f32, 0.0f32, 1.0f32, 1.0f32, 1.0f32]
+    marrow.sim_register_block_state(sim, 881u32, "minecraft:stone", true, marrow.BLOCK_STURDY_SOUTH, 2.0f32, boxes)
+    provide { marrow.SimHost(sim) } {
+        let state = TcLiveState.new_boxed()
+        let v = std.Box.view_of_mut<TcLiveState>(mut state)
+        let p = BlockCoord.new(0i32, 8i32, 64i32, 8i32)
+        let n = TcNode.new(p, tc_hash("seared_fluid_cannon"), .Tank, 2u8, CAP_FLUID_CANNON, false, false)
+        let ni = v[0u64].world.put(move n)
+        publish_workshop_ports(mut v[0u64], ni)
+        assert v[0u64].ports.len() == 2u64
+        let req = marrow.port_io_request_empty()
+        req.domain = marrow.PORT_DOMAIN_ITEM
+        req.op = marrow.PORT_IO_OP_INSERT
+        req.resource_hash = full_hash("minecraft:stone")
+        req.x = p.x
+        req.y = p.y
+        req.z = p.z
+        req.amount = 65i64
+        req.slot_start = marrow.PORT_IO_SLOT_ANY
+        assert sim_port_transfer(sim, mut v[0u64], req) == 64i64
+        req.op = marrow.PORT_IO_OP_EXTRACT
+        assert sim_port_transfer(sim, mut v[0u64], req) == 64i64
+        let cat = TcCatalog.build()
+        let inert = tc_hash("molten_debris")
+        assert v[0u64].world.nodes[ni].tank.fill(inert, 100i64, false) == 100i64
+        assert !fire_cannon(mut v[0u64].world, cat, ni)
+        assert v[0u64].world.nodes[ni].tank.drain(inert, 100i64, false).amount == 100i64
+        let venom = tc_hash("venom")
+        assert v[0u64].world.nodes[ni].tank.fill(venom, 100i64, false) == 100i64
+        marrow.WorldWrite.set_block(p.dim, p.x, p.y, p.z - 1i32, 881u32)
+        assert !fire_cannon(mut v[0u64].world, cat, ni)
+        assert v[0u64].world.nodes[ni].tank.total_mb() == 100i64
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut host: marrow.SimState| {
+            assert host.entity_combat.projectiles.is_empty()
+        })
+    }
+}
+
+test "Fluid cannon separates stock from the tank and fires once four ticks after power above through reload" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        on_init()
+        on_world_load()
+        defer reset_live_state()
+        let p = BlockCoord.new(0i32, 8i32, 64i32, 8i32)
+        place_fluid_block(sim, p, "tconstruct:seared_fluid_cannon[facing=up]", 875u32)
+        let full = TcStack.new(full_hash("minecraft:water_bucket"), 0u32, 1u16, 1i32)
+        proxy_hand_slot(sim, p, 0u16, full)
+        marrow.sim_set_event_hit(sim, .Some(marrow.event_hit_new(0.1f32, 0.51f32, 0.5f32, false)))
+        on_block_interact()
+        assert marrow.WorldRead.player_slot_get(1u32, 0u16).key.bits == full_hash("minecraft:bucket")
+        let stock = marked_container(full_hash("minecraft:stone"), 10i32)
+        proxy_hand_slot(sim, p, 1u16, stock)
+        let hold = container_use(p, stock, false)
+        hold.face = 1u8
+        marrow.sim_set_event_context(sim, hold)
+        marrow.sim_set_event_hit(sim, .Some(marrow.event_hit_new(0.5f32, 1.0f32, 0.5f32, false)))
+        on_block_interact()
+        assert marrow.stack_handle_is_empty(marrow.WorldRead.player_slot_get(1u32, 1u16))
+        let ev = marrow.block_hook_event_empty()
+        ev.kind = marrow.BEV_NEIGHBOR_CHANGED
+        ev.block_hash = tc_hash("seared_fluid_cannon")
+        ev.state = 875u32
+        ev.x = p.x
+        ev.y = p.y
+        ev.z = p.z
+        marrow.WorldWrite.redstone_set(p.dim, p.x, p.y + 1i32, p.z, 15u8)
+        marrow.sim_set_block_event(sim, .Some(ev))
+        on_block_event()
+        on_server_tick()
+        on_world_save()
+        reset_live_state()
+        on_init()
+        on_world_load()
+        marrow.sim_set_block_event(sim, .Some(ev))
+        on_block_event()
+        on_server_tick()
+        on_server_tick()
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut host: marrow.SimState| {
+            assert host.entity_combat.projectiles.is_empty()
+        })
+        on_server_tick()
+        marrow.sim_set_block_event(sim, .Some(ev))
+        on_block_event()
+        let ticks = 0u8
+        while ticks < 5u8 { on_server_tick(); ticks += 1u8 }
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut host: marrow.SimState| {
+            assert host.entity_combat.projectiles.len() == 1u64
+            let shot = host.entity_combat.projectiles[0u64].spec
+            assert shot.vel.y > 1.09f64 && shot.vel.x == 0.0f64 && shot.vel.z == 0.0f64
+        })
+        proxy_hand_slot(sim, p, 2u16, TcStack.empty())
+        marrow.sim_set_event_hit(sim, .Some(marrow.event_hit_new(0.5f32, 0.5f32, 0.5f32, false)))
+        on_block_interact()
+        let returned = marrow.WorldRead.player_slot_get(1u32, 2u16)
+        assert returned.amount == 10i64 && has_container_mark(returned.aux_val.to_u32())
+    }
+}
