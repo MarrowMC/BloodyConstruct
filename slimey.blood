@@ -1,0 +1,89 @@
+namespace tinkersconstruct
+
+priv const GREEN_SLIMEY: u8 = 1u8
+priv const BLUE_SLIMEY: u8 = 2u8
+
+// Multiple parts can carry the same trait. Each color rolls once per action.
+@budget(max_heap_allocs: 0)
+priv fn slimey_color(cat: TcCatalog, index: u16) -> u8 {
+    if index == cat.m_slimey_green { GREEN_SLIMEY }
+    else if index == cat.m_slimey_blue { BLUE_SLIMEY } else { 0u8 }
+}
+
+@derive(Copy)
+priv struct SlimeyStrike {
+    pid: u32
+    pos: BlockCoord
+    colors: u8
+}
+
+priv fn await_slimey(mut st: TcLiveState, ev: marrow.EventContext, pos: BlockCoord, colors: u8) {
+    if st.slimey.len() >= 128u64 || (ev.flags & marrow.EV_FLAG_COMMITTED) != 0u32 { return }
+    let i = 0u64
+    while i < st.slimey.len() {
+        if st.slimey[i].pos == pos { return }
+        i += 1u64
+    }
+    st.slimey.push(SlimeyStrike { pid: ev.player_id, pos, colors })
+}
+
+priv fn discard_slimey(mut st: TcLiveState, pid: u32) {
+    let i = 0u64
+    while i < st.slimey.len() {
+        if st.slimey[i].pid == pid { st.slimey[i].pid = 0u32 }
+        i += 1u64
+    }
+}
+
+// A killed mob's feet may straddle a border. Check the entire tiny slime
+// before placing either species. A centered mining spawn needs one cell.
+priv fn slimey_room(pid: u32, dim: i32, pos: marrow.Vec3d) -> bool needs { marrow.WorldRead } {
+    if !marrow.entity_nav_pos_valid(pos) || marrow.WorldRead.player_dim(pid) != dim { return false }
+    let .Some(v) = marrow.WorldRead.player_vitals(pid) else { return false }
+    if v.game_mode != marrow.GAME_MODE_SURVIVAL || v.health <= 0.0f32 || (v.flags & marrow.PLAYER_FLAG_DEAD) != 0u32 { return false }
+    let x = floor_f64_i32(pos.x - 0.26f64)
+    while x <= floor_f64_i32(pos.x + 0.26f64) {
+        let z = floor_f64_i32(pos.z - 0.26f64)
+        while z <= floor_f64_i32(pos.z + 0.26f64) {
+            if !marrow.WorldRead.is_loaded(dim, x >> 4i32, z >> 4i32) { return false }
+            let y = floor_f64_i32(pos.y)
+            while y <= floor_f64_i32(pos.y + 0.52f64) {
+                if marrow.WorldRead.get_block(dim, x, y, z) != 0u32
+                    || !marrow.WorldRead.player_may_interact(pid, dim, x, y, z) { return false }
+                y += 1i32
+            }
+            z += 1i32
+        }
+        x += 1i32
+    }
+    true
+}
+
+priv fn release_slimey(mut st: TcLiveState, pid: u32, dim: i32, pos: marrow.Vec3d, colors: u8)
+    needs { marrow.WorldRead, marrow.WorldWrite } {
+    if colors == 0u8 || st.save_blocked || st.cfg.slimey_chance <= 0i32 { return }
+    let chance = st.cfg.slimey_chance.to_u64()
+    let green = (colors & GREEN_SLIMEY) != 0u8 && rng_next(mut st.world.rng) % 10000u64 < chance
+    let blue = (colors & BLUE_SLIMEY) != 0u8 && rng_next(mut st.world.rng) % 10000u64 < chance
+    if (!green && !blue) || !slimey_room(pid, dim, pos) { return }
+    if green {
+        let _ = marrow.WorldWrite.spawn_entity_nbt(dim, pos, full_hash("minecraft:slime"), "{Size:0,Health:1.0f}")
+    }
+    if blue { let _ = marrow.WorldWrite.spawn_entity_nbt(dim, pos, tc_hash("sky_slime"), TINY_SKYSLIME_NBT) }
+}
+
+// Player break callbacks are cancellable. Wait for an empty cell after
+// removal and any paid exchange. A new block there vetoes the release.
+priv fn finish_slimey(mut st: TcLiveState) needs { marrow.WorldRead, marrow.WorldWrite } {
+    if st.slimey.is_empty() { return }
+    let i = 0u64
+    while i < st.slimey.len() {
+        let strike = st.slimey[i]
+        i += 1u64
+        let p = strike.pos
+        if !in_reach(strike.pid, p) || !mining_loaded(p) || marrow.WorldRead.get_block(p.dim, p.x, p.y, p.z) != 0u32 { continue }
+        let pos = marrow.Vec3d { x: p.x.to_f64() + 0.5f64, y: p.y.to_f64(), z: p.z.to_f64() + 0.5f64 }
+        release_slimey(mut st, strike.pid, p.dim, pos, strike.colors)
+    }
+    st.slimey.clear()
+}
