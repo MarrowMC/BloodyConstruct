@@ -1,7 +1,7 @@
 namespace tinkersconstruct
 
-// The item identifies the projectile family. Its tool component is always a
-// healthy single shot. The standard primary bar stores the paid shot count.
+// The carrier and its tool record must agree on the projectile family.
+// Only a bound record uses the primary bar for paid shots.
 priv struct AmmoBundle {
     ti: u16
     td: ToolData
@@ -10,10 +10,16 @@ priv struct AmmoBundle {
 }
 
 @budget(max_heap_allocs: 0)
+priv fn bundle_identity(item: u64) -> Option<(u64, ToolRecord)> {
+    if item == tc_hash("arrow") { .Some((tc_hash("arrow_bundle"), .ArrowBundle)) }
+    else if item == tc_hash("bolt") { .Some((tc_hash("bolt_bundle"), .BoltBundle)) }
+    else { .None }
+}
+
+@budget(max_heap_allocs: 0)
 priv fn bundle_hash(item: u64) -> u64 {
-    if item == tc_hash("arrow") { tc_hash("arrow_bundle") }
-    else if item == tc_hash("bolt") { tc_hash("bolt_bundle") }
-    else { 0u64 }
+    let .Some((carrier, _)) = bundle_identity(item) else { return 0u64 }
+    carrier
 }
 
 @budget(max_heap_allocs: 0)
@@ -23,11 +29,20 @@ priv fn bundle_projectile(item: u64) -> u64 {
     else { 0u64 }
 }
 
+// A single stored fluid payload cannot be attributed to individual shots.
+// Reject it before binding, consuming loose stock or loading a carrier.
+priv fn dry_projectile(cat: TcCatalog, mid: u32) -> bool needs { marrow.WorldRead } {
+    let .Some(fluid) = checked_item_fluid(cat, mid) else { return false }
+    fluid.is_empty()
+}
+
 priv fn load_bundle(cat: TcCatalog, stack: TcStack) -> Option<AmmoBundle> needs { marrow.WorldRead } {
     if stack.count != 1i32 || stack.meta_id == 0u32 || stack.meta_id == META_INVALID { return .None }
-    let .Some(ti) = cat.tool_by_hash.lookup(bundle_projectile(stack.item_hash)) else { return .None }
-    let td = read_tool_meta(cat, ti, stack.meta_id)
-    if td.broken || td.damage != 0i32 { return .None }
+    let item = bundle_projectile(stack.item_hash)
+    let .Some((_, kind)) = bundle_identity(item) else { return .None }
+    let .Some(ti) = cat.tool_by_hash.lookup(item) else { return .None }
+    let td = read_tool_record(cat, ti, stack.meta_id, kind)
+    if td.broken || td.damage != 0i32 || !dry_projectile(cat, stack.meta_id) { return .None }
     let .Some(cap) = ammo_capacity(cat, ti.to_u64(), td) else { return .None }
     let bytes = [0u8; 4]
     if marrow.WorldRead.component_read(stack.meta_id, component.component_key_hash(KEY_BAR_VAL), mut bytes) != 4i64 { return .None }
@@ -56,12 +71,13 @@ priv fn set_bundle_count(cat: TcCatalog, bundle: AmmoBundle, count: i32) -> u32 
     write_bundle(bundle.td.source_meta, mut patch, count, bundle.capacity)
 }
 
-priv fn bind_bundle(cat: TcCatalog, ti: u16, td: ToolData, count: i32) -> u32 needs { marrow.WorldWrite } {
+priv fn bind_bundle(cat: TcCatalog, ti: u16, td: ToolData, count: i32) -> u32 needs { marrow.WorldRead, marrow.WorldWrite } {
     let .Some(cap) = ammo_capacity(cat, ti.to_u64(), td) else { return 0u32 }
-    if bundle_hash(cat.tools[ti.to_u64()].item_hash) == 0u64 || td.broken || td.damage != 0i32 || count < 0i32 || count > cap.shots {
+    let .Some((_, kind)) = bundle_identity(cat.tools[ti.to_u64()].item_hash) else { return 0u32 }
+    if td.broken || td.damage != 0i32 || count < 0i32 || count > cap.shots || !dry_projectile(cat, td.source_meta) {
         return 0u32
     }
-    let raw = encode_tool_bytes(cat, td)
+    let raw = encode_tool_record(cat, td, kind)
     if raw.is_empty() { return 0u32 }
     let patch = component.ComponentPatch.new()
     patch.set_key(KEY_TC_TOOL, raw.view_of())
@@ -106,6 +122,7 @@ priv fn quote_bundle(cat: TcCatalog, cfg: TcConfig, slots: [TcStack; 6], limit: 
             return .Some(se_fail("Use crafted ammunition"))
         }
         let .Some(ti) = cat.tool_by_hash.lookup(center.item_hash) else { return .None }
+        if !dry_projectile(cat, center.meta_id) { return .Some(se_fail("Empty the projectile tank first")) }
         let td = read_tool_meta(cat, ti, center.meta_id)
         let .Some(cap) = ammo_capacity(cat, ti.to_u64(), td) else { return .Some(se_fail("These parts cannot hold charges")) }
         if td.broken || td.damage != 0i32 { return .Some(se_fail("Use intact ammunition")) }
@@ -118,7 +135,8 @@ priv fn quote_bundle(cat: TcCatalog, cfg: TcConfig, slots: [TcStack; 6], limit: 
         if bundle.shots >= bundle.capacity { return .Some(se_fail("Bundle full")) }
         let item = cat.tools[bundle.ti.to_u64()].item_hash
         let per = if input.item_hash == item {
-            if input.meta_id == 0u32 { return .Some(se_fail("Use crafted ammunition")) }
+            if input.meta_id == 0u32 || input.count > cat.max_stack_of(item).to_i32() { return .Some(se_fail("Use crafted ammunition")) }
+            if !dry_projectile(cat, input.meta_id) { return .Some(se_fail("Empty the projectile tank first")) }
             let loose = read_tool_meta(cat, bundle.ti, input.meta_id)
             if loose.broken || loose.damage != 0i32 || !same_ammo(bundle.td, loose) { return .Some(se_fail("Match the parts and upgrades")) }
             1i32
