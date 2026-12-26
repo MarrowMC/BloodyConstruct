@@ -1,13 +1,8 @@
 namespace tinkersconstruct
 
-// Dynamic multi-slot `PortBus` (`.PortIo`, `PORT_FLAG_DYNAMIC`) and vanilla
-// hopper/dropper bridge for Tinkers' Construct:
-// - `PORT_DOMAIN_ITEM`: chests, stations, melter, heater, chutes (delegated to master),
-//   casting tables/basins (insert slot 0 cast/input, extract slot 1 cooled output!), casting tank.
-// - `PORT_DOMAIN_FLUID`: tanks, lanterns, melter, alloyer, drains, ducts (filtered!),
-//   casting tables/basins, channels, proxy tank, casting tank.
-// - `tick_faucets_portbus`: lets `seared_faucet` / `scorched_faucet` pour to/from
-//   external `PortBus` fluid containers (e.g. Functional Storage fluid drawers!).
+// Item and fluid endpoints share each machine's storage. A casting surface
+// accepts an input in slot 0 and exposes only the cooled output in slot 1.
+// External fluid containers use the same routing as faucets and channels.
 
 /// One registered dynamic `PortBus` endpoint.
 @derive(Copy, Eq)
@@ -46,11 +41,11 @@ pub fn portbus_publish(mut eps: Vec<TcPortEp>, pos: BlockCoord, kind: NodeKind) 
         .PartChest | .CastChest | .Heater => {
             pb_reg(mut eps, pos, marrow.PORT_DOMAIN_ITEM, true)
         },
-        .Melter | .CastingTable | .CastingBasin | .CastingTank => {
-            pb_reg(mut eps, pos, marrow.PORT_DOMAIN_ITEM, false)
+        .Melter | .CastingTable | .CastingBasin | .CastingTank | .ProxyTank => {
+            pb_reg(mut eps, pos, marrow.PORT_DOMAIN_ITEM, kind == .ProxyTank)
             pb_reg(mut eps, pos, marrow.PORT_DOMAIN_FLUID, false)
         },
-        .Tank | .TinkerTank | .Alloyer | .Drain | .Channel | .ProxyTank => {
+        .Tank | .TinkerTank | .Alloyer | .Drain | .Channel => {
             pb_reg(mut eps, pos, marrow.PORT_DOMAIN_FLUID, false)
         },
         .Duct => {
@@ -128,12 +123,7 @@ pub fn handle_port_io(req: marrow.PortIoRequest, mut w: TcWorld, cat: TcCatalog)
         if req.meta_id != 0u32 { pb_reply_empty(req.op); return false }
         if req.op == marrow.PORT_IO_OP_QUERY {
             let .Some(ni) = w.find(pos) else { pb_reply_empty(req.op); return false }
-            let ti: u64 = if w.nodes[ni].kind == .Drain || w.nodes[ni].kind == .Duct {
-                if !w.nodes[ni].has_master { pb_reply_empty(req.op); return false }
-                let .Some(mi) = w.find(w.nodes[ni].master) else { pb_reply_empty(req.op); return false }
-                mi
-            } else { ni }
-            if w.nodes[ti].kind == .MaterialBlock { pb_reply_empty(req.op); return false }
+            let .Some(ti) = tank_owner(w, ni) else { pb_reply_empty(req.op); return false }
             let tk: MultiTank = w.nodes[ti].tank
             let total: u64 = std.num.max(1u64, tk.count.to_u64())
             let start: u64 = req.slot_start.to_u64()
@@ -188,7 +178,7 @@ pub fn handle_port_io(req: marrow.PortIoRequest, mut w: TcWorld, cat: TcCatalog)
         let page: Vec<marrow.PortSlotView> = Vec.new<marrow.PortSlotView>()
         let i: u64 = start
         while i < slen && page.len() < want {
-            let s: TcStack = w.nodes[ni].items[i]
+            let .Some(s) = stored_item(cat, w.nodes[ni], i) else { pb_reply_empty(req.op); return false }
             let lim: i64 = node_slot_limit(kind, if s.is_empty() { 64u16 } else { s.max_stack }).to_i64()
             page.push(marrow.PortSlotView {
                 resource_hash: if s.is_empty() { 0u64 } else { s.item_hash },
@@ -210,7 +200,25 @@ pub fn handle_port_io(req: marrow.PortIoRequest, mut w: TcWorld, cat: TcCatalog)
         let ms: u16 = cat.max_stack_of(req.resource_hash)
         let mid = req.meta_id
         if mid == META_INVALID { pb_reply_empty(req.op); return false }
-        let lim = insertion_limit(cat, w.nodes[ni], TcStack.new(req.resource_hash, mid, ms, 1i32))
+        let item = TcStack.new(req.resource_hash, mid, ms, 1i32)
+        if kind == .ProxyTank {
+            if (req.slot_start != 0u32 && req.slot_start != marrow.PORT_IO_SLOT_ANY) || !w.nodes[ni].items[0u64].is_empty() {
+                pb_reply_empty(req.op)
+                return false
+            }
+            let .Some(tank) = proxy_contents(cat, item) else { pb_reply_empty(req.op); return false }
+            if !req.simulate {
+                mount_proxy(mut w.nodes[ni], item, tank)
+                w.revision += 1u64
+            }
+            let _ = marrow.port_io_reply_amount(1i64)
+            return !req.simulate
+        }
+        if (kind == .CastingTable || kind == .CastingBasin) && w.nodes[ni].cast.kind != 0u8 {
+            pb_reply_empty(req.op)
+            return false
+        }
+        let lim = insertion_limit(cat, w.nodes[ni], item)
         if lim == 0i32 { pb_reply_empty(req.op); return false }
         let rem: i64 = req.amount
         let s0: u64 = if req.slot_start == marrow.PORT_IO_SLOT_ANY { 0u64 } else { req.slot_start.to_u64() }
@@ -265,12 +273,15 @@ pub fn handle_port_io(req: marrow.PortIoRequest, mut w: TcWorld, cat: TcCatalog)
                 _ => true,
             }
             if allow {
-                let cur: TcStack = w.nodes[ni].items[i]
+                let .Some(cur) = stored_item(cat, w.nodes[ni], i) else { pb_reply_empty(req.op); return false }
                 if !cur.is_empty() && (req.resource_hash == 0u64 || (cur.item_hash == req.resource_hash && cur.meta_id == req.meta_id)) {
                     let take: i64 = if rem < cur.count.to_i64() { rem } else { cur.count.to_i64() }
                     if !req.simulate {
-                        w.nodes[ni].items[i] = cur.with_count(cur.count - take.to_i32())
-                        batch_changed(mut w.nodes[ni], i, cur)
+                        if kind == .ProxyTank { clear_proxy(mut w.nodes[ni]) }
+                        else {
+                            w.nodes[ni].items[i] = cur.with_count(cur.count - take.to_i32())
+                            batch_changed(mut w.nodes[ni], i, cur)
+                        }
                     }
                     rem -= take
                 }

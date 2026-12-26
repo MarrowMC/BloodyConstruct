@@ -40,7 +40,7 @@ pub enum NodeKind {
     Tank
     /// `seared_casting_tank` (4000 mB, fills/empties buckets & cans).
     CastingTank
-    /// `scorched_proxy_tank` (proxies fluid from adjacent tank).
+    /// `scorched_proxy_tank` (holds one removable fluid container).
     ProxyTank
     /// `seared_drain` / `scorched_drain` (fluid I/O bound to master controller).
     Drain
@@ -475,7 +475,7 @@ pub fn TcNode.new(pos: BlockCoord, block_hash: u64, kind: NodeKind, facing: u8, 
         .ModifierWorktable => 3u64,
         .TinkersChest | .PartChest | .CastChest => 64u64,
         .Melter => 3u64,
-        .Heater | .DryingRack | .MaterialBlock => 1u64,
+        .Heater | .DryingRack | .MaterialBlock | .ProxyTank => 1u64,
         .CastingTank => 2u64,
         .Duct => 1u64,
         .CastingTable | .CastingBasin => 2u64,
@@ -531,7 +531,7 @@ pub fn node_slot_limit(kind: NodeKind, item_max: u16) -> i32 {
         .TinkersChest | .Furnace => std.num.min(im, 16i32),
         .PartChest => std.num.min(im, 8i32),
         .CastChest => std.num.min(im, 4i32),
-        .Melter | .Smeltery | .Foundry | .CastingTable | .CastingBasin | .Duct | .DryingRack | .MaterialBlock => 1i32,
+        .Melter | .Smeltery | .Foundry | .CastingTable | .CastingBasin | .Duct | .DryingRack | .MaterialBlock | .ProxyTank => 1i32,
         _ => im,
     }
 }
@@ -544,7 +544,7 @@ pub fn node_accepts_item(cat: TcCatalog, kind: NodeKind, slot: u64, item_hash: u
         .PartChest => cat.part_by_hash.contains(item_hash) || item_hash == tc_hash("pattern"),
         .CastChest => cat.cast_items.contains(item_hash),
         .Heater => solid_fuel_ticks(item_hash) > 0i32,
-        .Skillet | .DryingRack | .MaterialBlock => false,
+        .Skillet | .DryingRack | .MaterialBlock | .ProxyTank => false,
         .CastingTable | .CastingBasin => slot == 0u64,
         .Duct => cat.fluid_by_bucket.contains(item_hash) || item_hash == tc_hash("copper_can"),
         .PartBuilder => slot < 2u64,
@@ -557,6 +557,10 @@ pub fn node_accepts_item(cat: TcCatalog, kind: NodeKind, slot: u64, item_hash: u
 pub fn node_comparator(n: TcNode) -> u8 {
     match n.kind {
         .MaterialBlock => 0u8,
+        .ProxyTank => {
+            if n.tank.capacity == 0i64 { 0u8 }
+            else { std.num.max(1u8, comparator_from_ratio(n.tank.total_mb(), n.tank.capacity)) }
+        },
         .Skillet => skillet_comparator(n),
         .DryingRack => drying_comparator(n),
         .Tank | .CastingTank | .Melter | .Alloyer | .Smeltery | .Foundry | .TinkerTank =>
@@ -905,19 +909,30 @@ priv fn melt_recipe(n: TcNode, cat: TcCatalog, slot: u64) -> Option<MeltingRecip
     })
 }
 
-/// A direct pour carries the controller's grade. A tank or imported fluid
-/// has no manufacturing provenance and starts at standard quality.
+// A port, faucet and hand interaction must all observe the same tank.
+// Only formed controllers can own a drain or duct.
+@budget(max_heap_allocs: 0)
+priv fn tank_owner(w: TcWorld, index: u64) -> Option<u64> {
+    let ni = index
+    if w.nodes[ni].kind == .Drain || w.nodes[ni].kind == .Duct {
+        if !w.nodes[ni].has_master { return .None }
+        let .Some(master) = w.find(w.nodes[ni].master) else { return .None }
+        ni = master
+    }
+    match w.nodes[ni].kind {
+        .Smeltery | .Foundry | .TinkerTank => if w.nodes[ni].in_structure { .Some(ni) } else { .None },
+        .Tank | .ProxyTank | .CastingTank | .Melter | .Alloyer | .Channel | .CastingTable | .CastingBasin =>
+            if index == ni { .Some(ni) } else { .None },
+        _ => .None,
+    }
+}
+
 @budget(max_heap_allocs: 0)
 priv fn pour_quality(w: TcWorld, pos: BlockCoord) -> u8 {
-    let .Some(i) = w.find(pos) else { return 0u8 }
-    let kind: NodeKind = w.nodes[i].kind
-    if kind == .Smeltery || kind == .Foundry { return w.nodes[i].shape.quality }
-    if (kind == .Drain || kind == .Duct) && w.nodes[i].has_master {
-        if w.find(w.nodes[i].master) is .Some(ci) {
-            if w.nodes[ci].in_structure { return w.nodes[ci].shape.quality }
-        }
-    }
-    0u8
+    let .Some(src) = w.find(pos) else { return 0u8 }
+    let .Some(ni) = tank_owner(w, src) else { return 0u8 }
+    let kind = w.nodes[ni].kind
+    if kind == .Smeltery || kind == .Foundry { w.nodes[ni].shape.quality } else { 0u8 }
 }
 
 /// Inserts fluid into the node at `pos` (handles Drain/Duct/ProxyTank/CastingTable/CastingBasin/Tank/Melter/Alloyer/Smeltery/Foundry/Channel).
@@ -929,141 +944,53 @@ pub fn world_fluid_fill(mut w: TcWorld, cat: TcCatalog, pos: BlockCoord, fluid_h
 @budget(max_heap_allocs: 0)
 priv fn fill_from_source(mut w: TcWorld, cat: TcCatalog, pos: BlockCoord, fluid_hash: u64, amount: i64, simulate: bool, grade: u8) -> i64 {
     if fluid_hash == 0u64 || amount <= 0i64 { return 0i64 }
-    let .Some(ni) = w.find(pos) else { return 0i64 }
-    let k: NodeKind = w.nodes[ni].kind
-    match k {
-        .Drain => {
-            if !w.nodes[ni].has_master { return 0i64 }
-            let mp: BlockCoord = w.nodes[ni].master
-            let .Some(mi) = w.find(mp) else { return 0i64 }
-            if !w.nodes[mi].in_structure { return 0i64 }
-            let got: i64 = w.nodes[mi].tank.fill(fluid_hash, amount, simulate)
-            if got > 0i64 && !simulate { w.nodes[mi].state_dirty = true; w.revision += 1u64 }
-            got
-        },
-        .Duct => {
-            if !w.nodes[ni].has_master { return 0i64 }
-            if w.nodes[ni].filter_fluid != 0u64 && w.nodes[ni].filter_fluid != fluid_hash { return 0i64 }
-            let mp: BlockCoord = w.nodes[ni].master
-            let .Some(mi) = w.find(mp) else { return 0i64 }
-            if !w.nodes[mi].in_structure { return 0i64 }
-            let got: i64 = w.nodes[mi].tank.fill(fluid_hash, amount, simulate)
-            if got > 0i64 && !simulate { w.nodes[mi].state_dirty = true; w.revision += 1u64 }
-            got
-        },
-        .ProxyTank => {
-            let below: BlockCoord = pos.offset(0i32, -1i32, 0i32)
-            let .Some(bi) = w.find(below) else { return 0i64 }
-            if w.nodes[bi].kind == .ProxyTank { return 0i64 }
-            let got: i64 = w.nodes[bi].tank.fill(fluid_hash, amount, simulate)
-            if got > 0i64 && !simulate { w.nodes[bi].state_dirty = true; w.revision += 1u64 }
-            got
-        },
-        .CastingTable | .CastingBasin => {
-            if w.nodes[ni].items.len() < 2u64 || !w.nodes[ni].items[1u64].is_empty() { return 0i64 }
-            let cur_job: CastJob = w.nodes[ni].cast
-            if cur_job.kind == 0u8 || w.nodes[ni].tank.total_mb() == 0i64 {
-                let is_b: bool = k == .CastingBasin
-                let is_s: bool = w.nodes[ni].is_scorched
-                let inp: TcStack = w.nodes[ni].items[0u64]
-                let job: CastJob = match_pour(cat, is_b, is_s, inp, w.nodes[ni].pending_cast_base_mat, fluid_hash, w.nodes[ni].cast_contents)
-                if job.kind == 0u8 || job.target_mb <= 0i64 { return 0i64 }
-                let take: i64 = if amount < job.target_mb { amount } else { job.target_mb }
-                if !simulate {
-                    if job.kind >= 2u8 && job.kind <= 4u8 { job.quality = grade }
-                    w.nodes[ni].cast = job
-                    w.nodes[ni].tank = MultiTank.new(job.target_mb, 1u8)
-                    let _ = w.nodes[ni].tank.fill(fluid_hash, take, false)
-                    w.nodes[ni].state_dirty = true
-                    w.revision += 1u64
-                }
-                take
-            } else {
-                if cur_job.fluid_hash != fluid_hash { return 0i64 }
-                let got: i64 = w.nodes[ni].tank.fill(fluid_hash, amount, simulate)
-                if got > 0i64 && !simulate {
-                    w.nodes[ni].cast.quality = std.num.min(cur_job.quality, grade)
-                    w.nodes[ni].state_dirty = true
-                    w.revision += 1u64
-                }
-                got
-            }
-        },
-        .Tank | .CastingTank | .Melter | .Alloyer | .Channel => {
-            let got: i64 = w.nodes[ni].tank.fill(fluid_hash, amount, simulate)
-            if got > 0i64 && !simulate { w.nodes[ni].state_dirty = true; w.revision += 1u64 }
-            got
-        },
-        .Smeltery | .Foundry | .TinkerTank => {
-            if !w.nodes[ni].in_structure { return 0i64 }
-            let got: i64 = w.nodes[ni].tank.fill(fluid_hash, amount, simulate)
-            if got > 0i64 && !simulate { w.nodes[ni].state_dirty = true; w.revision += 1u64 }
-            got
-        },
-        _ => 0i64,
+    let .Some(port) = w.find(pos) else { return 0i64 }
+    if w.nodes[port].kind == .Duct && w.nodes[port].filter_fluid != 0u64 && w.nodes[port].filter_fluid != fluid_hash { return 0i64 }
+    let .Some(ni) = tank_owner(w, port) else { return 0i64 }
+    let k = w.nodes[ni].kind
+    if k == .ProxyTank && !cat.fluid_by_hash.contains(fluid_hash) { return 0i64 }
+    let casting = k == .CastingTable || k == .CastingBasin
+    if casting {
+        if w.nodes[ni].items.len() < 2u64 || !w.nodes[ni].items[1u64].is_empty() { return 0i64 }
+        if w.nodes[ni].cast.kind == 0u8 || w.nodes[ni].tank.count == 0u8 {
+            let job = match_pour(cat, k == .CastingBasin, w.nodes[ni].is_scorched, w.nodes[ni].items[0u64],
+                w.nodes[ni].pending_cast_base_mat, fluid_hash, w.nodes[ni].cast_contents)
+            if job.kind == 0u8 || job.target_mb <= 0i64 { return 0i64 }
+            if simulate { return std.num.min(amount, job.target_mb) }
+            if job.kind >= 2u8 && job.kind <= 4u8 { job.quality = grade }
+            w.nodes[ni].cast = job
+            w.nodes[ni].tank = MultiTank.new(job.target_mb, 1u8)
+        } else if w.nodes[ni].cast.fluid_hash != fluid_hash { return 0i64 }
     }
+    let got = w.nodes[ni].tank.fill(fluid_hash, amount, simulate)
+    if got > 0i64 && !simulate {
+        if casting { w.nodes[ni].cast.quality = std.num.min(w.nodes[ni].cast.quality, grade) }
+        w.nodes[ni].state_dirty = true
+        w.revision += 1u64
+    }
+    got
 }
 
 /// Drains fluid from the node at `pos` (`want_fluid == 0` drains bottom/active fluid).
 @budget(max_heap_allocs: 0)
 pub fn world_fluid_drain(mut w: TcWorld, pos: BlockCoord, want_fluid: u64, max_amount: i64, simulate: bool) -> FluidStack {
     if max_amount <= 0i64 { return FluidStack.empty() }
-    let .Some(ni) = w.find(pos) else { return FluidStack.empty() }
-    let k: NodeKind = w.nodes[ni].kind
-    match k {
-        .Drain => {
-            if !w.nodes[ni].has_master { return FluidStack.empty() }
-            let mp: BlockCoord = w.nodes[ni].master
-            let .Some(mi) = w.find(mp) else { return FluidStack.empty() }
-            if !w.nodes[mi].in_structure { return FluidStack.empty() }
-            let got: FluidStack = w.nodes[mi].tank.drain(want_fluid, max_amount, simulate)
-            if !got.is_empty() && !simulate { w.nodes[mi].state_dirty = true; w.revision += 1u64 }
-            got
-        },
-        .Duct => {
-            if !w.nodes[ni].has_master { return FluidStack.empty() }
-            let ff: u64 = w.nodes[ni].filter_fluid
-            if ff == 0u64 { return FluidStack.empty() }
-            if want_fluid != 0u64 && want_fluid != ff { return FluidStack.empty() }
-            let mp: BlockCoord = w.nodes[ni].master
-            let .Some(mi) = w.find(mp) else { return FluidStack.empty() }
-            if !w.nodes[mi].in_structure { return FluidStack.empty() }
-            let got: FluidStack = w.nodes[mi].tank.drain(ff, max_amount, simulate)
-            if !got.is_empty() && !simulate { w.nodes[mi].state_dirty = true; w.revision += 1u64 }
-            got
-        },
-        .ProxyTank => {
-            let below: BlockCoord = pos.offset(0i32, -1i32, 0i32)
-            let .Some(bi) = w.find(below) else { return FluidStack.empty() }
-            if w.nodes[bi].kind == .ProxyTank { return FluidStack.empty() }
-            let got: FluidStack = w.nodes[bi].tank.drain(want_fluid, max_amount, simulate)
-            if !got.is_empty() && !simulate { w.nodes[bi].state_dirty = true; w.revision += 1u64 }
-            got
-        },
-        .Tank | .CastingTank | .Melter | .Alloyer | .Channel => {
-            let got: FluidStack = w.nodes[ni].tank.drain(want_fluid, max_amount, simulate)
-            if !got.is_empty() && !simulate { w.nodes[ni].state_dirty = true; w.revision += 1u64 }
-            got
-        },
-        .Smeltery | .Foundry | .TinkerTank => {
-            if !w.nodes[ni].in_structure { return FluidStack.empty() }
-            let got: FluidStack = w.nodes[ni].tank.drain(want_fluid, max_amount, simulate)
-            if !got.is_empty() && !simulate { w.nodes[ni].state_dirty = true; w.revision += 1u64 }
-            got
-        },
-        .CastingTable | .CastingBasin => {
-            // Only allow draining while not yet finished cooling
-            if w.nodes[ni].cast.cool_ticks > 0i32 { return FluidStack.empty() }
-            let got: FluidStack = w.nodes[ni].tank.drain(want_fluid, max_amount, simulate)
-            if !got.is_empty() && !simulate {
-                if w.nodes[ni].tank.total_mb() == 0i64 { w.nodes[ni].cast = CastJob.empty() }
-                w.nodes[ni].state_dirty = true
-                w.revision += 1u64
-            }
-            got
-        },
-        _ => FluidStack.empty(),
+    let .Some(port) = w.find(pos) else { return FluidStack.empty() }
+    let fluid = if w.nodes[port].kind == .Duct {
+        let filter = w.nodes[port].filter_fluid
+        if filter == 0u64 || (want_fluid != 0u64 && want_fluid != filter) { return FluidStack.empty() }
+        filter
+    } else { want_fluid }
+    let .Some(ni) = tank_owner(w, port) else { return FluidStack.empty() }
+    let casting = w.nodes[ni].kind == .CastingTable || w.nodes[ni].kind == .CastingBasin
+    if casting && w.nodes[ni].cast.cool_ticks > 0i32 { return FluidStack.empty() }
+    let got = w.nodes[ni].tank.drain(fluid, max_amount, simulate)
+    if !got.is_empty() && !simulate {
+        if casting && w.nodes[ni].tank.count == 0u8 { w.nodes[ni].cast = CastJob.empty() }
+        w.nodes[ni].state_dirty = true
+        w.revision += 1u64
     }
+    got
 }
 
 /// Ensures `w.nodes[ni]` has active fuel for a melting/alloying step by drawing from `tank_pos` (or a `Heater`).

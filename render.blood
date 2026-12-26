@@ -15,6 +15,7 @@ namespace tinkersconstruct
 
 priv const RND_MAX_PNG: u64 = 262_144u64
 priv const RND_MAX_TEX_CACHE: u64 = 48u64
+priv const RND_MAX_ITEMS: u64 = 1024u64
 priv const RND_MAX_DIST_SQ: f64 = 4096.0f64 // 64 blocks
 
 /// Cached uploaded animated fluid texture strip.
@@ -280,20 +281,94 @@ priv fn emit_fluid_box(
 }
 
 priv fn push_world_item(mut out: Vec<marrow.WorldItemInstance>, st: TcStack, x: f64, y: f64, z: f64, scale: f32, flat: bool, fullbright: bool) {
-    if st.is_empty() || out.len() >= 1024u64 { return }
     // Flat = rotated -90 deg around X axis: quat = [-sin(pi/4), 0, 0, cos(pi/4)]
     let q: [f32; 4] = if flat { [-0.70710678f32, 0.0f32, 0.0f32, 0.70710678f32] } else { [0.0f32, 0.0f32, 0.0f32, 1.0f32] }
+    let ctx = if flat { marrow.ITEM_DISPLAY_FIXED } else { marrow.ITEM_DISPLAY_NONE }
+    push_item_pose(mut out, st, [x, y, z], scale, ctx, q, fullbright)
+}
+
+priv fn push_item_pose(
+    mut out: Vec<marrow.WorldItemInstance>, st: TcStack, pos: [f64; 3], scale: f32,
+    ctx: u8, quat: [f32; 4], fullbright: bool,
+) {
+    if st.is_empty() || st.meta_id == META_INVALID || out.len() >= RND_MAX_ITEMS { return }
     let fl: u16 = if fullbright { marrow.WORLD_ITEM_FLAG_FULLBRIGHT } else { marrow.WORLD_ITEM_FLAG_AUTO_LIGHT }
     out.push(marrow.WorldItemInstance {
         item_hash: st.item_hash,
         meta_id: st.meta_id,
-        display_ctx: if flat { marrow.ITEM_DISPLAY_FIXED } else { marrow.ITEM_DISPLAY_NONE },
+        display_ctx: ctx,
         space: marrow.WORLD_ITEM_SPACE_WORLD,
         block_light: 15u8, sky_light: 15u8,
-        pos: [x, y, z], quat: q,
+        pos, quat,
         scale: [scale, scale, scale],
         flags: fl, pad: 0u16,
     })
+}
+
+// The model has four five-pixel pillars and a six-pixel central opening.
+priv fn render_proxy_tank(
+    mut rc: TcRenderCache, cat: TcCatalog, cam: marrow.CameraPose, tick: u64, n: TcNode, items: bool,
+) needs { marrow.Assets, marrow.Data, marrow.Gpu } {
+    if !valid_proxy(n) || n.items[0u64].is_empty() { return }
+    let x = n.pos.x.to_f64()
+    let y = n.pos.y.to_f64()
+    let z = n.pos.z.to_f64()
+    let mounted = n.items[0u64]
+    let visible = items && rc.items.len() < RND_MAX_ITEMS
+    let shell = visible && cat.container_fills.contains(mounted.item_hash)
+    let scale = 0.375f32
+    let center_y = y + 9.5f64 / 16.0f64
+    if visible {
+        // The item front points south. Legacy non-horizontal placements face north.
+        let half = 0.70710678f32
+        let facing: [f32; 4] = match n.facing {
+            3u8 => [0.0f32, 0.0f32, 0.0f32, 1.0f32],
+            4u8 => [0.0f32, -half, 0.0f32, half],
+            5u8 => [0.0f32, half, 0.0f32, half],
+            _ => [0.0f32, 1.0f32, 0.0f32, 0.0f32],
+        }
+        // Containers remember the fluid at installation. Render their shell
+        // and the live volume separately. Tools retain their material layers.
+        let display = mounted
+        if shell { display.meta_id = 0u32 }
+        push_item_pose(mut rc.items, display, [x + 0.5f64, center_y, z + 0.5f64], scale, marrow.ITEM_DISPLAY_NONE, facing, false)
+    }
+    let fluid = n.tank.bottom()
+    if fluid.is_empty() { return }
+    // The side windows run from pixel 4 to 15. Keep the fluid behind both
+    // faces of the cutout shell, whose inner skin sits 0.1 pixels in.
+    let fill = std.num.min(fluid.amount, n.tank.capacity).to_f64() / n.tank.capacity.to_f64()
+    let gas = if cat.fluid_by_hash.lookup(fluid.fluid_hash) is .Some(fi) {
+        cat.fluids[fi.to_u64()].density < 0i32 || (cat.fluids[fi.to_u64()].flags & 2u32) != 0u32
+    } else { false }
+    let height = fill * (11.0f64 / 16.0f64)
+    let floor = if gas { y + 0.9375f64 - height } else { y + 0.25f64 }
+    let top = floor + height
+    let inset = 0.125f64 / 16.0f64
+    let width = 5.0f64 / 16.0f64 - 2.0f64 * inset
+    let starts = [inset, 11.0f64 / 16.0f64 + inset]
+    for dx in starts {
+        for dz in starts {
+            emit_fluid_box(mut rc, cat, cam, tick, fluid.fluid_hash,
+                x + dx, floor, z + dz, x + dx + width, top, z + dz + width,
+                240u8, true, gas, true)
+        }
+    }
+    if shell && mounted.item_hash != tc_hash("copper_can") {
+        // Use the same local bounds and minimum fill as the fluid_tank item
+        // models. The lantern has a smaller reservoir below its handle.
+        let lantern = n.tank.capacity == CAP_LANTERN
+        let pixel = scale.to_f64() / 16.0f64
+        let radius = (if lantern { 2.95f64 } else { 7.92f64 }) * pixel
+        let low = center_y - (if lantern { 7.0f64 } else { 7.92f64 }) * pixel
+        let span = (if lantern { 5.0f64 } else { 15.84f64 }) * pixel
+        let level = std.num.max(0.5f64 * pixel, span * fill)
+        let bottom = if gas { low + span - level } else { low }
+        emit_fluid_box(mut rc, cat, cam, tick, fluid.fluid_hash,
+            x + 0.5f64 - radius, bottom, z + 0.5f64 - radius,
+            x + 0.5f64 + radius, bottom + level, z + 0.5f64 + radius,
+            240u8, true, true, true)
+    }
 }
 
 priv fn push_seg(mut lines: Vec<marrow.BeamSegment>, cam: marrow.CameraPose, a: [f64; 3], b: [f64; 3], rgba: u32) {
@@ -452,6 +527,8 @@ pub fn render_tc_world(
                     if w.nodes[ni].in_structure {
                         render_vessel(mut rc, cat, cam, tick, w.nodes[ni], cfg.render_world_items)
                     }
+                } else if k == .ProxyTank {
+                    render_proxy_tank(mut rc, cat, cam, tick, w.nodes[ni], cfg.render_world_items)
                 } else if k == .Tank || k == .CastingTank {
                     let bot: FluidStack = w.nodes[ni].tank.bottom()
                     let cap: i64 = w.nodes[ni].tank.capacity

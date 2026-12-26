@@ -1031,7 +1031,7 @@ priv fn handle_active_packet(mut st: TcLiveState, sender: u32, pkt: TcC2s) needs
     let pos: BlockCoord = st.screen.pos
     if !in_reach(pid, pos) { close_screen_server(mut st); return }
     let .Some(ni) = st.world.find(pos) else { close_screen_server(mut st); return }
-    if st.world.nodes[ni].kind == .MaterialBlock { close_screen_server(mut st); return }
+    if st.world.nodes[ni].kind == .MaterialBlock || st.world.nodes[ni].kind == .ProxyTank { close_screen_server(mut st); return }
 
     match pkt {
         .SwitchTab { session_id, pos: tp } => {
@@ -1693,7 +1693,29 @@ pub fn on_screen_lifecycle() needs { marrow.Core, marrow.Ui, marrow.Save } {
     let _ = marrow.Ui.open_local_screen(TC_SCREEN_CONFIG)
 }
 
-/// Registers newly placed Tinkers' stateful blocks (preserving stored tank fluids & retextured block ID!).
+// Eject from the top down so a skillet keeps its original pan until the
+// end. On refusal, the next attempt starts with the first unpaid slot.
+priv fn drop_block_inventory(mut st: TcLiveState, ni: u64) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    let k = st.world.nodes[ni].kind
+    let pos = st.world.nodes[ni].pos
+    let i = st.world.nodes[ni].items.len()
+    while i > 0u64 {
+        i -= 1u64
+        let .Some(item) = stored_item(st.cat, st.world.nodes[ni], i) else { return false }
+        if item.is_empty() { continue }
+        if !try_drop_at(pos, item) { return false }
+        st.world.nodes[ni].items[i] = TcStack.empty()
+        if k == .Skillet || k == .DryingRack || k == .Furnace {
+            st.world.nodes[ni].state_dirty = true
+            st.world.nodes[ni].melt_prog[i] = 0i32
+            st.world.nodes[ni].melt_need[i] = 0i32
+        }
+        st.world.revision += 1u64
+    }
+    true
+}
+
+/// Preserve stored fluids and workshop finishes when placing a stateful block.
 pub fn on_block_place() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Save } {
     let ev: marrow.EventContext = marrow.Core.event_context()
     let pos: BlockCoord = BlockCoord.new(ev.dim, ev.x, ev.y, ev.z)
@@ -1729,15 +1751,14 @@ pub fn on_block_place() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite
         if textured_worktable(bh) { place_table_finish(mut nd, sl[0u64].cat, mid) }
     }
     if sl[0u64].world.find(pos) is .Some(old_i) {
-        let oi: u64 = 0u64
-        while oi < sl[0u64].world.nodes[old_i].items.len() {
-            let oit: TcStack = sl[0u64].world.nodes[old_i].items[oi]
-            if !oit.is_empty() {
-                sl[0u64].world.nodes[old_i].items[oi] = TcStack.empty()
-                drop_or_queue(mut sl[0u64], pos, oit)
-            }
-            oi += 1u64
+        if !drop_block_inventory(mut sl[0u64], old_i) {
+            marrow.Save.mark_dirty()
+            marrow.Core.cancel_event()
+            return
         }
+        close_workshops(mut sl[0u64], .Some(pos))
+        portbus_unregister_pos(mut sl[0u64].ports, pos)
+        marrow.WorldWrite.comparator_set(pos.dim, pos.x, pos.y, pos.z, 0u8)
     }
     let _ = sl[0u64].world.put(move nd)
     portbus_publish(mut sl[0u64].ports, pos, kind)
@@ -1764,27 +1785,13 @@ pub fn on_block_break() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite
     let sl: [TcLiveState] = std.Box.view_of_mut<TcLiveState>(mut lease.value)
 
     invalidate_vessels(mut sl[0u64].world, pos)
-    // A refused drop leaves the remaining inventory in place for the next attempt.
-    // Empty the skillet from the top down so its original pan stays until the end.
     if sl[0u64].world.find(pos) is .Some(bni) {
-        let bk: NodeKind = sl[0u64].world.nodes[bni].kind
-        let i = if bk == .MaterialBlock { 0u64 } else { sl[0u64].world.nodes[bni].items.len() }
-        while i > 0u64 {
-            i -= 1u64
-            let it: TcStack = sl[0u64].world.nodes[bni].items[i]
-            if it.is_empty() { continue }
-            if !try_drop_at(pos, it) {
-                marrow.Save.mark_dirty()
-                marrow.Core.cancel_event()
-                return
-            }
-            sl[0u64].world.nodes[bni].items[i] = TcStack.empty()
-            if bk == .Skillet || bk == .DryingRack || bk == .Furnace {
-                sl[0u64].world.nodes[bni].state_dirty = true
-                sl[0u64].world.nodes[bni].melt_prog[i] = 0i32
-                sl[0u64].world.nodes[bni].melt_need[i] = 0i32
-            }
-            sl[0u64].world.revision += 1u64
+        let bk = sl[0u64].world.nodes[bni].kind
+        // A material block is its own loot. It has no separate contents.
+        if bk != .MaterialBlock && !drop_block_inventory(mut sl[0u64], bni) {
+            marrow.Save.mark_dirty()
+            marrow.Core.cancel_event()
+            return
         }
         if bk == .Skillet { marrow.Core.suppress_vanilla_drops() }
         let bbh: u64 = sl[0u64].world.nodes[bni].block_hash
@@ -1936,7 +1943,13 @@ pub fn on_block_interact() needs { marrow.Core, marrow.WorldRead, marrow.WorldWr
 
     // 4. Stateful Tinkers' block (lazily register if placed via /setblock!)
     if ensure_node_from_world(mut sl[0u64], pos) is .Some(ni) {
+        if sl[0u64].world.nodes[ni].block_hash != bh { return }
         let k: NodeKind = sl[0u64].world.nodes[ni].kind
+        if k == .ProxyTank {
+            use_proxy_tank(mut sl[0u64], ni, ev, sel, held)
+            marrow.Core.cancel_event()
+            return
+        }
         if k == .Skillet || k == .DryingRack {
             if k == .Skillet { use_skillet(mut sl[0u64], ni, ev, sel, held) }
             else { use_drying_rack(mut sl[0u64], ni, ev, sel, held) }
@@ -1949,7 +1962,7 @@ pub fn on_block_interact() needs { marrow.Core, marrow.WorldRead, marrow.WorldWr
             return
         }
         let storage = k == .TinkerTank || k == .Tank || k == .CastingTank || k == .Drain
-            || k == .Melter || k == .Alloyer || k == .ProxyTank
+            || k == .Melter || k == .Alloyer
         if (storage || (sneak && (k == .CastingTable || k == .CastingBasin)))
             && try_tool_tank(mut sl[0u64], pid, sel, held, pos, sneak) {
             marrow.Core.cancel_event()
@@ -1963,7 +1976,7 @@ pub fn on_block_interact() needs { marrow.Core, marrow.WorldRead, marrow.WorldWr
                 marrow.Core.cancel_event()
                 return
             }
-            if k == .Tank || k == .CastingTank || k == .Drain || k == .ProxyTank {
+            if k == .Tank || k == .CastingTank || k == .Drain {
                 let sim: FluidStack = world_fluid_drain(mut sl[0u64].world, pos, 0u64, TC_I32_MAX, true)
                 if sim.is_empty() { msg_player(pid, "Empty", true) }
                 else { msg_player(pid, "${sl[0u64].cat.fluid_name(sim.fluid_hash)}: ${format_fluid_amount(sim.amount, sl[0u64].cat.fluid_unit(sim.fluid_hash))}", true) }

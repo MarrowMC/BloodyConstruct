@@ -173,3 +173,123 @@ priv fn sim_port_transfer(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>,
     assert changed == (reply.amount_or_total > 0i64 && !req.simulate)
     reply.amount_or_total
 }
+
+test "Proxy tank ports expose one current container and never reach through to a block underneath" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    provide { marrow.SimHost(sim) } {
+        let state = TcLiveState.new_boxed()
+        let v = std.Box.view_of_mut<TcLiveState>(mut state)
+        let at = BlockCoord.new(0i32, 0i32, 0i32, 0i32)
+        let ni = v[0u64].world.put(TcNode.new(at, tc_hash("scorched_proxy_tank"), .ProxyTank, 2u8, 0i64, true, false))
+        let below = v[0u64].world.put(TcNode.new(at.step(0u8), tc_hash("seared_fuel_tank"), .Tank, 2u8, CAP_FUEL_TANK, false, true))
+        let iron = tc_hash("molten_iron")
+        let fluid = marrow.port_io_request_empty()
+        fluid.domain = marrow.PORT_DOMAIN_FLUID
+        fluid.op = marrow.PORT_IO_OP_INSERT
+        fluid.resource_hash = iron
+        fluid.amount = 55i64
+        assert sim_port_transfer(sim, mut v[0u64], fluid) == 0i64
+        let item = marrow.port_io_request_empty()
+        item.domain = marrow.PORT_DOMAIN_ITEM
+        item.op = marrow.PORT_IO_OP_INSERT
+        item.amount = 2i64
+        for banned in [tc_hash("copper_can"), full_hash("minecraft:bucket"), tc_hash("molten_iron_bucket"), tc_hash("pick_head")] {
+            item.resource_hash = banned
+            assert sim_port_transfer(sim, mut v[0u64], item) == 0i64
+        }
+        item.resource_hash = tc_hash("seared_lantern")
+        item.meta_id = marked_container(item.resource_hash, 1i32).meta_id
+        item.simulate = true
+        assert sim_port_transfer(sim, mut v[0u64], item) == 1i64
+        assert v[0u64].world.nodes[ni].tank.capacity == 0i64
+        item.simulate = false
+        assert sim_port_transfer(sim, mut v[0u64], item) == 1i64
+        assert sim_port_transfer(sim, mut v[0u64], item) == 0i64
+        assert sim_port_transfer(sim, mut v[0u64], fluid) == CAP_LANTERN
+        assert v[0u64].world.nodes[below].tank.total_mb() == 0i64
+        item.op = marrow.PORT_IO_OP_QUERY
+        item.slot_start = 0u32
+        marrow.sim_set_port_io_request(sim, .Some(item))
+        assert !dispatch_port_io(mut v[0u64], item)
+        let .Some(page) = marrow.sim_take_port_io_reply(sim) else { assert false; return }
+        assert page.slots.len() == 1u64 && page.slots[0u64].amount == 1i64 && page.slots[0u64].capacity == 1i64
+        let mid = page.slots[0u64].meta_id
+        assert mid != item.meta_id && has_container_mark(mid)
+        assert read_fluid_item_meta(v[0u64].cat, mid) == FluidStack.new(iron, CAP_LANTERN)
+        item.op = marrow.PORT_IO_OP_EXTRACT
+        item.slot_start = marrow.PORT_IO_SLOT_ANY
+        assert sim_port_transfer(sim, mut v[0u64], item) == 0i64
+        item.meta_id = mid
+        item.simulate = true
+        assert sim_port_transfer(sim, mut v[0u64], item) == 1i64
+        assert v[0u64].world.nodes[ni].tank.total_mb() == CAP_LANTERN
+        item.simulate = false
+        assert sim_port_transfer(sim, mut v[0u64], item) == 1i64
+        assert v[0u64].world.nodes[ni].tank.capacity == 0i64 && v[0u64].world.nodes[ni].items[0u64].is_empty()
+        fluid.op = marrow.PORT_IO_OP_EXTRACT
+        assert sim_port_transfer(sim, mut v[0u64], fluid) == 0i64
+        assert sim_port_transfer(sim, mut v[0u64], item) == 0i64
+    }
+}
+
+test "Proxy tank tag replaces defaults without stranding a mounted container" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    provide { marrow.SimHost(sim) } {
+        let can = TcStack.new(tc_hash("copper_can"), 0u32, 16u16, 1i32)
+        let lantern = TcStack.new(tc_hash("seared_lantern"), 0u32, 64u16, 1i32)
+        let iron = tc_hash("molten_iron")
+        let .Ok(original) = load_material_catalog() else { assert false; return }
+        assert proxy_contents(original, can).is_none()
+        let .Some(tank) = proxy_contents(original, lantern) else { assert false; return }
+        let n = TcNode.new(BlockCoord.new(0i32, 0i32, 64i32, 0i32), tc_hash("scorched_proxy_tank"), .ProxyTank, 2u8, 0i64, true, false)
+        mount_proxy(mut n, lantern, tank)
+        assert n.tank.fill(iron, CAP_LANTERN, false) == CAP_LANTERN
+        marrow.sim_add_named_tag(sim, marrow.TAG_KIND_ITEM, "tconstruct:proxy_tank_blacklist", [lantern.item_hash])
+        let .Ok(cat) = load_material_catalog() else { assert false; return }
+        assert proxy_contents(cat, lantern).is_none()
+        let .Some(recovered) = proxy_item(cat, n) else { assert false; return }
+        assert read_fluid_item_meta(cat, recovered.meta_id) == FluidStack.new(iron, CAP_LANTERN)
+        let .Some(small) = proxy_contents(cat, can) else { assert false; return }
+        assert small.capacity == CAP_COPPER_CAN
+        assert proxy_contents(cat, TcStack.new(full_hash("minecraft:bucket"), 0u32, 16u16, 1i32)).is_none()
+        let over = filled_container_meta(cat, 0u32, FluidStack.new(iron, CAP_COPPER_CAN + 1i64), CAP_FUEL_TANK, false)
+        assert over != 0u32 && over != META_INVALID
+        assert proxy_contents(cat, TcStack.new(can.item_hash, over, 16u16, 1i32)).is_none()
+        let invalid = can
+        invalid.meta_id = META_INVALID
+        assert proxy_contents(cat, invalid).is_none()
+    }
+}
+
+test "Casting surface refuses a new automated input during an open basin pour" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    provide { marrow.SimHost(sim) } {
+        let state = TcLiveState.new_boxed()
+        let v = std.Box.view_of_mut<TcLiveState>(mut state)
+        let at = BlockCoord.new(0i32, 0i32, 0i32, 0i32)
+        let ni = v[0u64].world.put(TcNode.new(at, tc_hash("seared_basin"), .CastingBasin, 2u8, 0i64, false, false))
+        let iron = tc_hash("molten_iron")
+        let fluid = marrow.port_io_request_empty()
+        fluid.domain = marrow.PORT_DOMAIN_FLUID
+        fluid.op = marrow.PORT_IO_OP_INSERT
+        fluid.resource_hash = iron
+        fluid.amount = 5i64
+        assert sim_port_transfer(sim, mut v[0u64], fluid) == 5i64
+        let item = marrow.port_io_request_empty()
+        item.domain = marrow.PORT_DOMAIN_ITEM
+        item.op = marrow.PORT_IO_OP_INSERT
+        item.resource_hash = tc_hash("seared_lantern")
+        item.amount = 1i64
+        for simulate in [true, false] {
+            item.simulate = simulate
+            assert sim_port_transfer(sim, mut v[0u64], item) == 0i64
+        }
+        assert v[0u64].world.nodes[ni].items[0u64].is_empty()
+        fluid.op = marrow.PORT_IO_OP_EXTRACT
+        assert sim_port_transfer(sim, mut v[0u64], fluid) == 5i64
+        assert sim_port_transfer(sim, mut v[0u64], item) == 1i64
+    }
+}
