@@ -159,12 +159,23 @@ priv fn active_armor_piece(cat: TcCatalog, ti: u16, td: ToolData, slot: u16) -> 
 @budget(max_heap_allocs: 0)
 priv fn wear_equipped_armor(
     cat: TcCatalog, cfg: TcConfig, ti: u16, mut td: ToolData, slot: u16,
-    hit: marrow.LivingDamagedEvent, mut rng: u64,
+    hit: marrow.LivingDamagedEvent, mut counters: ArmorCounters, mut rng: u64,
 ) -> bool {
     if !active_armor_piece(cat, ti, td, slot)
         || !std.f32.is_finite(hit.damage) || hit.damage <= 0.0f32
         || (hit.flags & marrow.COMBAT_FLAG_BYPASSES_ARMOR) != 0u32 { return false }
     let wear = if hit.damage >= 4_000_000.0f32 { 1_000_000i32 } else { std.num.max(1i32, hit.damage.to_i32() / 4i32) }
+    if counters.yaw.is_some() {
+        counters.sticky += tool_mod_level(cat, ti, td, cat.m_sticky).to_u16()
+        let rank = tool_mod_level(cat, ti, td, cat.m_springy)
+        // Each successful piece pays for its roll. Only the strongest
+        // rebound reaches the attacker, even with a full set.
+        if rank > 0u8 && rng_fraction(mut rng) < rank.to_f32() * 0.15f32 {
+            let force = 0.5f32 + 0.5f32 * rng_fraction(mut rng)
+            counters.rebound = std.num.max(counters.rebound, force)
+            wear += 1i32
+        }
+    }
     let progress = earn_use(mut td, cfg.progression.for_tool(cat.tools[ti.to_u64()]), 1u32)
     let (changed, _broke) = damage_tool(cat, ti, mut td, wear, mut rng)
     progress || changed
@@ -294,32 +305,48 @@ priv fn worn_attributes(mut out: str, cat: TcCatalog, ti: u16, td: ToolData, slo
     }
 }
 
-// Only the living attacker in direct contact can catch on a cobweb.
-priv fn contact_modifier(cat: TcCatalog, hit: marrow.LivingDamagedEvent) -> u16 {
+priv struct ArmorCounters {
+    yaw: Option<f32>
+    sticky: u16
+    rebound: f32
+}
+
+// One server snapshot supplies both the contact check and the direction
+// LivingEntity.knockback expects, even when several pieces react.
+priv fn contact_yaw(hit: marrow.LivingDamagedEvent) -> Option<f32> needs { marrow.WorldRead } {
     if (hit.flags & (marrow.COMBAT_FLAG_DIRECT | marrow.COMBAT_FLAG_PROJECTILE | marrow.COMBAT_FLAG_IS_EXPLOSION)) != marrow.COMBAT_FLAG_DIRECT
         || hit.attacker.bits == 0u64 || hit.attacker.bits != hit.direct_entity.bits || hit.attacker.bits == hit.victim.bits {
-        return IDX_NONE_U16
+        return .None
     }
-    find_mod_or_none(cat.mod_by_hash, "sticky")
+    let .Some(source) = marrow.WorldRead.entity_get(hit.attacker) else { return .None }
+    if (source.flags & (marrow.ENTITY_FLAG_LIVING | marrow.ENTITY_FLAG_PLAYER)) == 0u32
+        || (source.flags & (marrow.ENTITY_FLAG_DEAD | marrow.ENTITY_FLAG_SPECTATOR)) != 0u32
+        || source.dim != hit.dim || !std.f32.is_finite(source.yaw) { return .None }
+    .Some(source.yaw)
 }
 
-priv fn slow_attacker(hit: marrow.LivingDamagedEvent, levels: u16) needs { marrow.WorldRead, marrow.WorldWrite } {
-    let .Some(source) = marrow.WorldRead.entity_get(hit.attacker) else { return }
-    if (source.flags & (marrow.ENTITY_FLAG_LIVING | marrow.ENTITY_FLAG_DEAD | marrow.ENTITY_FLAG_SPECTATOR)) != marrow.ENTITY_FLAG_LIVING
-        || source.dim != hit.dim { return }
-    let power = std.num.min(levels, 255u16)
-    let _ = marrow.WorldWrite.entity_effect_ex(hit.attacker.bits, full_hash("minecraft:slowness"), power.to_i32() * 100i32,
-        (power - 1u16).to_u8(), marrow.EFFECT_APPLY_SHOW_PARTICLES | marrow.EFFECT_APPLY_SHOW_ICON)
+priv fn apply_armor_counters(attacker: ai.EntityId, counters: ArmorCounters) needs { marrow.WorldWrite } {
+    let .Some(yaw) = counters.yaw else { return }
+    if counters.sticky > 0u16 {
+        let power = std.num.min(counters.sticky, 255u16)
+        let _ = marrow.WorldWrite.entity_effect_ex(attacker.bits, full_hash("minecraft:slowness"), power.to_i32() * 100i32,
+            (power - 1u16).to_u8(), marrow.EFFECT_APPLY_SHOW_PARTICLES | marrow.EFFECT_APPLY_SHOW_ICON)
+    }
+    if counters.rebound > 0.0f32 {
+        let angle = yaw.to_f64() * 0.017453292519943295f64
+        let _ = marrow.WorldWrite.entity_knockback(attacker, counters.rebound, -std.f64.sin(angle), std.f64.cos(angle))
+    }
 }
 
-// Damage protection stacks through item components. The associated player
-// bonuses take just the highest equipped rank for each modifier.
+// Damage protection stacks through item components. Each player bonus uses
+// its strongest piece, while Ricochet counts all equipped pistons.
 priv struct WornProtections {
     magic: u8
     turtle: u8
     melee: u8
     dragon: u8
     projectile: u8
+    ricochet: u16
 }
 
 @budget(max_heap_allocs: 0)
@@ -329,4 +356,12 @@ priv fn include_worn_protections(mut w: WornProtections, cat: TcCatalog, ti: u16
     w.melee = std.num.max(w.melee, tool_mod_level(cat, ti, td, cat.m_melee_protection))
     w.dragon = std.num.max(w.dragon, tool_mod_level(cat, ti, td, cat.m_dragonborn))
     w.projectile = std.num.max(w.projectile, tool_mod_level(cat, ti, td, cat.m_projectile_protection))
+    w.ricochet += tool_mod_level(cat, ti, td, cat.m_ricochet).to_u16()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn incoming_knockback(w: WornProtections) -> f32 {
+    let resistance = 0.05f32 * std.num.min(20u8, w.projectile).to_f32()
+    let scale = 1.0f32 + 0.2f32 * w.ricochet.to_f32()
+    std.num.min(16.0f32, scale * (1.0f32 - resistance))
 }

@@ -350,6 +350,106 @@ test "Armory Sticky totals worn cobwebs once for a direct living attacker" {
     }
 }
 
+priv fn fit_piston(cat: TcCatalog, ti: u16, td: ToolData, slime: str) -> StationEval {
+    let slots = [TcStack.empty(); 6]
+    slots[0u64] = TcStack.new(cat.tools[ti.to_u64()].item_hash, 1u32, 1u16, 1i32)
+    slots[1u64] = TcStack.new(full_hash("minecraft:piston"), 0u32, 64u16, 1i32)
+    slots[2u64] = TcStack.new(tc_hash(slime), 0u32, 64u16, 1i32)
+    let blank = [IDX_NONE_U16; 6]
+    eval_tinker_station(cat, TcConfig.defaults(), false, slots, td, blank, blank, "")
+}
+
+test "Armory Springy spends wear per successful piece and applies only the strongest rebound" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    let mob = marrow.sim_add_entity(sim, "minecraft:zombie", 0i32, marrow.Vec3d { x: 8.5, y: 64.0, z: 4.0 }, 0.5f32, 1.5f32, 20.0f32)
+    marrow.sim_set_entity_flags(sim, mob, marrow.ENTITY_FLAG_LIVING | marrow.ENTITY_FLAG_MOB)
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        on_init()
+        defer reset_live_state()
+        let cat = TcCatalog.build()
+        let parts = ["plate_boots", "plate_leggings", "plate_chestplate"]
+        let i = 0u64
+        while i < parts.len() {
+            let .Some(ti) = cat.tool_by_hash.lookup(tc_hash(parts[i])) else { assert false; return }
+            let paid = fit_piston(cat, ti, ToolData.default_for(cat, ti), "ichor_slime")
+            assert paid.ok && paid.consume[1u64] == 1i32 && paid.consume[2u64] == 1i32
+            let td = paid.tool_data
+            assert tool_applied_level(td, cat.m_springy) == 1u8 && td.used_upg == 1i16
+            if i == 0u64 { td.disabled_mask = 1u32 }
+            armor_trait_slot(cat, ti, td, 36u16 + i.to_u16())
+            i += 1u64
+        }
+        // Two successes (0.117, 0.058) followed by two misses (0.201, 0.992).
+        let .Some(lease) = hk_claim() else { assert false; return }
+        let live = std.Box.view_of_mut<TcLiveState>(mut lease.value)
+        live[0u64].world.rng = 258u64
+        marrow.state_release<std.Box<TcLiveState>>(move lease)
+        let hit = armor_hit()
+        hit.attacker = mob
+        hit.direct_entity = mob
+        hit.flags = marrow.COMBAT_FLAG_DIRECT | marrow.COMBAT_FLAG_PROJECTILE
+        on_living_damaged(hit)
+        hit.flags = marrow.COMBAT_FLAG_DIRECT
+        on_living_damaged(hit)
+        on_living_damaged(hit)
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut host: marrow.SimState| {
+            assert host.ei.knockbacks.len() == 1u64
+            let (target, force, x, z) = host.ei.knockbacks[0u64]
+            assert target == mob.bits && x == 0.0f64 && z == 1.0f64
+            assert force > 0.9517f32 && force < 0.9518f32
+        })
+        i = 0u64
+        while i < parts.len() {
+            let .Some(ti) = cat.tool_by_hash.lookup(tc_hash(parts[i])) else { assert false; return }
+            let item = marrow.WorldRead.player_slot_get(1u32, 36u16 + i.to_u16())
+            let worn = read_tool_meta(cat, ti, item.aux_val.to_u32())
+            assert worn.xp == 3u32
+            assert worn.damage == (if i == 0u64 { 6i32 } else { 7i32 })
+            i += 1u64
+        }
+    }
+}
+
+test "Armory Ricochet adds worn ranks before projectile resistance and clears on break" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let player = marrow.sim_add_player(sim, 1u32, 0i32, marrow.Vec3d { x: 0.5, y: 64.0, z: 0.5 })
+    let vit = marrow.player_vitals_empty()
+    vit.health = 20.0f32
+    vit.game_mode = marrow.GAME_MODE_SURVIVAL
+    marrow.sim_set_player_vitals(sim, 1u32, .Some(vit))
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        on_init()
+        defer reset_live_state()
+        let cat = TcCatalog.build()
+        let .Some(head) = cat.tool_by_hash.lookup(tc_hash("plate_helmet")) else { assert false; return }
+        let .Some(feet) = cat.tool_by_hash.lookup(tc_hash("plate_boots")) else { assert false; return }
+        let first = fit_piston(cat, head, ToolData.default_for(cat, head), "sky_slime")
+        let second = fit_piston(cat, head, first.tool_data, "sky_slime")
+        let boots = fit_piston(cat, feet, ToolData.default_for(cat, feet), "sky_slime")
+        assert first.ok && second.ok && boots.ok
+        let helm = second.tool_data
+        assert tool_applied_level(helm, cat.m_ricochet) == 2u8 && helm.used_upg == 2i16
+        assert !fit_piston(cat, head, helm, "sky_slime").ok
+        armor_trait_slot(cat, head, helm, 39u16)
+        armor_trait_slot(cat, feet, boots.tool_data, 36u16)
+        let stat = marrow.TRAIT_STAT_KNOCKBACK_MULT
+        // Both pieces have iron maille, but its projectile bonus counts once.
+        assert simulated_equipment_scalar(sim, player, stat) == 1.6f32 * 0.95f32
+        helm.disabled_mask = 1u32
+        armor_trait_slot(cat, head, helm, 39u16)
+        assert simulated_equipment_scalar(sim, player, stat) == 1.2f32 * 0.95f32
+        let broken = boots.tool_data
+        broken.broken = true
+        armor_trait_slot(cat, feet, broken, 36u16)
+        assert simulated_equipment_scalar(sim, player, stat) == 0.95f32
+    }
+}
+
 test "Armor traits stack conditional protection but keep only the strongest player bonus" {
     let sim = marrow.sim_new()
     defer marrow.sim_close(move sim)
