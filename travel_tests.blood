@@ -1,0 +1,162 @@
+namespace tinkersconstruct
+
+test "Travel Belt consumes one ability slot across six ordered ranks and refunds it only at the end" {
+    let cat = TcCatalog.build()
+    let item = tc_hash("travelers_leggings")
+    let .Some(ti) = cat.tool_by_hash.lookup(item) else { assert false; return }
+    let .Some(mi) = cat.mod_by_hash.lookup(full_hash("tool_belt")) else { assert false; return }
+    let cfg = TcConfig.defaults()
+    let blank = [IDX_NONE_U16; 6]
+    let slots = [TcStack.empty(); 6]
+    slots[0u64] = TcStack.new(item, 1u32, 1u16, 1i32)
+    let td = ToolData.default_for(cat, ti)
+    assert belt_columns(cat, ti, td) == 0u8
+    let leather = TcStack.new(full_hash("minecraft:leather"), 0u32, 64u16, 1i32)
+    slots[1u64] = leather
+    slots[2u64] = TcStack.new(full_hash("minecraft:gold_ingot"), 0u32, 64u16, 1i32)
+    slots[3u64] = leather
+    assert !eval_tinker_station(cat, cfg, false, slots, td, blank, blank, "").ok
+    slots[1u64] = TcStack.new(tc_hash("travel_belt"), 0u32, 1u16, 1i32)
+    slots[2u64] = TcStack.empty()
+    slots[3u64] = TcStack.empty()
+    let first = eval_tinker_station(cat, cfg, false, slots, td, blank, blank, "")
+    assert first.ok && first.tool_data.used_abl == 1i16 && first.consume[1u64] == 1i32
+    assert belt_columns(cat, ti, first.tool_data) == 4u8
+    slots[1u64] = leather
+    slots[2u64] = TcStack.new(full_hash("minecraft:gold_ingot"), 0u32, 64u16, 1i32)
+    slots[3u64] = leather
+    let second = eval_tinker_station(cat, cfg, false, slots, first.tool_data, blank, blank, "")
+    assert second.ok && second.tool_data.used_abl == 1i16
+    let crystals = [IDX_NONE_U16; 6]
+    crystals[1u64] = mi
+    slots[1u64] = TcStack.new(tc_hash("modifier_crystal"), 1u32, 64u16, 1i32)
+    slots[2u64] = TcStack.empty()
+    slots[3u64] = TcStack.empty()
+    let gear = second.tool_data
+    let rank = 2u8
+    while rank < 6u8 {
+        let upgrade = eval_tinker_station(cat, cfg, false, slots, gear, blank, crystals, "")
+        assert upgrade.ok && upgrade.tool_data.used_abl == 1i16
+        gear = upgrade.tool_data
+        rank += 1u8
+        assert belt_columns(cat, ti, gear) == rank + 3u8
+    }
+    assert !eval_tinker_station(cat, cfg, false, slots, gear, blank, crystals, "").ok
+    let bytes = encode_tool_bytes(cat, gear)
+    let .Some(restored) = decode_tool_bytes(cat, bytes.view_of()) else { assert false; return }
+    while rank > 0u8 {
+        let .Some(receipt) = rank_receipt(cat, restored.mods[0u64]) else { assert false; return }
+        assert tool_remove_mod(mut restored, mi, false)
+        refund_slot(mut restored, receipt.slot_kind, receipt.slot_cost)
+        rank -= 1u8
+        if rank > 0u8 { assert restored.used_abl == 1i16 }
+    }
+    assert restored.used_abl == 0i16 && restored.mod_count == 0u8
+    let crystal = eval_tinker_station(cat, cfg, false, slots, restored, blank, crystals, "")
+    assert crystal.ok && crystal.tool_data == first.tool_data
+    assert tool_add_mod(mut td, mi, 1u8)
+    let .Some(legacy) = rank_receipt(cat, td.mods[0u64]) else { assert false; return }
+    assert legacy.slot_cost == 0u8
+}
+
+priv fn travel_inventory(mut sim: marrow.SimState, denied: bool) {
+    let slots = Vec.new<marrow.ServerMenuSlot>()
+    let i = 0u16
+    while i < 36u16 {
+        let slot = marrow.server_menu_slot_empty()
+        slot.item_hash = 101u64 + i.to_u64()
+        slot.eq_id = 501u64 + i.to_u64()
+        slot.count = i.to_u32() + 1u32
+        slot.flags = marrow.MENU_SLOT_FLAG_ACTIVE | marrow.MENU_SLOT_FLAG_PLAYER_INV | marrow.MENU_SLOT_FLAG_MAY_PICKUP
+        slot.max_stack = 64u16
+        slot.container_group = 1u16
+        // Reverse menu order to distinguish a menu index from a slot identity.
+        slot.container_slot = 35u16 - i
+        slots.push(slot)
+        i += 1u16
+    }
+    let deny = Vec.new<(u16, u16)>()
+    if denied { deny.push((5u16, 32u16)) }
+    marrow.sim_set_server_menu(mut sim, marrow.SimServerMenu {
+        player_id: 1u32, player_can_mutate: true,
+        info: marrow.ServerMenuInfo {
+            container_id: 0i32, state_id: 1i32, slot_count: 36u32,
+            flags: marrow.SERVER_MENU_FLAG_STILL_VALID | marrow.SERVER_MENU_FLAG_IS_INV_MENU, menu_type_hash: 0u64,
+        },
+        texts: ["Inventory", "InventoryMenu", "Inventory"], slots: move slots, may_place_deny: move deny,
+    })
+}
+
+test "Travel Belt remaps real menu slots atomically and refuses an invalid destination" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let _ = marrow.sim_add_player(sim, 1u32, 0i32, marrow.Vec3d { x: 1.0, y: 64.0, z: 1.0 })
+    let vit = marrow.player_vitals_empty()
+    vit.health = 20.0f32
+    vit.game_mode = marrow.GAME_MODE_SURVIVAL
+    marrow.sim_set_player_vitals(sim, 1u32, .Some(vit))
+    provide { marrow.SimHost(sim) } {
+        let state = TcLiveState.new_boxed()
+        let v = std.Box.view_of_mut<TcLiveState>(mut state)
+        let item = tc_hash("travelers_leggings")
+        let .Some(ti) = v[0u64].cat.tool_by_hash.lookup(item) else { assert false; return }
+        let .Some(mi) = v[0u64].cat.mod_by_hash.lookup(full_hash("tool_belt")) else { assert false; return }
+        let td = ToolData.default_for(v[0u64].cat, ti)
+        assert tool_add_mod(mut td, mi, 1u8)
+        let meta = intern_tool_meta(v[0u64].cat, ti, td)
+        assert marrow.WorldWrite.set_player_slot(1u32, 37u16, stack_to_sh(TcStack.new(item, meta, 1u16, 1i32)))
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| -> () { travel_inventory(mut s, true) })
+        let slots = [marrow.server_menu_slot_empty(); 36]
+        swap_travel_belt(mut v[0u64], 1u32)
+        assert marrow.WorldRead.player_menu_slots(1u32, 0i32, mut slots) == 36u32
+        assert slots[35u64].item_hash == 136u64 && slots[8u64].item_hash == 109u64
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| -> () { travel_inventory(mut s, false) })
+        swap_travel_belt(mut v[0u64], 1u32)
+        assert marrow.WorldRead.player_menu_slots(1u32, 0i32, mut slots) == 36u32
+        assert slots[35u64].item_hash == 109u64 && slots[35u64].count == 9u32
+        assert slots[8u64].item_hash == 136u64 && slots[8u64].count == 36u32
+        assert slots[32u64].item_hash == 106u64 && slots[31u64].item_hash == 132u64
+        swap_travel_belt(mut v[0u64], 1u32)
+        assert marrow.WorldRead.player_menu_slots(1u32, 0i32, mut slots) == 36u32
+        assert slots[35u64].item_hash == 136u64 && slots[8u64].item_hash == 109u64
+        let pairs = [0u16; 36]
+        assert belt_permutation(slots, 9u8, mut pairs)
+        slots[2u64].container_slot = slots[3u64].container_slot
+        assert !belt_permutation(slots, 9u8, mut pairs)
+        td.broken = true
+        assert belt_columns(v[0u64].cat, ti, td) == 0u8
+    }
+}
+
+test "Travel Glove converts redstone deposits into native mining attributes on intact chest armor" {
+    let cat = TcCatalog.build()
+    let cfg = TcConfig.defaults()
+    let .Some(ti) = cat.tool_by_hash.lookup(tc_hash("plate_chestplate")) else { assert false; return }
+    let .Some(mi) = cat.mod_by_hash.lookup(full_hash("travel_glove")) else { assert false; return }
+    let .Some(leg) = cat.tool_by_hash.lookup(tc_hash("travelers_leggings")) else { assert false; return }
+    assert !accessory_fits(cat, leg, mi)
+    let blank = [IDX_NONE_U16; 6]
+    let slots = [TcStack.empty(); 6]
+    slots[0u64] = TcStack.new(tc_hash("plate_chestplate"), 1u32, 1u16, 1i32)
+    slots[1u64] = TcStack.new(tc_hash("travel_glove"), 0u32, 1u16, 1i32)
+    let bare = ToolData.default_for(cat, ti)
+    let fit = eval_tinker_station(cat, cfg, false, slots, bare, blank, blank, "")
+    assert fit.ok && glove_speed(cat, ti, fit.tool_data) == 25u32
+    slots[1u64] = TcStack.new(full_hash("minecraft:redstone_block"), 0u32, 64u16, 1i32)
+    let partial = eval_tinker_station(cat, cfg, false, slots, fit.tool_data, blank, blank, "")
+    assert partial.ok && glove_speed(cat, ti, partial.tool_data) == 34u32
+    slots[1u64].count = 4i32
+    let full = eval_tinker_station(cat, cfg, false, slots, partial.tool_data, blank, blank, "")
+    assert full.ok && glove_speed(cat, ti, full.tool_data) == 70u32
+    let td = full.tool_data
+    let data = build_tool_snbt(cat, ti, td, compute_tool_stats(cat, ti, td))
+    assert data.contains("minecraft:mining_efficiency") && data.contains("amount:0.280d")
+    assert data.contains("minecraft:block_break_speed") && data.contains("amount:0.070d")
+    td.disabled_mask = 2u32
+    assert glove_speed(cat, ti, td) == 25u32
+    td.disabled_mask = 1u32
+    assert glove_speed(cat, ti, td) == 0u32
+    td.disabled_mask = 0u32
+    td.broken = true
+    assert glove_speed(cat, ti, td) == 0u32
+}
