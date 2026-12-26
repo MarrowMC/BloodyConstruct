@@ -1,0 +1,160 @@
+namespace tinkersconstruct
+
+@derive(Copy, Eq)
+pub enum SpillBlast {
+    Magma
+    Redstone
+    Cinderslime
+    Knightslime
+    QueensSlime
+    Signalum
+    Slimesteel
+}
+
+priv fn blast_recipe(path: str) -> Option<SpillBlast> {
+    match path {
+        "magma" => .Some(.Magma),
+        "molten_cinderslime" => .Some(.Cinderslime),
+        "molten_knightslime" => .Some(.Knightslime),
+        "molten_queens_slime" => .Some(.QueensSlime),
+        "molten_signalum" => .Some(.Signalum),
+        "molten_slimesteel" => .Some(.Slimesteel),
+        _ => .None,
+    }
+}
+
+// Redstone is supplied by another mod. Use the registered ID, thermals
+// and tint without inventing a bucket or taking over an existing recipe.
+priv fn bind_blast_spills(mut cat: TcCatalog, mut members: [u64; 512]) -> Option<str> needs { marrow.Data } {
+    let redstone = Set.new<u64>()
+    for tag in ["c:redstone", "forge:redstone"] {
+        let n = marrow.Data.tag_entries(marrow.TAG_KIND_FLUID, full_hash(tag), mut members)
+        if n < 0i64 || n > members.len().to_i64() { return .Some("invalid or oversized fluid tag ${tag}") }
+        for hash in members[0u64..n.to_u64()] { let _ = redstone.insert(hash) }
+    }
+    if !redstone.is_empty() {
+        let ids = match registry_names("minecraft:fluid") { .Ok(rows) => rows, .Err(err) => return .Some(err) }
+        let i = 0u64
+        while i < ids.len() {
+            let name = ids[i]
+            i += 1u64
+            let h = full_hash(name)
+            if !redstone.contains(h) || cat.fluid_by_hash.contains(h) || !content.is_strict_resource_id(name) { continue }
+            let .Some(info) = marrow.Data.fluid_info(h) else { continue }
+            if info.viscosity > 2147483647u32 || info.temp_mk == 0u32 { continue }
+            let rgb = marrow.Data.fluid_tint(h) ?? 0xB00000u32
+            let index = add_provider_fluid(mut cat, name, name, rgb, (info.temp_mk / 1000u32).to_i32(), UNIT_GEM)
+            cat.fluids[index].density = info.density
+            cat.fluids[index].viscosity = info.viscosity.to_i32()
+            cat.fluids[index].light = info.luminosity
+            cat.fluids[index].flags = 12u32 | (if info.is_gas { 2u32 } else { 0u32 })
+            cat.fluids[index].blast = .Some(.Redstone)
+        }
+    }
+    let n = marrow.Data.tag_entries(marrow.TAG_KIND_FLUID, tc_hash("spilling/exclude_blasts"), mut members)
+    if n < 0i64 || n > members.len().to_i64() { return .Some("invalid or oversized spilling/exclude_blasts tag") }
+    for hash in members[0u64..n.to_u64()] {
+        if cat.fluid_by_hash.lookup(hash) is .Some(fi) { cat.fluids[fi.to_u64()].blast = .None }
+    }
+    .None
+}
+
+@budget(max_heap_allocs: 0)
+priv fn blast_spill(cat: TcCatalog, id: u64) -> Option<SpillBlast> {
+    let fi = cat.fluid_by_hash.lookup(id)?
+    cat.fluids[fi.to_u64()].blast
+}
+
+@budget(max_heap_allocs: 0)
+pub fn SpillBlast.unit(recipe: SpillBlast) -> i64 {
+    match recipe {
+        .Magma => SPILL_UNIT * 2i64,
+        .Redstone => MB_GEM,
+        .Signalum => MB_NUGGET,
+        _ => MB_NUGGET * 2i64,
+    }
+}
+
+@derive(Copy)
+pub struct FluidBurst {
+    reach: f64
+    damage: f64
+    impulse: f64
+}
+
+// Flat terms also scale below a full dose. All seven recipes require
+// at least half a block of radius. Entity reach is twice the radius.
+pub fn SpillBlast.dose(recipe: SpillBlast, amount: i64) -> Option<FluidBurst> {
+    if amount <= 0i64 { return .None }
+    let level = amount.to_f64() / recipe.unit().to_f64()
+    let flat = std.num.min(1.0f64, level)
+    let (radius, damage, impulse) = match recipe {
+        .Magma => ((flat + level) * 0.5f64, 2.0f64 * level, flat),
+        .Redstone => (flat + level * 0.5f64, 0.0f64, -2.0f64 * level),
+        .Cinderslime => (flat + level, 3.0f64 * level, -2.0f64 * flat),
+        .Knightslime => (flat + level, 4.0f64 * level, 0.0f64),
+        .QueensSlime => (flat + level, 3.0f64 * level, flat),
+        .Signalum => (flat + level, 2.0f64 * level, -2.0f64 * flat),
+        .Slimesteel => (flat + level * 0.5f64, 0.0f64, level),
+    }
+    if radius < 0.5f64 || radius > marrow.EXPLODE_MAX_POWER.to_f64() { return .None }
+    .Some(FluidBurst { reach: radius * 2.0f64, damage, impulse })
+}
+
+// A single collision ray to the eyes is conservative when a mob is
+// partially covered. A wall never allows full force through it.
+priv fn burst_contact(burst: FluidBurst, owner: u32, id: ai.EntityId, target: marrow.EntityInfo,
+    center: marrow.Vec3d, damage_type: u64) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    if target.health <= 0.0f32 || !std.f32.is_finite(target.health) { return false }
+    let x = target.pos.x - center.x
+    let y = target.pos.y - center.y
+    let z = target.pos.z - center.z
+    let distance = std.f64.sqrt(x * x + y * y + z * z)
+    if distance >= burst.reach { return false }
+    let eye = if marrow.WorldRead.entity_eye_height(id) is .Some(h) { h.to_f64() }
+        else { (target.bb_max.y - target.bb_min.y) * 0.85f64 }
+    let up = y + eye
+    let length = std.f64.sqrt(x * x + up * up + z * z)
+    if !std.f64.is_finite(length) || length <= 0.0001f64 { return false }
+    let dir = marrow.Vec3d { x: x / length, y: up / length, z: z / length }
+    if distance > 0.0f64 {
+        if marrow.WorldRead.raycast_shapes(target.dim, center, dir, length.to_f32(), marrow.RAYCAST_COLLISION) is .Some(hit)
+            && hit.dist.to_f64() < length - 0.001f64 { return false }
+    }
+    let force = 1.0f64 - distance / burst.reach
+    let accepted = false
+    if burst.damage > 0.0f64 {
+        let damage = ((force * force + force) * 0.5f64 * burst.damage + 1.0f64).to_i32()
+        accepted = marrow.WorldWrite.apply_damage_ex(id, damage_type, damage.to_f32(), marrow.player_entity(owner), 0u32, 0u8)
+    }
+    if burst.impulse == 0.0f64 { return accepted }
+    let resistance = marrow.WorldRead.entity_attr_value(id, full_hash("minecraft:explosion_knockback_resistance")) ?? 0.0f64
+    if !std.f64.is_finite(resistance) || resistance >= 1.0f64 { return accepted }
+    let scale = force * burst.impulse * (1.0f64 - std.num.max(0.0f64, resistance))
+    let delta = marrow.Vec3d { x: dir.x * scale, y: dir.y * scale, z: dir.z * scale }
+    push_entity(id, target, delta) || accepted
+}
+
+// The host's vanilla blast cannot represent zero damage, signed impulses
+// or a separate damage ceiling. Keep blocks and fire untouched. A dose
+// succeeds only when at least one permitted living target accepts it.
+pub fn FluidBurst.release(burst: FluidBurst, owner: u32, dim: i32, center: marrow.Vec3d, projectile: bool)
+    -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    if !marrow.entity_nav_pos_valid(center) { return false }
+    let pos = BlockCoord.new(dim, floor_f64_i32(center.x), floor_f64_i32(center.y), floor_f64_i32(center.z))
+    if !mining_loaded(pos) || !marrow.WorldRead.player_may_interact(owner, dim, pos.x, pos.y, pos.z) { return false }
+    let ids = [ai.ENTITY_NULL; 64]
+    let count = combat_neighbors(dim, center, burst.reach, mut ids)
+    let source = if projectile { tc_hash("mob_explosion_ranged") } else { tc_hash("mob_explosion_melee") }
+    let accepted = false
+    for id in ids[0u64..count] {
+        let .Some(e) = permitted_living(owner, dim, id, false) else { continue }
+        if burst_contact(burst, owner, id, e, center, source) { accepted = true }
+    }
+    if !accepted { return false }
+    let fx = if burst.reach < 4.0f64 { "minecraft:explosion" } else { "minecraft:explosion_emitter" }
+    let _ = marrow.WorldWrite.spawn_particle(dim, full_hash(fx), center,
+        marrow.Vec3d { x: 0.0f64, y: 0.0f64, z: 0.0f64 }, 0.0f32, 1u32, 0u64, 0u32)
+    marrow.WorldWrite.play_sound(full_hash("minecraft:entity.generic.explode"), 0u64, dim, center, 1.0f32, 1.0f32, 0u16)
+    true
+}

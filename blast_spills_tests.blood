@@ -1,0 +1,170 @@
+namespace tinkersconstruct
+
+priv fn burst_mob(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, x: f64, y: f64, z: f64) -> ai.EntityId {
+    let id = marrow.sim_add_entity(sim, "minecraft:cow", 0i32, marrow.Vec3d { x, y, z }, 0.4f32, 1.4f32, 40.0f32)
+    marrow.sim_set_entity_flags(sim, id, marrow.ENTITY_FLAG_LIVING)
+    id
+}
+
+test "Blast spills resolve all seven dose curves, including small partial doses and signed impulses" {
+    let cat = TcCatalog.build()
+    for row in [
+        ("magma", 100i64, 2.0f64, 2.0f64, 1.0f64),
+        ("molten_slimesteel", 20i64, 3.0f64, 0.0f64, 1.0f64),
+        ("molten_cinderslime", 20i64, 4.0f64, 3.0f64, -2.0f64),
+        ("molten_queens_slime", 20i64, 4.0f64, 3.0f64, 1.0f64),
+        ("molten_knightslime", 20i64, 4.0f64, 4.0f64, 0.0f64),
+        ("molten_signalum", 10i64, 4.0f64, 2.0f64, -2.0f64),
+    ] {
+        let (path, amount, reach, damage, impulse) = row
+        let id = tc_hash(path)
+        let .Some(recipe) = blast_spill(cat, id) else { assert false; return }
+        assert spill_unit(cat, id) == amount && block_dose(cat, id)
+        let .Some(burst) = recipe.dose(amount) else { assert false; return }
+        assert burst.reach == reach && burst.damage == damage && burst.impulse == impulse
+        let .Some(half) = recipe.dose(amount / 2i64) else { assert false; return }
+        assert half.reach == reach * 0.5f64 && half.damage == damage * 0.5f64 && half.impulse == impulse * 0.5f64
+        assert recipe.dose(1i64).is_none() && recipe.dose(MAX_ITEM_FLUID_MB).is_none()
+    }
+    let redstone = SpillBlast.Redstone
+    let .Some(red) = redstone.dose(200i64) else { assert false; return }
+    assert red.reach == 4.0f64 && red.damage == 0.0f64 && red.impulse == -4.0f64
+}
+
+test "Blast spills respect registered providers, typed fluid exclusions and absent Signalum" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let red = full_hash("base:redstone")
+    let signalum = tc_hash("molten_signalum")
+    let magma = tc_hash("magma")
+    let queen = tc_hash("molten_queens_slime")
+    marrow.sim_add_named_tag(sim, marrow.TAG_KIND_ITEM, "c:redstone", [red])
+    marrow.sim_add_named_tag(sim, marrow.TAG_KIND_ITEM, "tconstruct:spilling/exclude_blasts", [queen])
+    provide { marrow.SimHost(sim) } {
+        let .Ok(before) = load_material_catalog() else { assert false; return }
+        assert spill_unit(before, signalum) == 0i64 && spill_unit(before, red) == 0i64
+        assert spill_unit(before, queen) == 20i64 && spill_unit(before, magma) == 100i64
+        let .Some(water) = marrow.vanilla_fluid_info(full_hash("minecraft:water")) else { assert false; return }
+        let info = water
+        info.bucket_item_hash = 0u64
+        info.temp_mk = 401000u32
+        marrow.sim_set_registry_ids(sim, full_hash("minecraft:fluid"), ["base:redstone"])
+        marrow.sim_set_fluid_info(sim, red, info)
+        marrow.sim_add_named_tag(sim, marrow.TAG_KIND_FLUID, "forge:redstone", [red, full_hash("lost:redstone")])
+        marrow.sim_set_registry_ids(sim, full_hash("minecraft:item"), ["base:signalum"])
+        marrow.sim_add_named_tag(sim, marrow.TAG_KIND_ITEM, "c:ingots/signalum", [full_hash("base:signalum")])
+        marrow.sim_add_named_tag(sim, marrow.TAG_KIND_FLUID, "tconstruct:spilling/exclude_blasts", [magma])
+        let .Ok(after) = load_material_catalog() else { assert false; return }
+        assert spill_unit(after, red) == 100i64 && block_dose(after, red)
+        assert spill_unit(after, signalum) == 10i64 && spill_unit(after, queen) == 20i64
+        assert spill_unit(after, magma) == 0i64 && !block_dose(after, magma)
+        let .Some(index) = after.fluid_by_hash.lookup(red) else { assert false; return }
+        assert after.fluids[index.to_u64()].temp_k == 401i32 && after.fluids[index.to_u64()].id == "base:redstone"
+        assert !after.fluid_by_hash.contains(full_hash("lost:redstone"))
+    }
+}
+
+test "Blast spills refuse failed payment and protected targets, then price one unobstructed group once" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    let center = burst_mob(sim, 8.5, 64.0, 7.5)
+    let nearby = burst_mob(sim, 10.5, 64.0, 7.5)
+    let denied = burst_mob(sim, 7.5, 64.0, 7.5)
+    let pet = burst_mob(sim, 8.5, 64.0, 8.5)
+    marrow.sim_set_entity_flags(sim, pet, marrow.ENTITY_FLAG_LIVING | marrow.ENTITY_FLAG_TAMED)
+    marrow.sim_set_player_may_interact(sim, 1u32, 0i32, 7i32, 64i32, 7i32, false)
+    provide { marrow.SimHost(sim) } {
+        let state = TcLiveState.new_boxed()
+        let v = std.Box.view_of_mut<TcLiveState>(mut state)
+        let _ = mining_equip(v[0u64].cat, "swasher", 0i32)
+        let held = sh_to_stack(v[0u64].cat, marrow.WorldRead.player_slot_get(1u32, 0u16))
+        let dose = FluidStack.new(tc_hash("molten_cinderslime"), 25i64)
+        assert spill_remaining(mut v[0u64], held, denied, dose, 1i64) == 25i64
+        let full = held
+        full.meta_id = with_tool_fluid(v[0u64].cat, held.meta_id, dose)
+        assert try_write_slot(mut v[0u64], 1u32, 0u16, full)
+        marrow.sim_set_faults(sim, marrow.SimFaultConfig.fail_next(marrow.SIM_FAULT_SET_PLAYER_SLOT, 1u16))
+        assert spill_dose(mut v[0u64], 1u32, 0u16, full, dose, 1i64, center, false) == 0u32
+        assert marrow.WorldRead.player_slot_get(1u32, 0u16).aux_val == full.meta_id.to_u64()
+        assert spill_remaining(mut v[0u64], held, center, dose, 1i64) == 5i64
+        let .Some(pulled) = marrow.WorldRead.entity_get(nearby) else { assert false; return }
+        assert pulled.vel.x < 0.0f64
+        for untouched in [denied, pet] {
+            let .Some(e) = marrow.WorldRead.entity_get(untouched) else { assert false; return }
+            assert e.vel.x == 0.0f64 && e.vel.y == 0.0f64 && e.vel.z == 0.0f64
+        }
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut host: marrow.SimState| {
+            assert host.automation.damage_ex_calls.len() == 2u64 && host.entity_combat.explosions.is_empty()
+            let total = 0.0f32
+            for hit in host.automation.damage_ex_calls.view_of() {
+                assert hit.damage_type == tc_hash("mob_explosion_melee") && hit.attacker == marrow.player_entity(1u32)
+                total += hit.amount
+            }
+            assert total == 6.0f32
+        })
+    }
+}
+
+test "Blast spills keep Slimesteel nonlethal and preserve a loaded cannon without a player owner" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    let center = burst_mob(sim, 8.5, 64.0, 7.5)
+    let nearby = burst_mob(sim, 9.5, 64.0, 7.5)
+    provide { marrow.SimHost(sim) } {
+        let state = TcLiveState.new_boxed()
+        let v = std.Box.view_of_mut<TcLiveState>(mut state)
+        let id = tc_hash("molten_slimesteel")
+        let stock = FluidStack.new(id, 20i64)
+        let n = TcNode.new(BlockCoord.new(0i32, 8i32, 64i32, 10i32), tc_hash("seared_fluid_cannon"), .Tank, 2u8, CAP_FLUID_CANNON, false, false)
+        assert n.tank.fill(id, 20i64, false) == 20i64
+        let w = TcWorld.new()
+        let ni = w.put(move n)
+        assert !fire_cannon(mut w, v[0u64].cat, ni)
+        assert w.nodes[ni].tank.total_mb() == 20i64
+        assert resolve_dose(v[0u64].cat, 0u32, center, 0i32, stock, 20i64, ai.ENTITY_NULL).is_none()
+        let _ = mining_equip(v[0u64].cat, "swasher", 0i32)
+        let held = sh_to_stack(v[0u64].cat, marrow.WorldRead.player_slot_get(1u32, 0u16))
+        assert spill_remaining(mut v[0u64], held, center, stock, 1i64) == 0i64
+        let .Some(pushed) = marrow.WorldRead.entity_get(nearby) else { assert false; return }
+        assert pushed.vel.x > 0.0f64
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut host: marrow.SimState| {
+            assert host.automation.damage_ex_calls.is_empty() && host.entity_combat.explosions.is_empty()
+        })
+    }
+}
+
+test "Blast spills consume a glass point on an authorized block hit just once and keep terrain intact" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    let mob = burst_mob(sim, 9.5, 65.0, 7.5)
+    provide { marrow.SimHost(sim) } {
+        let state = TcLiveState.new_boxed()
+        let v = std.Box.view_of_mut<TcLiveState>(mut state)
+        v[0u64].save_blocked = false
+        let id = tc_hash("molten_knightslime")
+        let hit = glass_block_hit(sim, v[0u64].cat, id)
+        hit.item_meta_id = with_tool_fluid(v[0u64].cat, hit.item_meta_id, FluidStack.new(id, 20i64))
+        let owner = hit.owner
+        hit.owner = ai.ENTITY_NULL
+        projectile_contact(mut v[0u64], hit)
+        hit.owner = owner
+        marrow.sim_set_player_may_interact(sim, 1u32, 0i32, 8i32, 65i32, 7i32, false)
+        projectile_contact(mut v[0u64], hit)
+        assert shot_state(hit.projectile) != .Some(SMASH_SPENT)
+        marrow.sim_set_player_may_interact(sim, 1u32, 0i32, 8i32, 65i32, 7i32, true)
+        projectile_contact(mut v[0u64], hit)
+        projectile_contact(mut v[0u64], hit)
+        let .Some(e) = marrow.WorldRead.entity_get(mob) else { assert false; return }
+        assert e.vel.x == 0.0f64 && e.vel.y == 0.0f64 && e.vel.z == 0.0f64
+        assert marrow.WorldRead.get_block(hit.dim, hit.bx, hit.by, hit.bz) == 600u32
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut host: marrow.SimState| {
+            assert host.entity_combat.projectiles[0u64].discarded
+            assert host.automation.damage_ex_calls.len() == 1u64 && host.entity_combat.explosions.is_empty()
+            let strike = host.automation.damage_ex_calls[0u64]
+            assert strike.damage_type == tc_hash("mob_explosion_ranged") && strike.amount == 3.0f32
+        })
+    }
+}
