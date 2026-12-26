@@ -1,6 +1,16 @@
 namespace tinkersconstruct
 
-priv const DRYING_TICKS: i32 = 6000i32
+// Saves through the original rack use 6000 for a finished slot. Keep the
+// same marker and distinguish longer elapsed times in the same signed word.
+priv const DRYING_DONE: i32 = 6000i32
+priv const DRYING_EXTENDED: i32 = 0x4000_0000i32
+priv const DRYING_MASK: i32 = DRYING_EXTENDED - 1i32
+
+@derive(Copy, Eq)
+priv struct DryingRecipe {
+    output: u64
+    ticks: i32
+}
 
 priv fn drying_rows(mut out: Vec<str>, table: ContentRows) {
     match table {
@@ -47,70 +57,72 @@ priv fn push_kitchen_items(mut out: Vec<marrow.WorldItemInstance>, n: TcNode, x:
 
 priv fn valid_drying_rack(n: TcNode) -> bool {
     if n.block_hash != tc_hash("drying_rack") || n.tank.capacity != 0i64 || n.tank.count != 0u8
-        || n.items.len() != 1u64 || n.melt_prog.len() != 1u64 || n.melt_need.len() != 1u64 { return false }
+        || n.items.len() != 1u64 || n.melt_prog.len() != 1u64 || !n.melt_need.is_empty() { return false }
     let progress = n.melt_prog[0u64]
     if n.items[0u64].is_empty() { return progress == 0i32 }
-    n.items[0u64].count == 1i32 && progress >= 0i32 && progress <= DRYING_TICKS
+    if n.items[0u64].count != 1i32 || progress < 0i32 { return false }
+    if progress <= DRYING_DONE { return true }
+    let elapsed = progress & DRYING_MASK
+    (progress & DRYING_EXTENDED) != 0i32 && elapsed >= DRYING_DONE && elapsed < DRYING_MASK
 }
 
 @budget(max_heap_allocs: 0)
 priv fn drying_comparator(n: TcNode) -> u8 {
     if n.items.is_empty() || n.items[0u64].is_empty() { return 0u8 }
-    if !n.melt_prog.is_empty() && n.melt_prog[0u64] == DRYING_TICKS { 15u8 } else { 1u8 }
+    if !n.melt_prog.is_empty() && n.melt_prog[0u64] == DRYING_DONE { 15u8 } else { 1u8 }
 }
 
-/// Resolve a single unambiguous tag when work begins and when it finishes.
-/// A named or modified item can hang on the rack without losing its components.
-priv fn drying_result(stack: TcStack) -> u64 needs { marrow.Data } {
-    if stack.is_empty() || stack.meta_id != 0u32 || stack.count != 1i32 { return 0u64 }
-    let names = [0u8; 4096]
-    let n = marrow.Data.entry_tags(marrow.TAG_KIND_ITEM, stack.item_hash, mut names)
-    if n <= 0i64 || n > names.len().to_i64() { return 0u64 }
-    let text = try { std.text.from_utf8_slice(names[0u64..n.to_u64()])? } catch { std.Malformed { .. } => return 0u64 }
-    let result = 0u64
-    let tags = text.lines()
-    for tag in tags {
-        if !tag.starts_with("tconstruct:drying/") { continue }
-        let h = match tag {
-            "tconstruct:drying/beef" => tc_hash("beef_jerky"),
-            "tconstruct:drying/chicken" => tc_hash("chicken_jerky"),
-            "tconstruct:drying/pork" => tc_hash("pork_jerky"),
-            "tconstruct:drying/mutton" => tc_hash("mutton_jerky"),
-            "tconstruct:drying/fish" => tc_hash("fish_jerky"),
-            "tconstruct:drying/monster" => tc_hash("monster_jerky"),
-            "tconstruct:drying/skyslime" => tc_hash("skyslime_jerky"),
-            "tconstruct:drying/ichor" => tc_hash("ichor_jerky"),
-            _ => 0u64,
+// Every input has at most one product. Preserve conflicts in the index so
+// a third tag cannot accidentally resolve an ambiguity between the first two.
+priv fn load_drying_recipes(mut outputs: Map<u64, u64>) -> Option<str> needs { marrow.Data } {
+    let members = [0u64; 512]
+    for family in ["beef", "chicken", "pork", "mutton", "fish", "monster",
+        "earthslime", "skyslime", "ichor", "enderslime", "magma", "sapling"] {
+        let count = match item_tag_override("drying/${family}", mut members) {
+            .Err(reason) => return .Some(reason.clone()),
+            .Ok(.None) => continue,
+            .Ok(.Some(n)) => n,
         }
-        if h == 0u64 { continue }
-        if result != 0u64 && result != h { return 0u64 }
-        result = h
+        let product = if family == "sapling" { full_hash("minecraft:dead_bush") } else { tc_hash("${family}_jerky") }
+        for item in members[0u64..count] {
+            let prior = outputs.lookup(item)
+            if item == product || (prior.is_some() && prior != .Some(product)) {
+                outputs.insert(item, 0u64)
+            } else {
+                outputs.insert(item, product)
+            }
+        }
     }
-    if result == stack.item_hash { 0u64 } else { result }
+    .None
 }
 
-/// A completed slot remains terminal until a player takes the result. The
-/// transient duration cache is reconstructed from live item tags on load.
-priv fn dry_one(mut n: TcNode) -> bool needs { marrow.Data } {
-    if n.items[0u64].is_empty() || n.melt_prog[0u64] == DRYING_TICKS || n.melt_need[0u64] < 0i32 { return false }
-    let next = n.melt_prog[0u64] + 1i32
-    if n.melt_need[0u64] == 0i32 || next == DRYING_TICKS {
-        let output = drying_result(n.items[0u64])
-        if output == 0u64 { n.melt_need[0u64] = -1i32; return false }
-        n.melt_need[0u64] = DRYING_TICKS
-        if next == DRYING_TICKS {
-            n.items[0u64] = TcStack.new(output, 0u32, 64u16, 1i32)
-            n.state_dirty = true
-        }
+@budget(max_heap_allocs: 0)
+priv fn drying_recipe(outputs: Map<u64, u64>, cfg: TcConfig, stack: TcStack) -> Option<DryingRecipe> {
+    if stack.is_empty() || stack.meta_id != 0u32 || stack.count != 1i32 { return .None }
+    let .Some(output) = outputs.lookup(stack.item_hash) else { return .None }
+    if output == 0u64 { return .None }
+    let ticks = if output == full_hash("minecraft:dead_bush") { cfg.drying_sapling_ticks } else { cfg.drying_jerky_ticks }
+    if ticks <= 0i32 { return .None }
+    .Some(DryingRecipe { output, ticks })
+}
+
+priv fn dry_one(mut n: TcNode, outputs: Map<u64, u64>, cfg: TcConfig) -> bool needs { marrow.WorldRead } {
+    if n.melt_prog[0u64] == DRYING_DONE { return false }
+    let .Some(recipe) = drying_recipe(outputs, cfg, n.items[0u64]) else { return false }
+    if !mining_loaded(n.pos) { return false }
+    let next = (n.melt_prog[0u64] & DRYING_MASK) + 1i32
+    if next >= recipe.ticks {
+        n.items[0u64] = TcStack.new(recipe.output, 0u32, 64u16, 1i32)
+        n.melt_prog[0u64] = DRYING_DONE
+        n.state_dirty = true
+    } else {
+        n.melt_prog[0u64] = if next < DRYING_DONE { next } else { next | DRYING_EXTENDED }
     }
-    n.melt_prog[0u64] = next
     true
 }
 
-priv fn tick_drying_rack(mut st: TcLiveState, ni: u64) needs { marrow.WorldRead, marrow.Data } {
-    if st.world.nodes[ni].items[0u64].is_empty() || st.world.nodes[ni].melt_need[0u64] < 0i32
-        || st.world.nodes[ni].melt_prog[0u64] == DRYING_TICKS { return }
-    if mining_loaded(st.world.nodes[ni].pos) && dry_one(mut st.world.nodes[ni]) { st.world.revision += 1u64 }
+priv fn tick_drying_rack(mut st: TcLiveState, ni: u64) needs { marrow.WorldRead } {
+    if dry_one(mut st.world.nodes[ni], st.cat.drying_outputs, st.cfg) { st.world.revision += 1u64 }
 }
 
 priv fn use_drying_rack(mut st: TcLiveState, ni: u64, ev: marrow.EventContext, slot: u16, held: TcStack) needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Save } {
@@ -128,7 +140,6 @@ priv fn use_drying_rack(mut st: TcLiveState, ni: u64, ev: marrow.EventContext, s
         st.world.nodes[ni].items[0u64] = TcStack.empty()
     }
     st.world.nodes[ni].melt_prog[0u64] = 0i32
-    st.world.nodes[ni].melt_need[0u64] = 0i32
     st.world.nodes[ni].state_dirty = true
     st.world.revision += 1u64
     marrow.Save.mark_dirty()

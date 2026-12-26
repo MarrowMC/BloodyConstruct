@@ -4,15 +4,19 @@ test "Drying rack uses pack item tags, saves elapsed time and never cooks a fini
     let sim = marrow.sim_new()
     defer marrow.sim_close(move sim)
     let fish = full_hash("river:trout")
+    marrow.sim_set_chunk_loaded(sim, 0i32, 0i32, 0i32, true)
     marrow.sim_add_named_tag(sim, marrow.TAG_KIND_ITEM, "tconstruct:drying/fish", [fish])
     marrow.sim_add_named_tag(sim, marrow.TAG_KIND_ITEM, "tconstruct:drying/monster", [tc_hash("fish_jerky")])
     provide { marrow.SimHost(sim) } {
+        let recipes = Map.new<u64, u64>()
+        assert load_drying_recipes(mut recipes).is_none()
+        let cfg = TcConfig.defaults()
         let p = BlockCoord.new(0i32, 8i32, 64i32, 8i32)
         let n = TcNode.new(p, tc_hash("drying_rack"), .DryingRack, 2u8, 0i64, false, false)
         assert node_comparator(n) == 0u8
         n.items[0u64] = TcStack.new(fish, 0u32, 64u16, 1i32)
         let elapsed = 0i32
-        while elapsed < 3000i32 { assert dry_one(mut n); elapsed += 1i32 }
+        while elapsed < 3000i32 { assert dry_one(mut n, recipes, cfg); elapsed += 1i32 }
         assert node_comparator(n) == 1u8
         let world = TcWorld.new()
         let _ = world.put(move n)
@@ -20,13 +24,20 @@ test "Drying rack uses pack item tags, saves elapsed time and never cooks a fini
         let .Some(saved) = decode_world_save(raw.view_of()) else { assert false; return }
         assert saved.world.nodes[0u64].kind == .DryingRack
         assert saved.world.nodes[0u64].melt_prog[0u64] == 3000i32
-        while elapsed < 5999i32 { assert dry_one(mut saved.world.nodes[0u64]); elapsed += 1i32 }
+        while elapsed < 5999i32 { assert dry_one(mut saved.world.nodes[0u64], recipes, cfg); elapsed += 1i32 }
         assert saved.world.nodes[0u64].items[0u64].item_hash == fish
-        assert dry_one(mut saved.world.nodes[0u64])
-        assert !dry_one(mut saved.world.nodes[0u64])
+        assert saved.world.nodes[0u64].melt_prog[0u64] == 5999i32
+        assert dry_one(mut saved.world.nodes[0u64], recipes, cfg)
+        assert saved.world.nodes[0u64].melt_prog[0u64] == 6000i32
+        assert !dry_one(mut saved.world.nodes[0u64], recipes, cfg)
         assert node_comparator(saved.world.nodes[0u64]) == 15u8
         assert saved.world.nodes[0u64].items[0u64] == TcStack.new(tc_hash("fish_jerky"), 0u32, 64u16, 1i32)
-        saved.world.nodes[0u64].melt_prog[0u64] = DRYING_TICKS + 1i32
+        let finished = encode_world_save(saved.world, Vec.new<(u32, Vec<u8>)>())
+        let .Some(reopened) = decode_world_save(finished.view_of()) else { assert false; return }
+        cfg.drying_jerky_ticks = 9000i32
+        assert !dry_one(mut reopened.world.nodes[0u64], recipes, cfg)
+        assert node_comparator(reopened.world.nodes[0u64]) == 15u8
+        saved.world.nodes[0u64].melt_prog[0u64] = DRYING_DONE + 1i32
         assert encode_world_save(saved.world, Vec.new<(u32, Vec<u8>)>()).is_empty()
     }
 }
@@ -39,17 +50,108 @@ test "Drying rack leaves displays, conflicting tags and component-bearing items 
     marrow.sim_add_named_tag(sim, marrow.TAG_KIND_ITEM, "tconstruct:drying/beef", [meat, beef])
     marrow.sim_add_named_tag(sim, marrow.TAG_KIND_ITEM, "tconstruct:drying/pork", [meat])
     provide { marrow.SimHost(sim) } {
-        assert drying_result(TcStack.new(beef, 0u32, 64u16, 1i32)) == tc_hash("beef_jerky")
-        assert drying_result(TcStack.new(meat, 0u32, 64u16, 1i32)) == 0u64
-        assert drying_result(TcStack.new(beef, 1u32, 64u16, 1i32)) == 0u64
+        let recipes = Map.new<u64, u64>()
+        assert load_drying_recipes(mut recipes).is_none()
+        let cfg = TcConfig.defaults()
+        assert drying_recipe(recipes, cfg, TcStack.new(beef, 0u32, 64u16, 1i32))
+            == .Some(DryingRecipe { output: tc_hash("beef_jerky"), ticks: 6000i32 })
+        assert drying_recipe(recipes, cfg, TcStack.new(meat, 0u32, 64u16, 1i32)).is_none()
+        assert drying_recipe(recipes, cfg, TcStack.new(beef, 1u32, 64u16, 1i32)).is_none()
         let n = TcNode.new(BlockCoord.new(0i32, 8i32, 64i32, 8i32), tc_hash("drying_rack"), .DryingRack, 2u8, 0i64, false, false)
         let display = TcStack.new(tc_hash("chisel"), 0u32, 1u16, 1i32)
         n.items[0u64] = display
-        assert !dry_one(mut n) && n.melt_prog[0u64] == 0i32
+        assert !dry_one(mut n, recipes, cfg) && n.melt_prog[0u64] == 0i32
         assert n.items[0u64] == display
         let items = Vec.new<marrow.WorldItemInstance>()
         push_kitchen_items(mut items, n, 0.0f64, 1.0f64, 0.0f64)
         assert items.len() == 1u64 && items[0u64].item_hash == display.item_hash
+    }
+}
+
+test "Drying rack saves a sapling at the original completion marker and dries it at 7200 ticks" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let sapling = full_hash("forest:pine_sapling")
+    marrow.sim_set_chunk_loaded(sim, 0i32, 0i32, 0i32, true)
+    marrow.sim_add_named_tag(sim, marrow.TAG_KIND_ITEM, "tconstruct:drying/sapling", [sapling])
+    provide { marrow.SimHost(sim) } {
+        let recipes = Map.new<u64, u64>()
+        assert load_drying_recipes(mut recipes).is_none()
+        let cfg = TcConfig.defaults()
+        let n = TcNode.new(BlockCoord.new(0i32, 8i32, 64i32, 8i32), tc_hash("drying_rack"), .DryingRack, 2u8, 0i64, false, false)
+        n.items[0u64] = TcStack.new(sapling, 0u32, 64u16, 1i32)
+        let elapsed = 0i32
+        while elapsed < 5999i32 { assert dry_one(mut n, recipes, cfg); elapsed += 1i32 }
+        assert n.melt_prog[0u64] == 5999i32
+        assert dry_one(mut n, recipes, cfg)
+        assert n.items[0u64].item_hash == sapling && node_comparator(n) == 1u8
+        let world = TcWorld.new()
+        let _ = world.put(move n)
+        let raw = encode_world_save(world, Vec.new<(u32, Vec<u8>)>())
+        let .Some(saved) = decode_world_save(raw.view_of()) else { assert false; return }
+        assert saved.world.nodes[0u64].melt_prog[0u64] == (6000i32 | DRYING_EXTENDED)
+        assert node_comparator(saved.world.nodes[0u64]) == 1u8
+        elapsed = 6000i32
+        while elapsed < 7199i32 { assert dry_one(mut saved.world.nodes[0u64], recipes, cfg); elapsed += 1i32 }
+        assert saved.world.nodes[0u64].items[0u64].item_hash == sapling
+        assert dry_one(mut saved.world.nodes[0u64], recipes, cfg)
+        assert saved.world.nodes[0u64].items[0u64] == TcStack.new(full_hash("minecraft:dead_bush"), 0u32, 64u16, 1i32)
+        assert node_comparator(saved.world.nodes[0u64]) == 15u8
+        saved.world.nodes[0u64].melt_prog[0u64] = 5999i32 | DRYING_EXTENDED
+        assert encode_world_save(saved.world, Vec.new<(u32, Vec<u8>)>()).is_empty()
+    }
+}
+
+test "Drying rack resolves all slime foods and the Echo forecast changes with the active timers" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    let families = [("earthslime", "minecraft:slime_ball", 6u16), ("skyslime", "tconstruct:sky_slime_ball", 6u16),
+        ("ichor", "tconstruct:ichor_slime_ball", 4u16), ("enderslime", "tconstruct:ender_slime_ball", 7u16),
+        ("magma", "minecraft:magma_cream", 7u16)]
+    for row in families {
+        marrow.sim_add_named_tag(sim, marrow.TAG_KIND_ITEM, "tconstruct:drying/${row.0}", [full_hash(row.1)])
+    }
+    let raw = build_content_defs()
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        defer reset_live_state()
+        on_init()
+        on_world_load()
+        let .Some(lease) = hk_claim() else { assert false; return }
+        let live = std.Box.view_of_mut<TcLiveState>(mut lease.value)
+        let .Ok(reader) = guide_reader(live[0u64].cat, live[0u64].cfg) else { assert false; return }
+        reader.search("drying rack jerky")
+        let .Some(hit) = reader.result(0u64) else { assert false; return }
+        assert hit.title == "Drying Rack" && hit.summary.contains("5 minutes") && hit.summary.contains("6 minutes")
+        live[0u64].guide.search.push(move reader)
+        marrow.state_release<std.Box<TcLiveState>>(move lease)
+        let cfg = TcConfig.defaults()
+        cfg.drying_sapling_ticks = -1i32
+        cfg.drying_jerky_ticks = 2i32
+        save_tc_config(cfg)
+        on_config_reload()
+        let .Some(after) = hk_claim() else { assert false; return }
+        defer marrow.state_release<std.Box<TcLiveState>>(move after)
+        let fresh = std.Box.view_of<TcLiveState>(after.value)
+        assert fresh[0u64].guide.search.is_empty() && fresh[0u64].cfg.drying_sapling_ticks == 0i32
+        let .Ok(updated) = guide_reader(fresh[0u64].cat, fresh[0u64].cfg) else { assert false; return }
+        updated.search("drying rack jerky")
+        let .Some(page) = updated.result(0u64) else { assert false; return }
+        assert page.summary.contains("2 ticks") && page.summary.contains("disabled")
+        for row in families {
+            let input = full_hash(row.1)
+            let result = tc_hash("${row.0}_jerky")
+            let .Some(food) = content.find_item(raw.view_of(), result) else { assert false; return }
+            assert food.category == content.ITEM_FOOD && food.nutrition == row.2 && food.max_stack == 64u16
+            if row.0 != "ichor" { assert food.saturation == 1.0f32 }
+            let rack = TcNode.new(BlockCoord.new(0i32, 8i32, 64i32, 8i32), tc_hash("drying_rack"), .DryingRack, 2u8, 0i64, false, false)
+            rack.items[0u64] = TcStack.new(input, 0u32, 64u16, 1i32)
+            assert dry_one(mut rack, fresh[0u64].cat.drying_outputs, fresh[0u64].cfg)
+            assert rack.items[0u64].item_hash == input
+            assert dry_one(mut rack, fresh[0u64].cat.drying_outputs, fresh[0u64].cfg)
+            assert rack.items[0u64].item_hash == result && node_comparator(rack) == 15u8
+        }
     }
 }
 
@@ -97,5 +199,19 @@ test "Drying rack rejects unpaid transfers and pauses in unloaded chunks" {
         assert info[0u64].world.nodes[ni].items[0u64].is_empty()
         assert info[0u64].world.nodes[ni].melt_prog[0u64] == 0i32
         marrow.state_release<std.Box<TcLiveState>>(move after)
+        // A new portion starts from zero, even after a partial pickup.
+        marrow.Save.cfg_set("tinkersconstruct.drying_jerky_ticks", "2")
+        on_config_reload()
+        on_block_interact()
+        let .Some(rehung) = hk_claim() else { assert false; return }
+        let active = std.Box.view_of_mut<TcLiveState>(mut rehung.value)
+        tick_drying_rack(mut active[0u64], ni)
+        assert active[0u64].world.nodes[ni].items[0u64] == portion
+        tick_drying_rack(mut active[0u64], ni)
+        assert node_comparator(active[0u64].world.nodes[ni]) == 15u8
+        marrow.state_release<std.Box<TcLiveState>>(move rehung)
+        on_block_interact()
+        let meal = marrow.WorldRead.player_slot_get(1u32, 0u16)
+        assert meal.key.bits == tc_hash("beef_jerky") && meal.amount == 1i64
     }
 }
