@@ -1,0 +1,86 @@
+namespace tinkersconstruct
+
+// A permanent armor bonus is also the metal core marker in the native loot
+// tables. When the host refuses the attribute the slime keeps ordinary loot.
+priv fn equip_slime(ev: marrow.EntitySpawnEvent, mob: ai.EntityId)
+    needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite } {
+    let .Some(lease) = hk_claim() else { return }
+    defer marrow.state_release<std.Box<TcLiveState>>(move lease)
+    let live = std.Box.view_of_mut<TcLiveState>(mut lease.value)
+    let clay = ev.entity_type_hash == tc_hash("terracube")
+    let difficulty = marrow.spawn_event_special_multiplier(ev)
+    let metal_chance = live[0u64].cfg.metal_slime_chance.to_f32() / 100.0f32
+    let helmet_chance = live[0u64].cfg.slime_helmet_chance.to_f32() / 100.0f32 * difficulty
+    let rng = rng_next(mut live[0u64].world.rng)
+    // Keep both draws independent of slot contents, material pools and each other.
+    let metal = !clay && rng_fraction(mut rng) < metal_chance
+    let helmet = rng_fraction(mut rng) < helmet_chance
+    if metal && marrow.WorldRead.entity_details(mob) is .Some(details) && details.cube_size > 0u8 {
+        let _ = marrow.WorldWrite.entity_attr_modifier_set(mob, full_hash("minecraft:armor"),
+            "tconstruct:metal_core", details.cube_size.to_f64(), marrow.ATTR_OP_ADD_VALUE, true)
+    }
+    // The reference gives small armored slimes four times the protection
+    // from their core and any helmet, including gear supplied by a pack.
+    for attr in ["minecraft:armor", "minecraft:armor_toughness", "minecraft:knockback_resistance"] {
+        let _ = marrow.WorldWrite.entity_attr_modifier_set(mob, full_hash(attr),
+            "tconstruct:slime_armor", 3.0f64, marrow.ATTR_OP_ADD_MULTIPLIED_TOTAL, true)
+    }
+    if !helmet { return }
+    let .Some(slots) = spawn_slots(mob, ev.entity_type_hash) else { return }
+    if slots.head != 0u64 { return }
+    let stack = if clay { terracube_helmet(ev.dim, difficulty, mut rng) }
+        else { slime_helmet(live[0u64].cat, ev.entity_type_hash == tc_hash("sky_slime"), difficulty, mut rng) }
+    if stack.item_hash == 0u64 { return }
+    let _ = marrow.WorldWrite.entity_equip_set(mob, marrow.ENTITY_ARMOR_HEAD, stack.item_hash, stack.meta_id, 1u32)
+}
+
+priv fn terracube_helmet(dim: i32, difficulty: f32, mut rng: u64) -> TcStack needs { marrow.WorldWrite } {
+    let tier = rng_next(mut rng) % 3u64
+    let upgrades = 3u8
+    while upgrades > 0u8 {
+        if rng_fraction(mut rng) < 0.25f32 { tier += 1u64 }
+        upgrades -= 1u8
+    }
+    let helmets = ["minecraft:leather_helmet", "minecraft:golden_helmet", "minecraft:chainmail_helmet",
+        "minecraft:iron_helmet", "minecraft:diamond_helmet", "minecraft:turtle_helmet"]
+    let hat = TcStack.new(full_hash(helmets[tier]), 0u32, 1u16, 1i32)
+    if rng_fraction(mut rng) < 0.5f32 * difficulty {
+        let level = 5i32 + (rng_next(mut rng) % (1u64 + (17.0f32 * difficulty).to_u64())).to_i32()
+        let result = marrow.WorldWrite.enchant_item_random(dim, stack_to_sh(hat), level,
+            full_hash("minecraft:on_mob_spawn_equipment"), rng_next(mut rng))
+        if result.key.bits == hat.item_hash && result.amount == 1i64 && result.aux_val < META_INVALID.to_u64() {
+            hat.meta_id = result.aux_val.to_u32()
+        }
+    }
+    hat
+}
+
+priv fn slime_helmet(cat: TcCatalog, sky: bool, difficulty: f32, mut rng: u64) -> TcStack needs { marrow.WorldWrite } {
+    let plate = rng_fraction(mut rng) < 0.35f32 * difficulty
+    let name = if plate { "plate_helmet" } else { "travelers_helmet" }
+    let .Some(ti) = cat.tool_by_hash.lookup(tc_hash(name)) else { return TcStack.empty() }
+    let tool = cat.tools[ti.to_u64()]
+    if tool.access != DesignAccess.open() || tool.replaced_parts.is_some() { return TcStack.empty() }
+    let .Some(shell) = cat.material_index(if sky { "steel" } else { "knightmetal" }) else { return TcStack.empty() }
+    let mat = cat.materials[shell.to_u64()]
+    if (mat.flags & MATERIAL_NO_LOOT) != 0u32 || (mat.stat_mask & 64u32) == 0u32 { return TcStack.empty() }
+    let pool = if plate { cat.spawn_equipment.maille.view_of() } else { cat.spawn_equipment.cuirass.view_of() }
+    if pool.len() == 0u64 { return TcStack.empty() }
+    let lining = pool[rng_next(mut rng) % pool.len()]
+    let td = ToolData.from_mats([shell, lining, IDX_NONE_U16, IDX_NONE_U16, IDX_NONE_U16], 2u8)
+    let stats = compute_tool_stats(cat, ti, td)
+    let defenses = [cat.m_melee_protection, cat.m_projectile_protection, cat.m_fire_protection,
+        cat.m_magic_protection, cat.m_blast_protection]
+    while td.used_def < stats.free_def && rng_fraction(mut rng) <= 0.5f32 * difficulty {
+        let choice = defenses[rng_next(mut rng) % defenses.len()]
+        if !tool_add_mod(mut td, choice, 1u8) { break }
+        spend_slot(mut td, SLOT_DEFENSE, 1u8)
+    }
+    if stats.free_upg > 0i16 && rng_fraction(mut rng) < 0.5f32 * difficulty {
+        let gem = if rng_next(mut rng) % 2u64 == 0u64 { cat.m_diamond } else { cat.m_emerald }
+        if tool_add_mod(mut td, gem, 1u8) { spend_slot(mut td, SLOT_UPGRADE, 1u8) }
+    }
+    let mid = intern_tool_meta(cat, ti, td)
+    if mid == 0u32 || mid == META_INVALID { return TcStack.empty() }
+    TcStack.new(tool.item_hash, mid, 1u16, 1i32)
+}
