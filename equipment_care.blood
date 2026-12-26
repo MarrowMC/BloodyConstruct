@@ -371,19 +371,50 @@ priv fn inventory_turn(now: u64, pid: u32) -> bool {
 }
 
 priv fn tick_inventory(mut st: TcLiveState, player: u64) needs { marrow.WorldRead, marrow.WorldWrite } {
-    update_inventory(mut st, player, 0u64)
+    update_inventory(mut st, player, 0u64, [MOSS_MISS; 41])
 }
 
-// A nonzero mask selects only due Overburn slots. A different item or
+// Both schedules feed the same edit. A full visit handles its own tick.
+priv fn tick_passive_equipment(mut st: TcLiveState) needs { marrow.WorldRead, marrow.WorldWrite } {
+    if st.save_blocked { return }
+    let now = st.server_tick
+    let heat = now % 5u64 == 0u64
+    let player = 0u64
+    while player < st.players.len() {
+        let slots = st.players[player].moss_slots
+        if (heat || slots != 0u64) && !inventory_turn(now, st.players[player].pid) {
+            let rolls = [MOSS_MISS; 41]
+            let limit = st.players[player].moss_limit
+            let mask = moss_candidates(slots, limit, mut rolls, mut st.world.rng)
+            if heat {
+                let i = 0u64
+                while i < 6u64 {
+                    let burning = st.players[player].burn_slots[i]
+                    if burning != 0u64 && now % burn_interval(i.to_u8() + 1u8) == 0u64 { mask |= burning }
+                    i += 1u64
+                }
+            }
+            if mask != 0u64 { update_inventory(mut st, player, mask, rolls) }
+        }
+        player += 1u64
+    }
+}
+
+// A nonzero mask selects only due Moss and Overburn slots. A different item or
 // patch waits for the next regular visit, including its advancement check.
-priv fn update_inventory(mut st: TcLiveState, player: u64, mask: u64) needs { marrow.WorldRead, marrow.WorldWrite } {
+priv fn update_inventory(mut st: TcLiveState, player: u64, mask: u64, rolls: [u16; 41]) needs { marrow.WorldRead, marrow.WorldWrite } {
     if st.save_blocked || player >= st.players.len() { return }
     let full = mask == 0u64
-    if full { st.players[player].burn_slots = [0u64; 6] }
+    if full {
+        st.players[player].burn_slots = [0u64; 6]
+        st.players[player].moss_slots = 0u64
+        st.players[player].moss_limit = 0u16
+    }
     let pid = st.players[player].pid
     let .Some(v) = marrow.WorldRead.player_vitals(pid) else { return }
     if v.health <= 0.0f32 || v.game_mode == marrow.GAME_MODE_SPECTATOR || (v.flags & marrow.PLAYER_FLAG_DEAD) != 0u32 { return }
     let using = (v.flags & marrow.PLAYER_FLAG_USING_ITEM) != 0u32
+    let idle = !using && (v.flags & marrow.PLAYER_FLAG_SWINGING) == 0u32 && v.game_mode != marrow.GAME_MODE_CREATIVE
     let selected = if using { marrow.WorldRead.player_selected_slot(pid.to_u64()) } else { 0u32 }
     let slot = 0u16
     while slot <= HK_OFFHAND_SLOT {
@@ -395,36 +426,68 @@ priv fn update_inventory(mut st: TcLiveState, player: u64, mask: u64) needs { ma
         if full { st.players[player].seen[index.to_u64()] = 0u64 }
         let raw = marrow.WorldRead.player_slot_get(pid, index)
         if raw.amount != 1i64 || raw.aux_val == 0u64 || raw.aux_val >= META_INVALID.to_u64() { continue }
-        let .Some(ti) = st.cat.tool_by_hash.lookup(raw.key.bits) else { continue }
-        let revision = (ti.to_u64() << 32u32) | raw.aux_val
+        let ammo = bundle_projectile(raw.key.bits)
+        let .Some(ti) = st.cat.tool_by_hash.lookup(if ammo != 0u64 { ammo } else { raw.key.bits }) else { continue }
+        let base = (ti.to_u64() << 32u32) | (if ammo != 0u64 { 1u64 << 63u32 } else { 0u64 })
+        let revision = base | raw.aux_val
         if !full && revision != previous { continue }
         let stack = sh_to_stack(st.cat, raw)
-        if !current_hand(st, pid, index, stack) || (st.cat.tools[ti.to_u64()].flags & 64u32) != 0u32 { continue }
+        if !current_hand(st, pid, index, stack) { continue }
+        if ammo != 0u64 {
+            let .Some(bundle) = load_bundle(st.cat, stack) else { continue }
+            if bundle.shots <= 0i32 || bundle.shots >= bundle.limit.shots { continue }
+            let rank = tool_mod_level(st.cat, ti, bundle.td, st.cat.m_moss)
+            if rank == 0u8 { continue }
+            if full {
+                st.players[player].seen[index.to_u64()] = revision
+                index_moss(mut st.players[player], bit, rank, true)
+            }
+            if !idle { continue }
+            let roll = if full { moss_roll(mut st.world.rng) } else { rolls[index.to_u64()] }
+            if !moss_grows(pid, rank, true, roll) { continue }
+            let count = bundle.shots + 1i32
+            let meta = set_bundle_count(st.cat, bundle, count)
+            if commit_tool_edit(mut st, pid, index, stack, meta) {
+                st.players[player].seen[index.to_u64()] = base | meta.to_u64()
+                if count == bundle.limit.shots { st.players[player].moss_slots &= ~bit }
+            }
+            continue
+        }
+        if (st.cat.tools[ti.to_u64()].flags & 64u32) != 0u32 { continue }
         let td = read_tool_meta(st.cat, ti, stack.meta_id)
         if td.unreadable || tool_has_missing_ids(td) { continue }
         if full && (revision == previous || equipment_criteria(st.cat, pid, stack, ti, td)) {
             st.players[player].seen[index.to_u64()] = revision
         }
-        if td.broken { continue }
-        let ranks = [0u8; 3]
-        modifier_ranks(st.cat, ti, td, [st.cat.m_overgrowth, st.cat.m_overburn, st.cat.m_overworked], mut ranks)
-        let burn = std.num.min(6u8, ranks[1u64])
+        let ranks = [0u8; 4]
+        modifier_ranks(st.cat, ti, td, [st.cat.m_overgrowth, st.cat.m_overburn, st.cat.m_overworked, st.cat.m_moss], mut ranks)
+        let armor = st.cat.tools[ti.to_u64()].armor_slot
+        let moss = ranks[3u64]
+        let eligible = moss > 0u8 && td.damage > 0i32 && (armor == 0u8 || index == 40u16 - armor.to_u16())
+        if full && eligible { index_moss(mut st.players[player], bit, moss, false) }
+        let burn = if td.broken { 0u8 } else { std.num.min(6u8, ranks[1u64]) }
         if burn > 0u8 {
             if full { st.players[player].burn_slots[burn.to_u64() - 1u64] |= bit }
             if st.server_tick % burn_interval(burn) != 0u64 { burn = 0u8 }
         }
         if using && (index == HK_OFFHAND_SLOT || index.to_u32() == selected) { continue }
-        let growth = if full { ranks[0u64] } else { 0u8 }
+        let growth = if full && !td.broken { ranks[0u64] } else { 0u8 }
         let rng = st.world.rng
-        if !regrow_coating(st.cat, ti, mut td, pid, growth, burn, ranks[2u64], mut rng) {
+        let changed = false
+        if eligible && (armor != 0u8 || idle) {
+            let roll = if full { moss_roll(mut rng) } else { rolls[index.to_u64()] }
+            if moss_grows(pid, moss, false, roll) { changed = repair_tool(st.cat, ti, mut td, 1i32) > 0i32 }
+        }
+        if !regrow_coating(st.cat, ti, mut td, pid, growth, burn, ranks[2u64], mut rng) && !changed {
             st.world.rng = rng
             continue
         }
         let meta = intern_tool_meta(st.cat, ti, td)
         if commit_tool_edit(mut st, pid, index, stack, meta) {
             st.world.rng = rng
+            if td.damage == 0i32 { st.players[player].moss_slots &= ~bit }
             if st.players[player].seen[index.to_u64()] == revision {
-                st.players[player].seen[index.to_u64()] = (ti.to_u64() << 32u32) | meta.to_u64()
+                st.players[player].seen[index.to_u64()] = base | meta.to_u64()
             }
         }
     }
