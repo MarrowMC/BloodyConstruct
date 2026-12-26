@@ -18,6 +18,7 @@ pub const MAX_TOOL_NAME_BYTES: u64 = 48u64
 pub const OVERSLIME_BAR_RGB: u32 = 0x71AC63u32
 
 /// Decoded modular tool state stored under `KEY_TC_TOOL`.
+@derive(Eq)
 pub struct ToolData {
     /// Material indices into `TcCatalog.materials` (`IDX_NONE_U16` when unused).
     pub mats: [u16; 5]
@@ -297,6 +298,14 @@ pub fn tool_cat_mask(cat: TcCatalog, tool_idx: u16) -> u8 {
     m
 }
 
+// Keep enough room in the signed counter to record every slot that we offer.
+// A valid legacy bonus may be at either edge of the wire format.
+@budget(max_heap_allocs: 0)
+priv fn available_slots(free: i32, used: i16) -> i16 {
+    let room = 32767i32 - std.num.max(0i32, used.to_i32())
+    std.num.clamp(free, -32768i32, room).to_i16()
+}
+
 priv fn apply_one_mod_boosts(
     cat: TcCatalog,
     mod_idx: u16,
@@ -307,9 +316,9 @@ priv fn apply_one_mod_boosts(
     mut pct: [i64; 12],
     mut mul: [i64; 12],
     mut tier: u8,
-    mut su: i16,
-    mut sa: i16,
-    mut sd: i16,
+    mut su: i32,
+    mut sa: i32,
+    mut sd: i32,
     mut vis: u32,
 ) {
     if mod_idx.to_u64() >= cat.modifiers.len() || eff_lvl_x100 <= 0i32 { return }
@@ -319,9 +328,9 @@ priv fn apply_one_mod_boosts(
         vis = vis | (1u32 << (vi - 1u8).to_u32())
     }
     if cat.modifiers[mu].tier_set > tier { tier = cat.modifiers[mu].tier_set }
-    su += (cat.modifiers[mu].add_upg.to_i32() * whole_lvl).to_i16()
-    sa += (cat.modifiers[mu].add_abl.to_i32() * whole_lvl).to_i16()
-    sd += (cat.modifiers[mu].add_def.to_i32() * whole_lvl).to_i16()
+    su += cat.modifiers[mu].add_upg.to_i32() * whole_lvl
+    sa += cat.modifiers[mu].add_abl.to_i32() * whole_lvl
+    sd += cat.modifiers[mu].add_def.to_i32() * whole_lvl
     let off: u64 = cat.modifiers[mu].boost_off.to_u64()
     let len: u64 = cat.modifiers[mu].boost_len.to_u64()
     let k: u64 = 0u64
@@ -463,10 +472,10 @@ pub fn compute_tool_stats(cat: TcCatalog, tool_idx: u16, td: ToolData) -> ToolSt
     mul[2u64] = (mul[2u64] * cat.tools[ti].mul_aspd.to_i64()) / 100i64
     mul[3u64] = (mul[3u64] * cat.tools[ti].mul_mspd.to_i64()) / 100i64
 
-    let su: i16 = cat.tools[ti].slot_upg + td.bonus_upg - td.used_upg
-    let sa: i16 = cat.tools[ti].slot_abl + td.bonus_abl - td.used_abl
-    let sd: i16 = cat.tools[ti].slot_def + td.bonus_def - td.used_def
-    let ss: i16 = cat.tools[ti].slot_soul + td.bonus_soul - td.used_soul
+    let su = cat.tools[ti].slot_upg.to_i32() + td.bonus_upg.to_i32() - td.used_upg.to_i32()
+    let sa = cat.tools[ti].slot_abl.to_i32() + td.bonus_abl.to_i32() - td.used_abl.to_i32()
+    let sd = cat.tools[ti].slot_def.to_i32() + td.bonus_def.to_i32() - td.used_def.to_i32()
+    let ss = cat.tools[ti].slot_soul.to_i32() + td.bonus_soul.to_i32() - td.used_soul.to_i32()
     let vis: u32 = 0u32
 
     // Innate tool traits
@@ -560,7 +569,10 @@ pub fn compute_tool_stats(cat: TcCatalog, tool_idx: u16, td: ToolData) -> ToolSt
         block_x100: cat.tools[ti].base_blk,
         reach_x100: std.num.clamp(fin[11u64], 0i64, 1_600i64).to_i32(),
         overslime_cap: os_cap,
-        free_upg: su, free_abl: sa, free_def: sd, free_soul: ss,
+        free_upg: available_slots(su, td.used_upg),
+        free_abl: available_slots(sa, td.used_abl),
+        free_def: available_slots(sd, td.used_def),
+        free_soul: available_slots(ss, td.used_soul),
         unbreakable: unb, fireproof: fp, vis_mask: vis,
     }
 }
@@ -1148,8 +1160,17 @@ pub fn intern_part_meta_quality(cat: TcCatalog, part_idx: u16, mat_idx: u16, qua
 
 /// A missing material must never turn into a different creative part.
 pub fn read_part_meta(cat: TcCatalog, part_idx: u16, meta_id: u32) -> u16 needs { marrow.WorldRead } {
-    if part_idx.to_u64() >= cat.parts.len() { return IDX_NONE_U16 }
-    if meta_id != 0u32 { return read_loose_id(cat, meta_id, false).0 }
+    part_details(cat, part_idx, meta_id).0
+}
+
+/// One host read supplies both the material and grade.
+pub fn part_details(cat: TcCatalog, part_idx: u16, meta_id: u32) -> (u16, u8) needs { marrow.WorldRead } {
+    if part_idx.to_u64() >= cat.parts.len() { return (IDX_NONE_U16, 0u8) }
+    if meta_id != 0u32 { return read_loose_id(cat, meta_id, false) }
+    (creative_part_material(cat, part_idx), 0u8)
+}
+
+priv fn creative_part_material(cat: TcCatalog, part_idx: u16) -> u16 {
     // Default compatible material for un-instantiated creative-tab part
     let prefs: [str; 6] = ["cobalt", "iron", "wood", "leather", "string", "feather"]
     let k: u64 = 0u64
@@ -1564,6 +1585,7 @@ priv fn station_recipe(
 
         // Creative slot (+1 upgrade/ability/defense)
         if inp.item_hash == tc_hash("creative_slot") {
+            if center_td.bonus_upg == 32767i16 || center_td.bonus_abl == 32767i16 { return se_fail("Slot limit reached") }
             let td: ToolData = ToolData.clone_of(center_td)
             td.bonus_upg += 1i16
             td.bonus_abl += 1i16
@@ -2018,6 +2040,16 @@ pub fn build_tool_tooltip(cat: TcCatalog, tool_idx: u16, td: ToolData, show_deta
         out.push(("Upgrades: ${st.free_upg} | Abilities: ${st.free_abl}", 0xAAAA_AAFFu32))
     }
     out
+}
+
+/// Keep loose parts consistent between the workshop and player inventory.
+pub fn part_tooltip(cat: TcCatalog, part_idx: u16, meta_id: u32) -> Vec<(str, u32)> needs { marrow.WorldRead } {
+    let (mi, grade) = part_details(cat, part_idx, meta_id)
+    let lines = build_part_tooltip(cat, part_idx, mi)
+    if mi == IDX_NONE_U16 { lines.push(("Material unavailable".clone(), 0xE594_62FFu32)) }
+    else if grade == 1u8 { lines.push(("Improved workmanship".clone(), 0x71AC_63FFu32)) }
+    else if grade == 2u8 { lines.push(("Exceptional workmanship".clone(), 0xFFC9_42FFu32)) }
+    lines
 }
 
 /// Builds colored tooltip lines for a tool part.

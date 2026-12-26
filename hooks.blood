@@ -84,8 +84,6 @@ pub struct TcLiveState {
     pub kb_helmet: u64
     /// `tconstruct:leggings_interact` keybind hash.
     pub kb_leggings: u64
-    /// Cached preview dirty flag for open station screen.
-    pub preview_dirty: bool
     /// True if running with an integrated/local server in this process.
     pub has_server: bool
     /// Cached `tconstruct:sky_slime` / `ender_slime` / `terracube` positions for 3D render.
@@ -142,7 +140,6 @@ pub fn TcLiveState.new_boxed() -> std.Box<TcLiveState> {
         in_aoe: false,
         kb_helmet: tc_hash("helmet_interact"),
         kb_leggings: tc_hash("leggings_interact"),
-        preview_dirty: false,
         has_server: false,
         slime_vis: Vec.new<(f64, f64, f64, u8)>(),
         ctab_ready: false,
@@ -760,8 +757,9 @@ priv fn eval_station_live(st: TcLiveState, ni: u64) -> StationEval needs { marro
         slots[i] = s
         if !s.is_empty() {
             if st.cat.part_by_hash.lookup(s.item_hash) is .Some(pi) {
-                pmats[i] = read_part_meta(st.cat, pi, s.meta_id)
-                choice.quality[i] = read_part_quality(st.cat, pi, s.meta_id)
+                let (material, quality) = part_details(st.cat, pi, s.meta_id)
+                pmats[i] = material
+                choice.quality[i] = quality
             } else if s.item_hash == tc_hash("modifier_crystal") {
                 cmods[i] = read_crystal_meta(st.cat, s.meta_id)
             }
@@ -784,10 +782,10 @@ priv fn eval_station_live(st: TcLiveState, ni: u64) -> StationEval needs { marro
 }
 
 priv fn refresh_screen_preview(mut st: TcLiveState) needs { marrow.WorldRead, marrow.WorldWrite } {
-    st.preview_dirty = false
     if st.screen.kind != .Node { return }
     let .Some(ni) = st.world.find(st.screen.pos) else { return }
     let k: NodeKind = st.world.nodes[ni].kind
+    st.screen.quote.capture(st.world.nodes[ni])
     st.screen.craft_preview = TcStack.empty()
     st.screen.station_preview = TcStack.empty()
     st.screen.station_msg = "".clone()
@@ -1038,6 +1036,14 @@ priv fn handle_c2s(mut st: TcLiveState, sender: u32, pkt: TcC2s) needs { marrow.
         },
         .Click { session_id, zone, slot, action, arg } => {
             if session_id != st.screen.session_id { return }
+            if zone == ZONE_RESULT {
+                if slot != st.screen.quote.id || slot == 0u16 { return }
+                if !st.screen.quote.matches(st.world.nodes[ni]) {
+                    refresh_screen_preview(mut st)
+                    return
+                }
+                if st.screen.station_preview.is_empty() && st.screen.craft_preview.is_empty() { return }
+            }
             let orig_inv: [TcStack; 36] = read_player_inv(st, pid)
             let inv: [TcStack; 36] = orig_inv
             let orig_car: TcStack = st.screen.carried
@@ -1059,113 +1065,85 @@ priv fn handle_c2s(mut st: TcLiveState, sender: u32, pkt: TcC2s) needs { marrow.
             let click_drops: Vec<TcStack> = Vec.new<TcStack>()
 
             if zone == ZONE_RESULT {
-                // Take crafted result atomically (zero dupe!)
+                // Recheck live recipes and connected stencils before taking anything.
                 if k == .CraftingStation {
                     let grid: [marrow.StackHandle; 9] = [marrow.stack_handle_empty(); 9]
                     let rems: [marrow.StackHandle; 9] = [marrow.stack_handle_empty(); 9]
                     let i: u64 = 0u64
                     while i < 9u64 { grid[i] = stack_to_sh(st.world.nodes[ni].items[i]); i += 1u64 }
                     let out_s: TcStack = sh_to_stack(st.cat, marrow.match_crafting_3x3(pos.dim, grid, mut rems))
-                    if !out_s.is_empty() {
-                        let accepted: bool = false
-                        if action == CLICK_SHIFT {
-                            let lo: TcStack = inv_insert(mut inv, out_s, mut dirty)
-                            if lo.is_empty() { accepted = true }
-                        } else if car.is_empty() {
-                            car = out_s; accepted = true
-                        } else if car.same_kind(out_s) && car.count + out_s.count <= car.max_stack.to_i32() {
-                            car = car.with_count(car.count + out_s.count); accepted = true
-                        }
-                        if accepted {
-                            i = 0u64
-                            while i < 9u64 {
-                                let cur: TcStack = st.world.nodes[ni].items[i]
-                                if !cur.is_empty() {
-                                    let next: TcStack = cur.with_count(cur.count - 1i32)
-                                    let rs: TcStack = sh_to_stack(st.cat, rems[i])
-                                    if next.is_empty() && !rs.is_empty() {
-                                        st.world.nodes[ni].items[i] = rs
-                                    } else {
-                                        st.world.nodes[ni].items[i] = next
-                                        if !rs.is_empty() { click_drops.push(rs) }
-                                    }
-                                }
-                                i += 1u64
-                            }
-                            changed = true
-                        }
+                    if out_s != st.screen.craft_preview {
+                        refresh_screen_preview(mut st)
+                        return
                     }
+                    if !receive_result(mut inv, mut dirty, mut car, out_s, action) { return }
+                    i = 0u64
+                    while i < 9u64 {
+                        let cur: TcStack = st.world.nodes[ni].items[i]
+                        if !cur.is_empty() {
+                            let next: TcStack = cur.with_count(cur.count - 1i32)
+                            let rs: TcStack = sh_to_stack(st.cat, rems[i])
+                            if next.is_empty() && !rs.is_empty() {
+                                st.world.nodes[ni].items[i] = rs
+                            } else {
+                                st.world.nodes[ni].items[i] = next
+                                if !rs.is_empty() { click_drops.push(rs) }
+                            }
+                        }
+                        i += 1u64
+                    }
+                    changed = true
                 } else if k == .PartBuilder {
                     let ev: PartBuilderEval = quote_builder(st.cat, st.world, ni)
-                    if ev.ok {
-                        let out_s = builder_output(st.cat, ev)
-                        if out_s.is_empty() { return }
-                        let accepted: bool = false
-                        if action == CLICK_SHIFT {
-                            let lo: TcStack = inv_insert(mut inv, out_s, mut dirty)
-                            if lo.is_empty() { accepted = true }
-                        } else if car.is_empty() {
-                            car = out_s; accepted = true
-                        } else if car.same_kind(out_s) && car.count + out_s.count <= car.max_stack.to_i32() {
-                            car = car.with_count(car.count + out_s.count); accepted = true
-                        }
-                        if accepted {
-                            let p0: TcStack = st.world.nodes[ni].items[0u64]
-                            let p1: TcStack = st.world.nodes[ni].items[1u64]
-                            st.world.nodes[ni].items[0u64] = p0.with_count(p0.count - ev.cons_pattern)
-                            st.world.nodes[ni].items[1u64] = p1.with_count(p1.count - ev.cons_mat)
-                            if ev.leftover_hash != 0u64 && ev.leftover_count > 0i32 {
-                                let lo_s: TcStack = TcStack.new(ev.leftover_hash, 0u32, st.cat.max_stack_of(ev.leftover_hash), ev.leftover_count)
-                                let cur2: TcStack = st.world.nodes[ni].items[2u64]
-                                if cur2.is_empty() { st.world.nodes[ni].items[2u64] = lo_s }
-                                else if cur2.same_kind(lo_s) && cur2.count + lo_s.count <= 64i32 { st.world.nodes[ni].items[2u64] = cur2.with_count(cur2.count + lo_s.count) }
-                                else { click_drops.push(lo_s) }
-                            }
-                            play_snd(pos, "tconstruct:little_saw", 0.7f32, 1.0f32)
-                            changed = true
-                        }
+                    if !ev.ok {
+                        refresh_screen_preview(mut st)
+                        return
                     }
+                    let out_s = st.screen.station_preview
+                    if !receive_result(mut inv, mut dirty, mut car, out_s, action) { return }
+                    let p0: TcStack = st.world.nodes[ni].items[0u64]
+                    let p1: TcStack = st.world.nodes[ni].items[1u64]
+                    st.world.nodes[ni].items[0u64] = p0.with_count(p0.count - ev.cons_pattern)
+                    st.world.nodes[ni].items[1u64] = p1.with_count(p1.count - ev.cons_mat)
+                    if ev.leftover_hash != 0u64 && ev.leftover_count > 0i32 {
+                        let lo_s: TcStack = TcStack.new(ev.leftover_hash, 0u32, st.cat.max_stack_of(ev.leftover_hash), ev.leftover_count)
+                        let cur2: TcStack = st.world.nodes[ni].items[2u64]
+                        if cur2.is_empty() { st.world.nodes[ni].items[2u64] = lo_s }
+                        else if cur2.same_kind(lo_s) && cur2.count + lo_s.count <= cur2.max_stack.to_i32() { st.world.nodes[ni].items[2u64] = cur2.with_count(cur2.count + lo_s.count) }
+                        else { click_drops.push(lo_s) }
+                    }
+                    play_snd(pos, "tconstruct:little_saw", 0.7f32, 1.0f32)
+                    changed = true
                 } else if k == .TinkerStation || k == .TinkersAnvil || k == .ScorchedAnvil {
                     let ev: StationEval = eval_station_live(st, ni)
-                    if ev.ok && ev.tool_idx.to_u64() < st.cat.tools.len() {
-                        let mid: u32 = intern_tool_meta(st.cat, ev.tool_idx, ev.tool_data)
-                        if mid == 0u32 || mid == META_INVALID { return }
-                        let pmid = 0u32
-                        if ev.swap_return_part != IDX_NONE_U16 {
-                            pmid = intern_part_meta_quality(st.cat, ev.swap_return_part, ev.swap_return_mat, ev.swap_return_quality)
-                            if pmid == 0u32 || pmid == META_INVALID { return }
-                        }
-                        let ih: u64 = st.cat.tools[ev.tool_idx.to_u64()].item_hash
-                        let out_s: TcStack = TcStack.new(ih, mid, st.cat.max_stack_of(ih), ev.out_count)
-                        let accepted: bool = false
-                        if action == CLICK_SHIFT {
-                            let lo: TcStack = inv_insert(mut inv, out_s, mut dirty)
-                            if lo.is_empty() { accepted = true }
-                        } else if car.is_empty() {
-                            car = out_s; accepted = true
-                        } else if car.same_kind(out_s) && car.count + out_s.count <= car.max_stack.to_i32() {
-                            car = car.with_count(car.count + out_s.count); accepted = true
-                        }
-                        if accepted {
-                            let s: u64 = 0u64
-                            while s < 6u64 {
-                                if ev.consume[s] > 0i32 && s < st.world.nodes[ni].items.len() {
-                                    let cur: TcStack = st.world.nodes[ni].items[s]
-                                    st.world.nodes[ni].items[s] = cur.with_count(cur.count - ev.consume[s])
-                                }
-                                s += 1u64
-                            }
-                            // Return swapped-out old tool part (zero void, zero dupe!)
-                            if ev.swap_return_part != IDX_NONE_U16 && ev.swap_return_mat != IDX_NONE_U16 {
-                                let ph: u64 = st.cat.parts[ev.swap_return_part.to_u64()].item_hash
-                                let old_p: TcStack = TcStack.new(ph, pmid, 64u16, 1i32)
-                                let lo: TcStack = inv_insert(mut inv, old_p, mut dirty)
-                                if !lo.is_empty() { click_drops.push(lo) }
-                            }
-                            play_snd(pos, "tconstruct:little_saw", 0.9f32, if k == .TinkerStation { 1.0f32 } else { 0.8f32 })
-                            changed = true
-                        }
+                    if !ev.ok || ev.tool_idx != st.screen.preview_tool_idx || ev.tool_data != st.screen.preview_td {
+                        refresh_screen_preview(mut st)
+                        return
                     }
+                    let pmid = 0u32
+                    if ev.swap_return_part != IDX_NONE_U16 {
+                        pmid = intern_part_meta_quality(st.cat, ev.swap_return_part, ev.swap_return_mat, ev.swap_return_quality)
+                        if pmid == 0u32 || pmid == META_INVALID { return }
+                    }
+                    let out_s = st.screen.station_preview
+                    if !receive_result(mut inv, mut dirty, mut car, out_s, action) { return }
+                    let s: u64 = 0u64
+                    while s < 6u64 {
+                        if ev.consume[s] > 0i32 && s < st.world.nodes[ni].items.len() {
+                            let cur: TcStack = st.world.nodes[ni].items[s]
+                            st.world.nodes[ni].items[s] = cur.with_count(cur.count - ev.consume[s])
+                        }
+                        s += 1u64
+                    }
+                    // Queue any part that does not fit back into inventory.
+                    if ev.swap_return_part != IDX_NONE_U16 && ev.swap_return_mat != IDX_NONE_U16 {
+                        let ph: u64 = st.cat.parts[ev.swap_return_part.to_u64()].item_hash
+                        let old_p: TcStack = TcStack.new(ph, pmid, st.cat.max_stack_of(ph), 1i32)
+                        let lo: TcStack = inv_insert(mut inv, old_p, mut dirty)
+                        if !lo.is_empty() { click_drops.push(lo) }
+                    }
+                    play_snd(pos, "tconstruct:little_saw", 0.9f32, if k == .TinkerStation { 1.0f32 } else { 0.8f32 })
+                    changed = true
                 }
             } else if zone == ZONE_PLAYER && slot < 36u16 {
                 let si: u64 = slot.to_u64()
@@ -2989,8 +2967,7 @@ pub fn on_item_tooltip() needs { marrow.Core, marrow.Ui, marrow.WorldRead } {
             i += 1u64
         }
     } else if sl[0u64].cat.part_by_hash.lookup(ctx.item_hash) is .Some(pi) {
-        let mi: u16 = read_part_meta(sl[0u64].cat, pi, ctx.meta_id)
-        let lines: Vec<(str, u32)> = build_part_tooltip(sl[0u64].cat, pi, mi)
+        let lines = part_tooltip(sl[0u64].cat, pi, ctx.meta_id)
         let i: u64 = 0u64
         while i < lines.len() {
             let _ = marrow.Ui.tooltip_add_line(lines[i].0, lines[i].1, 0u8)
@@ -3271,10 +3248,12 @@ pub fn on_command_exec() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrit
         if perm < 2u8 { msg_player(pid, "Permission level 2 required.", false); return }
         if tok[2u64] == "add" && tok.len() >= 5u64 {
             let c: i16 = std.num.clamp(parse_i32_or(tok[4u64], 1i32), -50i32, 50i32).to_i16()
-            if tok[3u64] == "upgrades" { td.bonus_upg += c }
-            else if tok[3u64] == "abilities" { td.bonus_abl += c }
-            else if tok[3u64] == "defense" { td.bonus_def += c }
-            else if tok[3u64] == "souls" { td.bonus_soul += c }
+            let applied = if tok[3u64] == "upgrades" { adjust_slot_bonus(mut td.bonus_upg, c) }
+                else if tok[3u64] == "abilities" { adjust_slot_bonus(mut td.bonus_abl, c) }
+                else if tok[3u64] == "defense" { adjust_slot_bonus(mut td.bonus_def, c) }
+                else if tok[3u64] == "souls" { adjust_slot_bonus(mut td.bonus_soul, c) }
+                else { msg_player(pid, "Choose upgrades, abilities, defense or souls.", false); return }
+            if !applied { msg_player(pid, "Slot limit reached.", false); return }
             let mid: u32 = intern_tool_meta(sl[0u64].cat, ti, td)
             if !commit_tool_edit(mut sl[0u64], pid, sel, held, mid) { return }
             msg_player(pid, "Added ${c} ${tok[3u64]} slot(s)", false)
