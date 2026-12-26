@@ -2,25 +2,68 @@ namespace tinkersconstruct
 
 // The stack owns the inventory. Child component handles are valid only for
 // this interaction and must never enter a player record or a screen cache.
-priv const KNAPSACK_SLOTS: u64 = 27u64
+@derive(Copy, Eq)
+priv enum StorageKind { Bag, Bow, Crossbow }
+
+// The two quivers have independent addresses. Adding or removing a rank
+// must never change a reserve arrow into a priority shot.
+@derive(Copy, Eq)
+priv struct StorageLayout {
+    pub kind: StorageKind
+    pub main: u64
+    pub reserve: u64
+}
+
+priv const BULK_START: u64 = 15u64
+
+@budget(max_heap_allocs: 0)
+priv fn bag_layout(slots: u64) -> StorageLayout {
+    StorageLayout { kind: .Bag, main: slots, reserve: 0u64 }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn StorageLayout.slot(layout: StorageLayout, index: u64) -> u64 {
+    if index < layout.main { index } else { BULK_START + index - layout.main }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn StorageLayout.contains(layout: StorageLayout, slot: u64) -> bool {
+    slot < layout.main || slot >= BULK_START && slot < BULK_START + layout.reserve
+}
 
 // A structural upgrade keeps its space when disabled or damaged. Otherwise
 // toggling an effect or breaking the gear would strand its contents.
 @budget(max_heap_allocs: 0)
-priv fn gear_slots(cat: TcCatalog, ti: u16, td: ToolData) -> u64 {
-    if td.unreadable || tool_has_missing_ids(td) || cat.tools[ti.to_u64()].armor_slot != 3u8 { return 0u64 }
-    let .Some(mi) = cat.mod_by_hash.lookup(full_hash("pockets")) else { return 0u64 }
-    std.num.min(2u8, tool_applied_level(td, mi)).to_u64() * 18u64
+priv fn gear_storage(cat: TcCatalog, ti: u16, td: ToolData) -> StorageLayout {
+    if td.mod_count == 0u8 || td.unreadable || tool_has_missing_ids(td) { return bag_layout(0u64) }
+    let tool = cat.tools[ti.to_u64()]
+    if tool.armor_slot == 3u8 {
+        let mi = find_mod_or_none(cat.mod_by_hash, "pockets")
+        return bag_layout(std.num.min(2u8, tool_applied_level(td, mi)).to_u64() * 18u64)
+    }
+    if !bow_family(tool.behavior) { return bag_layout(0u64) }
+    let trick = tool_applied_level(td, find_mod_or_none(cat.mod_by_hash, "trick_quiver"))
+    let bulk = tool_applied_level(td, find_mod_or_none(cat.mod_by_hash, "bulk_quiver"))
+    StorageLayout {
+        kind: if tool.behavior == "crossbow" { .Crossbow } else { .Bow },
+        main: std.num.min(5u8, trick).to_u64() * 3u64,
+        reserve: std.num.min(5u8, bulk).to_u64() * 2u64,
+    }
 }
 
 priv fn detach_modifier(cat: TcCatalog, ti: u16, mut td: ToolData, mi: u16, all: bool) -> bool needs { marrow.WorldRead } {
     if mi.to_u64() >= cat.modifiers.len() { return false }
-    if cat.modifiers[mi.to_u64()].id == "pockets" && td.source_meta != 0u32 {
-        let .Some(info) = marrow.WorldRead.item_container_info(td.source_meta) else { return false }
-        let slots = gear_slots(cat, ti, td)
-        let kept = if all || slots < 18u64 { 0u64 } else { slots - 18u64 }
-        if info.slot_count.to_u64() > kept || info.non_empty_count > info.slot_count
-            || (info.flags & marrow.CONTAINER_INFO_TRUNCATED) != 0u32 { return false }
+    let id = cat.modifiers[mi.to_u64()].id
+    if td.source_meta != 0u32 && (id == "pockets" || id == "trick_quiver" || id == "bulk_quiver") {
+        let kept = gear_storage(cat, ti, td)
+        if id == "bulk_quiver" {
+            kept.reserve = if all || kept.reserve < 2u64 { 0u64 } else { kept.reserve - 2u64 }
+        } else {
+            let size = if id == "pockets" { 18u64 } else { 3u64 }
+            kept.main = if all || kept.main < size { 0u64 } else { kept.main - size }
+        }
+        let rows = [marrow.container_slot_empty(); 36]
+        if storage_read(td.source_meta, kept, mut rows).is_none() { return false }
     }
     tool_remove_mod(mut td, mi, all)
 }
@@ -28,12 +71,13 @@ priv fn detach_modifier(cat: TcCatalog, ti: u16, mut td: ToolData, mi: u16, all:
 // Both the tooltip and the transaction read the same sparse rows. Never
 // mistake an unavailable patch, partial result or foreign inventory for an
 // empty bag. Slots come back in increasing index order from the host.
-priv fn storage_read(meta: u32, mut rows: [marrow.ContainerSlot]) -> Option<u64> needs { marrow.WorldRead } {
+priv fn storage_read(meta: u32, layout: StorageLayout, mut rows: [marrow.ContainerSlot]) -> Option<u64> needs { marrow.WorldRead } {
     if meta == 0u32 { return .Some(0u64) }
     let .Some(info) = marrow.WorldRead.item_container_info(meta) else { return .None }
     let foreign = marrow.CONTAINER_INFO_HAS_BUNDLE | marrow.CONTAINER_INFO_HAS_LOOT_TABLE
         | marrow.CONTAINER_INFO_HAS_BLOCK_ENTITY_DATA | marrow.CONTAINER_INFO_TRUNCATED
     if (info.flags & foreign) != 0u32 || info.slot_count.to_u64() > rows.len()
+        || info.non_empty_count.to_u64() > layout.main + layout.reserve
         || info.non_empty_count > info.slot_count { return .None }
     if (info.flags & marrow.CONTAINER_INFO_HAS_CONTAINER) == 0u32 {
         if info.slot_count != 0u32 { return .None }
@@ -44,7 +88,7 @@ priv fn storage_read(meta: u32, mut rows: [marrow.ContainerSlot]) -> Option<u64>
     let i = 0u64
     while i < count.to_u64() {
         let row = rows[i]
-        if row.slot.to_u32() >= info.slot_count || (i > 0u64 && rows[i - 1u64].slot >= row.slot)
+        if !layout.contains(row.slot.to_u64()) || row.slot.to_u32() >= info.slot_count || (i > 0u64 && rows[i - 1u64].slot >= row.slot)
             || row.item_hash == 0u64 || row.count == 0u32 || row.count > 99u32
             || row.meta_id == META_INVALID || (row.flags & marrow.CONTAINER_SLOT_FLAG_DEPTH_LIMITED) != 0u16 {
             return .None
@@ -84,7 +128,7 @@ priv fn storage_fits(c: marrow.ItemStackClickContext, count: u32) -> bool needs 
     count == 1u32 || (slot.flags_ex.to_u16() & marrow.MENU_SLOT_EX_SINGLE_ITEM) == 0u16
 }
 
-priv fn storage_exchange(ev: marrow.EventContext, capacity: u64) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+priv fn storage_exchange(cat: TcCatalog, ev: marrow.EventContext, layout: StorageLayout) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
     let .Some(c) = marrow.WorldWrite.item_stack_click_context() else { return false }
     let in_slot = c.kind == marrow.STACK_CLICK_ON_ME
     let expected = if in_slot { marrow.EV_FLAG_ITEM_STACK_ON_ME } else { marrow.EV_FLAG_ITEM_STACK_ON_OTHER }
@@ -96,8 +140,9 @@ priv fn storage_exchange(ev: marrow.EventContext, capacity: u64) -> bool needs {
         || !marrow.is_valid_stack_click_tuple(c.other_item_hash, c.other_meta_id, c.other_count) { return false }
 
     let rows = [marrow.container_slot_empty(); 36]
+    let capacity = layout.main + layout.reserve
     if capacity == 0u64 || capacity > rows.len() { return false }
-    let .Some(n) = storage_read(c.self_meta_id, mut rows[0u64..capacity]) else { return false }
+    let .Some(n) = storage_read(c.self_meta_id, layout, mut rows) else { return false }
     let out = marrow.container_slot_empty()
     let len = n
     if c.other_count == 0u32 {
@@ -107,14 +152,19 @@ priv fn storage_exchange(ev: marrow.EventContext, capacity: u64) -> bool needs {
         if !storage_fits(c, out.count) { return false }
     } else {
         if n == capacity || !storage_accepts(c) { return false }
-        // Ordinary inserts append. A sparse imported bag keeps its other
-        // slot numbers, including any gaps below the highlighted stack.
-        let next = if n == 0u64 { 0u16 } else { rows[n - 1u64].slot + 1u16 }
-        if next.to_u64() == capacity {
-            next = 0u16
-            while next.to_u64() < n && rows[next.to_u64()].slot == next { next += 1u16 }
+        if layout.kind != .Bag && arrow_entity(cat, c.other_item_hash, layout.kind == .Crossbow) == 0u64 { return false }
+        // Prefer the next free space in the first compatible compartment.
+        // A large stack skips the 32-arrow cells without being split.
+        let index = if layout.kind != .Bag && c.other_count > 32u32 { layout.main } else { 0u64 }
+        let r = 0u64
+        while index < capacity {
+            let slot = layout.slot(index)
+            while r < n && rows[r].slot.to_u64() < slot { r += 1u64 }
+            if r == n || rows[r].slot.to_u64() != slot { break }
+            index += 1u64
         }
-        rows[n].slot = next
+        if index == capacity { return false }
+        rows[n].slot = layout.slot(index).to_u16()
         rows[n].item_hash = c.other_item_hash
         rows[n].meta_id = c.other_meta_id
         rows[n].count = c.other_count
@@ -135,12 +185,12 @@ priv fn storage_action(ev: marrow.EventContext) needs { marrow.Core, marrow.Worl
     let st = std.Box.view_of_mut<TcLiveState>(mut lease.value)
     if st[0u64].screen.kind == .Node && st[0u64].screen.player_id == ev.player_id
         || visitor_index(st[0u64], ev.player_id).is_some() { return }
-    let capacity = KNAPSACK_SLOTS
+    let layout = bag_layout(27u64)
     if ev.item_hash != tc_hash("knapsack") {
         let .Some(ti) = st[0u64].cat.tool_by_hash.lookup(ev.item_hash) else { return }
         if ev.meta_id == 0u32 || ev.meta_id == META_INVALID { return }
-        capacity = gear_slots(st[0u64].cat, ti, read_tool_meta(st[0u64].cat, ti, ev.meta_id))
-        if capacity == 0u64 { return }
+        layout = gear_storage(st[0u64].cat, ti, read_tool_meta(st[0u64].cat, ti, ev.meta_id))
+        if layout.main + layout.reserve == 0u64 { return }
     }
     let i = 0u64
     while i < st[0u64].pending_inv.len() {
@@ -148,14 +198,15 @@ priv fn storage_action(ev: marrow.EventContext) needs { marrow.Core, marrow.Worl
         if p.pid == ev.player_id && p.expire >= st[0u64].server_tick { return }
         i += 1u64
     }
-    let _ = storage_exchange(ev, capacity)
+    let _ = storage_exchange(st[0u64].cat, ev, layout)
 }
 
-priv fn storage_tooltip(ctx: marrow.TooltipContext, capacity: u64) needs { marrow.WorldRead, marrow.Ui } {
+priv fn storage_tooltip(ctx: marrow.TooltipContext, layout: StorageLayout) needs { marrow.WorldRead, marrow.Ui } {
     if ctx.kind != marrow.TOOLTIP_KIND_LINES || (ctx.flags & marrow.TOOLTIP_FLAG_HIDE_TOOLTIP) != 0u32 { return }
     let rows = [marrow.container_slot_empty(); 36]
+    let capacity = layout.main + layout.reserve
     if capacity == 0u64 || capacity > rows.len() { return }
-    let .Some(n) = storage_read(ctx.meta_id, mut rows[0u64..capacity]) else {
+    let .Some(n) = storage_read(ctx.meta_id, layout, mut rows) else {
         let _ = marrow.Ui.tooltip_add_line("item.tconstruct.knapsack.unavailable", 0xE7AD80FFu32, marrow.TOOLTIP_STYLE_TRANSLATABLE)
         return
     }
@@ -171,7 +222,7 @@ priv fn storage_tooltip(ctx: marrow.TooltipContext, capacity: u64) needs { marro
     while i < capacity {
         let x = (i % 9u64).to_i32() * 18i32
         let y = (i / 9u64).to_i32() * 18i32
-        let occupied = r < n && rows[r].slot.to_u64() == i
+        let occupied = r < n && rows[r].slot.to_u64() == layout.slot(i)
         let highlight = occupied && r + 1u64 == n
         let color = if highlight { 0xAB7832FFu32 } else { 0x38343DFFu32 }
         if !marrow.tooltip_cmd_fill(mut cmds, x, y, 17u16, 17u16, color) { return }
