@@ -1,0 +1,203 @@
+namespace tinkersconstruct
+
+test "Interaction switches spend one lever and persist across row moves and stale clicks" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let at = BlockCoord.new(0i32, 0i32, 64i32, 0i32)
+    let _ = marrow.sim_add_player(sim, 1u32, 0i32, marrow.Vec3d { x: 0.5, y: 64.0, z: 0.5 })
+    provide { marrow.SimHost(sim) } {
+        let state = TcLiveState.new_boxed()
+        let v = std.Box.view_of_mut<TcLiveState>(mut state)
+        let ni = v[0u64].world.put(TcNode.new(at, tc_hash("modifier_worktable"), .ModifierWorktable, 3u8, 0i64, false, false))
+        let h = tc_hash("sky_staff")
+        let .Some(ti) = v[0u64].cat.tool_by_hash.lookup(h) else { assert false; return }
+        let td = ToolData.default_for(v[0u64].cat, ti)
+        assert tool_add_mod(mut td, v[0u64].cat.m_diamond, 1u8)
+        assert tool_add_mod(mut td, v[0u64].cat.m_tilling, 1u8)
+        assert tool_add_mod(mut td, v[0u64].cat.m_glowing, 1u8)
+        td.hidden_mask = 2u32
+        let before = encode_tool_bytes(v[0u64].cat, td)
+        let item = TcStack.new(h, intern_tool_meta(v[0u64].cat, ti, td), 1u16, 1i32)
+        assert admit_component(mut v[0u64].world, item.meta_id)
+        v[0u64].world.nodes[ni].items[0u64] = item
+        v[0u64].world.nodes[ni].items[2u64] = worktable_input("minecraft:lever", 2i32)
+        open_node_screen(mut v[0u64], 1u32, at)
+        let sid = v[0u64].screen.session_id
+        let click = TcC2s.WorktableAct { session_id: sid, quote: v[0u64].screen.quote.id, mode: WT_BIND, mod_slot: 0u8 }
+        let .Some(pkt) = decode_c2s(encode_c2s(click).view_of()) else { assert false; return }
+        handle_c2s(mut v[0u64], 1u32, pkt)
+        handle_c2s(mut v[0u64], 1u32, click)
+        let edited = read_tool_meta(v[0u64].cat, ti, v[0u64].world.nodes[ni].items[0u64].meta_id)
+        assert edited.buttons == USE_TILL && edited.hidden_mask == 2u32
+        assert v[0u64].world.nodes[ni].items[2u64].count == 1i32
+        move_modifier(mut edited, 1u8, false)
+        let choices = control_rows(v[0u64].cat, ti, edited)
+        assert choices.count == 2u8 && choices.attack == USE_TILL
+        assert choices.rows[1u64].mod_idx == v[0u64].cat.m_tilling
+        handle_c2s(mut v[0u64], 1u32, .WorktableAct { session_id: sid, quote: v[0u64].screen.quote.id, mode: WT_BIND, mod_slot: 0u8 })
+        let restored = read_tool_meta(v[0u64].cat, ti, v[0u64].world.nodes[ni].items[0u64].meta_id)
+        assert encode_tool_bytes(v[0u64].cat, restored) == before
+        assert v[0u64].world.nodes[ni].items[2u64].is_empty()
+    }
+}
+
+test "Bound shears follow the active hand, reject stale input and spend exactly once" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    marrow.sim_set_player_eye_height(sim, 1u32, .Some(1.0f32))
+    let target = shearable_sheep(sim, 8.5f64, 64.0f64)
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        on_init()
+        defer reset_live_state()
+        let .Some(lease) = hk_claim() else { assert false; return }
+        let v = std.Box.view_of_mut<TcLiveState>(mut lease.value)
+        v[0u64].local_pid = 1u32
+        let .Some(ti) = v[0u64].cat.tool_by_hash.lookup(tc_hash("sky_staff")) else { assert false; return }
+        let td = ToolData.default_for(v[0u64].cat, ti)
+        let mi = find_mod_or_none(v[0u64].cat.mod_by_hash, "shears")
+        assert mi != IDX_NONE_U16 && tool_add_mod(mut td, mi, 1u8)
+        td.buttons = USE_SHEARS
+        armor_trait_slot(v[0u64].cat, ti, td, 0u16)
+        let start = marrow.WorldRead.player_slot_get(1u32, 0u16)
+        marrow.state_release<std.Box<TcLiveState>>(move lease)
+        assert !try_offhand_use(sim, shear_event(target, 0u16)) && shear_available(sim, target)
+        assert action_press(sim, marrow.ACTION_ATTACK)
+        let raw = last_workshop_packet(sim)
+        assert raw.len() == 10u64 && decode_c2s(raw.view_of()).is_some()
+        assert decode_c2s(raw[0u64..9u64]).is_none()
+        let channel = full_hash("tinkersconstruct:main")
+        marrow.sim_push_packet(sim, channel, 1u32, raw.view_of())
+        on_net_c2s()
+        assert shear_available(sim, target) && marrow.WorldRead.player_slot_get(1u32, 0u16) == start
+        on_world_load()
+        let stale = raw.clone()
+        stale[5u64] = stale[5u64] ^ 1u8
+        marrow.sim_push_packet(sim, channel, 1u32, stale.view_of())
+        marrow.sim_push_packet(sim, channel, 1u32, raw.view_of())
+        on_net_c2s()
+        assert shear_available(sim, target) && marrow.WorldRead.player_slot_get(1u32, 0u16) == start
+        let .Some(next) = hk_claim() else { assert false; return }
+        let state = std.Box.view_of_mut<TcLiveState>(mut next.value)
+        state[0u64].local_pid = 1u32
+        state[0u64].server_tick += 1u64
+        marrow.state_release<std.Box<TcLiveState>>(move next)
+        marrow.sim_push_packet(sim, channel, 1u32, raw.view_of())
+        marrow.sim_push_packet(sim, channel, 1u32, raw.view_of())
+        on_net_c2s()
+        assert !shear_available(sim, target)
+        let cat = TcCatalog.build()
+        let after = read_tool_meta(cat, ti, marrow.WorldRead.player_slot_get(1u32, 0u16).aux_val.to_u32())
+        assert after.buttons == USE_SHEARS && after.damage == 1i32
+        marrow.sim_set_player_may_interact(sim, 1u32, 0i32, 8i32, 64i32, 6i32, false)
+        assert !action_press(sim, marrow.ACTION_ATTACK)
+    }
+}
+
+test "Bound soil tools follow the target and keep ordinary attacks on stone" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    field_fixture(sim)
+    marrow.sim_set_player_eye_height(sim, 1u32, .Some(0.5f32))
+    for sid in [600u32, 611u32, 704u32] {
+        marrow.sim_set_block_outline_boxes(sim, sid, [0.0f32, 0.0f32, 0.0f32, 1.0f32, 1.0f32, 1.0f32])
+    }
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        on_init()
+        on_world_load()
+        defer reset_live_state()
+        let .Some(lease) = hk_claim() else { assert false; return }
+        let v = std.Box.view_of_mut<TcLiveState>(mut lease.value)
+        v[0u64].local_pid = 1u32
+        let .Some(ti) = v[0u64].cat.tool_by_hash.lookup(tc_hash("earth_staff")) else { assert false; return }
+        let td = ToolData.default_for(v[0u64].cat, ti)
+        assert tool_add_mod(mut td, v[0u64].cat.m_tilling, 1u8)
+        td.buttons = USE_TILL
+        armor_trait_slot(v[0u64].cat, ti, td, 0u16)
+        let initial = marrow.WorldRead.player_slot_get(1u32, 0u16)
+        marrow.state_release<std.Box<TcLiveState>>(move lease)
+        marrow.WorldWrite.set_block(0i32, 8i32, 64i32, 8i32, 600u32)
+        assert !action_press(sim, marrow.ACTION_ATTACK)
+        marrow.WorldWrite.set_block(0i32, 8i32, 64i32, 8i32, 611u32)
+        mine_event(sim, 611u32, 0u32)
+        on_block_interact()
+        assert marrow.WorldRead.get_block(0i32, 8i32, 64i32, 8i32) == 611u32
+        assert action_press(sim, marrow.ACTION_ATTACK)
+        let raw = last_workshop_packet(sim)
+        let channel = full_hash("tinkersconstruct:main")
+        marrow.sim_push_packet(sim, channel, 1u32, raw.view_of())
+        marrow.sim_push_packet(sim, channel, 1u32, raw.view_of())
+        on_net_c2s()
+        assert marrow.WorldRead.get_block(0i32, 8i32, 64i32, 8i32) == 704u32
+        assert marrow.WorldRead.player_slot_get(1u32, 0u16) != initial
+        assert !action_press(sim, marrow.ACTION_ATTACK)
+    }
+}
+
+test "Bound buckets use the rod default, recheck source access and preserve the cast button" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    let boxes: [f32; 0] = []
+    let water = full_hash("minecraft:water")
+    marrow.sim_register_block_state(sim, 612u32, "minecraft:water", true,
+        marrow.BLOCK_FLUID_WATER | marrow.BLOCK_FLUID_SOURCE, 100.0f32, boxes)
+    marrow.sim_set_fluid_block(sim, water, 612u32, full_hash("minecraft:water_bucket"))
+    provide { marrow.SimHost(sim) } {
+        let state = TcLiveState.new_boxed()
+        let live = std.Box.view_of_mut<TcLiveState>(mut state)
+        live[0u64].save_blocked = false
+        let hand = loaded_ability(live[0u64].cat, "fishing_rod", "bucketing", 1u8, FluidStack.empty(), 0u16)
+        let held = sh_to_stack(live[0u64].cat, hand)
+        let .Some(ti) = live[0u64].cat.tool_by_hash.lookup(held.item_hash) else { assert false; return }
+        let td = read_tool_meta(live[0u64].cat, ti, held.meta_id)
+        assert (control_rows(live[0u64].cat, ti, td).attack & USE_BUCKET) != 0u16
+        assert held_press(live[0u64], 1u32, held).is_none()
+        marrow.WorldWrite.set_block(0i32, 8i32, 65i32, 7i32, 612u32)
+        let ev = container_use(BlockCoord.new(0i32, 8i32, 64i32, 8i32), held, false)
+        assert !route_hand_use(mut live[0u64], ev, ti, 0u16, hand)
+        let .Some(press) = held_press(live[0u64], 1u32, held) else { assert false; return }
+        marrow.sim_set_player_may_interact(sim, 1u32, 0i32, 8i32, 65i32, 7i32, false)
+        run_held_action(mut live[0u64], 1u32, press.slot, press.key)
+        assert marrow.WorldRead.player_slot_get(1u32, 0u16) == hand
+        marrow.sim_set_player_may_interact(sim, 1u32, 0i32, 8i32, 65i32, 7i32, true)
+        run_held_action(mut live[0u64], 1u32, press.slot, press.key)
+        let after = marrow.WorldRead.player_slot_get(1u32, 0u16)
+        assert checked_item_fluid(live[0u64].cat, after.aux_val.to_u32()) == .Some(FluidStack.new(water, MB_BUCKET))
+        assert marrow.WorldRead.get_block(0i32, 8i32, 65i32, 7i32) == 0u32
+        td.buttons = USE_BUCKET
+        assert (control_rows(live[0u64].cat, ti, td).attack & USE_BUCKET) == 0u16
+    }
+}
+
+test "Bound Slimeball pays for a single shot and skips disabled launcher rows" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    provide { marrow.SimHost(sim) } {
+        let state = TcLiveState.new_boxed()
+        let live = std.Box.view_of_mut<TcLiveState>(mut state)
+        live[0u64].save_blocked = false
+        let .Some(ti) = live[0u64].cat.tool_by_hash.lookup(tc_hash("sky_staff")) else { assert false; return }
+        let td = ToolData.default_for(live[0u64].cat, ti)
+        assert tool_add_mod(mut td, live[0u64].cat.m_slimeball, 1u8)
+        td.buttons = USE_SLIMEBALL
+        td.disabled_mask = 1u32
+        assert control_rows(live[0u64].cat, ti, td).attack == 0u16
+        td.disabled_mask = 0u32
+        armor_trait_slot(live[0u64].cat, ti, td, 0u16)
+        let ammo = TcStack.new(full_hash("minecraft:slime_ball"), 0u32, 64u16, 2i32)
+        assert marrow.WorldWrite.set_player_slot(1u32, HK_OFFHAND_SLOT, stack_to_sh(ammo))
+        let .Some(held) = selected_stack(live[0u64].cat, 1u32) else { assert false; return }
+        let .Some(press) = held_press(live[0u64], 1u32, held) else { assert false; return }
+        let pkt = TcC2s.Trigger { slot: press.slot, tool: press.key }
+        handle_c2s(mut live[0u64], 1u32, pkt)
+        handle_c2s(mut live[0u64], 1u32, pkt)
+        assert marrow.WorldRead.player_slot_get(1u32, HK_OFFHAND_SLOT).amount == 1i64
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut host: marrow.SimState| {
+            assert host.entity_combat.projectiles.len() == 1u64
+        })
+    }
+}

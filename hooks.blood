@@ -26,6 +26,7 @@ priv struct PendingInv {
 
 @derive(Copy, Eq)
 priv struct RateSlot {
+    pub triggered: bool
     pub pid: u32
     pub tick: u64
     pub count: u32
@@ -1129,19 +1130,22 @@ priv fn open_active_node(mut st: TcLiveState, pid: u32, pos: BlockCoord) needs {
     }
 }
 
-priv fn check_rate(mut st: TcLiveState, pid: u32) -> bool {
-    let now: u64 = st.server_tick
-    let i: u64 = 0u64
+priv fn check_rate(mut st: TcLiveState, pid: u32, trigger: bool) -> bool {
+    let now = st.server_tick
+    let spare = st.rate.len()
+    let i = 0u64
     while i < st.rate.len() {
-        if st.rate[i].pid == pid {
-            if st.rate[i].tick != now { st.rate[i].tick = now; st.rate[i].count = 1u32; return true }
-            if st.rate[i].count >= HK_MAX_C2S_PER_TICK { return false }
+        if st.rate[i].tick != now { spare = i }
+        else if st.rate[i].pid == pid {
+            if st.rate[i].count >= HK_MAX_C2S_PER_TICK || (trigger && st.rate[i].triggered) { return false }
+            if trigger { st.rate[i].triggered = true }
             st.rate[i].count += 1u32
             return true
         }
         i += 1u64
     }
-    if st.rate.len() < 64u64 { st.rate.push(RateSlot { pid, tick: now, count: 1u32 }) }
+    let entry = RateSlot { pid, tick: now, count: 1u32, triggered: trigger }
+    if spare < st.rate.len() { st.rate[spare] = entry } else { st.rate.push(entry) }
     true
 }
 
@@ -1159,11 +1163,15 @@ priv fn in_reach(pid: u32, pos: BlockCoord) -> bool needs { marrow.WorldRead } {
 
 priv fn handle_active_packet(mut st: TcLiveState, sender: u32, pkt: TcC2s) needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Save, marrow.Net, marrow.Data } {
     let pid: u32 = if sender != 0u32 { sender } else { st.screen.player_id }
-    if pid == 0u32 || !check_rate(mut st, pid) { return }
+    if pid == 0u32 || !check_rate(mut st, pid, pkt is .Trigger { .. }) { return }
 
     match pkt {
         .Train { choice, expected } => {
             if sender != 0u32 { practice_request(mut st, sender, choice, expected) }
+            return
+        },
+        .Trigger { slot, tool } => {
+            if sender != 0u32 { run_held_action(mut st, sender, slot, tool) }
             return
         },
         .KeyAction { kind } => {
@@ -1780,10 +1788,14 @@ pub fn on_client_tick() needs { marrow.Core, marrow.Input, marrow.Ui, marrow.Sav
 }
 
 priv fn send_equipment_action(mut st: TcLiveState, kind: u8) -> bool needs { marrow.Net } {
-    let raw = encode_c2s(.KeyAction { kind })
+    send_equipment_packet(mut st, .KeyAction { kind })
+}
+
+priv fn send_equipment_packet(mut st: TcLiveState, move pkt: TcC2s) -> bool needs { marrow.Net } {
+    let raw = encode_c2s(pkt)
     if marrow.Net.send_server(st.net_ch, raw.view_of()) { return true }
     if !st.has_server || st.local_pid == 0u32 || st.local_c2s.len() >= 128u64 { return false }
-    st.local_c2s.push((st.local_pid, .KeyAction { kind }))
+    st.local_c2s.push((st.local_pid, move pkt))
     true
 }
 
@@ -1807,7 +1819,9 @@ priv fn equipment_input(mut st: TcLiveState) -> bool needs { marrow.Input, marro
     }
     if (ev.action_mask & (1u32 << marrow.ACTION_ATTACK)) == 0u32 { return false }
     let .Some(held) = selected_stack(st.cat, st.local_pid) else { return false }
-    sinistral_ready(st.cat, held) && send_equipment_action(mut st, 3u8)
+    if sinistral_ready(st.cat, held) { return send_equipment_action(mut st, 3u8) }
+    let .Some(press) = held_press(st, st.local_pid, held) else { return false }
+    send_equipment_packet(mut st, .Trigger { slot: press.slot, tool: press.key })
 }
 
 /// Handles two-step `Escape` close on open Tinkers' screens.
@@ -2299,11 +2313,12 @@ pub fn on_block_interact() needs { marrow.Core, marrow.WorldRead, marrow.WorldWr
     if !held.is_empty() && (sl[0u64].cat.tool_by_hash.lookup(held.item_hash) is .Some(ti)) {
         let td: ToolData = read_tool_meta(sl[0u64].cat, ti, held.meta_id)
         if !td.broken && !td.unreadable && !tool_has_missing_ids(td) && !defer_use(sl[0u64], pid, ev.hand, ti, td) {
-            if pour_tool_tank(mut sl[0u64], ev, pos, sel, held, ti, td)
+            let buttons = ~attack_bindings(sl[0u64].cat, ti, td)
+            if ((buttons & USE_BUCKET) != 0u16 && pour_tool_tank(mut sl[0u64], ev, pos, sel, held, ti, td))
                 || try_place_skillet(mut sl[0u64], ev, pos, sel, held, ti)
                 || try_chisel(mut sl[0u64], ev, pos, sel, held, ti, td, sid)
-                || try_cultivate(mut sl[0u64], ev, pos, sel, held, ti, td, nm)
-                || try_light_block(mut sl[0u64], ev, pos, sel, held, ti, td) {
+                || try_cultivate(mut sl[0u64], ev, pos, sel, held, ti, td, nm, buttons)
+                || try_light_block(mut sl[0u64], ev, pos, sel, held, ti, td, buttons) {
                 marrow.Core.cancel_event()
                 return
             }
@@ -2444,7 +2459,7 @@ pub fn on_entity_interact() needs { marrow.Core, marrow.WorldRead, marrow.WorldW
     let .Some(lease) = hk_claim() else { return }
     defer marrow.state_release<std.Box<TcLiveState>>(move lease)
     let sl: [TcLiveState] = std.Box.view_of_mut<TcLiveState>(mut lease.value)
-    if shear_interaction(mut sl[0u64], ev) || splash_interaction(mut sl[0u64], ev) {
+    if shear_interaction(mut sl[0u64], ev, false) || splash_interaction(mut sl[0u64], ev, false) {
         marrow.Core.cancel_event()
         return
     }
