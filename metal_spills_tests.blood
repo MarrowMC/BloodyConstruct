@@ -1,0 +1,140 @@
+namespace tinkersconstruct
+
+test "Metal spills bind optional ingots on reload and use registered fire immunity" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    provide { marrow.SimHost(sim) } {
+        let offline = TcCatalog.build()
+        let count = 0u64
+        let i = 0u64
+        while i < offline.fluids.len() {
+            if offline.fluids[i].spill.is_some() { count += 1u64 }
+            i += 1u64
+        }
+        assert count == 30u64
+        let .Ok(before) = load_material_catalog() else { assert false; return }
+        let nickel = tc_hash("molten_nickel")
+        assert spill_unit(before, nickel) == 0i64
+        assert spill_unit(before, tc_hash("molten_iron")) == 10i64
+        assert spill_unit(before, tc_hash("venom")) == 50i64
+        marrow.sim_set_registry_ids(sim, full_hash("minecraft:item"), ["base:nickel"])
+        marrow.sim_add_named_tag(sim, marrow.TAG_KIND_ITEM, "c:ingots/nickel", [full_hash("base:nickel")])
+        marrow.sim_set_registry_ids(sim, full_hash("minecraft:entity_type"), ["base:fireproof"])
+        marrow.sim_set_entity_type_categories(sim, [marrow.ENT_CAT_FLAG_FIRE_IMMUNE])
+        let .Ok(after) = load_material_catalog() else { assert false; return }
+        assert spill_unit(after, nickel) == 10i64
+        let at = marrow.Vec3d { x: 8.5, y: 64.0, z: 5.0 }
+        let target = marrow.sim_add_entity(sim, "base:fireproof", 0i32, at, 0.5f32, 1.4f32, 20.0f32)
+        let serving = FluidStack.new(nickel, 5i64)
+        let .Some((body, effects)) = resolve_dose(after, 1u32, target, 0i32, serving, 10i64, ai.ENTITY_NULL) else { assert false; return }
+        assert effects[0u64] is .Skip
+        assert apply_projectile_dose(target, body, effects)
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut host: marrow.SimState| {
+            assert host.automation.damage_ex_calls.is_empty()
+            assert host.entity_combat.entity_effects_ex.len() == 1u64
+            let applied = host.entity_combat.entity_effects_ex[0u64]
+            assert applied.effect_hash == full_hash("minecraft:weakness") && applied.duration_ticks == 70i32
+        })
+    }
+}
+
+test "Metal spills price only the missing duration on fireproof targets and never pay for weaker effects" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    let at = marrow.Vec3d { x: 8.5, y: 64.0, z: 5.0 }
+    let target = marrow.sim_add_entity(sim, "minecraft:blaze", 0i32, at, 0.5f32, 1.4f32, 20.0f32)
+    let magnetic = marrow.EntityEffect { effect_hash: tc_hash("magnetic"), amplifier: 1i32, duration_ticks: 65i32, flags: 0u32 }
+    marrow.sim_set_entity_effects(sim, target, [magnetic])
+    provide { marrow.SimHost(sim) } {
+        let state = TcLiveState.new_boxed()
+        let v = std.Box.view_of_mut<TcLiveState>(mut state)
+        let _ = v[0u64].cat.fire_immune_types.insert(full_hash("minecraft:blaze"))
+        let _ = mining_equip(v[0u64].cat, "swasher", 0i32)
+        let held = sh_to_stack(v[0u64].cat, marrow.WorldRead.player_slot_get(1u32, 0u16))
+        let iron = FluidStack.new(tc_hash("molten_iron"), 25i64)
+        // Completing 35 ticks costs 3.5 mB, rounded up once.
+        assert spill_remaining(mut v[0u64], held, target, iron, 1i64) == 21i64
+        magnetic.amplifier = 2i32
+        marrow.sim_set_entity_effects(sim, target, [magnetic])
+        assert spill_remaining(mut v[0u64], held, target, iron, 1i64) == 25i64
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut host: marrow.SimState| {
+            assert host.automation.damage_ex_calls.is_empty()
+            assert host.entity_combat.entity_effects_ex.len() == 1u64
+            let applied = host.entity_combat.entity_effects_ex[0u64]
+            assert applied.effect_hash == tc_hash("magnetic") && applied.amplifier == 1u8 && applied.duration_ticks == 100i32
+        })
+    }
+}
+
+test "Metal spills share one dose across damage and effects and respect a rejected payment" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    let at = marrow.Vec3d { x: 8.5, y: 64.0, z: 5.0 }
+    let cow = marrow.sim_add_entity(sim, "minecraft:cow", 0i32, at, 0.5f32, 1.4f32, 20.0f32)
+    provide { marrow.SimHost(sim) } {
+        let state = TcLiveState.new_boxed()
+        let v = std.Box.view_of_mut<TcLiveState>(mut state)
+        let _ = mining_equip(v[0u64].cat, "swasher", 0i32)
+        let held = sh_to_stack(v[0u64].cat, marrow.WorldRead.player_slot_get(1u32, 0u16))
+        let cobalt = FluidStack.new(tc_hash("molten_cobalt"), 30i64)
+        let full = held
+        full.meta_id = with_tool_fluid(v[0u64].cat, held.meta_id, cobalt)
+        assert try_write_slot(mut v[0u64], 1u32, 0u16, full)
+        marrow.sim_set_faults(sim, marrow.SimFaultConfig.fail_next(marrow.SIM_FAULT_SET_PLAYER_SLOT, 1u16))
+        assert spill_dose(mut v[0u64], 1u32, 0u16, full, cobalt, 2i64, cow, false) == 0u32
+        assert marrow.WorldRead.player_slot_get(1u32, 0u16).aux_val == full.meta_id.to_u64()
+        assert spill_remaining(mut v[0u64], held, cow, cobalt, 2i64) == 10i64
+        let gold = FluidStack.new(tc_hash("molten_gold"), 5i64)
+        let .Some((body, effects)) = resolve_dose(v[0u64].cat, 1u32, cow, 0i32, gold, 10i64, ai.ENTITY_NULL) else { assert false; return }
+        assert apply_projectile_dose(cow, body, effects)
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut host: marrow.SimState| {
+            assert host.automation.damage_ex_calls.len() == 2u64 && host.entity_combat.entity_effects_ex.len() == 3u64
+            let heat = host.automation.damage_ex_calls[0u64]
+            assert heat.damage_type == tc_hash("fluid_fire_melee") && heat.amount == 6.0f32
+            let magic = host.automation.damage_ex_calls[1u64]
+            assert magic.damage_type == tc_hash("spilling_magic_ranged") && magic.amount == 1.0f32
+            assert host.entity_combat.entity_effects_ex[0u64].effect_hash == full_hash("minecraft:haste")
+            assert host.entity_combat.entity_effects_ex[1u64].duration_ticks == 280i32
+            let regen = host.entity_combat.entity_effects_ex[2u64]
+            assert regen.effect_hash == full_hash("minecraft:regeneration") && regen.duration_ticks == 60i32 && regen.amplifier == 1u8
+        })
+    }
+}
+
+test "Metal spills fill every glass point with one exact recipe dose" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    provide { marrow.SimHost(sim) } {
+        let state = TcLiveState.new_boxed()
+        let v = std.Box.view_of_mut<TcLiveState>(mut state)
+        let p = BlockCoord.new(0i32, 8i32, 64i32, 8i32)
+        let ni = v[0u64].world.put(TcNode.new(p, tc_hash("seared_fuel_tank"), .Tank, 2u8, 4000i64, false, true))
+        let .Some(ti) = v[0u64].cat.tool_by_hash.lookup(tc_hash("arrow")) else { assert false; return }
+        let .Some(glass) = v[0u64].cat.material_index("glass") else { assert false; return }
+        let td = ToolData.default_for(v[0u64].cat, ti)
+        td.mats[0u64] = glass
+        let spec = test_flight_spec(v[0u64].cat, ti, td)
+        let arrows = TcStack.new(tc_hash("arrow"), spec.meta_id, 64u16, 3i32)
+        assert marrow.WorldWrite.set_player_slot(1u32, 0u16, stack_to_sh(arrows))
+        let ev = container_use(p, arrows, false)
+        let gold = tc_hash("molten_gold")
+        v[0u64].save_blocked = false
+        assert v[0u64].world.nodes[ni].tank.fill(gold, 29i64, false) == 29i64
+        assert try_tool_tank(mut v[0u64], ev, 0u16, arrows, p)
+        assert v[0u64].world.nodes[ni].tank.total_mb() == 29i64
+        assert v[0u64].world.nodes[ni].tank.fill(gold, 100i64, false) == 100i64
+        v[0u64].save_blocked = true
+        assert try_tool_tank(mut v[0u64], ev, 0u16, arrows, p)
+        assert v[0u64].world.nodes[ni].tank.total_mb() == 129i64
+        v[0u64].save_blocked = false
+        assert try_tool_tank(mut v[0u64], ev, 0u16, arrows, p)
+        let stack = sh_to_stack(v[0u64].cat, marrow.WorldRead.player_slot_get(1u32, 0u16))
+        assert stack.count == 3i32
+        assert read_fluid_item_meta(v[0u64].cat, stack.meta_id) == FluidStack.new(gold, 10i64)
+        assert v[0u64].world.nodes[ni].tank.total_mb() == 99i64
+        assert payload_capacity(v[0u64].cat, ti, td, gold) == 10i64
+    }
+}
