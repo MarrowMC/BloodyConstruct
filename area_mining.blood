@@ -392,14 +392,15 @@ priv fn searing_target(cat: TcCatalog, state: u32) -> bool needs { marrow.WorldR
 
 // Sneaking and the final point of durability still allow a single hit.
 // An accepted area already validated its seed.
-priv fn effective_target(pid: u32, slot: u32, pos: BlockCoord, state: u32) -> bool needs { marrow.WorldRead } {
+priv fn effective_hardness(pid: u32, slot: u32, pos: BlockCoord, state: u32) -> Option<f32> needs { marrow.WorldRead } {
     let facts = [marrow.block_facts_empty()]
-    if marrow.WorldRead.block_facts([state], mut facts) != 1u32 { return false }
+    if marrow.WorldRead.block_facts([state], mut facts) != 1u32 { return .None }
     let f = facts[0u64]
-    (f.flags & (marrow.BLOCK_KNOWN | marrow.BLOCK_AIR)) == marrow.BLOCK_KNOWN
-        && std.f32.is_finite(f.hardness) && f.hardness >= 0.0f32
-        && effective_mining(pid, slot, state, f.flags)
-        && marrow.WorldRead.player_may_interact(pid, pos.dim, pos.x, pos.y, pos.z)
+    if (f.flags & (marrow.BLOCK_KNOWN | marrow.BLOCK_AIR)) != marrow.BLOCK_KNOWN
+        || !std.f32.is_finite(f.hardness) || f.hardness < 0.0f32
+        || !effective_mining(pid, slot, state, f.flags)
+        || !marrow.WorldRead.player_may_interact(pid, pos.dim, pos.x, pos.y, pos.z) { return .None }
+    .Some(f.hardness)
 }
 
 @derive(Copy)
@@ -437,7 +438,7 @@ priv fn mining_rate(st: TcLiveState, ti: u16, td: ToolData, ts: ToolStats, miner
     let strike = plan_mining_strike(st.cat, ti, td, miner.pid, miner.slot, true, .Some(ts))
     let c = ts.climate
     let conditional = ts.searing_x100 > 0i32 || c.mining > 0.0f32 || c.hydraulic > 0.0f32
-        || c.lightspeed > 0.0f32 || c.dwarven_mining > 0.0f32
+        || c.lightspeed > 0.0f32 || c.dwarven_mining > 0.0f32 || ts.momentum > 0u8
     if strike.is_none() && !conditional { return .None }
     let hit = mining_aim(miner.pid, dim)?
     let pos = BlockCoord.new(dim, hit.x, hit.y, hit.z)
@@ -448,7 +449,7 @@ priv fn mining_rate(st: TcLiveState, ti: u16, td: ToolData, ts: ToolStats, miner
         let seed = area.cuts[0u64]
         if seed.hardness > 0.05f32 { mult = std.num.clamp(seed.hardness / area.hardest, 0.05f32, 1.0f32) }
     }
-    if conditional && (accepted || effective_target(miner.pid, miner.slot, pos, hit.block_id)) {
+    if conditional && (accepted || effective_hardness(miner.pid, miner.slot, pos, hit.block_id).is_some()) {
         let added = 0.0f32
         if ts.searing_x100 > 0i32 && searing_target(st.cat, hit.block_id) { added += ts.searing_x100.to_f32() }
         if c.mining > 0.0f32 && climate_offset(pos) is .Some(delta) {
@@ -463,6 +464,7 @@ priv fn mining_rate(st: TcLiveState, ti: u16, td: ToolData, ts: ToolStats, miner
         let base = ts.mspd_x100.to_f32()
         let speed = 1.0f32 + added / base
         if c.dwarven_mining > 0.0f32 { speed = dwarven_speed(dim, pos.y.to_f32(), speed, c.dwarven_mining / base) }
+        if ts.momentum > 0u8 { speed *= momentum_factor(ts.momentum, momentum_rank(st, miner.pid, false)) }
         mult *= speed
     }
     if mult == 1.0f32 { return .None }
@@ -519,18 +521,23 @@ priv fn harvest_area(mut w: TcWorld, area: MiningArea) -> HarvestedArea needs { 
     out
 }
 
-priv fn mine_secondary(mut st: TcLiveState, ev: marrow.EventContext, pos: BlockCoord, sel: u32, ti: u16, td: ToolData) -> i32 needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Data } {
+priv fn harvest_modifiers(mut st: TcLiveState, ev: marrow.EventContext, pos: BlockCoord, sel: u32, ti: u16, td: ToolData) -> i32 needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Data } {
     let creative = (ev.flags & HK_CREATIVE) != 0u32
     if !creative && !marrow.event_can_harvest(ev) { return 0i32 }
-    let exchange = tool_mod_level(st.cat, ti, td, find_mod_or_none(st.cat.mod_by_hash, "exchanging")) > 0u8
-    let strike_opt: Option<MiningStrike> = if (ev.flags & HK_SNEAK) == 0u32 { mining_strike(st.cat, ti, td, ev.player_id, sel, true) }
-        else { .None }
-    if !exchange && strike_opt.is_none() { return 0i32 }
-    let face = ev.face
-    // The block break event can carry a zero face. Prefer a ray on the same block.
-    if mining_aim(ev.player_id, ev.dim) is .Some(hit) {
-        if hit.x == pos.x && hit.y == pos.y && hit.z == pos.z && hit.face <= 5u8 { face = hit.face }
+    let exchanging = find_mod_or_none(st.cat.mod_by_hash, "exchanging")
+    let exchange = false
+    let momentum = false
+    let cursor = trait_cursor()
+    while true {
+        let .Some(entry) = next_trait(st.cat, ti, td, mut cursor) else { break }
+        if entry.level == 0u8 { continue }
+        if entry.mod_idx == exchanging { exchange = true }
+        if entry.mod_idx == st.cat.m_momentum && !creative && st.cat.tools[ti.to_u64()].eff_mask != 0u8 { momentum = true }
     }
+    let known: Option<ToolStats> = if momentum { .Some(compute_tool_stats(st.cat, ti, td)) } else { .None }
+    let strike_opt: Option<MiningStrike> = if (ev.flags & HK_SNEAK) == 0u32 { plan_mining_strike(st.cat, ti, td, ev.player_id, sel, true, known) }
+        else { .None }
+    if !momentum && !exchange && strike_opt.is_none() { return 0i32 }
     // The break payload carries a mod definition index, zero for vanilla.
     // Resolve a global state from the loaded world and verify the event identity.
     if !mining_loaded(pos) { return 0i32 }
@@ -539,6 +546,16 @@ priv fn mine_secondary(mut st: TcLiveState, ev: marrow.EventContext, pos: BlockC
         if state_block_hash(state) != ev.block_hash { return 0i32 }
     } else if ev.block_state_id != state { return 0i32 }
     if state == 0u32 || state == marrow.BLOCK_UNLOADED { return 0i32 }
+    if known is .Some(stats) && effective_hardness(ev.player_id, sel, pos, state) is .Some(hardness) {
+        let duration = 5000.0f32 * hardness / stats.mspd_x100.to_f32()
+        gain_momentum(mut st, ev.player_id, false, std.num.clamp(duration, 100.0f32, 2147483520.0f32).to_i32())
+    }
+    if !exchange && strike_opt.is_none() { return 0i32 }
+    let face = ev.face
+    // The block break event can carry a zero face. Prefer a ray on the same block.
+    if mining_aim(ev.player_id, ev.dim) is .Some(hit) {
+        if hit.x == pos.x && hit.y == pos.y && hit.z == pos.z && hit.face <= 5u8 { face = hit.face }
+    }
     let tool = st.cat.tools[ti.to_u64()].item_hash
     let queued = exchange && begin_exchange(mut st, ev, pos, sel.to_u16(), tool, face, creative)
     let .Some(strike) = strike_opt else { return 0i32 }

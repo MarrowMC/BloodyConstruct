@@ -143,10 +143,8 @@ pub struct TcLiveState {
     /// Active local draw only. The server derives timing from its own stack.
     pub draw_timing: Option<DrawTiming>
     pub sights: Sights
-    /// Recent mining streak `(pid, count, last_tick)` for the `momentum` modifier.
-    pub momentum: Vec<(u32, u32, u64)>
     /// Known online player IDs for periodic dynamic mining-speed and trait-scalar updates.
-    pub players: Vec<u32>
+    pub players: Vec<OnlinePlayer>
     /// Last complete equipment update accepted by the host for each online player.
     pub last_traits: Map<u32, EquipmentTraits>
     /// Skip the intervening armor pulse when nobody wears a magnet.
@@ -202,8 +200,7 @@ pub fn TcLiveState.new_boxed() -> std.Box<TcLiveState> {
         crosshair_suppressed: false,
         draw_timing: .None,
         sights: Sights.new(),
-        momentum: Vec.new<(u32, u32, u64)>(),
-        players: Vec.new<u32>(),
+        players: Vec.new<OnlinePlayer>(),
         last_traits: Map.new<u32, EquipmentTraits>(),
         has_magnets: false,
         trail_cells: Map.new<u32, BootStep>(),
@@ -593,8 +590,20 @@ priv fn give_or_drop(mut st: TcLiveState, pid: u32, s: TcStack) needs { marrow.W
 priv fn track_player(mut st: TcLiveState, pid: u32) {
     if pid == 0u32 { return }
     let i: u64 = 0u64
-    while i < st.players.len() { if st.players[i] == pid { return }; i += 1u64 }
-    if st.players.len() < 128u64 { st.players.push(pid) }
+    while i < st.players.len() { if st.players[i].pid == pid { return }; i += 1u64 }
+    if st.players.len() < 128u64 { st.players.push(OnlinePlayer { pid, seen: [0u64; 41] }) }
+}
+
+priv fn untrack_player(mut st: TcLiveState, pid: u32) {
+    let j = 0u64
+    while j < st.players.len() {
+        if st.players[j].pid == pid {
+            let tail = try { st.players.pop()? } catch { NotFound { .. } => return }
+            if j < st.players.len() { st.players[j] = tail }
+            return
+        }
+        j += 1u64
+    }
 }
 
 priv fn msg_player(pid: u32, text: str, actionbar: bool) needs { marrow.WorldWrite } {
@@ -1066,7 +1075,9 @@ priv fn open_active_node(mut st: TcLiveState, pid: u32, pos: BlockCoord) needs {
     sc.pos = pos
     st.screen = sc
     refresh_screen_preview(mut st)
-    let _ = marrow.WorldWrite.open_screen(pid, TC_SCREEN_NODE, pos.dim, pos.x, pos.y, pos.z)
+    if marrow.WorldWrite.open_screen(pid, TC_SCREEN_NODE, pos.dim, pos.x, pos.y, pos.z) {
+        controller_opened(st, pid, pos)
+    }
 }
 
 priv fn check_rate(mut st: TcLiveState, pid: u32) -> bool {
@@ -1575,6 +1586,8 @@ pub fn on_player_leave() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrit
     prune_slot_writes(mut sl[0u64], ev.player_id)
     let _ = flush_souls(mut sl[0u64])
     practice_leave(mut sl[0u64], ev.player_id)
+    untrack_player(mut sl[0u64], ev.player_id)
+    if sl[0u64].local_pid == ev.player_id { sl[0u64].local_pid = 0u32 }
 }
 
 /// Server tick: drains queued C2S, ticks Smeltery/Foundry/Melter/Alloyer/Faucet/Channel/Casting,
@@ -2000,7 +2013,7 @@ pub fn on_block_break() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite
     let td: ToolData = read_tool_meta(sl[0u64].cat, ti, held.meta_id)
     if td.broken || td.unreadable || tool_has_missing_ids(td) { return }
 
-    let dmg_total = 1i32 + mine_secondary(mut sl[0u64], ev, pos, sel, ti, td)
+    let dmg_total = 1i32 + harvest_modifiers(mut sl[0u64], ev, pos, sel, ti, td)
 
     if !creative {
         magnetize_tool(sl[0u64].cat, ti, td, pid)
@@ -2015,7 +2028,6 @@ pub fn on_block_break() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite
         sl[0u64].world.rng = rng
         let cook = sl[0u64].cat.tools[ti.to_u64()].eff_mask != 0u8 && enabled_rank(td, sl[0u64].cat.m_smelting) > 0i32
         if ch || earned || mined || lucky || cook || tension != 0u8 || gift.is_some() {
-            bump_momentum(mut sl[0u64], pid)
             let nmid: u32 = intern_tool_meta(sl[0u64].cat, ti, td)
             if tension != 0u8 && nmid != 0u32 && nmid != META_INVALID { nmid = set_tension(nmid, tension) }
             if nmid != 0u32 && nmid != META_INVALID {
@@ -2339,7 +2351,7 @@ pub fn on_item_action() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite
     if use_essence_berry(mut sl[0u64], ev, sel, held) { marrow.Core.cancel_event(); return }
 
     if action_tool is .Some(ti) && throwing_family(sl[0u64].cat.tools[ti.to_u64()].behavior)
-        && begin_throw(mut sl[0u64], ev, ti, sel, held) {
+        && begin_tool_use(mut sl[0u64], ev, ti, sel, held) {
         marrow.Core.cancel_event()
         return
     }
@@ -2483,6 +2495,7 @@ pub fn on_entity_interact() needs { marrow.Core, marrow.WorldRead, marrow.WorldW
     if held.item_hash == tc_hash("piggy_backpack") {
         let peid: ai.EntityId = ai.EntityId { bits: (1u64 << 32u64) | ev.player_id.to_u64() }
         if marrow.WorldWrite.entity_mount(ev.target_id, peid, 0u32) {
+            let _ = fire_criterion(ev.player_id, "used_backpack", held, "piggy_backpack")
             let _ = marrow.WorldWrite.player_effect(ev.player_id.to_u64(), tc_hash("carry"), 1200i32, 0u8, true, false)
             marrow.Core.cancel_event()
         }
@@ -2498,12 +2511,13 @@ pub fn on_combat_damage() needs { marrow.Core, marrow.WorldRead, marrow.WorldWri
     let sl: [TcLiveState] = std.Box.view_of_mut<TcLiveState>(mut lease.value)
 
     let damage = ci.damage_in
+    let pierce = 0u16
     if (ci.flags & marrow.COMBAT_FLAG_IS_FALL) != 0u32 {
         if prevent_fall(sl[0u64], ci.target_id) { return }
     } else {
-        attack_with_tool(mut sl[0u64], ci, mut damage)
+        attack_with_tool(mut sl[0u64], ci, mut damage, mut pierce)
     }
-    let result = defended_damage(mut sl[0u64], ci, damage)
+    let result = defended_damage(mut sl[0u64], ci, damage, pierce)
     if result != ci.damage_in { marrow.WorldWrite.set_damage_out(result) }
 }
 
@@ -2524,19 +2538,10 @@ priv fn refresh_respawned_player(mut st: TcLiveState, old: u32, pid: u32) needs 
         if practice_slot(st, old) is .Some(k) && practice_slot(st, pid).is_none() {
             st.practice[k] = (pid, st.practice[k].1)
         }
-        let i = 0u64
-        while i < st.players.len() {
-            if st.players[i] == old {
-                let tail = try { st.players.pop()? } catch { NotFound { .. } => break }
-                if i < st.players.len() { st.players[i] = tail }
-                break
-            }
-            i += 1u64
-        }
+        untrack_player(mut st, old)
     }
     track_player(mut st, pid)
-    let now = st.server_tick
-    refresh_player_traits(mut st, pid, now, [false; 4])
+    refresh_player_traits(mut st, pid, [false; 4])
 }
 
 /// Apply death drops and Severing once the host confirms death.
@@ -2729,7 +2734,6 @@ pub fn on_world_load() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite,
     sl[0u64].last_traits.clear()
     sl[0u64].trail_cells.clear()
     sl[0u64].has_magnets = false
-    sl[0u64].momentum.clear()
     initialize_catalog(mut sl[0u64])
     sl[0u64].inspection.active = false
     sl[0u64].save_blocked = true
@@ -3256,31 +3260,6 @@ priv fn is_tc_item_frame_item(ih: u64) -> bool {
         || ih == tc_hash("clear_item_frame") || ih == tc_hash("netherite_item_frame")
 }
 
-priv fn bump_momentum(mut st: TcLiveState, pid: u32) {
-    let now: u64 = st.server_tick
-    let i: u64 = 0u64
-    while i < st.momentum.len() {
-        if st.momentum[i].0 == pid {
-            let prev: u32 = if now <= st.momentum[i].2 + 60u64 { st.momentum[i].1 } else { 0u32 }
-            st.momentum[i] = (pid, std.num.min(32u32, prev + 1u32), now)
-            return
-        }
-        i += 1u64
-    }
-    if st.momentum.len() < 64u64 { st.momentum.push((pid, 1u32, now)) }
-}
-
-priv fn get_momentum(st: TcLiveState, pid: u32, now: u64) -> u32 {
-    let i: u64 = 0u64
-    while i < st.momentum.len() {
-        if st.momentum[i].0 == pid {
-            return if now <= st.momentum[i].2 + 60u64 { st.momentum[i].1 } else { 0u32 }
-        }
-        i += 1u64
-    }
-    0u32
-}
-
 priv fn tick_workshop_cooking(mut st: TcLiveState) needs { marrow.WorldRead, marrow.WorldWrite, marrow.Save, marrow.Data } {
     let n: u64 = st.world.nodes.len()
     let i: u64 = 0u64
@@ -3383,16 +3362,16 @@ priv fn tick_player_traits(mut st: TcLiveState, now: u64) needs { marrow.WorldRe
     if st.local_pid != 0u32 { track_player(mut st, st.local_pid) }
     let pi: u64 = 0u64
     while pi < st.players.len() {
-        let pid: u32 = st.players[pi]
+        let pid = st.players[pi].pid
+        if (now / 4u64 + pid.to_u64()) % 5u64 == 0u64 { tick_inventory(mut st, pi) }
         pi += 1u64
-        if (now / 4u64 + pid.to_u64()) % 5u64 == 0u64 { grow_overslime(mut st, pid) }
-        refresh_player_traits(mut st, pid, now, [false; 4])
+        refresh_player_traits(mut st, pid, [false; 4])
     }
 }
 
 // Slot writes can reach the host after the damage callback. Exclude freshly
 // broken pieces immediately while preserving bonuses from the rest of the set.
-priv fn refresh_player_traits(mut st: TcLiveState, pid: u32, now: u64, broken: [bool; 4]) needs { marrow.WorldRead, marrow.WorldWrite, marrow.Data } {
+priv fn refresh_player_traits(mut st: TcLiveState, pid: u32, broken: [bool; 4]) needs { marrow.WorldRead, marrow.WorldWrite, marrow.Data } {
     let .Some(vitals) = marrow.WorldRead.player_vitals(pid) else { return }
     if vitals.health <= 0.0f32 { return }
     let dim: i32 = marrow.WorldRead.player_dim(pid)
@@ -3485,11 +3464,6 @@ priv fn refresh_player_traits(mut st: TcLiveState, pid: u32, now: u64, broken: [
                 if (mask & 15u8) != 0u8 {
                     let skill = if (mask & 8u8) != 0u8 { 1u64 } else { 0u64 }
                     mult += practice_bonus(st, pid, skill).to_f32() / 100.0f32
-                }
-                let mom: u8 = tool_mod_level(st.cat, ti, td, st.cat.m_momentum)
-                if mom > 0u8 {
-                    let streak: u32 = get_momentum(st, pid, now)
-                    mult += (streak.to_f32() / 32.0f32) * 0.25f32 * mom.to_f32()
                 }
                 if tool_mod_level(st.cat, ti, td, st.cat.m_airborne) > 0u8 {
                     set_m = set_m | marrow.TRAIT_NO_AIR_MINE_PENALTY

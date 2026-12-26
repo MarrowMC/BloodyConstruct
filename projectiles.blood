@@ -125,14 +125,16 @@ priv fn throw_ticks(cat: TcCatalog, ti: u16, stats: ToolStats) -> u32 {
     ((200000u64 + speed - 1u64) / speed).to_u32()
 }
 
-priv fn begin_throw(mut st: TcLiveState, ev: marrow.EventContext, ti: u16, slot: u16, held: TcStack)
+priv fn begin_tool_use(mut st: TcLiveState, ev: marrow.EventContext, ti: u16, slot: u16, held: TcStack)
     -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
     if st.save_blocked || ev.hand > 1u8 || (ev.hand == 0u8 && slot > 8u16) || held.count != 1i32
         || held.item_hash != ev.item_hash || held.meta_id != ev.meta_id || held.meta_id == META_INVALID
         || !current_hand(st, ev.player_id, slot, held) { return false }
     let td = read_tool_meta(st.cat, ti, held.meta_id)
-    if !has_throwing(st.cat, ti, td) || sling_ready(ev.player_id, held.item_hash).is_none() { return false }
-    start_draw(mut st, ev, .Throw)
+    if sling_ready(ev.player_id, held.item_hash).is_none() { return false }
+    if has_throwing(st.cat, ti, td) { return start_draw(mut st, ev, .Throw) }
+    if has_guard(st.cat, ti, td) { return false }
+    begin_bite(mut st, ev, ti, td)
 }
 
 priv fn instant_throw(cat: TcCatalog, item: u64) -> bool {
@@ -142,8 +144,21 @@ priv fn instant_throw(cat: TcCatalog, item: u64) -> bool {
     family == "shuriken" || family == "throwing_axe" || family == "javelin"
 }
 
+// A thrown tool has its own release hook. Ordinary ammunition only has a
+// projectile shot hook, which can grant Decay but cannot build Momentum.
+@derive(Copy)
+priv struct LaunchEffects {
+    decay: u8
+    momentum: bool
+}
+
+priv fn accept_launch(mut st: TcLiveState, pid: u32, effects: LaunchEffects) needs { marrow.WorldRead, marrow.WorldWrite } {
+    decay_exposure(pid, effects.decay, mut st.world.rng)
+    if effects.momentum { gain_momentum(mut st, pid, true, 200i32) }
+}
+
 priv fn thrown_spec(cat: TcCatalog, pid: u32, item: TcStack, creative: bool, elapsed: u32, dim: i32,
-    pp: marrow.Vec3d, yaw: f32, pitch: f32) -> Option<(marrow.ProjectileSpawnSpec, u8)> needs { marrow.WorldRead } {
+    pp: marrow.Vec3d, yaw: f32, pitch: f32) -> Option<(marrow.ProjectileSpawnSpec, LaunchEffects)> needs { marrow.WorldRead } {
     let ih = item.item_hash
     let .Some(ti) = cat.tool_by_hash.lookup(ih) else { return .None }
     let family = cat.tools[ti.to_u64()].behavior
@@ -192,7 +207,10 @@ priv fn thrown_spec(cat: TcCatalog, pid: u32, item: TcStack, creative: bool, ela
         spec.inaccuracy = 10.0f32 - 9.0f32 * progress
         if elapsed * 2u32 >= KNIFE_WINDUP * 3u32 { spec.flags = marrow.PROJ_SPAWN_CRIT }
     } else if !javelin { spec.inaccuracy = shot_spread(ts) }
-    .Some((spec, tool_mod_level(cat, ti, td, cat.m_decay)))
+    .Some((spec, LaunchEffects {
+        decay: tool_mod_level(cat, ti, td, cat.m_decay),
+        momentum: ts.momentum > 0u8 && spec.entity_type_hash == tc_hash("thrown_tool"),
+    }))
 }
 
 priv fn try_throw_tool(mut st: TcLiveState, pid: u32, sel: u16, held: TcStack, creative: bool, elapsed: u32)
@@ -215,10 +233,10 @@ priv fn throw_from(mut st: TcLiveState, pid: u32, slot: u16, before: TcStack, af
         if !reserve_stack_change(mut st, pid, slot, before, after, creative) { return false }
         ok = marrow.WorldWrite.spawn_projectile(id, pid, dim, origin, yaw, pitch, speed, 1.0f32)
     } else {
-        let .Some((spec, decay)) = thrown_spec(st.cat, pid, item, creative, elapsed, dim, pp, yaw, pitch) else { return false }
+        let .Some((spec, effects)) = thrown_spec(st.cat, pid, item, creative, elapsed, dim, pp, yaw, pitch) else { return false }
         if !reserve_stack_change(mut st, pid, slot, before, after, creative) { return false }
         ok = marrow.WorldWrite.spawn_projectile_ex(spec) != 0u64
-        if ok { decay_exposure(pid, decay, mut st.world.rng) }
+        if ok { accept_launch(mut st, pid, effects) }
     }
     if !ok {
         refund_stack_change(mut st, pid, slot, before, item.with_count(1i32), creative)

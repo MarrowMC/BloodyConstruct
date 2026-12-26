@@ -116,16 +116,18 @@ priv fn depth_protection(y: f64, ranks: u16) -> f32 {
 // damage that would pass through ordinary armor, then solve for the
 // input that will give that result when the host runs its armor rule.
 @budget(max_heap_allocs: 0)
-priv fn armor_damage_input(raw: f32, defense: u32, toughness: f64, points: f32, warded: u16) -> f32 {
+priv fn armor_damage_input(raw: f32, defense: u32, toughness: f64, points: f32, warded: u16, reduction: u8, pierce: u8) -> f32 {
     if raw <= 0.0f32 || !std.f32.is_finite(raw) || !std.f32.is_finite(points) { return raw }
     let armor = std.num.min(30u32, defense).to_f64()
     let tough = if std.f64.is_finite(toughness) { std.num.clamp(toughness, 0.0f64, 20.0f64) } else { 0.0f64 }
     let divisor = 2.0f64 + 0.25f64 * tough
-    let strength = std.num.clamp(armor - raw.to_f64() / divisor, armor * 0.2f64, 20.0f64)
+    let effective = std.num.max(0.0f64, armor - pierce.to_f64())
+    let strength = std.num.clamp(effective - raw.to_f64() / divisor, effective * 0.2f64, 20.0f64)
     let after = raw.to_f64() * (1.0f64 - strength / 25.0f64)
     let target = after * (1.0f64 - std.num.clamp(points.to_f64(), -20.0f64, 20.0f64) / 25.0f64)
+    if reduction != 0u8 { target = std.num.max(0.0f64, target - reduction.to_f64()) }
     if warded != 0u16 && target > 1.0f64 { target = std.num.max(1.0f64, target - warded.to_f64()) }
-    if target == after { return raw }
+    if target == after && effective == armor { return raw }
     if armor > 0.0f64 {
         // In the linear armor band x² + b*x = c. The reciprocal form
         // keeps small hits accurate. The two outer bands have fixed rates.
@@ -139,16 +141,26 @@ priv fn armor_damage_input(raw: f32, defense: u32, toughness: f64, points: f32, 
     if std.f32.is_finite(result) { result } else { raw }
 }
 
+priv fn pierced_damage(target: ai.EntityId, damage: f32, pierce: u8) -> f32 needs { marrow.WorldRead } {
+    if pierce == 0u8 { return damage }
+    let defense = marrow.WorldRead.entity_attr_value(target, full_hash("minecraft:armor")) ?? 0.0f64
+    if !std.f64.is_finite(defense) || defense < 1.0f64 { return damage }
+    let toughness = marrow.WorldRead.entity_attr_value(target, full_hash("minecraft:armor_toughness")) ?? 0.0f64
+    armor_damage_input(damage, std.num.min(30.0f64, defense).to_u32(), toughness, 0.0f32, 0u16, 0u8, pierce)
+}
+
 // Use the live health, height and creature registry for conditions the
 // native equipment predicates cannot express.
-priv fn defended_damage(mut st: TcLiveState, ci: marrow.CombatEventInfo, raw: f32)
+priv fn defended_damage(mut st: TcLiveState, ci: marrow.CombatEventInfo, raw: f32, strike: u16)
     -> f32 needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Data } {
     if raw <= 0.0f32 || !std.f32.is_finite(raw) || ci.target_id == 0u64 { return raw }
     let target = ai.EntityId { bits: ci.target_id }
     let source = if marrow.WorldRead.combat_damage_extra() is .Some(extra) { extra.damage_type_hash } else { ci.weapon_hash }
-    let damage = exposed_damage(target, source, raw)
+    let armor = (ci.flags & marrow.COMBAT_FLAG_BYPASSES_ARMOR) == 0u32
+    let (damage, active) = exposed_damage(target, source, raw, armor)
+    let pierce = if armor { std.num.max(active, std.num.min(30u16, strike).to_u8()) } else { 0u8 }
     if (ci.flags & marrow.COMBAT_FLAG_BYPASSES_INVULN) != 0u32 { return damage }
-    let .Some(pid) = marrow.entity_player_id(target) else { return damage }
+    let .Some(pid) = marrow.entity_player_id(target) else { return pierced_damage(target, damage, pierce) }
     let .Some(v) = marrow.WorldRead.player_vitals(pid) else { return damage }
     if !std.f32.is_finite(v.health) || v.health <= 0.0f32 || v.game_mode == marrow.GAME_MODE_CREATIVE
         || v.game_mode == marrow.GAME_MODE_SPECTATOR || (v.flags & marrow.PLAYER_FLAG_DEAD) != 0u32 { return damage }
@@ -158,6 +170,7 @@ priv fn defended_damage(mut st: TcLiveState, ci: marrow.CombatEventInfo, raw: f3
     } else { damage }
     if incoming <= 0.0f32 { return 0.0f32 }
     let dodge = dodge_chance(ci, false, 1u8) > 0.0f32
+    let recurrent = false
     let warded = 0u16
     let vital = 0u16
     let scorch = 0u16
@@ -166,14 +179,14 @@ priv fn defended_damage(mut st: TcLiveState, ci: marrow.CombatEventInfo, raw: f3
     let flamestance = 0u16
     let invariant = 0u16
     let indices = [st.cat.m_warded, st.cat.m_vital_protection, st.cat.m_scorch_protection, st.cat.m_enderdodging,
-        st.cat.m_depth_protection, st.cat.m_temperate, st.cat.m_flamestance, st.cat.m_invariant]
+        st.cat.m_depth_protection, st.cat.m_temperate, st.cat.m_flamestance, st.cat.m_invariant, st.cat.m_recurrent_protection]
     for slot in [36u16, 37u16, 38u16, 39u16] {
         let gear = sh_to_stack(st.cat, marrow.WorldRead.player_slot_get(pid, slot))
         if gear.count != 1i32 || !current_hand(st, pid, slot, gear) { continue }
         let .Some(ti) = st.cat.tool_by_hash.lookup(gear.item_hash) else { continue }
         let td = read_tool_meta(st.cat, ti, gear.meta_id)
         if !active_armor_piece(st.cat, ti, td, slot) { continue }
-        let ranks = [0u8; 8]
+        let ranks = [0u8; 9]
         protection_ranks(st.cat, ti, td, indices, mut ranks)
         if dodge && ranks[3u64] > 0u8 && dodge_hit(mut st, ci, incoming, pid, slot, gear, ti, mut td, ranks[3u64], .None) {
             return 0.0f32
@@ -185,6 +198,7 @@ priv fn defended_damage(mut st: TcLiveState, ci: marrow.CombatEventInfo, raw: f3
         temperate += ranks[5u64].to_u16()
         if ranks[6u64] > 0u8 { flamestance += 1u16 }
         invariant += ranks[7u64].to_u16()
+        if ranks[8u64] != 0u8 { recurrent = true }
     }
     if dodge {
         let selected = marrow.WorldRead.player_selected_slot(pid.to_u64())
@@ -205,10 +219,11 @@ priv fn defended_damage(mut st: TcLiveState, ci: marrow.CombatEventInfo, raw: f3
     }
     if points != 0.0f32 && protection_bypassed(ci.flags, source) { points = 0.0f32 }
     if !full { warded = 0u16 }
-    if points == 0.0f32 && warded == 0u16 { return incoming }
-    let defense = if (ci.flags & marrow.COMBAT_FLAG_BYPASSES_ARMOR) == 0u32 { v.armor } else { 0u32 }
+    let reduction = if recurrent { recurrent_reduction(st, pid) } else { 0u8 }
+    if points == 0.0f32 && warded == 0u16 && reduction == 0u8 && pierce == 0u8 { return incoming }
+    let defense = if armor { v.armor } else { 0u32 }
     let toughness = if defense == 0u32 { 0.0f64 } else {
         marrow.WorldRead.entity_attr_value(ai.EntityId { bits: ci.target_id }, full_hash("minecraft:armor_toughness")) ?? 0.0f64
     }
-    armor_damage_input(incoming, defense, toughness, points, warded)
+    armor_damage_input(incoming, defense, toughness, points, warded, reduction, pierce)
 }
