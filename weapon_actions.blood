@@ -68,6 +68,19 @@ priv fn still_wielded(st: TcLiveState, pid: u32, ti: u16, active: WeaponUse) -> 
     !td.broken && !td.unreadable && !tool_has_missing_ids(td)
 }
 
+// The held bonus follows the item actually in use. A bow in the other
+// hand must not increase movement speed while eating or raising a shield.
+priv fn use_movement(st: TcLiveState, pid: u32, flags: u32, wards: WornProtections) -> f32 needs { marrow.WorldRead } {
+    let ranks = wards.unburdened
+    if (flags & marrow.PLAYER_FLAG_USING_ITEM) != 0u32 && st.weapon_use.lookup(pid) is .Some(active)
+        && st.server_tick >= active.tick && st.server_tick - active.tick <= 1u64
+        && st.cat.tool_by_hash.lookup(active.item) is .Some(ti) && weapon_use_slot(st, pid, active).is_some() {
+        let td = read_tool_meta(st.cat, ti, active.meta)
+        if !td.broken { ranks += tool_mod_level(st.cat, ti, td, st.cat.m_unburdened).to_u16() }
+    }
+    std.num.min(5.0f32, 1.0f32 + wards.melee.to_f32() * 0.25f32 + ranks.to_f32() * 0.5f32)
+}
+
 priv fn start_draw(mut st: TcLiveState, ev: marrow.EventContext, action: DrawAction) -> bool needs { marrow.WorldWrite } {
     if !marrow.WorldWrite.player_start_using_item(ev.player_id, ev.hand) { return false }
     st.weapon_use.insert(ev.player_id, WeaponUse {
@@ -234,7 +247,7 @@ priv fn try_staff_sling(mut st: TcLiveState, ev: marrow.EventContext, ti: u16, s
         if choice is .Refuse { return true }
         if choice is .Ready { ammo } {
             if external_ammo(ammo) && !current_hand(st, pid, ammo.slot, ammo.stack) { return true }
-            let stats = compute_tool_stats(st.cat, ti, td)
+            let stats = draw_stats(st.cat, ti, td, pid)
             shoot_bow(mut st, pid, slot, held, ti, mut td, stats, mut ammo, 1.0f32, v.game_mode == marrow.GAME_MODE_CREATIVE)
             return true
         }
@@ -349,7 +362,7 @@ priv fn charged_tool_hit(ev: marrow.LivingDamagedEvent) needs { marrow.Core, mar
         let live = std.Box.view_of_mut<TcLiveState>(mut lease.value)
         if fist_equipment(live[0u64], pid, slot) is .Some((ti, td)) {
             let fx = melee_traits(live[0u64].cat, ti, td)
-            manual_contact(fx, pid, ev.victim, mut live[0u64].world.rng)
+            manual_contact(mut live[0u64], fx, pid, ev.victim)
         }
         return
     }
@@ -366,6 +379,9 @@ priv fn charged_tool_hit(ev: marrow.LivingDamagedEvent) needs { marrow.Core, mar
     let .Some(v) = marrow.WorldRead.player_vitals(pid) else { return }
     if v.game_mode == marrow.GAME_MODE_SPECTATOR || v.health <= 0.0f32
         || (v.flags & marrow.PLAYER_FLAG_DEAD) != 0u32 { return }
+    let decay = tool_mod_level(live[0u64].cat, ti, td, live[0u64].cat.m_decay)
+    let spectral = tool_mod_level(live[0u64].cat, ti, td, live[0u64].cat.m_spectral)
+    charged_effects(pid, ev.victim, decay, spectral, mut live[0u64].world.rng)
     magnetize_tool(live[0u64].cat, ti, td, pid)
     spill_on_hit(mut live[0u64], pid, slot, held, hand, ti, td, ev.victim, v.game_mode == marrow.GAME_MODE_CREATIVE)
 }
@@ -426,7 +442,7 @@ priv fn melee_strike(st: TcLiveState, ti: u16, fx: MeleeTraits, aid: u32, actor:
     let bonus = practice_bonus(st, aid, 2u64)
     // GTNH boosts the strike before adding the modifier damage.
     let sprint = behavior == "longsword" && (actor.flags & marrow.PLAYER_FLAG_SPRINTING) != 0u32
-    let damage = (if sprint { base * 1.5f32 } else { base }) + melee_bonus(st.cat, ti, fx, actor, victim)
+    let damage = (if sprint { base * 1.5f32 } else { base }) + melee_bonus(st.cat, ti, fx, aid, actor, victim)
     let rank = fx.insatiable
     if rank > 0u8 { damage += melee_insatiable(st, aid, ti, rank) }
     damage *= conducting_scale(aid, fx.conducting)
@@ -447,12 +463,12 @@ priv fn attack_with_tool(mut st: TcLiveState, ci: marrow.CombatEventInfo, mut ou
     if hand.key.bits == 0u64 && hand.amount == 0i64 {
         if melee_source(ci, 0u64) && fist_equipment(st, aid, sel.to_u16()) is .Some((ti, td)) {
             let bonus = fist_bonus(st.cat, ti, td, aid, actor, ai.EntityId { bits: ci.target_id })
-            if bonus > 0.0f32 {
+            if bonus != 0.0f32 {
                 let damage = marrow.WorldRead.entity_attr_value(attacker, full_hash("minecraft:attack_damage"))
                 let scale = if damage is .Some(base) && base > 0.0f64 && std.f64.is_finite(base) {
                     std.num.min(1.5f32, ci.damage_in / base.to_f32())
                 } else { 1.0f32 }
-                outgoing = ci.damage_in + bonus * scale
+                outgoing = std.num.max(0.0f32, ci.damage_in + bonus * scale)
             }
         }
         return
@@ -532,5 +548,5 @@ priv fn direct_weapon_damage(tool: ToolSpec, damage: f32, actor: marrow.PlayerVi
         let bound = std.num.min(damage, 2_147_483_648.0f32).to_u64() / 2u64 + 2u64
         hit += (rng_next(mut rng) % bound).to_f32()
     }
-    hit * (1.0f32 + practice.to_f32() / 100.0f32)
+    std.num.max(0.0f32, hit) * (1.0f32 + practice.to_f32() / 100.0f32)
 }

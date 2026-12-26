@@ -38,6 +38,7 @@ pub struct DrawTiming {
     pub revision: u64
     pub tick: u64
     pub ticks: u32
+    pub dynamic: bool
 }
 
 priv fn draw_duration(mut st: TcLiveState, use_state: marrow.PlayerUseState) -> f32 needs { marrow.WorldRead } {
@@ -63,17 +64,19 @@ priv fn draw_duration(mut st: TcLiveState, use_state: marrow.PlayerUseState) -> 
         return if bow_family(family) { bow_ticks(family, 100i32).to_f32() } else { 0.0f32 }
     }
     let meta = hand.aux_val.to_u32()
-    let ticks = if last is .Some(saved) && saved.meta == meta { saved.ticks } else {
+    let dynamic = false
+    let ticks = if last is .Some(saved) && saved.meta == meta && !saved.dynamic { saved.ticks } else {
         let td = read_tool_meta(st.cat, ti, meta)
         if td.broken || td.unreadable || tool_has_missing_ids(td) { return 0.0f32 }
-        let stats = compute_tool_stats(st.cat, ti, td)
+        dynamic = dynamic_draw(st.cat, ti, td)
+        let stats = draw_stats(st.cat, ti, td, pid)
         if throwing_family(family) {
             if !has_throwing(st.cat, ti, td) { return 0.0f32 }
             throw_ticks(st.cat, ti, stats)
         } else { bow_ticks(family, stats.draw_x100) }
     }
     st.draw_timing = .Some(DrawTiming {
-        player: pid, hand: use_state.hand, item, meta, revision: st.catalog_revision, tick: st.client_tick, ticks,
+        player: pid, hand: use_state.hand, item, meta, revision: st.catalog_revision, tick: st.client_tick, ticks, dynamic,
     })
     ticks.to_f32()
 }
@@ -258,7 +261,7 @@ priv fn shot_spread(stats: ToolStats) -> f32 {
 priv fn launch_spec(
     cat: TcCatalog, pid: u32, ti: u16, bow: TcStack, td: ToolData, stats: ToolStats,
     ammo: RangedAmmo, power: f32, creative: bool,
-) -> Option<marrow.ProjectileSpawnSpec> needs { marrow.WorldRead, marrow.WorldWrite } {
+) -> Option<(marrow.ProjectileSpawnSpec, u8)> needs { marrow.WorldRead, marrow.WorldWrite } {
     let .Some((p, yaw, pitch)) = marrow.WorldRead.player_pose(pid) else { return .None }
     if !std.f32.is_finite(yaw) || !std.f32.is_finite(pitch) { return .None }
     let family = cat.tools[ti.to_u64()].behavior
@@ -271,6 +274,7 @@ priv fn launch_spec(
     let bonus = if charge > 1u8 { (charge - 1u8).to_i32() } else { 0i32 }
     let velocity = nominal * power * (stats.vel_x100 + bonus).to_f32() / 100.0f32
     let precision = 100i32
+    let decay = 0u8
     let glass = ammo.entity == tc_hash("glass_arrow")
     let spec = marrow.projectile_spawn_spec_default()
     let shot = if glass && ammo.supply.is_some() {
@@ -282,12 +286,14 @@ priv fn launch_spec(
             if bundle_hash(loose.item_hash) != ammo.stack.item_hash { return .None }
             shot = loose
             flight_modifiers(cat, ammo.tool, bundle.td, mut spec)
+            decay = tool_mod_level(cat, ammo.tool, bundle.td, cat.m_decay)
             resolved
         } else {
             let data = read_tool_meta(cat, ammo.tool, shot.meta_id)
             if data.unreadable || data.broken || tool_has_missing_ids(data) { return .None }
             flight_modifiers(cat, ammo.tool, data, mut spec)
-            let payload = compute_tool_stats(cat, ammo.tool, data)
+            decay = tool_mod_level(cat, ammo.tool, data, cat.m_decay)
+            let payload = if thrown { draw_stats(cat, ammo.tool, data, pid) } else { compute_tool_stats(cat, ammo.tool, data) }
             if thrown {
                 thrown_properties(cat, ammo.tool, data, payload, mut spec)
                 // Ballista divides by the default melee attack rate of 1.5.
@@ -335,7 +341,7 @@ priv fn launch_spec(
         ((100.0f32 - 0.001f32) / 10.0f32) / mass
     } else { (100.0f32 / precision.to_f32() - 1.0f32) * speed / 2.0f32 }
     spec.inaccuracy = spread * shot_spread(stats) + penalty
-    .Some(spec)
+    .Some((spec, decay))
 }
 
 // Prepare every component before reserving anything. Refusal of the shot
@@ -427,7 +433,7 @@ priv fn fire_sinistral(mut st: TcLiveState, pid: u32, expected: TcStack) needs {
         return
     }
     if external_ammo(ammo) && !current_hand(st, pid, ammo.slot, ammo.stack) { return }
-    let stats = compute_tool_stats(st.cat, ti, td)
+    let stats = draw_stats(st.cat, ti, td, pid)
     shoot_bow(mut st, pid, slot, expected, ti, mut td, stats, mut ammo, 1.0f32, vital.game_mode == marrow.GAME_MODE_CREATIVE)
 }
 
@@ -499,7 +505,7 @@ priv fn bow_action(mut st: TcLiveState, ev: marrow.EventContext, ti: u16, draw: 
         if action != active.action { return }
     }
     let creative = vital.game_mode == marrow.GAME_MODE_CREATIVE || (ev.flags & HK_CREATIVE) != 0u32
-    let stats = compute_tool_stats(st.cat, ti, td)
+    let stats = draw_stats(st.cat, ti, td, pid)
     let required = bow_ticks(st.cat.tools[ti.to_u64()].behavior, stats.draw_x100)
     if release && cross {
         if elapsed < required { return }
@@ -528,7 +534,7 @@ priv fn shoot_bow(mut st: TcLiveState, pid: u32, slot: u16, initial: TcStack, ti
     let seed = st.world.rng
     let launch = if slime { slime_spec(pid, st.cat.tools[ti.to_u64()].behavior, bow, ammo, stats, mut seed) }
         else { launch_spec(st.cat, pid, ti, bow, td, stats, ammo, power, creative) }
-    let .Some(spec) = launch else { return }
+    let .Some((spec, decay)) = launch else { return }
     let plan = quote_volley(st, pid, slot, ti, td, ammo, creative)
     let crystal = ammo.supply is .Some(.Crystal)
     let variant = if crystal { crystal_variant(st.cat, td) } else { 0u8 }
@@ -567,6 +573,11 @@ priv fn shoot_bow(mut st: TcLiveState, pid: u32, slot: u16, initial: TcStack, ti
         // Each commit can roll back only its own arrow. Earlier accepted
         // wear, quiver contents and the relaxed string are the new baseline.
         if !commit_shot(mut st, pid, slot, bow, next, ammo, shot, creative, rng) { break }
+        if index == 0u64 {
+            let launcher = tool_mod_level(st.cat, ti, td, st.cat.m_decay)
+            decay_exposure(pid, launcher, mut st.world.rng)
+            decay_exposure(pid, decay, mut st.world.rng)
+        }
         award_smelt(pid, xp)
         bow.meta_id = next
         td.source_meta = next

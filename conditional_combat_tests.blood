@@ -1,0 +1,218 @@
+namespace tinkersconstruct
+
+test "Antitoxin follows active poison on the attacker and refreshes a held bow without a slot change" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        on_init()
+        defer reset_live_state()
+        let cat = TcCatalog.build()
+        let .Some(bone) = cat.material_index("venombone") else { assert false; return }
+        let .Some(ti) = cat.tool_by_hash.lookup(tc_hash("longsword")) else { assert false; return }
+        let blade = ToolData.default_for(cat, ti)
+        blade.mats[0u64] = bone
+        assert tool_mod_level(cat, ti, blade, cat.m_antitoxin) == 1u8
+        armor_trait_slot(cat, ti, blade, 0u16)
+        let full = marrow.COMBAT_FLAG_DIRECT | marrow.COMBAT_FLAG_FULL_STRENGTH
+        assert hit_creature(sim, "minecraft:cow", full) == 5.0f32
+        let poison = marrow.ActiveEffect { effect_hash: full_hash("minecraft:poison"), duration_ticks: 20i32, amplifier: 0u32 }
+        marrow.sim_set_player_effects(sim, 1u32, [poison])
+        let scale = cat.tools[ti.to_u64()].mul_atk.to_f32() / 100.0f32
+        assert hit_creature(sim, "minecraft:cow", full) == 5.0f32 + 1.5f32 * scale
+        let ev = armed_use(sim, cat, "shortbow")
+        let .Some(bow) = cat.tool_by_hash.lookup(ev.item_hash) else { assert false; return }
+        let td = ToolData.default_for(cat, bow)
+        td.mats[0u64] = bone
+        armor_trait_slot(cat, bow, td, 0u16)
+        let base = compute_tool_stats(cat, bow, td).draw_x100
+        let state = TcLiveState.new_boxed()
+        let live = std.Box.view_of_mut<TcLiveState>(mut state)
+        live[0u64].local_pid = 1u32
+        let active = marrow.player_use_state_empty()
+        active.is_using = true
+        active.item_hash = ev.item_hash
+        assert draw_duration(mut live[0u64], active) == bow_ticks("shortbow", base + 15i32).to_f32()
+        poison.amplifier = 1u32
+        poison.duration_ticks = -1i32
+        marrow.sim_set_player_effects(sim, 1u32, [poison])
+        live[0u64].client_tick += 1u64
+        assert draw_stats(cat, bow, td, 1u32).draw_x100 == base + 25i32
+        assert draw_duration(mut live[0u64], active) == bow_ticks("shortbow", base + 25i32).to_f32()
+        poison.duration_ticks = 0i32
+        marrow.sim_set_player_effects(sim, 1u32, [poison])
+        live[0u64].client_tick += 1u64
+        assert draw_duration(mut live[0u64], active) == bow_ticks("shortbow", base).to_f32()
+    }
+}
+
+test "Crystalstrike composes worn speed and harmful duration with magic protection and snaps knockback" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        on_init()
+        defer reset_live_state()
+        let cat = TcCatalog.build()
+        let .Some(bronze) = cat.material_index("amethyst_bronze") else { assert false; return }
+        let .Some(helmet) = cat.tool_by_hash.lookup(tc_hash("plate_helmet")) else { assert false; return }
+        let .Some(legs) = cat.tool_by_hash.lookup(tc_hash("plate_leggings")) else { assert false; return }
+        let helm = ToolData.default_for(cat, helmet)
+        helm.mats[0u64] = bronze
+        assert tool_mod_level(cat, helmet, helm, cat.m_crystalstrike) == 1u8
+        let tag = build_tool_snbt(cat, helmet, helm, compute_tool_stats(cat, helmet, helm))
+        assert tag.contains("tconstruct:crystalstrike_head\",amount:0.050d")
+        armor_trait_slot(cat, helmet, helm, 39u16)
+        let player = std.sync.Shared.with_mutex<marrow.SimState, ai.EntityId>(sim, |mut host: marrow.SimState| -> ai.EntityId {
+            host.players[0u64].entity_id
+        })
+        let duration = marrow.TRAIT_STAT_BAD_EFFECT_DURATION_MULT
+        assert simulated_equipment_scalar(sim, player, duration) == 1.05f32
+        let plate = ToolData.default_for(cat, legs)
+        plate.mats[0u64] = bronze
+        assert tool_add_mod(mut plate, cat.m_magic_protection, 2u8)
+        armor_trait_slot(cat, legs, plate, 37u16)
+        let combined = simulated_equipment_scalar(sim, player, duration)
+        assert combined > 0.9922f32 && combined < 0.9923f32
+        let .Some(lease) = hk_claim() else { assert false; return }
+        let live = std.Box.view_of_mut<TcLiveState>(mut lease.value)
+        assert tool_knockback(live[0u64], marrow.player_entity(1u32), 0.5f32, 0.15f64, 1.0f64)
+        marrow.state_release<std.Box<TcLiveState>>(move lease)
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut host: marrow.SimState| {
+            let (_, force, x, z) = host.ei.knockbacks[0u64]
+            assert force == 0.5f32 && x == 0.0f64 && z > 1.011f64 && z < 1.012f64
+        })
+        assert crystal_direction(-3.0f64, 4.0f64, 4u8) == (0.0f64, 5.0f64)
+        assert crystal_direction(-3.0f64, 4.0f64, 0u8) == (-3.0f64, 4.0f64)
+        assert marrow.WorldWrite.set_player_slot(1u32, 39u16, stack_to_sh(TcStack.empty()))
+        assert marrow.WorldWrite.set_player_slot(1u32, 37u16, stack_to_sh(TcStack.empty()))
+        assert simulated_equipment_scalar(sim, player, duration) == 1.0f32
+    }
+}
+
+test "Decay and Spectral require a charged confirmed melee hit before affecting either participant" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        on_init()
+        defer reset_live_state()
+        let cat = TcCatalog.build()
+        let .Some(metal) = cat.material_index("necronium") else { assert false; return }
+        let .Some(ti) = cat.tool_by_hash.lookup(tc_hash("longsword")) else { assert false; return }
+        let td = ToolData.default_for(cat, ti)
+        td.mats[0u64] = metal
+        assert tool_mod_level(cat, ti, td, cat.m_decay) == 1u8
+        assert tool_add_mod(mut td, cat.m_spectral, 1u8)
+        armor_trait_slot(cat, ti, td, 0u16)
+        let _ = hit_creature(sim, "minecraft:cow", marrow.COMBAT_FLAG_DIRECT)
+        on_living_damaged(melee_loss())
+        let _ = hit_creature(sim, "minecraft:cow", marrow.COMBAT_FLAG_DIRECT | marrow.COMBAT_FLAG_FULL_STRENGTH)
+        let hit = melee_loss()
+        let baseline = std.sync.Shared.with_mutex<marrow.SimState, u64>(sim, |mut host: marrow.SimState| -> u64 {
+            let i = 0u64
+            while i < host.entity_combat.entity_effects_ex.len() {
+                let effect = host.entity_combat.entity_effects_ex[i]
+                assert effect.effect_hash != full_hash("minecraft:wither")
+                assert effect.effect_hash != full_hash("minecraft:glowing")
+                i += 1u64
+            }
+            i
+        })
+        seed_contact(10u64, 0u64)
+        on_living_damaged(hit)
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut host: marrow.SimState| {
+            assert host.entity_combat.entity_effects_ex.len() == baseline + 3u64
+            let target = host.entity_combat.entity_effects_ex[baseline]
+            let owner = host.entity_combat.entity_effects_ex[baseline + 1u64]
+            let glow = host.entity_combat.entity_effects_ex[baseline + 2u64]
+            assert target.entity_id == hit.victim.bits && target.effect_hash == full_hash("minecraft:wither")
+            assert target.duration_ticks == 120i32 && target.amplifier == 0u8
+            assert owner.entity_id == host.players[0u64].entity_id.bits && owner.effect_hash == target.effect_hash
+            assert glow.entity_id == target.entity_id && glow.effect_hash == full_hash("minecraft:glowing") && glow.duration_ticks == 200i32
+        })
+    }
+}
+
+test "Decay armor publishes separate retaliatory and wearer rolls only after accepted wear" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let mob = ender_fixture(sim)
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        on_init()
+        defer reset_live_state()
+        let cat = TcCatalog.build()
+        let .Some(ti) = cat.tool_by_hash.lookup(tc_hash("plate_helmet")) else { assert false; return }
+        let td = ToolData.default_for(cat, ti)
+        assert tool_add_mod(mut td, cat.m_decay, 1u8)
+        armor_trait_slot(cat, ti, td, 39u16)
+        let hit = armor_hit()
+        hit.attacker = mob
+        hit.direct_entity = mob
+        hit.flags = marrow.COMBAT_FLAG_DIRECT
+        // The first two fractions are 0.211 and 0.019, below both thresholds.
+        seed_contact(20u64, 0u64)
+        marrow.sim_set_faults(sim, marrow.SimFaultConfig.fail_next(marrow.SIM_FAULT_SET_PLAYER_SLOT, 1u16))
+        on_living_damaged(hit)
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut host: marrow.SimState| {
+            assert host.entity_combat.entity_effects_ex.is_empty()
+        })
+        seed_contact(20u64, 5u64)
+        on_living_damaged(hit)
+        let worn = read_tool_meta(cat, ti, marrow.WorldRead.player_slot_get(1u32, 39u16).aux_val.to_u32())
+        assert worn.damage == 3i32
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut host: marrow.SimState| {
+            assert host.entity_combat.entity_effects_ex.len() == 2u64
+            let attacker = host.entity_combat.entity_effects_ex[0u64]
+            let wearer = host.entity_combat.entity_effects_ex[1u64]
+            assert attacker.entity_id == mob.bits && attacker.effect_hash == full_hash("minecraft:wither")
+            assert attacker.duration_ticks == 120i32 && attacker.amplifier == 1u8
+            assert wearer.entity_id != mob.bits && wearer.effect_hash == attacker.effect_hash
+            assert wearer.duration_ticks == 120i32 && wearer.amplifier == 0u8
+        })
+    }
+}
+
+test "Decay necronium arrows carry rank two on release and contact and never expose on rollback" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let mob = ender_fixture(sim)
+    marrow.sim_add_tag(sim, full_hash("minecraft:arrows"), resource.key_from_bits(tc_hash("arrow")))
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        on_init()
+        defer reset_live_state()
+        let cat = TcCatalog.build()
+        let .Some(metal) = cat.material_index("necronium") else { assert false; return }
+        let .Some(ti) = cat.tool_by_hash.lookup(tc_hash("arrow")) else { assert false; return }
+        let ev = armed_use(sim, cat, "shortbow")
+        let ammo = ToolData.default_for(cat, ti)
+        ammo.mats[0u64] = metal
+        assert tool_mod_level(cat, ti, ammo, cat.m_decay) == 2u8
+        armor_trait_slot(cat, ti, ammo, HK_OFFHAND_SLOT)
+        seed_contact(10u64, 0u64)
+        marrow.sim_set_faults(sim, marrow.SimFaultConfig.fail_next(marrow.SIM_FAULT_SET_PLAYER_SLOT, 1u16))
+        let _ = release_bow(sim, ev, 12u32)
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut host: marrow.SimState| {
+            assert host.entity_combat.entity_effects_ex.is_empty()
+        })
+        seed_contact(10u64, 1u64)
+        assert release_bow(sim, ev, 12u32)
+        let spec = std.sync.Shared.with_mutex<marrow.SimState, marrow.ProjectileSpawnSpec>(sim, |mut host: marrow.SimState| -> marrow.ProjectileSpawnSpec {
+            assert host.entity_combat.entity_effects_ex.len() == 1u64
+            let effect = host.entity_combat.entity_effects_ex[0u64]
+            assert effect.effect_hash == full_hash("minecraft:wither") && effect.duration_ticks == 120i32 && effect.amplifier == 1u8
+            host.entity_combat.projectiles[0u64].spec
+        })
+        on_projectile_event(shot_hit(spec, mob, marrow.Vec3d { x: 8.5, y: 64.0, z: 8.5 }))
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut host: marrow.SimState| {
+            assert host.entity_combat.entity_effects_ex.len() == 2u64
+            let effect = host.entity_combat.entity_effects_ex[1u64]
+            assert effect.entity_id == mob.bits && effect.amplifier == 1u8
+        })
+    }
+}

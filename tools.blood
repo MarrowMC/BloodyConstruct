@@ -139,6 +139,8 @@ pub struct ToolWear {
     pub reinforced_milli: i32
     /// Bonus reduction per point of sky light.
     pub solar_rank: u8
+    /// Resolved Temperate chance in basis points for this holder.
+    pub hot_chance: i32
     /// Leather caps primary wear and absorbs secondary wear.
     pub tanned: bool
     /// Alumite rolls once per action.
@@ -147,7 +149,7 @@ pub struct ToolWear {
 
 @budget(max_heap_allocs: 0)
 priv fn plain_wear() -> ToolWear {
-    ToolWear { reinforced_milli: 0i32, solar_rank: 0u8, tanned: false, duritos: false }
+    ToolWear { reinforced_milli: 0i32, solar_rank: 0u8, hot_chance: 0i32, tanned: false, duritos: false }
 }
 
 /// Computed final stats for a modular tool or armor piece.
@@ -163,6 +165,8 @@ pub struct ToolStats {
     pub mspd_x100: i32
     /// Extra mining speed on effective, meltable blocks only (`x100`).
     pub searing_x100: i32
+    /// Conditional speed, accuracy and damage per degree of biome temperature.
+    pub climate: ClimateStats
     /// Harvest tier (`0=wood, 1=stone, 2=iron, 3=diamond, 4=netherite`).
     pub harvest_tier: u8
     /// Armor points (`x100`).
@@ -395,6 +399,9 @@ priv struct StatEffects {
     stonebound: i32
     maintained: i32
     searing: i32
+    temperate: i32
+    invariant: i32
+    flamestance: bool
     overcast: i32
     overforced_milli: i32
     overwield: i32
@@ -452,6 +459,9 @@ priv fn apply_one_mod_boosts(
         if mod_idx == cat.m_reach { fx.reach += whole_lvl }
         else if mod_idx == cat.m_overwield { fx.overwield += whole_lvl }
         else if mod_idx == cat.m_overcast { fx.overcast += whole_lvl }
+        else if mod_idx == cat.m_temperate { fx.temperate += whole_lvl }
+        else if mod_idx == cat.m_invariant { fx.invariant += whole_lvl }
+        else if mod_idx == cat.m_flamestance { fx.flamestance = true }
         else if mod_idx == cat.m_overslime || mod_idx == cat.m_overgrowth { fx.coated = true }
         else if mod_idx == cat.m_stoneshield { fx.stone += whole_lvl }
         else if mod_idx == cat.m_frostshield { fx.frost += whole_lvl }
@@ -501,6 +511,7 @@ pub fn compute_tool_stats(cat: TcCatalog, tool_idx: u16, td: ToolData) -> ToolSt
     if tool_idx.to_u64() >= cat.tools.len() {
         return ToolStats {
             max_dur: 100i32, atk_x100: 100i32, aspd_x100: 100i32, mspd_x100: 100i32, searing_x100: 0i32,
+            climate: plain_climate(),
             harvest_tier: 0u8, armor_x100: 0i32, tough_x100: 0i32, kb_x100: 0i32,
             draw_x100: 100i32, vel_x100: 100i32, acc_x100: 75i32, block_x100: 0i32,
             limb_damage_x100: 0i32, projectile_x100: 0i32,
@@ -644,6 +655,7 @@ pub fn compute_tool_stats(cat: TcCatalog, tool_idx: u16, td: ToolData) -> ToolSt
         abilities: cat.tools[ti].slot_abl.to_i32() + td.bonus_abl.to_i32() - td.used_abl.to_i32(),
         defenses: cat.tools[ti].slot_def.to_i32() + td.bonus_def.to_i32() - td.used_def.to_i32(),
         reach: 0i32, jagged: 0i32, stonebound: 0i32, maintained: 0i32, searing: 0i32,
+        temperate: 0i32, invariant: 0i32, flamestance: false,
         overcast: 0i32, overforced_milli: 0i32, overwield: 0i32, coated: false,
         wear: plain_wear(), stone: 0i32, frost: 0i32, unbreakable: false, fireproof: false, dual: false,
     }
@@ -697,6 +709,7 @@ pub fn compute_tool_stats(cat: TcCatalog, tool_idx: u16, td: ToolData) -> ToolSt
         aspd_x100: std.num.clamp(fin[2u64], 10i64, 2_000i64).to_i32(),
         mspd_x100: std.num.clamp(fin[3u64], 100i64, 100_000i64).to_i32(),
         searing_x100: if resolved { std.num.clamp(6i64 * fx.searing.to_i64() * mul[3u64], 0i64, 100_000i64).to_i32() } else { 0i32 },
+        climate: if resolved { climate_stats(fx, mul) } else { plain_climate() },
         harvest_tier: tier,
         armor_x100: std.num.clamp(fin[4u64], 0i64, 5_000i64).to_i32(),
         tough_x100: std.num.clamp(fin[5u64], 0i64, 5_000i64).to_i32(),
@@ -738,6 +751,7 @@ priv fn held_damage(cat: TcCatalog, ti: u16, mut td: ToolData, amount: i32, pid:
     -> (bool, bool) needs { marrow.WorldRead } {
     if amount <= 0i32 { return (false, false) }
     let stats = compute_tool_stats(cat, ti, td)
+    temper_wear(mut stats, pid)
     apply_wear(stats, mut td, amount, sky_light(pid, stats.wear), mut rng)
 }
 
@@ -780,6 +794,7 @@ priv fn apply_wear(st: ToolStats, mut td: ToolData, amount: i32, sky: u8, mut rn
     }
     let absorbed = absorb_layers(mut td.shields, st.shield_capacity, rem)
     rem = reduce_wear(rem - absorbed, reinforced_chance(st.wear.reinforced_milli), mut rng)
+    if st.wear.hot_chance > 0i32 { rem = reduce_wear(rem, st.wear.hot_chance, mut rng) }
     if rem == 0i32 { return (absorbed > 0i32, false) }
     if td.overslime > 0i32 {
         let absorb: i32 = if rem < td.overslime { rem } else { td.overslime }
@@ -994,7 +1009,9 @@ pub fn build_tool_snbt(cat: TcCatalog, tool_idx: u16, td: ToolData, st: ToolStat
         }
         if pprot > 0u8 { if !ench.is_empty() { ench.push(",") }; ench.push("\"minecraft:projectile_protection\":${pprot}") }
     }
-    if !ench.is_empty() {
+    // Component patches merge into an existing stack. An empty map clears
+    // the last spent, disabled or broken enchantment on a rebuilt tool.
+    if !ench.is_empty() || td.source_meta != 0u32 {
         out.push(",\"minecraft:enchantments\":{${ench}}")
     }
     let shiny: bool = tool_mod_level(cat, tool_idx, td, cat.m_shiny) > 0u8
