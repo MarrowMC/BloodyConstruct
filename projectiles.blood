@@ -151,6 +151,7 @@ priv fn instant_throw(cat: TcCatalog, item: u64) -> bool {
 priv struct LaunchEffects {
     decay: u8
     momentum: bool
+    crystalbound: u8
 }
 
 priv fn accept_launch(mut st: TcLiveState, pid: u32, effects: LaunchEffects) needs { marrow.WorldRead, marrow.WorldWrite } {
@@ -200,17 +201,18 @@ priv fn thrown_spec(cat: TcCatalog, pid: u32, item: TcStack, creative: bool, ela
     spec.weapon_hash = ih
     spec.weapon_meta_id = item.meta_id
     spec.pickup_mode = if creative { marrow.PROJ_PICKUP_CREATIVE_ONLY } else { marrow.PROJ_PICKUP_ALLOWED }
+    spec.flags = 0u8
     flight_modifiers(cat, ti, td, mut spec)
     thrown_properties(cat, ti, td, ts, mut spec)
-    spec.flags = 0u8
     if knife {
         let progress = std.num.min(elapsed, KNIFE_WINDUP).to_f32() / KNIFE_WINDUP.to_f32()
         spec.inaccuracy = 10.0f32 - 9.0f32 * progress
-        if elapsed * 2u32 >= KNIFE_WINDUP * 3u32 { spec.flags = marrow.PROJ_SPAWN_CRIT }
+        if elapsed * 2u32 >= KNIFE_WINDUP * 3u32 { spec.flags |= marrow.PROJ_SPAWN_CRIT }
     } else if !javelin { spec.inaccuracy = shot_spread(ts) }
     .Some((spec, LaunchEffects {
         decay: tool_mod_level(cat, ti, td, cat.m_decay),
         momentum: ts.momentum > 0u8 && spec.entity_type_hash == tc_hash("thrown_tool"),
+        crystalbound: ts.crystalbound,
     }))
 }
 
@@ -236,8 +238,13 @@ priv fn throw_from(mut st: TcLiveState, pid: u32, slot: u16, before: TcStack, af
     } else {
         let .Some((spec, effects)) = thrown_spec(st.cat, pid, item, creative, elapsed, dim, pp, yaw, pitch) else { return false }
         if !reserve_stack_change(mut st, pid, slot, before, after, creative) { return false }
+        let rng = st.world.rng
+        restrict_shot(mut spec, effects.crystalbound, mut rng)
         ok = marrow.WorldWrite.spawn_projectile_ex(spec) != 0u64
-        if ok { accept_launch(mut st, pid, effects) }
+        if ok {
+            st.world.rng = rng
+            accept_launch(mut st, pid, effects)
+        }
     }
     if !ok {
         refund_stack_change(mut st, pid, slot, before, item.with_count(1i32), creative)
@@ -263,11 +270,13 @@ priv struct ShotBonus {
     insatiable: u16
     clearance: u16
     effects: HitEffects
+    burst: AmmoBurst
+    dragonshot: u16
 }
 
 @budget(max_heap_allocs: 0)
 priv fn empty_shot_bonus() -> ShotBonus {
-    ShotBonus { damage: 0.0f32, insatiable: 0u16, clearance: 0u16, effects: empty_hit_effects() }
+    ShotBonus { damage: 0.0f32, insatiable: 0u16, clearance: 0u16, effects: empty_hit_effects(), burst: empty_burst(), dragonshot: 0u16 }
 }
 
 // A fired arrow and its launcher can both provide the same trait. Walk
@@ -279,13 +288,15 @@ priv fn collect_shot_traits(cat: TcCatalog, ti: u16, td: ToolData, mut bonus: Sh
         let .Some(entry) = next_trait(cat, ti, td, mut cursor) else { break }
         if entry.mod_idx == cat.m_insatiable { bonus.insatiable += entry.level.to_u16() }
         else if entry.mod_idx == cat.m_enderclearance { bonus.clearance += entry.level.to_u16() }
+        else if entry.mod_idx == cat.m_dragonshot { bonus.dragonshot += entry.level.to_u16() }
+        else if entry.mod_idx == cat.m_explosive || entry.mod_idx == cat.m_attractive { add_burst(mut bonus.burst, cat, entry) }
         else { add_hit_effect(mut bonus.effects, cat, entry) }
     }
 }
 
 /// Evaluate the projectile's own head. Switching ammunition while a shot is in
 /// flight cannot change the bonus. The launcher contributes its modifiers once.
-priv fn ammo_bonus(cat: TcCatalog, ev: marrow.ProjectileEvent) -> ShotBonus needs { marrow.WorldRead } {
+priv fn ammo_bonus(cat: TcCatalog, ev: marrow.ProjectileEvent) -> ShotBonus needs { marrow.WorldRead, marrow.WorldWrite, marrow.Data } {
     let bonus = empty_shot_bonus()
     if ev.item_meta_id == 0u32 { return bonus }
     let bolt = ev.entity_type_hash == tc_hash("bolt")

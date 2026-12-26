@@ -75,6 +75,7 @@ priv struct MiningCut {
     hardness: f32
     parent: u8
     gap: u8
+    needs_tool: bool
 }
 
 @derive(Copy)
@@ -160,13 +161,22 @@ priv fn mining_storage(p: BlockCoord, pid: u32) -> bool needs { marrow.WorldRead
     false
 }
 
-priv fn effective_mining(pid: u32, slot: u32, state: u32, flags: u32) -> bool needs { marrow.WorldRead } {
+// A readily harvestable block can still be slow with the wrong tool.
+// Keep both facts from the same hand check for the area and speed paths.
+@derive(Copy)
+priv struct MiningTarget {
+    hardness: f32
+    effective: bool
+    needs_tool: bool
+}
+
+priv fn mining_target(pid: u32, slot: u32, state: u32, facts: marrow.BlockFacts) -> Option<MiningTarget> needs { marrow.WorldRead } {
     let check = marrow.WorldRead.block_tool_check(pid, slot, state)
     let required = marrow.TOOL_CHECK_KNOWN | marrow.TOOL_CHECK_CAN_HARVEST
-    if (check & required) != required { return false }
-    if (check & marrow.TOOL_CHECK_ITEM_CORRECT) != 0u32 { return true }
-    (check & (marrow.TOOL_CHECK_FAST_TOOL | marrow.TOOL_CHECK_NEEDS_TOOL)) == marrow.TOOL_CHECK_FAST_TOOL
-        && (flags & marrow.BLOCK_NEEDS_TOOL) == 0u32
+    if (check & required) != required { return .None }
+    let needs_tool = (check & marrow.TOOL_CHECK_NEEDS_TOOL) != 0u32 || (facts.flags & marrow.BLOCK_NEEDS_TOOL) != 0u32
+    let effective = (check & marrow.TOOL_CHECK_ITEM_CORRECT) != 0u32 || (!needs_tool && (check & marrow.TOOL_CHECK_FAST_TOOL) != 0u32)
+    .Some(MiningTarget { hardness: facts.hardness, effective, needs_tool })
 }
 
 priv fn mining_candidate(w: TcWorld, strike: MiningStrike, p: BlockCoord, state: u32, base: f32, parent: u64) -> Option<MiningCut> needs { marrow.WorldRead } {
@@ -177,13 +187,14 @@ priv fn mining_candidate(w: TcWorld, strike: MiningStrike, p: BlockCoord, state:
     let blocked = marrow.BLOCK_AIR | marrow.BLOCK_ENTITY | marrow.BLOCK_FLUID_ANY | marrow.BLOCK_FLUID_WATER | marrow.BLOCK_FLUID_LAVA
     if (f.flags & (blocked | marrow.BLOCK_KNOWN)) != marrow.BLOCK_KNOWN { return .None }
     if !std.f32.is_finite(f.hardness) || f.hardness < 0.0f32 || (base >= 0.0f32 && f.hardness > base * 10.0f32) { return .None }
-    if !effective_mining(strike.player, strike.slot, state, f.flags) { return .None }
+    let target = mining_target(strike.player, strike.slot, state, f)?
+    if !target.effective { return .None }
     let hash = state_block_hash(state)
     if hash == 0u64 || classify_node_block(hash).is_some() { return .None }
     if strike.server {
         if !marrow.WorldRead.player_may_interact(strike.player, p.dim, p.x, p.y, p.z) || mining_storage(p, strike.player) { return .None }
     }
-    .Some(MiningCut { pos: p, state, hardness: f.hardness, parent: parent.to_u8(), gap: 0u8 })
+    .Some(MiningCut { pos: p, state, hardness: f.hardness, parent: parent.to_u8(), gap: 0u8, needs_tool: target.needs_tool })
 }
 
 priv fn mining_tag(hash: u64, family: str) -> bool needs { marrow.Data } {
@@ -392,15 +403,14 @@ priv fn searing_target(cat: TcCatalog, state: u32) -> bool needs { marrow.WorldR
 
 // Sneaking and the final point of durability still allow a single hit.
 // An accepted area already validated its seed.
-priv fn effective_hardness(pid: u32, slot: u32, pos: BlockCoord, state: u32) -> Option<f32> needs { marrow.WorldRead } {
+priv fn single_mining_target(pid: u32, slot: u32, pos: BlockCoord, state: u32) -> Option<MiningTarget> needs { marrow.WorldRead } {
     let facts = [marrow.block_facts_empty()]
     if marrow.WorldRead.block_facts([state], mut facts) != 1u32 { return .None }
     let f = facts[0u64]
     if (f.flags & (marrow.BLOCK_KNOWN | marrow.BLOCK_AIR)) != marrow.BLOCK_KNOWN
         || !std.f32.is_finite(f.hardness) || f.hardness < 0.0f32
-        || !effective_mining(pid, slot, state, f.flags)
         || !marrow.WorldRead.player_may_interact(pid, pos.dim, pos.x, pos.y, pos.z) { return .None }
-    .Some(f.hardness)
+    mining_target(pid, slot, state, f)
 }
 
 @derive(Copy)
@@ -433,24 +443,32 @@ priv fn hydraulic_bonus(miner: Miner) -> f32 needs { marrow.WorldRead } {
 
 priv fn mining_rate(st: TcLiveState, ti: u16, td: ToolData, ts: ToolStats, miner: Miner)
     -> Option<MiningRate> needs { marrow.WorldRead, marrow.Data } {
-    if st.cat.tools[ti.to_u64()].eff_mask == 0u8 { return .None }
+    if st.cat.tools[ti.to_u64()].eff_mask == 0u8 && ts.crumbling_x100 == 0i32 { return .None }
     let dim = miner.dim
     let strike = plan_mining_strike(st.cat, ti, td, miner.pid, miner.slot, true, .Some(ts))
     let c = ts.climate
-    let conditional = ts.searing_x100 > 0i32 || c.mining > 0.0f32 || c.hydraulic > 0.0f32
+    let conditional = ts.crumbling_x100 > 0i32 || ts.searing_x100 > 0i32 || c.mining > 0.0f32 || c.hydraulic > 0.0f32
         || c.lightspeed > 0.0f32 || c.dwarven_mining > 0.0f32 || ts.momentum > 0u8
     if strike.is_none() && !conditional { return .None }
     let hit = mining_aim(miner.pid, dim)?
     let pos = BlockCoord.new(dim, hit.x, hit.y, hit.z)
     let mult = 1.0f32
-    let accepted = false
+    let target: Option<MiningTarget> = .None
     if strike is .Some(plan) && mining_preview(st, plan, dim, hit) is .Some(area) {
-        accepted = true
         let seed = area.cuts[0u64]
+        target = .Some(MiningTarget { hardness: seed.hardness, effective: true, needs_tool: seed.needs_tool })
         if seed.hardness > 0.05f32 { mult = std.num.clamp(seed.hardness / area.hardest, 0.05f32, 1.0f32) }
+    } else if conditional {
+        target = single_mining_target(miner.pid, miner.slot, pos, hit.block_id)
     }
-    if conditional && (accepted || effective_hardness(miner.pid, miner.slot, pos, hit.block_id).is_some()) {
-        let added = 0.0f32
+    if conditional && target is .Some(block) {
+        let added = if block.needs_tool { 0.0f32 } else { ts.crumbling_x100.to_f32() }
+        if !block.effective {
+            // The tool component falls back to speed one. Only Crumbling
+            // allows the wrong tool and it never qualifies an area strike.
+            if added == 0.0f32 { return .None }
+            return .Some(MiningRate { pos, mult: 1.0f32 + added / 100.0f32 })
+        }
         if ts.searing_x100 > 0i32 && searing_target(st.cat, hit.block_id) { added += ts.searing_x100.to_f32() }
         if c.mining > 0.0f32 && climate_offset(pos) is .Some(delta) {
             added += std.num.max(0.0f32, -delta) * c.mining
@@ -546,8 +564,8 @@ priv fn harvest_modifiers(mut st: TcLiveState, ev: marrow.EventContext, pos: Blo
         if state_block_hash(state) != ev.block_hash { return 0i32 }
     } else if ev.block_state_id != state { return 0i32 }
     if state == 0u32 || state == marrow.BLOCK_UNLOADED { return 0i32 }
-    if known is .Some(stats) && effective_hardness(ev.player_id, sel, pos, state) is .Some(hardness) {
-        let duration = 5000.0f32 * hardness / stats.mspd_x100.to_f32()
+    if known is .Some(stats) && single_mining_target(ev.player_id, sel, pos, state) is .Some(target) && target.effective {
+        let duration = 5000.0f32 * target.hardness / stats.mspd_x100.to_f32()
         gain_momentum(mut st, ev.player_id, false, std.num.clamp(duration, 100.0f32, 2147483520.0f32).to_i32())
     }
     if !exchange && strike_opt.is_none() { return 0i32 }

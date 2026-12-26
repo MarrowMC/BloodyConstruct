@@ -28,11 +28,21 @@ priv fn sling_force(family: str, stats: ToolStats, ticks: u32, action: SlingActi
     let power = (base + stats.projectile_x100.to_f64() / 100.0f64) * stats.vel_x100.to_f64() / 200.0f64
     if action != .Warp { power += knockback * 0.25f64 }
     if power <= 0.0f64 || rank == 0u8 { return 0.0f64 }
-    let draw = if action == .Spring { 2000u32 } else { 3000u32 }
+    let draw = sling_duration(stats, action == .Spring)
+    power * sling_scale(action, rank) * sling_charge(draw, ticks)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sling_duration(stats: ToolStats, spring: bool) -> u32 {
+    let draw = if spring { 2000u32 } else { 3000u32 }
     let speed = std.num.max(10i32, stats.draw_x100).to_u32()
-    let full = (draw + speed - 1u32) / speed
+    (draw + speed - 1u32) / speed
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sling_charge(full: u32, ticks: u32) -> f64 {
     let time = std.num.min(full, ticks).to_f64() / full.to_f64()
-    power * sling_scale(action, rank) * time * (time + 2.0f64) / 3.0f64
+    time * (time + 2.0f64) / 3.0f64
 }
 
 @budget(max_heap_allocs: 0)
@@ -84,11 +94,16 @@ priv fn sling_vector(aim: marrow.Vec3d, action: SlingAction, force: f64, grounde
 }
 
 priv fn release_staff(mut st: TcLiveState, pid: u32, ti: u16, active: WeaponUse) -> bool
-    needs { marrow.WorldRead, marrow.WorldWrite } {
-    if st.save_blocked { return false }
+    needs { marrow.WorldRead, marrow.WorldWrite, marrow.Data } {
     let .Some(slot) = weapon_use_slot(st, pid, active) else { return false }
-    let .Some(v) = sling_ready(pid, active.item) else { return false }
-    let td = read_tool_meta(st.cat, ti, active.meta)
+    release_sling(mut st, pid, ti, slot, TcStack.new(active.item, active.meta, 1u16, 1i32), active.elapsed)
+}
+
+priv fn release_sling(mut st: TcLiveState, pid: u32, ti: u16, slot: u16, held: TcStack, elapsed: u32) -> bool
+    needs { marrow.WorldRead, marrow.WorldWrite, marrow.Data } {
+    if st.save_blocked { return false }
+    let .Some(v) = sling_ready(pid, held.item_hash) else { return false }
+    let td = read_tool_meta(st.cat, ti, held.meta_id)
     if td.broken || td.unreadable || tool_has_missing_ids(td) { return false }
     let .Some((pos, yaw, pitch)) = marrow.WorldRead.player_pose(pid) else { return false }
     if !marrow.entity_nav_pos_valid(pos) || !std.f32.is_finite(yaw) || !std.f32.is_finite(pitch) { return false }
@@ -113,12 +128,15 @@ priv fn release_staff(mut st: TcLiveState, pid: u32, ti: u16, active: WeaponUse)
     let sound = if action == .Bonk { "tconstruct:bonk" } else if action == .Warp { "tconstruct:slime_sling.teleport" }
         else { "tconstruct:slime_sling" }
     let stats = draw_stats(st.cat, ti, td, pid)
+    if stats.holy_x100 > 0i32 && target is .Some(mob) && holy_target(mob) {
+        stats.projectile_x100 += stats.holy_x100
+    }
     let knockback = tool_mod_level(st.cat, ti, td, st.cat.m_knockback).to_f64()
     if knockback > 0.0f64 && (action == .Spring || action == .Fling) {
         let resist = marrow.WorldRead.entity_attr_value(marrow.player_entity(pid), full_hash("minecraft:knockback_resistance")) ?? 0.0f64
         if std.f64.is_finite(resist) { knockback *= 1.0f64 - std.num.clamp(resist, 0.0f64, 1.0f64) }
     }
-    let force = sling_force(st.cat.tools[ti.to_u64()].behavior, stats, active.elapsed, action, rank, knockback)
+    let force = sling_force(st.cat.tools[ti.to_u64()].behavior, stats, elapsed, action, rank, knockback)
     if action != .Warp { force *= padded_scale(st.cat, ti, td).to_f64() / 1000.0f64 }
     if force == 0.0f64 {
         play_snd(at, sound, 1.0f32, if action == .Bonk { 1.0f32 } else { 0.5f32 })
@@ -126,6 +144,7 @@ priv fn release_staff(mut st: TcLiveState, pid: u32, ti: u16, active: WeaponUse)
     }
     let rng = st.world.rng
     let vector = sling_vector(aim, action, force, grounded, stats.acc_x100, mut rng)
+    if stats.crystalbound > 0u8 { restrict_direction(mut vector, stats.crystalbound) }
     if action == .Warp {
         let .Some(destination) = warp_target(pid, dim, pos, vector) else {
             play_snd(at, sound, 1.0f32, 0.5f32)
@@ -135,7 +154,6 @@ priv fn release_staff(mut st: TcLiveState, pid: u32, ti: u16, active: WeaponUse)
     }
     let drill = (action == .Spring || action == .Fling)
         && tool_mod_level(st.cat, ti, td, find_mod_or_none(st.cat.mod_by_hash, "drill_attack")) > 0u8
-    let held = TcStack.new(active.item, active.meta, 1u16, 1i32)
     let paid = false
     let gift: Option<BarkGift> = .None
     let accepted = false
@@ -166,10 +184,11 @@ priv fn release_staff(mut st: TcLiveState, pid: u32, ti: u16, active: WeaponUse)
     st.world.rng = rng
     award_smelt(pid, xp)
     accept_launch(mut st, pid, LaunchEffects {
+        crystalbound: stats.crystalbound,
         decay: tool_mod_level(st.cat, ti, td, st.cat.m_decay), momentum: stats.momentum > 0u8,
     })
     let _ = marrow.WorldWrite.player_add_exhaustion(pid, 0.2f32)
-    let _ = marrow.WorldWrite.player_set_item_cooldown(pid, active.item, 3i32)
+    let _ = marrow.WorldWrite.player_set_item_cooldown(pid, held.item_hash, 3i32)
     if drill {
         let attack = marrow.WorldRead.entity_attr_value(marrow.player_entity(pid), full_hash("minecraft:attack_damage"))
             ?? (1.0f64 + stats.atk_x100.to_f64() / 100.0f64)
