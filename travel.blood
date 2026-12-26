@@ -63,13 +63,25 @@ priv fn belt_permutation(slots: [marrow.ServerMenuSlot], width: u8, mut pairs: [
 }
 
 priv fn swap_travel_belt(mut st: TcLiveState, pid: u32) needs { marrow.WorldRead, marrow.WorldWrite } {
-    if pid == 0u32 || st.screen.kind == .Node && st.screen.player_id == pid { return }
+    if pid == 0u32 || st.screen.kind == .Node && st.screen.player_id == pid
+        || visitor_index(st, pid).is_some() { return }
     let .Some(vit) = marrow.WorldRead.player_vitals(pid) else { return }
     if vit.health <= 0.0f32 || vit.game_mode == marrow.GAME_MODE_SPECTATOR || (vit.flags & marrow.PLAYER_FLAG_USING_ITEM) != 0u32 { return }
     let worn = marrow.WorldRead.player_slot_get(pid, 37u16)
     if worn.amount != 1i64 || worn.aux_val == 0u64 || worn.aux_val >= META_INVALID.to_u64() { return }
     let .Some(ti) = st.cat.tool_by_hash.lookup(worn.key.bits) else { return }
-    let width = belt_columns(st.cat, ti, read_tool_meta(st.cat, ti, worn.aux_val.to_u32()))
+    let legs = sh_to_stack(st.cat, worn)
+    if !current_hand(st, pid, 37u16, legs) { return }
+    let td = read_tool_meta(st.cat, ti, legs.meta_id)
+    if !active_armor_piece(st.cat, ti, td, 37u16) { return }
+    let width = belt_columns(st.cat, ti, td)
+    if width == 0u8 || (vit.flags & marrow.PLAYER_FLAG_SNEAKING) == 0u32 {
+        let strap = find_mod_or_none(st.cat.mod_by_hash, "shield_strap")
+        if tool_mod_level(st.cat, ti, td, strap) > 0u8 {
+            swap_strap(mut st, pid, legs, gear_storage(st.cat, ti, td))
+            return
+        }
+    }
     if width == 0u8 { return }
     // A delayed slot write must not land after a successful exchange.
     let i = 0u64
@@ -111,4 +123,54 @@ priv fn glove_attributes(mut out: str, p: u32, first: bool) {
     let flat = p * 4u32
     out.push("{type:\"minecraft:mining_efficiency\",id:\"tconstruct:glove_efficiency\",amount:${fmt_f_x100((flat / 10u32).to_i32())}${flat % 10u32}d,operation:\"add_value\",slot:\"chest\"}")
     out.push(",{type:\"minecraft:block_break_speed\",id:\"tconstruct:glove_speed\",amount:${fmt_f_x100((p / 10u32).to_i32())}${p % 10u32}d,operation:\"add_multiplied_total\",slot:\"chest\"}")
+}
+
+// The strap is a queue in the leggings. Pockets occupy lower addresses.
+// Clear a deposited offhand first, then write the queue, then deliver the
+// outgoing stack. Every refusal leaves at most one stack to return.
+priv fn swap_strap(mut st: TcLiveState, pid: u32, legs: TcStack, layout: StorageLayout) needs { marrow.WorldRead, marrow.WorldWrite } {
+    if st.save_blocked || layout.reserve == 0u64 || st.world.pending_drops.len() >= TC_SAVE_MAX_DROPS.to_u64()
+        || st.pending_inv.len() > 126u64 { return }
+    let raw = marrow.WorldRead.player_slot_get(pid, HK_OFFHAND_SLOT)
+    if raw.amount < 0i64 || raw.amount > 64i64 || raw.aux_val >= META_INVALID.to_u64()
+        || (raw.key.bits == 0u64) != (raw.amount == 0i64) { return }
+    let hand = sh_to_stack(st.cat, raw)
+    if !current_hand(st, pid, HK_OFFHAND_SLOT, hand) { return }
+    if !hand.is_empty() && !storage_accepts(legs.item_hash, hand.item_hash, hand.meta_id, hand.count.to_u32()) { return }
+    let rows = [marrow.container_slot_empty(); 41]
+    let .Some(n) = storage_read(legs.meta_id, layout, mut rows) else { return }
+    let start = 0u64
+    while start < n && rows[start].slot.to_u64() < STRAP_START { start += 1u64 }
+    if n == start && hand.is_empty() { return }
+    let take = hand.is_empty() || n - start == layout.reserve
+    let outgoing = TcStack.empty()
+    if take {
+        let front = rows[start]
+        if !storage_accepts(legs.item_hash, front.item_hash, front.meta_id, front.count) { return }
+        outgoing = TcStack.new(front.item_hash, front.meta_id, st.cat.max_stack_of(front.item_hash), front.count.to_i32())
+    }
+    let len = start
+    let i = if take { start + 1u64 } else { start }
+    while i < n {
+        rows[len] = rows[i]
+        rows[len].slot = (STRAP_START + len - start).to_u16()
+        len += 1u64
+        i += 1u64
+    }
+    if !hand.is_empty() {
+        rows[len] = marrow.container_slot_empty()
+        rows[len].slot = (STRAP_START + len - start).to_u16()
+        rows[len].item_hash = hand.item_hash
+        rows[len].meta_id = hand.meta_id
+        rows[len].count = hand.count.to_u32()
+        len += 1u64
+    }
+    let mid = marrow.WorldWrite.component_set_container(legs.meta_id, rows[0u64..len])
+    if mid == 0u32 || mid == META_INVALID || mid == legs.meta_id { return }
+    if !hand.is_empty() && !try_write_slot(mut st, pid, HK_OFFHAND_SLOT, TcStack.empty()) { return }
+    if !commit_tool_edit(mut st, pid, 37u16, legs, mid) {
+        if !hand.is_empty() && !try_write_slot(mut st, pid, HK_OFFHAND_SLOT, hand) { drop_at_player_q(mut st, pid, hand) }
+        return
+    }
+    if !outgoing.is_empty() && !try_write_slot(mut st, pid, HK_OFFHAND_SLOT, outgoing) { drop_at_player_q(mut st, pid, outgoing) }
 }
