@@ -17,9 +17,15 @@ priv fn flight_modifiers(cat: TcCatalog, ti: u16, td: ToolData, mut spec: marrow
         if hover { spec.flags |= marrow.PROJ_SPAWN_NO_GRAVITY }
         if hover || tool_mod_level(cat, ti, td, cat.m_fuse) > 0u8 { spec.flags |= marrow.PROJ_SPAWN_TICK_HOOK }
     }
+    let pierce = shot_pierce(cat, ti, td)
+    if pierce != 0u8 { spec.pierce_level = pierce }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn shot_pierce(cat: TcCatalog, ti: u16, td: ToolData) -> u8 {
     let pierce = tool_mod_level(cat, ti, td, cat.m_impaling)
-    if pierce != 0u8 { spec.pierce_level = std.num.min(127u8, pierce) }
-    else if tool_mod_level(cat, ti, td, find_mod_or_none(cat.mod_by_hash, "spike")) > 0u8 { spec.pierce_level = 1u8 }
+    if pierce != 0u8 { return std.num.min(127u8, pierce) }
+    if tool_mod_level(cat, ti, td, find_mod_or_none(cat.mod_by_hash, "spike")) > 0u8 { 1u8 } else { 0u8 }
 }
 
 priv fn projectile_power(cat: TcCatalog, ti: u16, td: ToolData, stats: ToolStats,
@@ -43,10 +49,11 @@ priv fn projectile_power(cat: TcCatalog, ti: u16, td: ToolData, stats: ToolStats
 }
 
 // The original three-byte bounce record has nine count bits. Preserve
-// old shots and reject reserved values before modifying either field.
+// old shots and reject reserved values before modifying any field.
 priv const SHOT_BOUNCES: u16 = 0x01FFu16
 priv const HOLY_CHECKED: u16 = 0x0200u16
 priv const HOLY_BONUS: u16 = 0x0400u16
+priv const SMASH_SPENT: u16 = 0x0800u16
 
 priv fn shot_state(entity: ai.EntityId) -> Option<u16> needs { marrow.WorldRead } {
     let bytes = [0u8; 3]
@@ -54,7 +61,7 @@ priv fn shot_state(entity: ai.EntityId) -> Option<u16> needs { marrow.WorldRead 
     if n == -1i64 { return .Some(0u16) }
     if n != 3i64 || bytes[0u64] != 1u8 { return .None }
     let bits = wire.get_u16_le(bytes, 1u64)
-    if (bits & SHOT_BOUNCES) > 509u16 || bits >= 0x0800u16 || (bits & (HOLY_CHECKED | HOLY_BONUS)) == HOLY_BONUS { return .None }
+    if (bits & SHOT_BOUNCES) > 509u16 || bits >= 0x1000u16 || (bits & (HOLY_CHECKED | HOLY_BONUS)) == HOLY_BONUS { return .None }
     .Some(bits)
 }
 
@@ -131,6 +138,9 @@ priv fn channel_lightning(ev: marrow.ProjectileEvent, mut rng: u64) needs { marr
 }
 
 priv struct ContactEffects {
+    dose: FluidStack
+    piercing: bool
+    tip: u8
     punch: u8
     drawback: u16
     burst: AmmoBurst
@@ -144,18 +154,35 @@ priv fn collect_contact(cat: TcCatalog, item: u64, meta: u32, block: bool,
     let .Some(ti) = cat.tool_by_hash.lookup(item) else { return }
     let td = read_tool_meta(cat, ti, meta)
     if td.unreadable || td.broken || tool_has_missing_ids(td) { return }
-    if block {
-        let rank = tool_mod_level(cat, ti, td, find_mod_or_none(cat.mod_by_hash, "bounce"))
-        effects.bounce = std.num.min(255u16, effects.bounce.to_u16() + rank.to_u16()).to_u8()
-        if tool_mod_level(cat, ti, td, cat.m_spectral) > 0u8 { effects.spectral = true }
-        effects.burst.explosive += tool_mod_level(cat, ti, td, cat.m_explosive).to_u16()
-        effects.burst.attractive += tool_mod_level(cat, ti, td, cat.m_attractive).to_u16()
-    } else {
-        let rank = tool_mod_level(cat, ti, td, find_mod_or_none(cat.mod_by_hash, "punch"))
-        if rank > 0u8 { effects.punch = rank }
-        effects.drawback += tool_mod_level(cat, ti, td, cat.m_drawback).to_u16()
+    if (cat.tools[ti.to_u64()].flags & 64u32) != 0u32 {
+        let dose = smashing_dose(cat, ti, td)
+        if dose > 0i64 {
+            let fluid = read_fluid_item_meta(cat, meta)
+            if fluid.amount == dose { effects.dose = fluid }
+        }
+        if !block { effects.tip = tipped_level(cat, ti, td) }
     }
-    if tool_mod_level(cat, ti, td, find_mod_or_none(cat.mod_by_hash, "channeling")) > 0u8 { effects.channeling = true }
+    if !effects.dose.is_empty() && shot_pierce(cat, ti, td) > 0u8 { effects.piercing = true }
+    // Read enabled traits once per component. The launcher replaces the
+    // ammunition's Punch level. Drawback and bounce ranks accumulate.
+    let bounce = find_mod_or_none(cat.mod_by_hash, "bounce")
+    let punch = find_mod_or_none(cat.mod_by_hash, "punch")
+    let channel = find_mod_or_none(cat.mod_by_hash, "channeling")
+    let push = 0u16
+    let cursor = trait_cursor()
+    while true {
+        let .Some(entry) = next_trait(cat, ti, td, mut cursor) else { break }
+        let id = entry.mod_idx
+        if id == channel { effects.channeling = true }
+        if id == cat.m_attractive || (block && id == cat.m_explosive) {
+            add_burst(mut effects.burst, cat, entry)
+        } else if block {
+            if id == bounce { effects.bounce = std.num.min(255u16, effects.bounce.to_u16() + entry.level.to_u16()).to_u8() }
+            else if id == cat.m_spectral { effects.spectral = true }
+        } else if id == punch { push += entry.level.to_u16() }
+        else if id == cat.m_drawback { effects.drawback += entry.level.to_u16() }
+    }
+    if push > 0u16 { effects.punch = std.num.min(255u16, push).to_u8() }
 }
 
 // Use the same supported, permitted face as a handheld Glowing tool.
@@ -178,16 +205,21 @@ priv fn illuminate_hit(st: TcLiveState, ev: marrow.ProjectileEvent) needs { marr
 priv fn projectile_contact(mut st: TcLiveState, ev: marrow.ProjectileEvent) needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Data } {
     if ev.projectile.bits == 0u64 { return }
     let block = ev.kind == marrow.PROJ_EV_HIT_BLOCK
-    let effects = ContactEffects { punch: 0u8, drawback: 0u16, burst: empty_burst(), bounce: 0u8, channeling: false, spectral: ev.entity_type_hash == tc_hash("glow_ball") }
+    let effects = ContactEffects { dose: FluidStack.empty(), piercing: false, tip: 0u8,
+        punch: 0u8, drawback: 0u16, burst: empty_burst(), bounce: 0u8, channeling: false, spectral: ev.entity_type_hash == tc_hash("glow_ball") }
     let slime = ev.entity_type_hash == tc_hash("slimeball")
+    let kind: Option<SlimeShot> = if slime { slime_shot(ev.item_hash) } else { .None }
     if slime { effects.bounce = 1u8 }
+    if !block && kind == .Some(.Earth) { effects.drawback = 2u16 }
     if ev.item_hash != ev.weapon_hash { collect_contact(st.cat, ev.item_hash, ev.item_meta_id, block, mut effects) }
     if ev.weapon_hash != 0u64 { collect_contact(st.cat, ev.weapon_hash, ev.weapon_meta_id, block, mut effects) }
     if block && bounce_shot(ev, effects.bounce) {
         marrow.Core.cancel_event()
         return
     }
-    if block && release_burst(ev, effects.burst, false) {
+    // A removed arrow cannot deal its ordinary hit. Attraction therefore
+    // spends it after confirmed damage. Explosions replace that damage.
+    if release_burst(ev, effects.burst, false) {
         marrow.Core.cancel_event()
         return
     }
@@ -203,6 +235,8 @@ priv fn projectile_contact(mut st: TcLiveState, ev: marrow.ProjectileEvent) need
         }
     }
     if effects.channeling { channel_lightning(ev, mut st.world.rng) }
+    if !effects.dose.is_empty() { release_smashing(ev, effects.dose, effects.piercing) }
+    if effects.tip > 0u8 { release_tip(ev, effects.tip) }
     if block && effects.spectral { illuminate_hit(st, ev) }
-    if slime { slime_contact(st, ev) }
+    if slime { slime_contact(kind, ev) }
 }

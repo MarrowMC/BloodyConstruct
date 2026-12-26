@@ -1,0 +1,146 @@
+namespace tinkersconstruct
+
+priv const HELMET_RELEASE: u8 = 6u8
+priv const HELMET_CANCEL: u8 = 7u8
+priv const HELMET_HELD: u8 = 8u8
+priv const FUSE_TICKS: u64 = 30u64
+
+@derive(Copy, Eq)
+priv enum HelmetAction { Sling, Spit, Fuse }
+
+@derive(Copy)
+priv struct HelmetUse {
+    player: u32
+    head: TcStack
+    dim: i32
+    start: u64
+    action: HelmetAction
+    tap: bool
+}
+
+// The client supplies no coordinates, rank, power or elapsed time. A fuse
+// needs a positive held signal after both sides have counted thirty ticks.
+// Losing a release packet cannot detonate a helmet by itself.
+priv fn helmet_input(mut st: TcLiveState) needs { marrow.Input, marrow.Ui, marrow.Net } {
+    let .Some(start) = st.helmet_key else { return }
+    let kind = if st.screen.kind != .None || marrow.Ui.gui_screen_open() || st.client_tick < start {
+        HELMET_CANCEL
+    } else if !marrow.Input.keybind_down(st.equipment_keys[0u64]) {
+        HELMET_RELEASE
+    } else {
+        let ticks = st.client_tick - start
+        if ticks < FUSE_TICKS || ticks > FUSE_TICKS + 10u64 || ticks % 2u64 != 0u64 { return }
+        HELMET_HELD
+    }
+    if send_equipment_action(mut st, kind) && kind != HELMET_HELD { st.helmet_key = .None }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn helmet_index(st: TcLiveState, pid: u32) -> Option<u64> {
+    let i = 0u64
+    while i < st.helmets.len() {
+        if st.helmets[i].player == pid { return .Some(i) }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn start_helmet(mut st: TcLiveState, pid: u32, ti: u16, head: TcStack, td: ToolData, sneaking: bool)
+    -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    if helmet_index(st, pid).is_some() { return true }
+    let action: HelmetAction = if sneaking {
+        if tool_mod_level(st.cat, ti, td, st.cat.m_self_destructive) == 0u8 { return false }
+        .Fuse
+    } else if spit_supply(st.cat, ti, td).is_some() { .Spit }
+    else if staff_abilities(st.cat, ti, td).is_some() { .Sling } else { return false }
+    if st.save_blocked || st.helmets.len() >= 128u64 || sling_ready(pid, head.item_hash).is_none() { return true }
+    let tap = if sneaking { enabled_rank(td, find_mod_or_none(st.cat.mod_by_hash, "minimap")) > 0i32 }
+        else { tool_applied_level(td, find_mod_or_none(st.cat.mod_by_hash, "night_vision")) > 0u8 }
+    let dim = marrow.WorldRead.player_dim(pid)
+    if action == .Fuse {
+        let rank = tool_mod_level(st.cat, ti, td, st.cat.m_self_destructive)
+        let amp = std.num.min(2u16 * rank.to_u16(), 255u16).to_u8()
+        if !marrow.WorldWrite.entity_attr_modifier_set(marrow.player_entity(pid), full_hash("minecraft:movement_speed"),
+            "tconstruct:self_destructing", -0.9f64, marrow.ATTR_OP_ADD_MULTIPLIED_TOTAL, false) { return true }
+        let _ = marrow.WorldWrite.player_effect(pid.to_u64(), tc_hash("self_destructing"), FUSE_TICKS.to_i32(), amp, false, true)
+        marrow.WorldWrite.play_sound(full_hash("minecraft:entity.creeper.primed"), 0u64, dim, marrow.WorldRead.player_pos(pid), 1.0f32, 0.5f32, 0u16)
+    } else {
+        let ticks = sling_duration(draw_stats(st.cat, ti, td, pid), false)
+        let _ = marrow.WorldWrite.player_effect(pid.to_u64(), tc_hash("helmet_charging"), ticks.to_i32() + 20i32, 0u8, true, false)
+    }
+    st.helmets.push(HelmetUse { player: pid, head, dim, start: st.server_tick, action, tap })
+    true
+}
+
+priv fn clear_helmet(mut st: TcLiveState, i: u64) needs { marrow.WorldWrite } {
+    let active = st.helmets[i]
+    let tail = try { st.helmets.pop()? } catch { NotFound { .. } => return }
+    if i < st.helmets.len() { st.helmets[i] = tail }
+    let pid = active.player
+    if active.action == .Fuse {
+        let _ = marrow.WorldWrite.entity_attr_modifier_remove(marrow.player_entity(pid), full_hash("minecraft:movement_speed"), "tconstruct:self_destructing")
+        let _ = marrow.WorldWrite.player_effect(pid.to_u64(), tc_hash("self_destructing"), 0i32, 0u8, false, false)
+    } else {
+        let _ = marrow.WorldWrite.player_effect(pid.to_u64(), tc_hash("helmet_charging"), 0i32, 0u8, false, false)
+    }
+}
+
+priv fn cancel_helmet(mut st: TcLiveState, pid: u32) needs { marrow.WorldWrite } {
+    if helmet_index(st, pid) is .Some(i) { clear_helmet(mut st, i) }
+}
+
+priv fn reset_helmets(mut st: TcLiveState) needs { marrow.WorldWrite } {
+    while !st.helmets.is_empty() { clear_helmet(mut st, 0u64) }
+    st.helmet_key = .None
+}
+
+priv fn held_helmet(st: TcLiveState, active: HelmetUse) -> Option<(u16, ToolData, bool)> needs { marrow.WorldRead } {
+    let pid = active.player
+    if st.save_blocked || st.server_tick < active.start || marrow.WorldRead.player_dim(pid) != active.dim { return .None }
+    let max_ticks = if active.action == .Fuse { FUSE_TICKS + 10u64 } else { WEAPON_USE_TICKS.to_u64() }
+    if st.server_tick - active.start > max_ticks { return .None }
+    let (ti, gear, td, sneak) = active_gear(st, pid, 39u16)?
+    if gear != active.head || (active.action == .Fuse && !sneak) { return .None }
+    .Some((ti, move td, sneak))
+}
+
+priv fn tick_helmets(mut st: TcLiveState) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let i = 0u64
+    while i < st.helmets.len() {
+        let active = st.helmets[i]
+        if held_helmet(st, active).is_none() { clear_helmet(mut st, i) }
+        else { i += 1u64 }
+    }
+}
+
+priv fn finish_helmet(mut st: TcLiveState, pid: u32, held: bool) needs { marrow.WorldRead, marrow.WorldWrite, marrow.Data } {
+    let .Some(i) = helmet_index(st, pid) else { return }
+    let active = st.helmets[i]
+    if held && (active.action != .Fuse || st.server_tick < active.start || st.server_tick - active.start < FUSE_TICKS) { return }
+    clear_helmet(mut st, i)
+    let .Some((ti, td, sneak)) = held_helmet(st, active) else { return }
+    let elapsed = (st.server_tick - active.start).to_u32()
+    if !held && active.tap && elapsed < 5u32 {
+        toggle_helmet(mut st, pid, ti, active.head, mut td, active.action == .Fuse)
+        return
+    }
+    if elapsed == 0u32 { return }
+    match active.action {
+        .Sling => { let _ = release_sling(mut st, pid, ti, 39u16, active.head, elapsed) },
+        .Spit => release_spit(mut st, pid, ti, 39u16, active.head, elapsed),
+        .Fuse => {
+            if !held || !sneak { return }
+            let rank = tool_mod_level(st.cat, ti, td, st.cat.m_self_destructive)
+            if rank == 0u8 { return }
+            let pos = marrow.WorldRead.player_pos(pid)
+            let flags = if marrow.WorldRead.game_rule_bool(active.dim, full_hash("minecraft:mob_griefing")) == .Some(true) {
+                marrow.EXPLODE_BLOCKS
+            } else { 0u32 }
+            let power = std.num.min(marrow.EXPLODE_MAX_POWER, 1.0f32 + 2.0f32 * rank.to_f32())
+            let by = marrow.player_entity(pid)
+            if marrow.WorldWrite.explode(active.dim, pos.x, pos.y, pos.z, power, flags, by) {
+                let _ = marrow.WorldWrite.apply_damage_ex(by, tc_hash("self_destruct"), 99999.0f32, ai.ENTITY_NULL, 0u32, 0u8)
+            }
+        },
+    }
+}

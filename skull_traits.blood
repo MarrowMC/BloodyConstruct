@@ -85,3 +85,51 @@ priv fn skull_strike(st: TcLiveState, pid: u32, ev: marrow.LivingDamagedEvent)
         status_target(ev.victim, full_hash("minecraft:wither"), 120i32, 1u16)
     }
 }
+
+// Marrow sends the original bucket ID after vanilla has cleared effects.
+// Record ownership only after a successful grant to the current wearer.
+priv fn finish_milk(mut st: TcLiveState, pid: u32) needs { marrow.WorldRead, marrow.WorldWrite, marrow.Data } {
+    let gear = pending_slot(st, pid, 39u16) ?? sh_to_stack(st.cat, marrow.WorldRead.player_slot_get(pid, 39u16))
+    if gear.count != 1i32 { return }
+    let .Some(ti) = st.cat.tool_by_hash.lookup(gear.item_hash) else { return }
+    let td = read_tool_meta(st.cat, ti, gear.meta_id)
+    if !active_armor_piece(st.cat, ti, td, 39u16) { return }
+    let rank = tool_mod_level(st.cat, ti, td, find_mod_or_none(st.cat.mod_by_hash, "strong_bones"))
+    if rank == 0u8 { return }
+    track_player(mut st, pid)
+    if !st.last_traits.contains(pid) { refresh_player_traits(mut st, pid, [false; 4]) }
+    let .Some(traits) = st.last_traits.lookup(pid) else { return }
+    let ticks = 600i32 * (1i32 + rank.to_i32())
+    if marrow.WorldWrite.player_effect(pid.to_u64(), full_hash("minecraft:resistance"), ticks, 0u8, false, true) {
+        traits.milk = .Some((gear.item_hash, st.server_tick + ticks.to_u64()))
+        st.last_traits.insert(pid, traits)
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn milk_bonus(st: TcLiveState, pid: u32) -> Option<(u64, u64)> {
+    let previous = st.last_traits.lookup(pid)?
+    let (item, expiry) = previous.milk?
+    if expiry > st.server_tick { .Some((item, expiry)) } else { .None }
+}
+
+// The host exposes no per-effect curative items. A different rank or
+// timer belongs to another grant and must survive a helmet swap.
+@budget(max_heap_allocs: 0)
+priv fn milk_resistance(effect: marrow.ActiveEffect, remaining: u64) -> bool {
+    if remaining == 0u64 || effect.effect_hash != full_hash("minecraft:resistance")
+        || effect.amplifier != 0u32 || effect.duration_ticks <= 0i32 { return false }
+    let ticks = effect.duration_ticks.to_u64()
+    ticks + 1u64 >= remaining && ticks <= remaining + 1u64
+}
+
+priv fn remove_milk(pid: u32, remaining: u64) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let effects = [marrow.active_effect_empty(); 64]
+    let count = marrow.WorldRead.player_effects(pid, mut effects).to_u64()
+    for effect in effects[0u64..count] {
+        if milk_resistance(effect, remaining) {
+            let _ = marrow.WorldWrite.player_effect(pid.to_u64(), effect.effect_hash, 0i32, 0u8, false, false)
+            return
+        }
+    }
+}

@@ -70,7 +70,9 @@ priv fn draw_duration(mut st: TcLiveState, use_state: marrow.PlayerUseState) -> 
         if td.broken || td.unreadable || tool_has_missing_ids(td) { return 0.0f32 }
         dynamic = dynamic_draw(st.cat, ti, td)
         let stats = draw_stats(st.cat, ti, td, pid)
-        if throwing_family(family) {
+        if throwing_family(family) && spit_supply(st.cat, ti, td).is_some() {
+            sling_duration(stats, false)
+        } else if throwing_family(family) {
             if !has_throwing(st.cat, ti, td) { return 0.0f32 }
             throw_ticks(st.cat, ti, stats)
         } else { bow_ticks(family, stats.draw_x100) }
@@ -139,6 +141,7 @@ priv enum AmmoSupply {
     Bound { bundle: AmmoBundle }
     Glass { shots: i32 }
     Crystal
+    Fluid
 }
 
 priv struct RangedAmmo {
@@ -152,7 +155,7 @@ priv struct RangedAmmo {
 
 @budget(max_heap_allocs: 0)
 priv fn external_ammo(ammo: RangedAmmo) -> bool {
-    !ammo.quiver && !(ammo.supply is .Some(.Crystal))
+    !ammo.quiver && !(ammo.supply is .Some(.Crystal)) && !(ammo.supply is .Some(.Fluid))
 }
 
 priv enum AmmoChoice {
@@ -268,7 +271,8 @@ priv fn launch_spec(
     let cross = crossbow_family(family)
     let longbow = family == "longbow"
     let thrown = ammo.entity == tc_hash("thrown_tool")
-    let nominal = if thrown { 3.0f32 } else if family == "war_pick" { 3.15f32 } else if cross { 3.15f32 * CROSSBOW_VELOCITY }
+    let spit = ammo.supply is .Some(.Fluid)
+    let nominal = if thrown || spit { 3.0f32 } else if family == "war_pick" { 3.15f32 } else if cross { 3.15f32 * CROSSBOW_VELOCITY }
         else if longbow { 3.0f32 * LONGBOW_VELOCITY } else { 3.0f32 * SHORTBOW_VELOCITY }
     let charge = war_tension(cat, ti, td)
     let bonus = if charge > 1u8 { (charge - 1u8).to_i32() } else { 0i32 }
@@ -326,13 +330,16 @@ priv fn launch_spec(
     spec.weapon_hash = bow.item_hash
     spec.weapon_meta_id = bow.meta_id
     spec.pickup_mode = if ammo.supply is .Some(.Crystal) { marrow.PROJ_PICKUP_CREATIVE_ONLY }
-        else if glass { marrow.PROJ_PICKUP_DISALLOWED }
+        else if glass || spit { marrow.PROJ_PICKUP_DISALLOWED }
         else if creative { marrow.PROJ_PICKUP_CREATIVE_ONLY } else { marrow.PROJ_PICKUP_ALLOWED }
     // Native arrows multiply base damage by impact speed. Convert the
     // flat limb bonus to a per-speed value at the nominal full draw.
     let bolt = ammo.entity == tc_hash("bolt")
     let base = if bolt || ammo.entity == tc_hash("crystalshot") { 2.5f32 } else if glass { 10.0f32 } else { 2.0f32 }
-    if !thrown {
+    if spit {
+        spec.base_damage = 0.0f32
+        spec.damage_type_hash = tc_hash("fluid_impact_ranged")
+    } else if !thrown {
         spec.base_damage = std.num.max(0.0f32, base + stats.limb_damage_x100.to_f32() / (100.0f32 * nominal))
     }
     if bolt { spec.armor_pierce_pct = 0.2f32 }
@@ -371,7 +378,7 @@ priv fn commit_shot(
                 (next, spent, std.num.min(spent, cost / AMMO_WEAR))
             },
             .Glass { shots } => (replace_shot_bar(ammo.stack.meta_id, shots - 1i32, GLASS_ARROWS), 1i32, 1i32),
-            .Crystal => return false,
+            .Crystal | .Fluid => return false,
         }
         if mid == 0u32 || mid == META_INVALID || (count > 0i32 && mid == ammo.stack.meta_id) { return false }
         refund = whole
@@ -541,6 +548,7 @@ priv fn shoot_bow(mut st: TcLiveState, pid: u32, slot: u16, initial: TcStack, ti
     let .Some((spec, effects)) = launch else { return }
     let plan = quote_volley(st, pid, slot, ti, td, ammo, creative)
     let crystal = ammo.supply is .Some(.Crystal)
+    let spit = ammo.supply is .Some(.Fluid)
     let variant = if crystal { crystal_variant(st.cat, td) } else { 0u8 }
     let rules = st.cfg.progression.for_tool(st.cat.tools[ti.to_u64()])
     let index = 0u64
@@ -552,7 +560,7 @@ priv fn shoot_bow(mut st: TcLiveState, pid: u32, slot: u16, initial: TcStack, ti
         let accepted = false
         defer { if !accepted { restore_bark(mut st, pid, gift) } }
         if !creative {
-            if index == 0u64 && (!rules.damage_xp || slime) { let _ = earn_use(mut td, rules, 1u32) }
+            if index == 0u64 && (!rules.damage_xp || slime || spit) { let _ = earn_use(mut td, rules, 1u32) }
             let cost = if ammo.entity == tc_hash("thrown_tool") { 3i32 } else { 1i32 }
             let wear = cost + insatiable_wear(st, pid, ti, td)
             let _ = spend_overwield(st.cat, ti, mut td, false)
@@ -568,20 +576,24 @@ priv fn shoot_bow(mut st: TcLiveState, pid: u32, slot: u16, initial: TcStack, ti
             if next == 0u32 || next == META_INVALID { break }
         }
         if cross && index == 0u64 { next = set_drawn(next, false) }
+        if spit && !creative {
+            next = debit_spit(st.cat, bow.meta_id, next, ammo.stack.meta_id)
+            if next == 0u32 || next == META_INVALID { break }
+        }
         if ammo.quiver && !creative {
             next = debit_quiver(bow.meta_id, next, ammo, gear_storage(st.cat, ti, td))
             if next == 0u32 || next == META_INVALID { break }
         }
         let shot = spec
         if crystal && !crystal_projectile(variant, mut rng, mut shot) { break }
-        shot.vel = volley_velocity(spec.vel, index, plan.count, cross)
+        shot.vel = volley_velocity(spec.vel, index, plan.count, cross || spit)
         // The projectile restricts its heading first. The bow then adds
         // its own ranks to that restriction without resampling spread.
         restrict_shot(mut shot, effects.crystalbound, mut rng)
         if stats.crystalbound > 0u8 { restrict_shot(mut shot, stats.crystalbound + effects.crystalbound, mut rng) }
         let xp: Option<u32> = if !creative { smelt_tool(st.cat, ti, td, pid, mut next, shot.base_damage, mut rng) } else { .None }
         let train = rules.damage_xp && rules.base_xp > 0u32 && td.level < rules.max_level
-        if index + 1u64 == plan.count && !slime && !creative && !td.broken && (train || enabled_rank(td, st.cat.m_smelting) > 0i32) {
+        if index + 1u64 == plan.count && !slime && !spit && !creative && !td.broken && (train || enabled_rank(td, st.cat.m_smelting) > 0i32) {
             record_draw(mut shot, next, pid, bow_ticks(st.cat.tools[ti.to_u64()].behavior, stats.draw_x100))
         }
         // Each commit can roll back only its own arrow. Earlier accepted
@@ -610,7 +622,7 @@ priv fn shoot_bow(mut st: TcLiveState, pid: u32, slot: u16, initial: TcStack, ti
         marrow.WorldWrite.play_sound(tc_hash("slimy_bounce"), 0u64, spec.dim, spec.pos, 2.0f32, pitch, 0u16)
         return
     }
-    let sound = if cross { "minecraft:item.crossbow.shoot" } else if ammo.entity == tc_hash("thrown_tool") {
+    let sound = if spit { "tconstruct:spit" } else if cross { "minecraft:item.crossbow.shoot" } else if ammo.entity == tc_hash("thrown_tool") {
         "minecraft:item.trident.throw"
     } else { "minecraft:entity.arrow.shoot" }
     marrow.WorldWrite.play_sound(full_hash(sound), 0u64, spec.dim, spec.pos, 1.0f32, 1.0f32, 0u16)

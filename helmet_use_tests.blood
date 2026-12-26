@@ -1,0 +1,209 @@
+namespace tinkersconstruct
+
+priv fn helmet_packet(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, kind: u8)
+    needs { marrow.Core, marrow.Net, marrow.WorldRead, marrow.WorldWrite, marrow.Save, marrow.Data } {
+    let raw = encode_c2s(.KeyAction { kind })
+    marrow.sim_push_packet(sim, full_hash("tinkersconstruct:main"), 1u32, raw.view_of())
+    on_net_c2s()
+}
+
+test "Helmet action Warping uses the paid sling on release and rejects a different head or a cancelled draw" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        on_init()
+        on_world_load()
+        defer reset_live_state()
+        let cat = TcCatalog.build()
+        let .Some(ti) = cat.tool_by_hash.lookup(tc_hash("slime_helmet")) else { assert false; return }
+        let .Some(pearl) = cat.material_index("ender_pearl") else { assert false; return }
+        let td = ToolData.default_for(cat, ti)
+        td.mats[0u64] = pearl
+        td.mark = MakerMark.flat(256u64)
+        armor_trait_slot(cat, ti, td, 39u16)
+        let head = marrow.WorldRead.player_slot_get(1u32, 39u16)
+        helmet_packet(sim, 0u8)
+        seed_contact(10u64, 32u64)
+        helmet_packet(sim, HELMET_CANCEL)
+        helmet_packet(sim, HELMET_RELEASE)
+        assert marrow.WorldRead.player_pos(1u32).z == 5.0f64
+        assert marrow.WorldRead.player_slot_get(1u32, 39u16) == head
+        helmet_packet(sim, 0u8)
+        td.mark = MakerMark.flat(257u64)
+        armor_trait_slot(cat, ti, td, 39u16)
+        seed_contact(10u64, 32u64)
+        helmet_packet(sim, HELMET_RELEASE)
+        assert marrow.WorldRead.player_pos(1u32).z == 5.0f64
+        assert marrow.WorldWrite.set_player_slot(1u32, 39u16, head)
+        helmet_packet(sim, 0u8)
+        seed_contact(10u64, 32u64)
+        marrow.sim_set_faults(sim, marrow.SimFaultConfig.fail_next(marrow.SIM_FAULT_SET_PLAYER_SLOT, 1u16))
+        helmet_packet(sim, HELMET_RELEASE)
+        assert marrow.WorldRead.player_pos(1u32).z == 5.0f64
+        assert marrow.WorldRead.player_slot_get(1u32, 39u16) == head
+        helmet_packet(sim, 0u8)
+        seed_contact(10u64, 32u64)
+        helmet_packet(sim, HELMET_RELEASE)
+        let pos = marrow.WorldRead.player_pos(1u32)
+        assert pos.z > 8.0f64 && pos.z < 15.0f64
+        let changed = marrow.WorldRead.player_slot_get(1u32, 39u16)
+        let worn = read_tool_meta(cat, ti, changed.aux_val.to_u32())
+        assert worn.mark == MakerMark.flat(256u64) && worn.damage == 1i32 && worn.xp == 1u32
+        helmet_packet(sim, HELMET_RELEASE)
+        assert marrow.WorldRead.player_slot_get(1u32, 39u16) == changed
+        assert marrow.WorldRead.player_pos(1u32).z == pos.z
+    }
+}
+
+test "Helmet action Self Destructive requires a complete sneaking hold and cannot fire from a lost release" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    let player = marrow.player_entity(1u32)
+    let movement = full_hash("minecraft:movement_speed")
+    marrow.sim_set_entity_attr_base(sim, player, movement, 1.0f64)
+    marrow.sim_set_game_rule_bool(sim, 0i32, full_hash("minecraft:mob_griefing"), .Some(false))
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        on_init()
+        on_world_load()
+        defer reset_live_state()
+        let cat = TcCatalog.build()
+        let .Some(ti) = cat.tool_by_hash.lookup(tc_hash("slime_helmet")) else { assert false; return }
+        let .Some(dust) = cat.material_index("gunpowder") else { assert false; return }
+        let td = ToolData.default_for(cat, ti)
+        td.mats[0u64] = dust
+        armor_trait_slot(cat, ti, td, 39u16)
+        let .Some(v) = marrow.WorldRead.player_vitals(1u32) else { assert false; return }
+        v.flags = marrow.PLAYER_FLAG_SNEAKING
+        marrow.sim_set_player_vitals(sim, 1u32, .Some(v))
+        helmet_packet(sim, 0u8)
+        let speed = marrow.WorldRead.entity_attr_value(player, movement) ?? 0.0f64
+        assert speed > 0.09f64 && speed < 0.11f64
+        seed_contact(10u64, FUSE_TICKS - 1u64)
+        helmet_packet(sim, HELMET_HELD)
+        assert marrow.sim_explosions(sim).is_empty()
+        helmet_packet(sim, HELMET_RELEASE)
+        assert marrow.WorldRead.entity_attr_value(player, movement) == .Some(1.0f64)
+        helmet_packet(sim, 0u8)
+        seed_contact(10u64, FUSE_TICKS + 12u64)
+        let .Some(lease) = hk_claim() else { assert false; return }
+        let live = std.Box.view_of_mut<TcLiveState>(mut lease.value)
+        tick_helmets(mut live[0u64])
+        marrow.state_release<std.Box<TcLiveState>>(move lease)
+        helmet_packet(sim, HELMET_HELD)
+        assert marrow.sim_explosions(sim).is_empty()
+        assert marrow.WorldRead.entity_attr_value(player, movement) == .Some(1.0f64)
+        assert decode_c2s([8u8, 9u8]).is_none()
+        assert decode_c2s([8u8, HELMET_RELEASE, 1u8]).is_none()
+        helmet_packet(sim, 0u8)
+        seed_contact(10u64, FUSE_TICKS)
+        helmet_packet(sim, HELMET_HELD)
+        helmet_packet(sim, HELMET_HELD)
+        let blasts = marrow.sim_explosions(sim)
+        assert blasts.len() == 1u64 && blasts[0u64].by.bits == player.bits
+        assert blasts[0u64].power == 3.0f32 && blasts[0u64].flags == 0u32
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut host: marrow.SimState| {
+            assert host.automation.damage_ex_calls.len() == 1u64
+            let hit = host.automation.damage_ex_calls[0u64]
+            assert hit.target.bits == player.bits && hit.damage_type == tc_hash("self_destruct") && hit.amount == 99999.0f32
+        })
+    }
+}
+
+test "Helmet action Spitting splits a short tank into paid projectiles carrying the original fluid" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    let pos = marrow.Vec3d { x: 8.5, y: 64.0, z: 7.0 }
+    let cow = marrow.sim_add_entity(sim, "minecraft:cow", 0i32, pos, 0.4f32, 1.9f32, 8.0f32)
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        on_init()
+        on_world_load()
+        defer reset_live_state()
+        let cat = TcCatalog.build()
+        let .Some(ti) = cat.tool_by_hash.lookup(tc_hash("slime_helmet")) else { assert false; return }
+        let .Some(cannon) = cat.material_index("knightmetal") else { assert false; return }
+        let .Some(wood) = cat.material_index("wood") else { assert false; return }
+        let td = ToolData.default_for(cat, ti)
+        td.mats[0u64] = cannon
+        let trim = fit_suit_part(cat, ti, td, "armor_trim", wood, 1u8)
+        assert trim.ok && tool_tank_capacity(cat, ti, trim.tool_data) == 2i64 * MB_BUCKET
+        let venom = tc_hash("venom")
+        let base = intern_tool_meta(cat, ti, trim.tool_data)
+        let loaded = with_tool_fluid(cat, base, FluidStack.new(venom, 151i64))
+        let head = stack_to_sh(TcStack.new(tc_hash("slime_helmet"), loaded, 1u16, 1i32))
+        assert marrow.WorldWrite.set_player_slot(1u32, 39u16, head)
+        helmet_packet(sim, 0u8)
+        seed_contact(10u64, 50u64)
+        marrow.sim_set_faults(sim, marrow.SimFaultConfig.fail_next(marrow.SIM_FAULT_SET_PLAYER_SLOT, 1u16))
+        helmet_packet(sim, HELMET_RELEASE)
+        assert marrow.WorldRead.player_slot_get(1u32, 39u16) == head
+        helmet_packet(sim, 0u8)
+        seed_contact(10u64, 50u64)
+        helmet_packet(sim, HELMET_RELEASE)
+        let worn = marrow.WorldRead.player_slot_get(1u32, 39u16).aux_val.to_u32()
+        let after = read_tool_meta(cat, ti, worn)
+        assert after.damage == 2i32 && after.xp == 1u32
+        assert read_fluid_item_meta(cat, worn) == FluidStack.new(venom, 1i64)
+        let shot = std.sync.Shared.with_mutex<marrow.SimState, marrow.ProjectileSpawnSpec>(sim, |mut host: marrow.SimState| -> marrow.ProjectileSpawnSpec {
+            assert host.entity_combat.projectiles.len() == 2u64
+            let left = host.entity_combat.projectiles[0u64].spec
+            let right = host.entity_combat.projectiles[1u64].spec
+            assert left.meta_id == right.meta_id && left.vel.x * right.vel.x < 0.0f64
+            assert left.entity_type_hash == tc_hash("fluid_spit") && left.pickup_mode == marrow.PROJ_PICKUP_DISALLOWED
+            assert left.weapon_meta_id == loaded && left.weapon_hash == tc_hash("slime_helmet")
+            left
+        })
+        assert read_fluid_item_meta(cat, shot.meta_id) == FluidStack.new(venom, 75i64)
+        assert marrow.WorldWrite.set_player_slot(1u32, 39u16, marrow.stack_handle_empty())
+        let hit = shot_hit(shot, cow, pos)
+        marrow.sim_set_damage_out(sim, hit.damage)
+        on_projectile_event(hit)
+        assert marrow.sim_damage_out(sim) == 0.0f32
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut host: marrow.SimState| {
+            assert host.entity_combat.entity_effects_ex.len() == 2u64
+            let first = host.entity_combat.entity_effects_ex[0u64]
+            let second = host.entity_combat.entity_effects_ex[1u64]
+            assert first.effect_hash == full_hash("minecraft:poison") && first.duration_ticks == 150i32
+            assert second.effect_hash == full_hash("minecraft:strength") && second.duration_ticks == 300i32
+        })
+    }
+}
+
+test "Helmet action Spitting uses the same release and fluid payment on a hand held Swasher" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        on_init()
+        on_world_load()
+        defer reset_live_state()
+        let cat = TcCatalog.build()
+        let ev = armed_use(sim, cat, "swasher")
+        let .Some(ti) = cat.tool_by_hash.lookup(ev.item_hash) else { assert false; return }
+        let old = ev.meta_id
+        ev.meta_id = with_tool_fluid(cat, old, FluidStack.new(tc_hash("venom"), 55i64))
+        assert marrow.WorldWrite.set_player_slot(1u32, 0u16, stack_to_sh(TcStack.new(ev.item_hash, ev.meta_id, 1u16, 1i32)))
+        ev.flags = 0u32
+        ev.block_state_id = 0u32
+        assert staff_use(sim, ev)
+        ev.flags = marrow.EV_FLAG_ITEM_USE_TICK
+        ev.block_state_id = WEAPON_USE_TICKS
+        hold_weapon(sim, mut ev, 32u32)
+        ev.flags = marrow.EV_FLAG_ITEM_RELEASE_USE
+        assert staff_use(sim, ev)
+        let slot = marrow.WorldRead.player_slot_get(1u32, 0u16).aux_val.to_u32()
+        let after = read_tool_meta(cat, ti, slot)
+        assert after.damage == 1i32 && after.xp == 1u32 && read_fluid_item_meta(cat, slot).is_empty()
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut host: marrow.SimState| {
+            assert host.entity_combat.projectiles.len() == 1u64
+            let shot = host.entity_combat.projectiles[0u64].spec
+            assert shot.entity_type_hash == tc_hash("fluid_spit") && shot.weapon_hash == tc_hash("swasher")
+        })
+    }
+}

@@ -14,6 +14,8 @@ priv fn spilling_level(cat: TcCatalog, ti: u16, td: ToolData) -> i64 {
 @budget(max_heap_allocs: 0)
 pub fn tool_tank_capacity(cat: TcCatalog, ti: u16, td: ToolData) -> i64 {
     if ti.to_u64() >= cat.tools.len() || td.unreadable || tool_has_missing_ids(td) { return 0i64 }
+    let dose = smashing_dose(cat, ti, td)
+    if dose > 0i64 { return dose }
     let ranked = ["tank", "spitting", "splashing", "slurping", "melting"]
     let buckets = spilling_level(cat, ti, td) + tool_mod_level(cat, ti, td, cat.m_wetting).to_i64()
         + tool_mod_level(cat, ti, td, cat.m_bursting).to_i64()
@@ -75,31 +77,36 @@ priv fn try_tool_tank(mut st: TcLiveState, ev: marrow.EventContext, slot: u16, h
     let .Some(cur) = checked_item_fluid(st.cat, held.meta_id) else { return true }
     let cap = tool_tank_capacity(st.cat, ti, td)
     if cap == 0i64 && cur.is_empty() { return false }
-    if held.count != 1i32 || !fluid_hand_matches(st, ev, slot, held, pos) { return true }
+    let shot = smashing_dose(st.cat, ti, td) > 0i64
+    if held.count <= 0i32 || (!shot && held.count != 1i32) || !fluid_hand_matches(st, ev, slot, held, pos) { return true }
+    // A stack shares one component patch. A transfer therefore pays for
+    // every projectile and may never leave half a dose in any of them.
+    let count = held.count.to_i64()
     let pid = ev.player_id
     let pour = (ev.flags & HK_SNEAK) != 0u32
     let next = FluidStack.empty()
     if pour {
         // Breaking the tool or removing a modifier must not strand its fluid.
         if cur.is_empty() || !st.cat.fluid_by_hash.contains(cur.fluid_hash) { return true }
-        let accepted = world_fluid_fill(mut st.world, st.cat, pos, cur.fluid_hash, cur.amount, true)
-        if accepted <= 0i64 { return true }
-        next = FluidStack.new(cur.fluid_hash, cur.amount - accepted)
+        let accepted = world_fluid_fill(mut st.world, st.cat, pos, cur.fluid_hash, cur.amount * count, true)
+        if accepted <= 0i64 || (shot && accepted != cur.amount * count) { return true }
+        next = FluidStack.new(cur.fluid_hash, cur.amount - accepted / count)
     } else {
-        if td.broken || cur.amount >= cap { return true }
+        if td.broken || cur.amount >= cap || (shot && !cur.is_empty()) { return true }
         // Always draw the active layer, even when topping off an existing tool.
-        let offered = world_fluid_drain(mut st.world, pos, 0u64, cap - cur.amount, true)
+        let offered = world_fluid_drain(mut st.world, pos, 0u64, (cap - cur.amount) * count, true)
         if offered.is_empty() || (!cur.is_empty() && cur.fluid_hash != offered.fluid_hash) { return true }
-        next = FluidStack.new(offered.fluid_hash, cur.amount + offered.amount)
+        if shot && (offered.amount != cap * count || !projectile_fluid(offered.fluid_hash)) { return true }
+        next = FluidStack.new(offered.fluid_hash, cur.amount + offered.amount / count)
     }
     let base = if held.meta_id == 0u32 { intern_tool_meta(st.cat, ti, td) } else { held.meta_id }
     let mid = with_tool_fluid(st.cat, base, next)
     if mid == base || !commit_tool_edit(mut st, pid, slot, held, mid) { return true }
     if pour {
-        let _ = world_fluid_fill(mut st.world, st.cat, pos, cur.fluid_hash, cur.amount - next.amount, false)
+        let _ = world_fluid_fill(mut st.world, st.cat, pos, cur.fluid_hash, (cur.amount - next.amount) * count, false)
         play_snd(pos, "minecraft:item.bucket.empty", 0.8f32, 1.0f32)
     } else {
-        let _ = world_fluid_drain(mut st.world, pos, next.fluid_hash, next.amount - cur.amount, false)
+        let _ = world_fluid_drain(mut st.world, pos, next.fluid_hash, (next.amount - cur.amount) * count, false)
         play_snd(pos, "minecraft:item.bucket.fill", 0.8f32, 1.0f32)
     }
     marrow.Save.mark_dirty()
@@ -242,6 +249,29 @@ priv fn spill_effects(pid: u32, victim: ai.EntityId, target: marrow.EntityInfo, 
         }
     }
     result
+}
+
+@budget(max_heap_allocs: 0)
+priv fn projectile_fluid(id: u64) -> bool {
+    id == full_hash("minecraft:water") || id == tc_hash("venom") || id == tc_hash("ichor")
+        || id == tc_hash("earth_slime") || id == tc_hash("sky_slime") || spill_food(id).is_some()
+}
+
+priv fn projectile_dose(pid: u32, victim: ai.EntityId, dim: i32, fluid: FluidStack)
+    -> Option<(marrow.EntityInfo, [SpillEffect; 2])> needs { marrow.WorldRead } {
+    if fluid.is_empty() || fluid.amount > MAX_ITEM_FLUID_MB { return .None }
+    let .Some(target) = marrow.WorldRead.entity_get(victim) else { return .None }
+    if target.health <= 0.0f32 || target.dim != dim { return .None }
+    let effects = spill_effects(pid, victim, target, fluid.fluid_hash, fluid.amount)
+    if effects[0u64].cost(fluid.amount) == 0i64 && effects[1u64].cost(fluid.amount) == 0i64 { return .None }
+    .Some((target, effects))
+}
+
+priv fn apply_projectile_dose(victim: ai.EntityId, target: marrow.EntityInfo, effects: [SpillEffect; 2])
+    -> bool needs { marrow.WorldWrite } {
+    let first = effects[0u64].apply(victim, target)
+    let second = effects[1u64].apply(victim, target)
+    first || second
 }
 
 // Return the final accepted metadata so a guard can continue using the

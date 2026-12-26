@@ -45,6 +45,8 @@ priv struct EquipmentTraits {
     pub harmful_duration: f32
     pub beneficial_duration: f32
     pub gold_guard: u8
+    /// Strong Bones helmet item and the expected end of its milk bonus.
+    pub milk: Option<(u64, u64)>
     pub swim_speed: f32
     pub use_speed: f32
     pub critical_damage: f32
@@ -111,6 +113,8 @@ pub struct TcLiveState {
     /// Separate offhand attack timer. It survives equipment changes.
     pub offhand_ready: Map<u32, u64>
     pub weapon_use: Map<u32, WeaponUse>
+    pub helmets: Vec<HelmetUse>
+    pub helmet_key: Option<u64>
     pub impact: Option<WeaponImpact>
     /// Accepted effect writes that have not reached Marrow's next tick snapshot.
     pub effect_writes: Map<u32, EffectWrites>
@@ -183,6 +187,7 @@ pub fn TcLiveState.new_boxed() -> std.Box<TcLiveState> {
         dash_ready: Map.new<u32, u64>(),
         offhand_ready: Map.new<u32, u64>(),
         weapon_use: Map.new<u32, WeaponUse>(),
+        helmets: Vec.new<HelmetUse>(), helmet_key: .None,
         impact: .None,
         effect_writes: Map.new<u32, EffectWrites>(),
         kinetic: Vec.new<Kinetic>(),
@@ -1135,6 +1140,9 @@ priv fn handle_active_packet(mut st: TcLiveState, sender: u32, pkt: TcC2s) needs
                 },
                 4u8 => use_sleeves(mut st, sender),
                 5u8 => open_portable_crafting(mut st, sender),
+                6u8 => finish_helmet(mut st, sender, false),
+                7u8 => cancel_helmet(mut st, sender),
+                8u8 => finish_helmet(mut st, sender, true),
                 _ => {},
             }
             return
@@ -1547,6 +1555,7 @@ pub fn on_shutdown() needs { marrow.Core, marrow.Gpu, marrow.WorldRead, marrow.W
     let sl: [TcLiveState] = std.Box.view_of_mut<TcLiveState>(mut lease.value)
     close_workshops(mut sl[0u64], .None)
     portbus_unregister_all(mut sl[0u64].ports)
+    reset_helmets(mut sl[0u64])
     release_inspection_hand(mut sl[0u64].inspection)
     if sl[0u64].sights.applied != 1.0f32 { marrow.Gpu.set_fov(1.0f32) }
     sl[0u64].render.destroy()
@@ -1584,6 +1593,7 @@ pub fn on_player_leave() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrit
     let _ = sl[0u64].dash_ready.remove(ev.player_id)
     let _ = sl[0u64].offhand_ready.remove(ev.player_id)
     let _ = sl[0u64].weapon_use.remove(ev.player_id)
+    cancel_helmet(mut sl[0u64], ev.player_id)
     let _ = sl[0u64].effect_writes.remove(ev.player_id)
     forget_kinetic(mut sl[0u64], ev.player_id)
     let _ = sl[0u64].last_traits.remove(ev.player_id)
@@ -1630,6 +1640,7 @@ pub fn on_server_tick() needs { marrow.Net, marrow.Core, marrow.WorldRead, marro
     }
 
     let _ = refresh_multiblocks(mut sl[0u64])
+    tick_helmets(mut sl[0u64])
     flush_pending_drops(mut sl[0u64])
     retry_workshop_closes(mut sl[0u64])
 
@@ -1734,6 +1745,7 @@ pub fn on_client_tick() needs { marrow.Core, marrow.Input, marrow.Ui, marrow.Sav
     service_guide(mut sl[0u64].guide)
     update_inspection(mut sl[0u64])
     update_sights(mut sl[0u64])
+    helmet_input(mut sl[0u64])
     if sl[0u64].ctab_ready && !sl[0u64].ctab_pushed {
         sl[0u64].ctab_pushed = true
         if !sl[0u64].ctab_tools.is_empty() {
@@ -1790,7 +1802,9 @@ pub fn on_client_tick() needs { marrow.Core, marrow.Input, marrow.Ui, marrow.Sav
         let i = 0u64
         while i < sl[0u64].equipment_keys.len() {
             if marrow.Input.keybind_just_pressed(sl[0u64].equipment_keys[i]) {
-                let _ = send_equipment_action(mut sl[0u64], actions[i])
+                if send_equipment_action(mut sl[0u64], actions[i]) && i == 0u64 {
+                    sl[0u64].helmet_key = .Some(sl[0u64].client_tick)
+                }
             }
             i += 1u64
         }
@@ -2532,11 +2546,13 @@ pub fn on_combat_damage() needs { marrow.Core, marrow.WorldRead, marrow.WorldWri
 /// Never reuse a cache of successful writes against the previous entity.
 priv fn refresh_respawned_player(mut st: TcLiveState, old: u32, pid: u32) needs { marrow.WorldRead, marrow.WorldWrite, marrow.Data } {
     if pid == 0u32 { return }
+    cancel_helmet(mut st, pid)
     let _ = st.last_traits.remove(pid)
     let _ = st.effect_writes.remove(pid)
     let _ = st.offhand_ready.remove(pid)
     restore_kinetic(mut st, pid)
     if old != 0u32 && old != pid {
+        cancel_helmet(mut st, old)
         forget_kinetic(mut st, old)
         let _ = st.last_traits.remove(old)
         let _ = st.effect_writes.remove(old)
@@ -2563,6 +2579,7 @@ pub fn on_living_death() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrit
         return
     }
     if (ev.flags & marrow.LIVING_DEATH_FLAG_IS_PLAYER) != 0u32 {
+        cancel_helmet(mut sl[0u64], ev.player_id)
         forget_kinetic(mut sl[0u64], ev.player_id)
         let _ = sl[0u64].last_traits.remove(ev.player_id)
         stop_steps(mut sl[0u64], ev.player_id)
@@ -2760,6 +2777,7 @@ pub fn on_world_load() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite,
     while !sl[0u64].kinetic.is_empty() { clear_kinetic(mut sl[0u64], 0u64) }
     sl[0u64].draw_timing = .None
     sl[0u64].sights = Sights.new()
+    reset_helmets(mut sl[0u64])
     sl[0u64].rate.clear()
     sl[0u64].local_c2s.clear()
     sl[0u64].pending_inv.clear()
@@ -3414,6 +3432,8 @@ priv fn refresh_player_traits(mut st: TcLiveState, pid: u32, broken: [bool; 4]) 
     let entwined = [0u64; 5]
     let steps = (false, 0.0f32)
     let skull = SkullBenefits { boon: 0.0f32, balm: 0.0f32, piglin_safe: false, guard: false }
+    let milk = milk_bonus(st, pid)
+    let keep_milk = false
     let gold = 0u8
     let xp_mult: f32 = 1.0f32
 
@@ -3435,6 +3455,9 @@ priv fn refresh_player_traits(mut st: TcLiveState, pid: u32, broken: [bool; 4]) 
                 if as_i == 39u16 {
                     night = night_vision_active(st.cat, ati, atd)
                     skull = skull_benefits(st.cat, ati, atd)
+                    if milk is .Some((item, _)) && arm.item_hash == item {
+                        keep_milk = tool_mod_level(st.cat, ati, atd, find_mod_or_none(st.cat.mod_by_hash, "strong_bones")) != 0u8
+                    }
                 }
                 if as_i == 36u16 {
                     steps = boot_actions(st.cat, ati, atd)
@@ -3507,6 +3530,7 @@ priv fn refresh_player_traits(mut st: TcLiveState, pid: u32, broken: [bool; 4]) 
     }
 
     if magnetic > 0u16 { st.has_magnets = true }
+    if !keep_milk && milk is .Some((_, expiry)) { remove_milk(pid, expiry - st.server_tick) }
     track_steps(mut st, pid, dim, pp, steps)
     publish_equipment_traits(mut st.last_traits, pid, EquipmentTraits {
         magnetic: std.num.min(MAGNET_LIMIT.to_u16(), magnetic).to_u8(),
@@ -3517,6 +3541,7 @@ priv fn refresh_player_traits(mut st: TcLiveState, pid: u32, broken: [bool; 4]) 
         harmful_duration: std.num.clamp(wards.harmful * (1.0f32 - 0.05f32 * wards.magic.to_f32() - skull.balm), 0.0f32, 16.0f32),
         beneficial_duration: std.num.min(16.0f32, 1.0f32 + skull.boon),
         gold_guard: if skull.guard { 4u8 + 4u8 * gold } else { 0u8 },
+        milk: if keep_milk { milk } else { .None },
         swim_speed: std.num.min(16.0f32, wards.grace * (1.0f32 + 0.1f32 * wards.turtle.to_f32())),
         // Convert the source's additive bonuses at 0.2 use speed and
         // 1.5 critical damage into Marrow's relative multipliers.
@@ -3655,6 +3680,14 @@ pub fn on_projectile_event(ev: marrow.ProjectileEvent) needs { marrow.Core, marr
     }
     let eh: u64 = ev.entity_type_hash
     let slime = eh == tc_hash("slimeball")
+    if eh == tc_hash("fluid_spit") && ev.kind == marrow.PROJ_EV_HIT_ENTITY && ev.item_meta_id != 0u32 {
+        marrow.WorldWrite.set_damage_out(0.0f32)
+        let .Some(lease) = hk_claim() else { return }
+        defer marrow.state_release<std.Box<TcLiveState>>(move lease)
+        let sl = std.Box.view_of_mut<TcLiveState>(mut lease.value)
+        spit_contact(mut sl[0u64], ev)
+        return
+    }
     if ev.kind == marrow.PROJ_EV_TICK {
         if slime { slime_tick(ev) }
         else if (ev.age_ticks == 10u32 || ev.age_ticks == 20u32) && expendable_shot(eh) {
@@ -3872,6 +3905,7 @@ priv fn reload_catalog(mut st: TcLiveState, initial: bool) needs { marrow.Core, 
     }
     if !initial {
         st.wg.ready = false
+        reset_helmets(mut st)
         st.guide.previews.clear()
         st.guide.search.clear()
         st.guide.search_error = "".clone()
