@@ -22,15 +22,45 @@ priv fn bow_ticks(family: str, draw: i32) -> u32 {
     (base.to_u32() * 100u32 + rate - 1u32) / rate
 }
 
-priv fn draw_duration(cat: TcCatalog, pid: u32, use_state: marrow.PlayerUseState) -> f32 needs { marrow.WorldRead } {
-    let .Some(ti) = cat.tool_by_hash.lookup(use_state.item_hash) else { return 0.0f32 }
-    if !bow_family(cat.tools[ti.to_u64()].behavior) { return draw_ticks(cat, use_state.item_hash) }
+/// Render frames share a duration. Once per client tick, verify the held
+/// stack still has the same components before reusing the computed stats.
+@derive(Copy, Eq)
+pub struct DrawTiming {
+    pub player: u32
+    pub hand: u8
+    pub item: u64
+    pub meta: u32
+    pub revision: u64
+    pub tick: u64
+    pub ticks: u32
+}
+
+priv fn draw_duration(mut st: TcLiveState, use_state: marrow.PlayerUseState) -> f32 needs { marrow.WorldRead } {
+    let pid = st.local_pid
+    let item = use_state.item_hash
+    if st.draw_timing is .Some(prev) {
+        if prev.player != pid || prev.hand != use_state.hand || prev.item != item || prev.revision != st.catalog_revision {
+            st.draw_timing = .None
+        } else if prev.tick == st.client_tick { return prev.ticks.to_f32() }
+    }
+    let .Some(ti) = st.cat.tool_by_hash.lookup(item) else { return 0.0f32 }
+    let family = st.cat.tools[ti.to_u64()].behavior
+    if !bow_family(family) { return draw_ticks(st.cat, item) }
     let slot = if use_state.hand == 1u8 { HK_OFFHAND_SLOT } else { marrow.WorldRead.player_selected_slot(pid.to_u64()).to_u16() }
     let hand = marrow.WorldRead.player_slot_get(pid, slot)
-    if hand.key.bits != use_state.item_hash || hand.aux_val >= META_INVALID.to_u64() { return draw_ticks(cat, use_state.item_hash) }
-    let td = read_tool_meta(cat, ti, hand.aux_val.to_u32())
-    if td.broken || td.unreadable || tool_has_missing_ids(td) { return 0.0f32 }
-    bow_ticks(cat.tools[ti.to_u64()].behavior, compute_tool_stats(cat, ti, td).draw_x100).to_f32()
+    let last = st.draw_timing
+    st.draw_timing = .None
+    if hand.key.bits != item || hand.amount != 1i64 || hand.aux_val >= META_INVALID.to_u64() { return bow_ticks(family, 100i32).to_f32() }
+    let meta = hand.aux_val.to_u32()
+    let ticks = if last is .Some(saved) && saved.meta == meta { saved.ticks } else {
+        let td = read_tool_meta(st.cat, ti, meta)
+        if td.broken || td.unreadable || tool_has_missing_ids(td) { return 0.0f32 }
+        bow_ticks(family, compute_tool_stats(st.cat, ti, td).draw_x100)
+    }
+    st.draw_timing = .Some(DrawTiming {
+        player: pid, hand: use_state.hand, item, meta, revision: st.catalog_revision, tick: st.client_tick, ticks,
+    })
+    ticks.to_f32()
 }
 
 // A drawn crossbow stores tension, never an extra copy of a projectile.
@@ -47,7 +77,10 @@ priv fn set_drawn(meta: u32, drawn: bool) -> u32 needs { marrow.WorldWrite } {
     if drawn { component.ComponentPatch.set_key(mut p, DRAWN_CROSSBOW, [1u8]) }
     else { component.ComponentPatch.remove_key(mut p, DRAWN_CROSSBOW) }
     let encoded = component.encode_patch(p)
-    marrow.WorldWrite.component_merge(meta, encoded.view_of())
+    if encoded.is_empty() { return META_INVALID }
+    let updated = marrow.WorldWrite.component_merge(meta, encoded.view_of())
+    if updated == 0u32 || updated == meta { return META_INVALID }
+    updated
 }
 
 @derive(Copy, Eq)
@@ -158,7 +191,7 @@ priv fn commit_shot(
     mut st: TcLiveState, pid: u32, slot: u16, bow: TcStack, updated: u32,
     ammo: RangedAmmo, spec: marrow.ProjectileSpawnSpec, creative: bool,
 ) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
-    if updated == META_INVALID || !current_hand(st, pid, slot, bow) { return false }
+    if updated == META_INVALID || (updated == 0u32 && bow.meta_id != 0u32) || !current_hand(st, pid, slot, bow) { return false }
     if !reserve_items(mut st, pid, ammo.slot, ammo.stack, 1i32, creative) { return false }
     let changed = updated != bow.meta_id
     if changed && !try_write_slot(mut st, pid, slot, TcStack.new(bow.item_hash, updated, 1u16, 1i32)) {
@@ -166,7 +199,9 @@ priv fn commit_shot(
         return false
     }
     if marrow.WorldWrite.spawn_projectile_ex(spec) == 0u64 {
-        if changed { let _ = try_write_slot(mut st, pid, slot, bow) }
+        if changed && !try_write_slot(mut st, pid, slot, bow) {
+            msg_player(pid, "Shot failed. Check your launcher.", true)
+        }
         refund_items(mut st, pid, ammo.slot, ammo.stack, 1i32, creative)
         return false
     }
@@ -190,19 +225,28 @@ priv fn bow_action(
     if !release && !drawn { return }
     if release && (elapsed == 0u32 || drawn) { marrow.Core.cancel_event(); return }
 
+    let .Some(vital) = marrow.WorldRead.player_vitals(pid) else { marrow.Core.cancel_event(); return }
+    if vital.health <= 0.0f32 || vital.game_mode == marrow.GAME_MODE_SPECTATOR
+        || (vital.flags & marrow.PLAYER_FLAG_DEAD) != 0u32 { marrow.Core.cancel_event(); return }
+    // A drawn weapon owns no ammo. Relaxing it works with an empty
+    // inventory or a specialty projectile selected for the next use.
+    if drawn && (ev.flags & HK_SNEAK) != 0u32 {
+        marrow.Core.cancel_event()
+        if commit_tool_edit(mut st, pid, slot, bow, set_drawn(bow.meta_id, false)) {
+            msg_player(pid, "Crossbow relaxed.", true)
+        }
+        return
+    }
     let .Some(ammo) = first_ammo(st.cat, pid, slot, cross) else {
         if drawn {
             marrow.Core.cancel_event()
-            msg_player(pid, "Insert a bolt or arrow to fire the drawn crossbow.", true)
+            msg_player(pid, "Use a bolt or arrow, or sneak and use to relax the string.", true)
         }
         return
     }
     // Both MarrowBowItem.releaseUsing and MarrowCrossbowItem.use honor this
     // veto before calling vanilla. Failures below must never fall through.
     marrow.Core.cancel_event()
-    let .Some(vital) = marrow.WorldRead.player_vitals(pid) else { return }
-    if vital.health <= 0.0f32 || vital.game_mode == marrow.GAME_MODE_SPECTATOR
-        || (vital.flags & marrow.PLAYER_FLAG_DEAD) != 0u32 { return }
     let creative = vital.game_mode == marrow.GAME_MODE_CREATIVE || (ev.flags & HK_CREATIVE) != 0u32
     let stats = compute_tool_stats(st.cat, ti, td)
     let required = bow_ticks(st.cat.tools[ti.to_u64()].behavior, stats.draw_x100)
@@ -213,6 +257,7 @@ priv fn bow_action(
         let meta = set_drawn(base, true)
         if commit_tool_edit(mut st, pid, slot, bow, meta) {
             play_snd(BlockCoord.new(ev.dim, ev.x, ev.y, ev.z), "minecraft:item.crossbow.loading_end", 0.8f32, 1.0f32)
+            msg_player(pid, "Crossbow drawn. Sneak and use to relax the string.", true)
         }
         return
     }

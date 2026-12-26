@@ -47,8 +47,13 @@ test "Ranged server release pays once and fires the actual limb, head and fletch
         let held = TcStack.new(ev.item_hash, ev.meta_id, 1u16, 1i32)
         assert marrow.WorldWrite.set_player_slot(1u32, 0u16, stack_to_sh(held))
         let use_state = marrow.player_use_state_empty()
+        use_state.is_using = true
         use_state.item_hash = ev.item_hash
-        assert draw_duration(cat, 1u32, use_state) == 12.0f32
+        let .Some(lease) = hk_claim() else { assert false; return }
+        let live = std.Box.view_of_mut<TcLiveState>(mut lease.value)
+        live[0u64].local_pid = 1u32
+        assert draw_duration(mut live[0u64], use_state) == 12.0f32
+        marrow.state_release<std.Box<TcLiveState>>(move lease)
         assert release_bow(sim, ev, 1u32)
         assert marrow.WorldRead.player_slot_get(1u32, HK_OFFHAND_SLOT).amount == 4i64
         assert release_bow(sim, ev, 12u32)
@@ -112,6 +117,116 @@ test "Ranged crossbow stores tension, waits for a complete draw and consumes the
             assert shot.meta_id == ammo.meta_id && shot.weapon_meta_id == loaded
             assert shot.entity_type_hash == tc_hash("bolt") && shot.armor_pierce_pct == 0.2f32
         })
+    }
+}
+
+test "Ranged drawn crossbow survives a failed shot and can be relaxed before a native rocket shot" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    marrow.sim_add_tag(sim, tc_hash("crossbow_ammo"), resource.key_from_bits(tc_hash("bolt")))
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        on_init()
+        defer reset_live_state()
+        let cat = TcCatalog.build()
+        let ev = armed_use(sim, cat, "crossbow")
+        let .Some(ti) = cat.tool_by_hash.lookup(ev.item_hash) else { assert false; return }
+        let stats = compute_tool_stats(cat, ti, ToolData.default_for(cat, ti))
+        let ticks = bow_ticks("crossbow", stats.draw_x100)
+        let bolts = TcStack.new(tc_hash("bolt"), 0u32, 64u16, 3i32)
+        assert marrow.WorldWrite.set_player_slot(1u32, 8u16, stack_to_sh(bolts))
+        assert release_bow(sim, ev, ticks)
+        let loaded = marrow.WorldRead.player_slot_get(1u32, 0u16).aux_val.to_u32()
+        assert crossbow_drawn(loaded)
+        let bow = TcStack.new(ev.item_hash, loaded, 1u16, 1i32)
+        let .Some(ammo) = first_ammo(cat, 1u32, 0u16, true) else { assert false; return }
+        let .Some(shot) = launch_spec(cat, 1u32, ti, bow, stats, ammo, 1.0f32, false) else { assert false; return }
+        shot.inaccuracy = std.f32.NAN
+        let relaxed = set_drawn(loaded, false)
+        assert relaxed != META_INVALID && relaxed != 0u32
+        let .Some(lease) = hk_claim() else { assert false; return }
+        let live = std.Box.view_of_mut<TcLiveState>(mut lease.value)
+        assert !commit_shot(mut live[0u64], 1u32, 0u16, bow, relaxed, ammo, shot, false)
+        marrow.state_release<std.Box<TcLiveState>>(move lease)
+        assert marrow.WorldRead.player_slot_get(1u32, 0u16).aux_val == loaded.to_u64()
+        assert marrow.WorldRead.player_slot_get(1u32, 8u16).amount == 3i64
+
+        let ctx = marrow.tooltip_context_empty()
+        ctx.item_hash = ev.item_hash
+        ctx.meta_id = loaded
+        ctx.count = 1u32
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut st: marrow.SimState| {
+            marrow.sim_set_tooltip_context(mut st, .Some(ctx))
+        })
+        on_item_tooltip()
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut st: marrow.SimState| {
+            assert st.tooltip.lines[0u64].text == "item.tconstruct.crossbow.drawn"
+            assert (st.tooltip.lines[0u64].flags & marrow.TOOLTIP_STYLE_TRANSLATABLE) != 0u8
+        })
+        let rockets = TcStack.new(full_hash("minecraft:firework_rocket"), 0u32, 64u16, 2i32)
+        assert marrow.WorldWrite.set_player_slot(1u32, HK_OFFHAND_SLOT, stack_to_sh(rockets))
+        ev.flags = HK_SNEAK
+        ev.meta_id = loaded
+        marrow.sim_set_event_context(sim, ev)
+        marrow.sim_set_event_cancelled(sim, false)
+        on_item_action()
+        assert marrow.sim_event_cancelled(sim)
+        let released = marrow.WorldRead.player_slot_get(1u32, 0u16).aux_val.to_u32()
+        assert released == relaxed && !crossbow_drawn(released)
+        let td = read_tool_meta(cat, ti, released)
+        assert !td.unreadable && td.xp == 0u32 && td.damage == 0i32
+
+        ev.flags = 0u32
+        ev.meta_id = released
+        marrow.sim_set_event_context(sim, ev)
+        marrow.sim_set_event_cancelled(sim, false)
+        on_item_action()
+        assert !marrow.sim_event_cancelled(sim)
+        ev.flags = marrow.EV_FLAG_ITEM_USE_TICK
+        assert !release_bow(sim, ev, ticks)
+        assert marrow.WorldRead.player_slot_get(1u32, HK_OFFHAND_SLOT).amount == 2i64
+        assert marrow.WorldRead.player_slot_get(1u32, 8u16).amount == 3i64
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut st: marrow.SimState| {
+            assert st.entity_combat.projectiles.is_empty()
+        })
+    }
+}
+
+test "Ranged reticle refreshes the same bow on slot changes and invalidates at catalog reload" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    provide { marrow.SimHost(sim) } {
+        let state = TcLiveState.new_boxed()
+        let live = std.Box.view_of_mut<TcLiveState>(mut state)
+        live[0u64].local_pid = 1u32
+        let ev = armed_use(sim, live[0u64].cat, "shortbow")
+        let use_state = marrow.player_use_state_empty()
+        use_state.is_using = true
+        use_state.item_hash = ev.item_hash
+        assert draw_duration(mut live[0u64], use_state) == 12.0f32
+        let .Some(ti) = live[0u64].cat.tool_by_hash.lookup(ev.item_hash) else { assert false; return }
+        let .Some(iron) = live[0u64].cat.material_index("iron") else { assert false; return }
+        let td = ToolData.default_for(live[0u64].cat, ti)
+        td.mats[0u64] = iron
+        td.mats[1u64] = iron
+        let mid = intern_tool_meta(live[0u64].cat, ti, td)
+        let heavier = TcStack.new(ev.item_hash, mid, 1u16, 1i32)
+        assert marrow.WorldWrite.set_player_slot(1u32, 0u16, stack_to_sh(heavier))
+        assert draw_duration(mut live[0u64], use_state) == 12.0f32
+        live[0u64].client_tick += 1u64
+        assert draw_duration(mut live[0u64], use_state) == 15.0f32
+        live[0u64].client_tick += 1u64
+        assert draw_duration(mut live[0u64], use_state) == 15.0f32
+        let .Some(cached) = live[0u64].draw_timing else { assert false; return }
+        assert cached.meta == mid && cached.tick == live[0u64].client_tick
+        live[0u64].cat.tools[ti.to_u64()].base_draw = 140i32
+        live[0u64].catalog_revision += 1u64
+        assert draw_duration(mut live[0u64], use_state) == 10.0f32
+        use_state.hand = 1u8
+        assert draw_duration(mut live[0u64], use_state) == 12.0f32
+        assert live[0u64].draw_timing is .None
     }
 }
 
