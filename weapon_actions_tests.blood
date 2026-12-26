@@ -1,5 +1,110 @@
 namespace tinkersconstruct
 
+priv fn staff_use(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, ev: marrow.EventContext) -> bool
+    needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Data, marrow.Net } {
+    marrow.sim_set_event_cancelled(sim, false)
+    marrow.sim_set_event_context(sim, ev)
+    on_item_action()
+    marrow.sim_event_cancelled(sim)
+}
+
+test "Slime staff sling applies directed thrust and fall protection without changing movement settings" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        on_init()
+        defer reset_live_state()
+        let cat = TcCatalog.build()
+        let ev = marrow.event_context_empty()
+        ev.player_id = 1u32
+        for family in ["earth_staff", "sky_staff", "ichor_staff", "ender_staff"] {
+            let _ = mining_equip(cat, family, 0i32)
+            let hand = marrow.WorldRead.player_slot_get(1u32, 0u16)
+            ev.item_hash = hand.key.bits
+            ev.meta_id = hand.aux_val.to_u32()
+            assert staff_use(sim, ev)
+            let forward = if family == "earth_staff" { -1.2f32 } else { 1.3f32 }
+            std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut st: marrow.SimState| {
+                let p = st.players[0u64]
+                assert p.move_flags == (marrow.MOVE_ADD_IMPULSE | marrow.MOVE_NO_FALL_DAMAGE)
+                assert p.thrust_x == 0.0f32 && p.thrust_y == 0.55f32 && p.thrust_z == forward
+                assert p.fly_speed == 0.0f32 && p.walk_mult == 0.0f32 && p.step_h == 0.0f32
+            })
+            assert marrow.WorldRead.player_slot_get(1u32, 0u16) == hand
+        }
+        let staff = marrow.WorldRead.player_slot_get(1u32, 0u16)
+        assert marrow.WorldWrite.set_player_slot(1u32, HK_OFFHAND_SLOT, staff)
+        assert marrow.WorldWrite.set_player_slot(1u32, 0u16, stack_to_sh(TcStack.empty()))
+        let pos = marrow.WorldRead.player_pos(1u32)
+        assert marrow.WorldWrite.player_teleport(1u32, 0i32, pos, 90.0f32, -30.0f32)
+        ev.hand = 1u8
+        assert staff_use(sim, ev)
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut st: marrow.SimState| {
+            let p = st.players[0u64]
+            assert p.thrust_x < -1.125f32 && p.thrust_x > -1.127f32
+            assert p.thrust_y == 1.1f32 && std.f32.abs(p.thrust_z) < 0.0001f32
+            assert st.sounds.len() == 5u64 && st.sounds[4u64].sound_hash == tc_hash("slime_sling")
+        })
+    }
+}
+
+test "Slime staff rejects stale or broken gear and inactive players without motion or sound" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        on_init()
+        defer reset_live_state()
+        let cat = TcCatalog.build()
+        let ev = marrow.event_context_empty()
+        ev.player_id = 1u32
+        ev.item_hash = tc_hash("sky_staff")
+        assert !staff_use(sim, ev)
+        let ti = mining_equip(cat, "sky_staff", 0i32)
+        let staff = marrow.WorldRead.player_slot_get(1u32, 0u16)
+        assert !staff_use(sim, ev)
+        ev.item_hash = tc_hash("earth_staff")
+        ev.meta_id = staff.aux_val.to_u32()
+        assert !staff_use(sim, ev)
+        ev.item_hash = staff.key.bits
+        let td = read_tool_meta(cat, ti, ev.meta_id)
+        td.broken = true
+        td.damage = compute_tool_stats(cat, ti, td).max_dur
+        let broken = TcStack.new(ev.item_hash, intern_tool_meta(cat, ti, td), 1u16, 1i32)
+        assert marrow.WorldWrite.set_player_slot(1u32, 0u16, stack_to_sh(broken))
+        ev.meta_id = broken.meta_id
+        assert !staff_use(sim, ev)
+        ev.meta_id = staff.aux_val.to_u32()
+        assert marrow.WorldWrite.set_player_slot(1u32, 0u16, staff)
+        let vit = marrow.player_vitals_empty()
+        vit.health = 20.0f32
+        vit.game_mode = marrow.GAME_MODE_SPECTATOR
+        marrow.sim_set_player_vitals(sim, 1u32, .Some(vit))
+        assert !staff_use(sim, ev)
+        vit.game_mode = marrow.GAME_MODE_SURVIVAL
+        vit.flags = marrow.PLAYER_FLAG_DEAD
+        marrow.sim_set_player_vitals(sim, 1u32, .Some(vit))
+        assert !staff_use(sim, ev)
+        vit.flags = 0u32
+        marrow.sim_set_player_vitals(sim, 1u32, .Some(vit))
+        assert marrow.WorldWrite.player_set_item_cooldown(1u32, ev.item_hash, 5i32)
+        assert !staff_use(sim, ev)
+        assert marrow.WorldWrite.player_set_item_cooldown(1u32, ev.item_hash, 0i32)
+        let .Some(lease) = hk_claim() else { assert false; return }
+        let live = std.Box.view_of_mut<TcLiveState>(mut lease.value)
+        assert try_write_slot(mut live[0u64], 1u32, 0u16, broken)
+        marrow.state_release<std.Box<TcLiveState>>(move lease)
+        assert marrow.WorldWrite.set_player_slot(1u32, 0u16, staff)
+        assert !staff_use(sim, ev)
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut st: marrow.SimState| {
+            assert st.players[0u64].move_flags == 0u32 && st.sounds.is_empty()
+        })
+    }
+}
+
 test "Blade actions use unique station recipes, layered previews, repair, marks and modifier costs" {
     let cat = TcCatalog.build()
     let ids = ["longsword", "rapier", "cutlass"]
@@ -35,7 +140,7 @@ priv fn hit_creature(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, targ
     details.health = 20.0f32
     marrow.sim_set_entity_details(sim, mob, .Some(details))
     let ci = marrow.combat_event_info_empty()
-    ci.attacker_id = 1u64
+    ci.attacker_id = marrow.player_entity(1u32).bits
     ci.target_id = mob.bits
     ci.flags = flags
     ci.weapon_hash = marrow.WorldRead.player_slot_get(1u32, 0u16).key.bits
@@ -59,7 +164,7 @@ test "Longsword sprint damage follows the server flag, scales the strike once an
         let ti = mining_equip(cat, "longsword", 0i32)
         let direct = marrow.COMBAT_FLAG_DIRECT
         let source = marrow.CombatDamageExtra {
-            damage_type_hash: full_hash("minecraft:player_attack"), direct_entity: ai.EntityId { bits: 1u64 },
+            damage_type_hash: full_hash("minecraft:player_attack"), direct_entity: marrow.player_entity(1u32),
         }
         marrow.sim_set_combat_damage_extra(sim, .Some(source))
         let .Some(current) = marrow.WorldRead.player_vitals(1u32) else { assert false; return }
@@ -77,17 +182,20 @@ test "Longsword sprint damage follows the server flag, scales the strike once an
         // If DamageSource omitted the weapon, Marrow reports its type hash.
         let swing = marrow.Core.combat_info()
         swing.weapon_hash = source.damage_type_hash
-        assert sprint_bonus(cat.tools[ti.to_u64()], actor, swing) == 2.5f32
+        assert melee_source(swing, tc_hash("longsword"))
         swing.weapon_hash = tc_hash("rapier")
-        assert sprint_bonus(cat.tools[ti.to_u64()], actor, swing) == 0.0f32
+        assert !melee_source(swing, tc_hash("longsword"))
         assert tool_add_mod(mut td, cat.m_smite, 1u8)
         held.aux_val = intern_tool_meta(cat, ti, td).to_u64()
         assert marrow.WorldWrite.set_player_slot(1u32, 0u16, held)
         assert hit_creature(sim, "minecraft:zombie", direct | marrow.COMBAT_FLAG_FULL_STRENGTH) == 14.5f32
+        let after = marrow.WorldRead.player_slot_get(1u32, 0u16)
         assert hit_creature(sim, "minecraft:cow", direct | marrow.COMBAT_FLAG_PROJECTILE) == 5.0f32
         source.damage_type_hash = full_hash("minecraft:thorns")
         marrow.sim_set_combat_damage_extra(sim, .Some(source))
         assert hit_creature(sim, "minecraft:cow", direct) == 5.0f32
+        assert hit_creature(sim, "minecraft:zombie", direct) == 5.0f32
+        assert marrow.WorldRead.player_slot_get(1u32, 0u16) == after
         source.damage_type_hash = full_hash("minecraft:player_attack")
         marrow.sim_set_combat_damage_extra(sim, .Some(source))
         let _ = mining_equip(cat, "rapier", 0i32)

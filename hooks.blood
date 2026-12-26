@@ -204,6 +204,7 @@ priv fn hk_claim() -> Option<marrow.StateLease<std.Box<TcLiveState>>> needs { ma
 
 /// Drops persistent boxed state (for isolated `SimHost` tests).
 pub fn reset_live_state() needs { marrow.Core } {
+    marrow.state_drop_server<std.Box<CraftScope>>()
     marrow.state_drop<std.Box<TcLiveState>>()
 }
 
@@ -275,6 +276,7 @@ pub fn save_tc_config(c: TcConfig) needs { marrow.Save } {
     marrow.Save.cfg_set("tinkersconstruct.smeltery_nuggets", "${b.smeltery_nuggets}")
     marrow.Save.cfg_set("tinkersconstruct.foundry_nuggets", "${b.foundry_nuggets}")
     marrow.Save.cfg_set("tinkersconstruct.foundry_bp_nuggets", "${b.foundry_bp_nuggets}")
+    marrow.Save.cfg_set("tinkersconstruct.repair_kit_amount_x100", "${b.repair_kit_amount_x100}")
     marrow.Save.cfg_set("tinkersconstruct.king_slime_chance", "${b.king_slime_chance}")
 }
 
@@ -865,7 +867,7 @@ priv fn side_chest_index(w: TcWorld, pos: BlockCoord) -> Option<u64> {
     }
 }
 
-priv fn refresh_screen_preview(mut st: TcLiveState) needs { marrow.WorldRead, marrow.WorldWrite } {
+priv fn refresh_screen_preview(mut st: TcLiveState) needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite } {
     if st.screen.kind != .Node { return }
     let .Some(ni) = st.world.find(st.screen.pos) else { return }
     let k: NodeKind = st.world.nodes[ni].kind
@@ -884,7 +886,7 @@ priv fn refresh_screen_preview(mut st: TcLiveState) needs { marrow.WorldRead, ma
             grid[i] = stack_to_sh(st.world.nodes[ni].items[i])
             i += 1u64
         }
-        let res: marrow.StackHandle = match_workshop_grid(st.cat, st.cfg, st.screen.pos.dim, grid, mut rems)
+        let res: marrow.StackHandle = match_workshop_grid(mut st.cat, st.cfg, st.screen.pos.dim, grid, mut rems)
         st.screen.craft_preview = sh_to_stack(st.cat, res)
         // Find adjacent Tinkers' chest for side-panel
         let d: u8 = 2u8
@@ -936,7 +938,7 @@ priv fn close_screen_server(mut st: TcLiveState) needs { marrow.WorldRead, marro
     }
 }
 
-priv fn open_active_node(mut st: TcLiveState, pid: u32, pos: BlockCoord) needs { marrow.WorldRead, marrow.WorldWrite } {
+priv fn open_active_node(mut st: TcLiveState, pid: u32, pos: BlockCoord) needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite } {
     if st.screen.kind == .Node && !st.screen.carried.is_empty() {
         let car: TcStack = st.screen.carried
         st.screen.carried = TcStack.empty()
@@ -983,7 +985,7 @@ priv fn in_reach(pid: u32, pos: BlockCoord) -> bool needs { marrow.WorldRead } {
     dx*dx + dy*dy + dz*dz <= HK_REACH_SQ
 }
 
-priv fn handle_active_packet(mut st: TcLiveState, sender: u32, pkt: TcC2s) needs { marrow.WorldRead, marrow.WorldWrite, marrow.Save, marrow.Net } {
+priv fn handle_active_packet(mut st: TcLiveState, sender: u32, pkt: TcC2s) needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Save, marrow.Net } {
     let pid: u32 = if sender != 0u32 { sender } else { st.screen.player_id }
     if pid == 0u32 || !check_rate(mut st, pid) { return }
 
@@ -1160,7 +1162,8 @@ priv fn handle_active_packet(mut st: TcLiveState, sender: u32, pkt: TcC2s) needs
                     let rems: [marrow.StackHandle; 9] = [marrow.stack_handle_empty(); 9]
                     let i: u64 = 0u64
                     while i < 9u64 { grid[i] = stack_to_sh(st.world.nodes[ni].items[i]); i += 1u64 }
-                    let out_s: TcStack = sh_to_stack(st.cat, match_workshop_grid(st.cat, st.cfg, pos.dim, grid, mut rems))
+                    let output = match_workshop_grid(mut st.cat, st.cfg, pos.dim, grid, mut rems)
+                    let out_s = sh_to_stack(st.cat, output)
                     if out_s != st.screen.craft_preview {
                         refresh_screen_preview(mut st)
                         return
@@ -1463,6 +1466,7 @@ pub fn on_init() needs { marrow.Core, marrow.Save } {
 
 /// Cleans up open screens (refunding carried stack), `PortBus` endpoints, and GPU caches.
 pub fn on_shutdown() needs { marrow.Core, marrow.Gpu, marrow.WorldRead, marrow.WorldWrite, marrow.Save } {
+    marrow.state_drop_server<std.Box<CraftScope>>()
     let .Some(lease) = hk_claim() else { return }
     defer marrow.state_release<std.Box<TcLiveState>>(move lease)
     let sl: [TcLiveState] = std.Box.view_of_mut<TcLiveState>(mut lease.value)
@@ -2294,12 +2298,18 @@ pub fn on_item_action() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite
     let .Some(lease) = hk_claim() else { return }
     defer marrow.state_release<std.Box<TcLiveState>>(move lease)
     let sl: [TcLiveState] = std.Box.view_of_mut<TcLiveState>(mut lease.value)
-    if sl[0u64].cat.tool_by_hash.lookup(ev.item_hash) is .Some(bow) && bow_family(sl[0u64].cat.tools[bow.to_u64()].behavior) {
+    let action_tool = sl[0u64].cat.tool_by_hash.lookup(ev.item_hash)
+    if action_tool is .Some(bow) && bow_family(sl[0u64].cat.tools[bow.to_u64()].behavior) {
         bow_action(mut sl[0u64], ev, bow, 0u32, false)
         return
     }
     let sel: u16 = if ev.hand == 1u8 { HK_OFFHAND_SLOT } else { marrow.WorldRead.player_selected_slot(pid.to_u64()).to_u16() }
-    let held: TcStack = sh_to_stack(sl[0u64].cat, marrow.WorldRead.player_slot_get(pid, sel))
+    let hand = marrow.WorldRead.player_slot_get(pid, sel)
+    if action_tool is .Some(ti) && (sl[0u64].cat.tools[ti.to_u64()].flags & 32u32) != 0u32 {
+        if try_staff_sling(sl[0u64], ev, ti, sel, hand) { marrow.Core.cancel_event() }
+        return
+    }
+    let held: TcStack = sh_to_stack(sl[0u64].cat, hand)
     let ih: u64 = if !held.is_empty() { held.item_hash } else { ev.item_hash }
     if use_essence_berry(mut sl[0u64], ev, sel, held) { marrow.Core.cancel_event(); return }
 
@@ -2313,24 +2323,6 @@ pub fn on_item_action() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite
     if bidx >= 0i32 {
         show_handbook(mut sl[0u64], pid, bidx.to_u8(), 0u32)
         marrow.Core.cancel_event()
-        return
-    }
-
-    // 4 slime staffs (sling impulse + clean-room slime_sling sound!)
-    if ih == tc_hash("earth_staff") || ih == tc_hash("sky_staff") || ih == tc_hash("ichor_staff") || ih == tc_hash("ender_staff") {
-        if marrow.WorldRead.player_pose(pid) is .Some((pp, yaw, pitch)) {
-            let yr: f64 = yaw.to_f64() * 0.0174532925f64
-            let pr: f64 = pitch.to_f64() * 0.0174532925f64
-            let cp: f64 = std.f64.cos(pr)
-            let dx: f32 = (-std.f64.sin(yr) * cp).to_f32()
-            let dy: f32 = (-std.f64.sin(pr)).to_f32()
-            let dz: f32 = (std.f64.cos(yr) * cp).to_f32()
-            let sgn: f32 = if ih == tc_hash("earth_staff") { -1.2f32 } else { 1.3f32 }
-            let _ = marrow.WorldWrite.player_set_move(pid, marrow.MOVE_ADD_IMPULSE | marrow.MOVE_NO_FALL_DAMAGE, dx * sgn, std.num.max(0.55f32, dy * sgn + 0.45f32), dz * sgn, 0.0f32, 0.0f32, 0.0f32)
-            let dim: i32 = marrow.WorldRead.player_dim(pid)
-            play_snd(BlockCoord.new(dim, pp.x.to_i32(), pp.y.to_i32(), pp.z.to_i32()), "tconstruct:slime_sling", 0.9f32, 1.0f32)
-            marrow.Core.cancel_event()
-        }
         return
     }
 
@@ -2486,89 +2478,21 @@ pub fn on_combat_damage() needs { marrow.Core, marrow.WorldRead, marrow.WorldWri
     defer marrow.state_release<std.Box<TcLiveState>>(move lease)
     let sl: [TcLiveState] = std.Box.view_of_mut<TcLiveState>(mut lease.value)
 
-    // Bouncy boots / slime_boots cancel fall damage!
     if (ci.flags & marrow.COMBAT_FLAG_IS_FALL) != 0u32 {
-        let tid: u32 = (ci.target_id & 0xFFFF_FFFFu64).to_u32()
-        if tid != 0u32 {
-            let boots: TcStack = sh_to_stack(sl[0u64].cat, marrow.WorldRead.player_slot_get(tid, 36u16))
-            if boots.count == 1i32 && boots.item_hash == tc_hash("slime_boots") {
-                let .Some(ti) = sl[0u64].cat.tool_by_hash.lookup(boots.item_hash) else { return }
-                let td = read_tool_meta(sl[0u64].cat, ti, boots.meta_id)
-                if !active_armor_piece(sl[0u64].cat, ti, td, 36u16) { return }
-                marrow.WorldWrite.set_damage_out(0.0f32)
-                marrow.Core.cancel_event()
-                let _ = marrow.WorldWrite.player_set_move(tid, marrow.MOVE_ADD_IMPULSE | marrow.MOVE_NO_FALL_DAMAGE, 0.0f32, 0.65f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32)
-                let p: marrow.Vec3d = marrow.WorldRead.player_pos(tid)
-                play_snd(BlockCoord.new(marrow.WorldRead.player_dim(tid), p.x.to_i32(), p.y.to_i32(), p.z.to_i32()), "tconstruct:slimy_bounce", 0.8f32, 1.0f32)
-                return
-            }
-        }
+        let .Some(tid) = marrow.entity_player_id(ai.EntityId { bits: ci.target_id }) else { return }
+        let boots = sh_to_stack(sl[0u64].cat, marrow.WorldRead.player_slot_get(tid, 36u16))
+        if boots.count != 1i32 || boots.item_hash != tc_hash("slime_boots") { return }
+        let .Some(ti) = sl[0u64].cat.tool_by_hash.lookup(boots.item_hash) else { return }
+        let td = read_tool_meta(sl[0u64].cat, ti, boots.meta_id)
+        if !active_armor_piece(sl[0u64].cat, ti, td, 36u16) { return }
+        marrow.WorldWrite.set_damage_out(0.0f32)
+        marrow.Core.cancel_event()
+        let _ = slime_impulse(tid, 0.0f32, 0.65f32, 0.0f32)
+        let p = marrow.WorldRead.player_pos(tid)
+        play_snd(BlockCoord.new(marrow.WorldRead.player_dim(tid), p.x.to_i32(), p.y.to_i32(), p.z.to_i32()), "tconstruct:slimy_bounce", 0.8f32, 1.0f32)
         return
     }
-
-    if (ci.flags & marrow.COMBAT_FLAG_DIRECT) != 0u32 && ci.attacker_id != 0u64 {
-        let aid: u32 = (ci.attacker_id & 0xFFFF_FFFFu64).to_u32()
-        if ci.damage_in <= 0.0f32 || aid == 0u32 { return }
-        if marrow.WorldRead.player_vitals(aid) is .Some(actor) {
-            let sel: u32 = marrow.WorldRead.player_selected_slot(aid.to_u64())
-            if sel <= 8u32 {
-                let held: TcStack = sh_to_stack(sl[0u64].cat, marrow.WorldRead.player_slot_get(aid, sel.to_u16()))
-                if sl[0u64].cat.tool_by_hash.lookup(held.item_hash) is .Some(ti) {
-                    let td: ToolData = read_tool_meta(sl[0u64].cat, ti, held.meta_id)
-                    if !td.broken && !td.unreadable && !tool_has_missing_ids(td) {
-                        let nec: u8 = tool_mod_level(sl[0u64].cat, ti, td, sl[0u64].cat.m_necrotic)
-                        if nec > 0u8 {
-                            let _ = marrow.WorldWrite.player_heal(aid, ci.damage_in * 0.1f32 * nec.to_f32())
-                        }
-                        let lac: u8 = tool_mod_level(sl[0u64].cat, ti, td, sl[0u64].cat.m_lacerating)
-                        if lac > 0u8 && ci.target_id != 0u64 {
-                            let _ = marrow.WorldWrite.entity_effect_ex(ci.target_id, tc_hash("bleeding"), 100i32, lac - 1u8, 0u8)
-                        }
-                        let behavior = sl[0u64].cat.tools[ti.to_u64()].behavior
-                        if behavior == "dagger" && ci.target_id != 0u64 {
-                            let _ = marrow.WorldWrite.entity_set_invulnerable_time(ci.target_id, 10i32)
-                        }
-                        if tool_mod_level(sl[0u64].cat, ti, td, sl[0u64].cat.m_enderference) > 0u8 && ci.target_id != 0u64 {
-                            let _ = marrow.WorldWrite.entity_effect_ex(ci.target_id, tc_hash("enderference"), 100i32, 0u8, 0u8)
-                        }
-                        let frz: u8 = tool_mod_level(sl[0u64].cat, ti, td, sl[0u64].cat.m_freezing)
-                        if (frz > 0u8 || behavior == "frying_pan") && ci.target_id != 0u64 {
-                            let duration = if behavior == "frying_pan" { 100i32 } else { 80i32 }
-                            let level = if frz > 0u8 { std.num.min(3u8, frz - 1u8) } else { 0u8 }
-                            let _ = marrow.WorldWrite.entity_effect_ex(ci.target_id, full_hash("minecraft:slowness"), duration, level, 0u8)
-                        }
-                        if tool_mod_level(sl[0u64].cat, ti, td, sl[0u64].cat.m_enderporting) > 0u8 && ci.target_id != 0u64 {
-                            if marrow.WorldRead.entity_details(ai.EntityId { bits: ci.target_id }) is .Some(tdet) {
-                                let dim: i32 = marrow.WorldRead.player_dim(aid)
-                                let _ = marrow.WorldWrite.entity_teleport(ai.EntityId { bits: aid.to_u64() }, dim, tdet.pos, 0.0f32, 0.0f32, 0u32)
-                            }
-                        }
-                        if behavior == "frying_pan" || behavior == "melting_pan" || behavior == "sledge_hammer" {
-                            let p: marrow.Vec3d = marrow.WorldRead.player_pos(aid)
-                            play_snd(BlockCoord.new(marrow.WorldRead.player_dim(aid), p.x.to_i32(), p.y.to_i32(), p.z.to_i32()), "tconstruct:bonk", 0.7f32, 1.0f32)
-                        }
-                        let rng: u64 = sl[0u64].world.rng
-                        if actor.game_mode == marrow.GAME_MODE_CREATIVE || actor.game_mode == marrow.GAME_MODE_SPECTATOR { return }
-                        practice_use(mut sl[0u64], aid)
-                        let bonus = practice_bonus(sl[0u64], aid, 2u64)
-                        let damage = ci.damage_in + sprint_bonus(sl[0u64].cat.tools[ti.to_u64()], actor, ci)
-                            + creature_damage(sl[0u64].cat, ti, td, ci)
-                        let hit = direct_weapon_damage(sl[0u64].cat.tools[ti.to_u64()], damage, actor, bonus, mut rng)
-                        if hit != ci.damage_in { marrow.WorldWrite.set_damage_out(hit) }
-                        let earned = earn_use(mut td, sl[0u64].cfg.progression, 1u32)
-                        let (ch, _brk) = damage_tool(sl[0u64].cat, ti, mut td, 1i32, mut rng)
-                        sl[0u64].world.rng = rng
-                        if ch || earned {
-                            let nmid: u32 = intern_tool_meta(sl[0u64].cat, ti, td)
-                            if nmid != 0u32 && nmid != META_INVALID {
-                                let _ = try_write_slot(mut sl[0u64], aid, sel.to_u16(), TcStack.new(held.item_hash, nmid, 1u16, 1i32))
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
+    attack_with_tool(mut sl[0u64], ci)
 }
 
 /// A respawn replaces the entity even when the inventory and ID survive.
@@ -2623,8 +2547,7 @@ pub fn on_living_death() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrit
         if rng_next(mut rng) % 2u64 == 0u64 { drop_vec(ev.dim, ev.pos, tc_hash("necrotic_bone"), 1i32) }
     }
     // Severing modifier
-    let aid: u32 = (ev.attacker_id.bits & 0xFFFF_FFFFu64).to_u32()
-    if aid != 0u32 && marrow.WorldRead.player_vitals(aid).is_some() {
+    if marrow.entity_player_id(ev.attacker_id) is .Some(aid) {
         let sel: u32 = marrow.WorldRead.player_selected_slot(aid.to_u64())
         if sel <= 8u32 {
             let held: TcStack = sh_to_stack(sl[0u64].cat, marrow.WorldRead.player_slot_get(aid, sel.to_u16()))
@@ -2674,8 +2597,7 @@ pub fn on_loot_modify() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite
         return
     }
     let .Some(actors) = marrow.WorldWrite.loot_actors() else { return }
-    let pid: u32 = (actors.this_entity.bits & 0xFFFF_FFFFu64).to_u32()
-    if pid == 0u32 { return }
+    let .Some(pid) = marrow.entity_player_id(actors.this_entity) else { return }
     let .Some(lease) = hk_claim() else { return }
     defer marrow.state_release<std.Box<TcLiveState>>(move lease)
     let sl: [TcLiveState] = std.Box.view_of_mut<TcLiveState>(mut lease.value)
@@ -2741,127 +2663,37 @@ pub fn on_dispense(ev: marrow.DispenseEvent) needs { marrow.Core, marrow.WorldRe
     }
 }
 
-/// Evaluates `marrow:custom_crafting` recipes: 9 retextured tables/anvils + repair kit + overslime!
+/// Both the player's crafting grid and an open station use the host's active recipes.
 pub fn on_craft_eval() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite } {
     let .Some(ci) = marrow.WorldWrite.craft_input() else { return }
-    let n: u64 = (ci.width.to_u32() * ci.height.to_u32()).to_u64()
-    if n == 0u64 || n > 9u64 || ci.slots.len() < n { return }
-    let .Some(lease) = hk_claim() else { return }
-    defer marrow.state_release<std.Box<TcLiveState>>(move lease)
-    let sl: [TcLiveState] = std.Box.view_of_mut<TcLiveState>(mut lease.value)
+    let n = ci.width.to_u64() * ci.height.to_u64()
+    if ci.width > 3u8 || ci.height > 3u8 || n == 0u64 || ci.slots.len() != n { return }
+    match marrow.state_try_claim<std.Box<TcLiveState>>() {
+        .Ready { lease } => {
+            defer marrow.state_release<std.Box<TcLiveState>>(move lease)
+            let st = std.Box.view_of<TcLiveState>(lease.value)
+            evaluate_craft(st[0u64].cat, st[0u64].cfg.repair_kit_amount_x100, ci)
+        },
+        .Busy => evaluate_station_recipe(ci),
+        .Missing => {},
+    }
+}
+
+priv fn evaluate_craft(cat: TcCatalog, kit_units: i32, ci: marrow.CraftInput) needs { marrow.WorldRead, marrow.WorldWrite } {
     let rh: u64 = ci.recipe_hash
 
-    // 1. Crafting-table repair kit
-    if rh == tc_hash("crafting_table_repair") {
-        let tool_s: TcStack = TcStack.empty()
-        let kit_s: TcStack = TcStack.empty()
-        let cnt: u32 = 0u32
-        let i: u64 = 0u64
-        while i < n {
-            let s: TcStack = sh_to_stack(sl[0u64].cat, ci.slots[i])
-            if !s.is_empty() {
-                cnt += 1u32
-                if sl[0u64].cat.tool_by_hash.contains(s.item_hash) { tool_s = s }
-                else if s.item_hash == tc_hash("repair_kit") { kit_s = s }
-            }
-            i += 1u64
-        }
-        if cnt == 2u32 && !tool_s.is_empty() && !kit_s.is_empty() {
-            let .Some(ti) = sl[0u64].cat.tool_by_hash.lookup(tool_s.item_hash) else { return }
-            let td: ToolData = read_tool_meta(sl[0u64].cat, ti, tool_s.meta_id)
-            if td.unreadable || tool_has_missing_ids(td) { return }
-            if td.damage > 0i32 || td.broken {
-                let ts: ToolStats = compute_tool_stats(sl[0u64].cat, ti, td)
-                let _ = repair_tool(sl[0u64].cat, ti, mut td, std.num.max(1i32, ts.max_dur / 2i32))
-                let mid: u32 = intern_tool_meta(sl[0u64].cat, ti, td)
-                if mid == 0u32 || mid == META_INVALID { return }
-                let _ = marrow.WorldWrite.set_craft_output(stack_to_sh(TcStack.new(tool_s.item_hash, mid, 1u16, 1i32)), [])
-            }
-        }
+    if rh == tc_hash("crafting_table_repair") || rh == tc_hash("crafting_overslime")
+        || rh == tc_hash("armor_dyeing") || rh == tc_hash("tasty_crafting_table") {
+        craft_equipment(cat, kit_units, ci)
         return
     }
-
-    // 2. Crafting-table overslime
-    if rh == tc_hash("crafting_overslime") {
-        let tool_s: TcStack = TcStack.empty()
-        let restore: i32 = 0i32
-        let cnt: u32 = 0u32
-        let i: u64 = 0u64
-        while i < n {
-            let s: TcStack = sh_to_stack(sl[0u64].cat, ci.slots[i])
-            if !s.is_empty() {
-                cnt += 1u32
-                if sl[0u64].cat.tool_by_hash.contains(s.item_hash) { tool_s = s }
-                else {
-                    let k: u64 = 0u64
-                    while k < sl[0u64].cat.overslime.len() {
-                        if sl[0u64].cat.overslime[k].item_hash == s.item_hash { restore += sl[0u64].cat.overslime[k].restore; break }
-                        k += 1u64
-                    }
-                }
-            }
-            i += 1u64
-        }
-        if cnt == 2u32 && !tool_s.is_empty() && restore > 0i32 {
-            let .Some(ti) = sl[0u64].cat.tool_by_hash.lookup(tool_s.item_hash) else { return }
-            let td: ToolData = read_tool_meta(sl[0u64].cat, ti, tool_s.meta_id)
-            if td.unreadable || tool_has_missing_ids(td) { return }
-            if sl[0u64].cat.m_overslime != IDX_NONE_U16 && tool_mod_level(sl[0u64].cat, ti, td, sl[0u64].cat.m_overslime) == 0u8 {
-                let _ = tool_add_mod(mut td, sl[0u64].cat.m_overslime, 1u8)
-            }
-            let ts: ToolStats = compute_tool_stats(sl[0u64].cat, ti, td)
-            if ts.overslime_cap > td.overslime {
-                td.overslime = std.num.min(ts.overslime_cap, td.overslime + restore)
-                let mid: u32 = intern_tool_meta(sl[0u64].cat, ti, td)
-                if mid == 0u32 || mid == META_INVALID { return }
-                let _ = marrow.WorldWrite.set_craft_output(stack_to_sh(TcStack.new(tool_s.item_hash, mid, 1u16, 1i32)), [])
-            }
-        }
+    let compress = rh == tc_hash("fake_ingot_to_block")
+    if compress || rh == tc_hash("fake_block_to_ingots") {
+        craft_material_storage(cat, ci, compress)
         return
     }
-
-    // 2b. Extended custom crafting recipes (TBL-06: travelers gear, fake ingot/block, armor dyeing, tasty repair)
-    if handle_extra_craft_eval(sl[0u64].cat, ci, rh, n) { return }
-
-    // 3. Retextured tables & anvils (exact pattern match + transfer wood/metal block texture!)
-    let (out_h, slot_nm, tex_idx): (u64, str, u64) =
-        if rh == tc_hash("tables/tinkers_anvil") || rh == tc_hash("tables/tinkers_forge") { (tc_hash("tinkers_anvil"), "top", 0u64) }
-        else if rh == tc_hash("tables/scorched_anvil") || rh == tc_hash("tables/scorched_forge") { (tc_hash("scorched_anvil"), "top", 0u64) }
-        else if rh == tc_hash("tables/tinker_station") { (tc_hash("tinker_station"), "leg", 3u64) }
-        else if rh == tc_hash("tables/part_builder") { (tc_hash("part_builder"), "leg", 3u64) }
-        else if rh == tc_hash("tables/modifier_worktable") { (tc_hash("modifier_worktable"), "leg", 3u64) }
-        else if rh == tc_hash("tables/crafting_station_from_logs") || rh == tc_hash("tables/crafting_station_from_tables") { (tc_hash("crafting_station"), "leg", 0u64) }
-        else { return }
-    if out_h == tc_hash("part_builder") && ci.width == 2u8 && ci.height == 2u8 && n == 4u64 {
-        if ci.slots[0u64].key.bits == tc_hash("pattern") && ci.slots[1u64].key.bits == tc_hash("pattern")
-            && !marrow.stack_handle_is_empty(ci.slots[2u64]) && !marrow.stack_handle_is_empty(ci.slots[3u64]) {
-            let bid: str = sl[0u64].cat.item_id_of(ci.slots[2u64].key.bits)
-            let mid: u32 = if !bid.is_empty() { intern_retex_meta("leg", bid) } else { 0u32 }
-            let _ = marrow.WorldWrite.set_craft_output(stack_to_sh(TcStack.new(out_h, mid, 64u16, 1i32)), [])
-        }
-        return
-    }
-    if out_h == tc_hash("crafting_station") && ((ci.width == 1u8 && ci.height == 1u8 && ci.slots[0u64].key.bits == full_hash("minecraft:crafting_table")) || (ci.width == 1u8 && ci.height == 2u8 && ci.slots[0u64].key.bits == tc_hash("pattern") && !marrow.stack_handle_is_empty(ci.slots[1u64]))) {
-        let _ = marrow.WorldWrite.set_craft_output(stack_to_sh(TcStack.new(out_h, 0u32, 64u16, 1i32)), [])
-        return
-    }
-    if ci.width == 3u8 && ci.height == 3u8 && tex_idx < n {
-        let ts: TcStack = sh_to_stack(sl[0u64].cat, ci.slots[tex_idx])
-        let pat_ok: bool = if out_h == tc_hash("tinker_station") {
-            ci.slots[0u64].key.bits == tc_hash("pattern") && ci.slots[1u64].key.bits == tc_hash("pattern") && ci.slots[2u64].key.bits == tc_hash("pattern")
-                && !marrow.stack_handle_is_empty(ci.slots[3u64]) && marrow.stack_handle_is_empty(ci.slots[4u64]) && !marrow.stack_handle_is_empty(ci.slots[5u64])
-                && !marrow.stack_handle_is_empty(ci.slots[6u64]) && marrow.stack_handle_is_empty(ci.slots[7u64]) && !marrow.stack_handle_is_empty(ci.slots[8u64])
-        } else if out_h == tc_hash("tinkers_anvil") || out_h == tc_hash("scorched_anvil") {
-            !marrow.stack_handle_is_empty(ci.slots[0u64]) && ci.slots[0u64].key.bits == ci.slots[1u64].key.bits && ci.slots[0u64].key.bits == ci.slots[2u64].key.bits
-                && marrow.stack_handle_is_empty(ci.slots[3u64]) && !marrow.stack_handle_is_empty(ci.slots[4u64]) && marrow.stack_handle_is_empty(ci.slots[5u64])
-                && !marrow.stack_handle_is_empty(ci.slots[6u64]) && !marrow.stack_handle_is_empty(ci.slots[7u64]) && !marrow.stack_handle_is_empty(ci.slots[8u64])
-        } else { false }
-        if pat_ok && !ts.is_empty() {
-            let bid: str = sl[0u64].cat.item_id_of(ts.item_hash)
-            let mid: u32 = if !bid.is_empty() { intern_retex_meta(slot_nm, bid) } else { 0u32 }
-            let _ = marrow.WorldWrite.set_craft_output(stack_to_sh(TcStack.new(out_h, mid, 64u16, 1i32)), [])
-        }
-    }
+    if craft_traveler(cat, ci) { return }
+    craft_worktable(cat, ci)
 }
 
 /// Accept an item or fluid transfer from the game or another mod.
@@ -3736,72 +3568,6 @@ priv fn craft_material_storage(cat: TcCatalog, ci: marrow.CraftInput, compress: 
     let _ = marrow.WorldWrite.set_craft_output(stack_to_sh(TcStack.new(result, mid, cat.max_stack_of(result), count)), [])
 }
 
-priv fn handle_extra_craft_eval(cat: TcCatalog, ci: marrow.CraftInput, rh: u64, n: u64) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
-    if rh == tc_hash("armor_dyeing") {
-        let tool_s: TcStack = TcStack.empty()
-        let dye_col: Option<u32> = .None
-        let cnt: u32 = 0u32
-        let i: u64 = 0u64
-        while i < n {
-            let s: TcStack = sh_to_stack(cat, ci.slots[i])
-            if !s.is_empty() {
-                cnt += 1u32
-                if cat.tool_by_hash.lookup(s.item_hash) is .Some(ti) {
-                    if cat.tools[ti.to_u64()].armor_slot > 0u8 { tool_s = s }
-                } else { let dc: u32 = dye_rgb_of(s.item_hash); if dc != 0u32 { dye_col = .Some(dc) } }
-            }
-            i += 1u64
-        }
-        if cnt == 2u32 && !tool_s.is_empty() && (dye_col is .Some(col)) {
-            if cat.tool_by_hash.lookup(tool_s.item_hash) is .Some(ti) {
-                let td: ToolData = read_tool_meta(cat, ti, tool_s.meta_id)
-                if td.unreadable || tool_has_missing_ids(td) { return true }
-                td.dye_rgb = col
-                let mid: u32 = intern_tool_meta(cat, ti, td)
-                if mid != 0u32 && mid != META_INVALID {
-                    let _ = marrow.WorldWrite.set_craft_output(stack_to_sh(TcStack.new(tool_s.item_hash, mid, 1u16, 1i32)), [])
-                }
-            }
-        }
-        return true
-    }
-    if rh == tc_hash("tasty_crafting_table") {
-        let tool_s: TcStack = TcStack.empty()
-        let has_bacon: bool = false
-        let cnt: u32 = 0u32
-        let i: u64 = 0u64
-        while i < n {
-            let s: TcStack = sh_to_stack(cat, ci.slots[i])
-            if !s.is_empty() {
-                cnt += 1u32
-                if cat.tool_by_hash.contains(s.item_hash) { tool_s = s }
-                else if s.item_hash == tc_hash("bacon") { has_bacon = true }
-            }
-            i += 1u64
-        }
-        if cnt == 2u32 && !tool_s.is_empty() && has_bacon {
-            if cat.tool_by_hash.lookup(tool_s.item_hash) is .Some(ti) {
-                let td: ToolData = read_tool_meta(cat, ti, tool_s.meta_id)
-                if td.unreadable || tool_has_missing_ids(td) { return true }
-                if (td.damage > 0i32 || td.broken) && tool_mod_level(cat, ti, td, cat.m_tasty) > 0u8 {
-                    let _ = repair_tool(cat, ti, mut td, 25i32)
-                    let mid: u32 = intern_tool_meta(cat, ti, td)
-                    if mid != 0u32 && mid != META_INVALID {
-                        let _ = marrow.WorldWrite.set_craft_output(stack_to_sh(TcStack.new(tool_s.item_hash, mid, 1u16, 1i32)), [])
-                    }
-                }
-            }
-        }
-        return true
-    }
-    let compress = rh == tc_hash("fake_ingot_to_block")
-    if compress || rh == tc_hash("fake_block_to_ingots") {
-        craft_material_storage(cat, ci, compress)
-        return true
-    }
-    craft_traveler(cat, ci)
-}
-
 /// Handles custom projectile impacts: `glow_ball` (places `tconstruct:glow`), `efln_ball`
 /// (100%-drop mining explosion), `fireball`, and modular ranged/thrown modifiers.
 pub fn on_projectile_event(ev: marrow.ProjectileEvent) needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite } {
@@ -3871,8 +3637,7 @@ pub fn on_living_damaged(ev: marrow.LivingDamagedEvent) needs { marrow.Core, mar
             return
         }
     }
-    let vid: u32 = (ev.victim.bits & 0xFFFF_FFFFu64).to_u32()
-    if vid == 0u32 { return }
+    let .Some(vid) = marrow.entity_player_id(ev.victim) else { return }
     let .Some(vitals) = marrow.WorldRead.player_vitals(vid) else { return }
     if vitals.game_mode == marrow.GAME_MODE_CREATIVE || vitals.game_mode == marrow.GAME_MODE_SPECTATOR { return }
     if ev.damage_type_hash == full_hash("minecraft:thorns") { return }

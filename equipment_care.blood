@@ -1,0 +1,116 @@
+namespace tinkersconstruct
+
+// A partial final unit still costs one item. Apply all bonuses per unit before
+// rounding, so collecting a stack gives the same result as single repairs.
+@budget(max_heap_allocs: 0)
+priv fn restoration(missing: i32, per: i64, available: i32) -> (i32, i32) {
+    if missing <= 0i32 || per <= 0i64 || available <= 0i32 { return (0i32, 0i32) }
+    let used = std.num.min(available.to_i64(), 1i64 + (missing.to_i64() - 1i64) / per)
+    (used.to_i32(), std.num.min(missing.to_i64(), used * per).to_i32())
+}
+
+@budget(max_heap_allocs: 0)
+priv fn repair_stack(cat: TcCatalog, ti: u16, mut td: ToolData, limit: i32, amount: i32, count: i32) -> (i32, i32) {
+    if td.unreadable || tool_has_missing_ids(td) || amount <= 0i32 || limit <= 0i32 { return (0i32, 0i32) }
+    let cultivated = tool_mod_level(cat, ti, td, cat.m_cultivated).to_i64()
+    let per = amount.to_i64() * (2i64 + cultivated) / 2i64
+    let wear = std.num.min(limit, td.damage)
+    let (used, healed) = restoration(wear, per, count)
+    if used > 0i32 {
+        td.damage = wear - healed
+        td.broken = false
+    }
+    (used, healed)
+}
+
+/// Returns the number of durability points actually restored.
+@budget(max_heap_allocs: 0)
+pub fn repair_tool(cat: TcCatalog, tool_idx: u16, mut td: ToolData, amount: i32) -> i32 {
+    if td.damage <= 0i32 || amount <= 0i32 { return 0i32 }
+    let limit = compute_tool_stats(cat, tool_idx, td).max_dur
+    repair_stack(cat, tool_idx, mut td, limit, amount, 1i32).1
+}
+
+// Uninstantiated creative parts have showcase materials. They cannot pay for
+// a repair, even when the showcase happens to match the head.
+priv fn kit_repair(cat: TcCatalog, ti: u16, td: ToolData, limit: i32, kit: TcStack, material: u16, units: i32) -> i32 {
+    if kit.meta_id == 0u32 || kit.meta_id == META_INVALID || td.damage <= 0i32
+        || (cat.tools[ti.to_u64()].flags & 64u32) != 0u32 { return 0i32 }
+    let .Some(pi) = cat.part_by_hash.lookup(kit.item_hash) else { return 0i32 }
+    if !cat.accepts_part(material, pi) { return 0i32 }
+    repair_quote(cat, ti.to_u64(), td, limit, material, units, 100i32)
+}
+
+priv fn slime_value(cat: TcCatalog, item: u64) -> i32 {
+    let i = 0u64
+    while i < cat.overslime.len() {
+        if cat.overslime[i].item_hash == item { return cat.overslime[i].restore }
+        i += 1u64
+    }
+    0i32
+}
+
+// Callers discard the preview when no items were used.
+priv fn restore_overslime(cat: TcCatalog, ti: u16, mut td: ToolData, per: i32, count: i32) -> i32 {
+    if per <= 0i32 || cat.m_overslime == IDX_NONE_U16 { return 0i32 }
+    if tool_mod_level(cat, ti, td, cat.m_overslime) == 0u8 {
+        if tool_applied_level(td, cat.m_overslime) != 0u8 || !tool_add_mod(mut td, cat.m_overslime, 1u8) { return 0i32 }
+    }
+    let cap = compute_tool_stats(cat, ti, td).overslime_cap
+    let (used, points) = restoration(cap - td.overslime, per.to_i64(), count)
+    td.overslime += points
+    used
+}
+
+priv fn dye_armor(cat: TcCatalog, ti: u16, mut td: ToolData, color: u32) -> bool {
+    if color == 0u32 || (cat.tools[ti.to_u64()].flags & 2u32) == 0u32 { return false }
+    if cat.m_dyed != IDX_NONE_U16 && tool_applied_level(td, cat.m_dyed) == 0u8
+        && !tool_add_mod(mut td, cat.m_dyed, 1u8) { return false }
+    td.dye_rgb = color
+    true
+}
+
+// A crafting grid spends one item per occupied slot. The Tinker Station
+// instead quotes how many units a batch consumes from each stack.
+priv fn craft_equipment(cat: TcCatalog, kit_units: i32, ci: marrow.CraftInput) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let ti = IDX_NONE_U16
+    let meta = 0u32
+    let input = TcStack.empty()
+    let i = 0u64
+    while i < ci.slots.len() {
+        let sh = ci.slots[i]
+        i += 1u64
+        if sh.key.bits == 0u64 && sh.amount == 0i64 { continue }
+        if sh.key.bits == 0u64 || sh.amount <= 0i64 || sh.aux_val >= META_INVALID.to_u64() { return }
+        if cat.tool_by_hash.lookup(sh.key.bits) is .Some(index) {
+            if ti != IDX_NONE_U16 || sh.amount != 1i64 || (cat.tools[index.to_u64()].flags & 64u32) != 0u32 { return }
+            ti = index
+            meta = sh.aux_val.to_u32()
+        } else {
+            if !input.is_empty() || sh.amount > cat.max_stack_of(sh.key.bits).to_i64() { return }
+            input = sh_to_stack(cat, sh)
+        }
+    }
+    if ti == IDX_NONE_U16 || input.is_empty() { return }
+    let td = read_tool_meta(cat, ti, meta)
+    if td.unreadable || tool_has_missing_ids(td) { return }
+    let rh = ci.recipe_hash
+    if rh == tc_hash("crafting_table_repair") {
+        if input.item_hash != tc_hash("repair_kit") { return }
+        let (material, _) = read_loose_id(cat, input.meta_id, false)
+        let limit = compute_tool_stats(cat, ti, td).max_dur
+        let amount = kit_repair(cat, ti, td, limit, input, material, kit_units)
+        if repair_stack(cat, ti, mut td, limit, amount, 1i32).0 == 0i32 { return }
+    } else if rh == tc_hash("crafting_overslime") {
+        if restore_overslime(cat, ti, mut td, slime_value(cat, input.item_hash), 1i32) == 0i32 { return }
+    } else if rh == tc_hash("armor_dyeing") {
+        if !dye_armor(cat, ti, mut td, dye_rgb_of(input.item_hash)) { return }
+    } else if rh == tc_hash("tasty_crafting_table") {
+        if input.item_hash != tc_hash("bacon") || tool_mod_level(cat, ti, td, cat.m_tasty) == 0u8
+            || repair_tool(cat, ti, mut td, 25i32) == 0i32 { return }
+    } else { return }
+    let mid = intern_tool_meta(cat, ti, td)
+    if mid == 0u32 || mid == META_INVALID { return }
+    let result = TcStack.new(cat.tools[ti.to_u64()].item_hash, mid, 1u16, 1i32)
+    let _ = marrow.WorldWrite.set_craft_output(stack_to_sh(result), [])
+}

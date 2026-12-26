@@ -1,0 +1,55 @@
+namespace tinkersconstruct
+
+// Marrow can call CraftEval synchronously from match_crafting_3x3. The
+// workshop already owns the live state. Lend its catalog and the configured kit value.
+priv struct CraftScope {
+    priv active: bool
+    priv kit_units: i32
+    priv cat: TcCatalog
+}
+
+priv fn lend_craft_catalog(mut cat: TcCatalog, kit_units: i32) -> Option<u64> needs { marrow.Core } {
+    let .Some(lease) = marrow.state_claim_server<std.Box<CraftScope>>(
+        || std.Box.new<CraftScope>(CraftScope { active: false, kit_units: 0i32, cat: empty_catalog() })
+    ) else { return .None }
+    defer marrow.state_release<std.Box<CraftScope>>(move lease)
+    let slot = std.Box.view_of_mut<CraftScope>(mut lease.value)
+    if slot[0u64].active || lease.handle == 0u64 { return .None }
+    std.mem.swap<TcCatalog>(mut slot[0u64].cat, mut cat)
+    slot[0u64].kit_units = kit_units
+    slot[0u64].active = true
+    .Some(lease.handle)
+}
+
+// The nested hook releases the same box before the synchronous call returns.
+// Restore through its original handle even if the host lookup has changed.
+priv fn restore_craft_catalog(mut cat: TcCatalog, handle: u64) {
+    let holder = std.hot.box_take<std.Box<CraftScope>>(handle)
+    let slot = std.Box.view_of_mut<CraftScope>(mut holder)
+    std.mem.swap<TcCatalog>(mut slot[0u64].cat, mut cat)
+    slot[0u64].active = false
+    std.hot.box_put<std.Box<CraftScope>>(handle, move holder)
+}
+
+priv fn match_server_grid(mut cat: TcCatalog, kit_units: i32, dim: i32, grid: [marrow.StackHandle; 9], mut rems: [marrow.StackHandle; 9])
+    -> Option<marrow.StackHandle> needs { marrow.Core, marrow.WorldRead } {
+    let .Some(handle) = lend_craft_catalog(mut cat, kit_units) else { return .None }
+    defer { restore_craft_catalog(mut cat, handle) }
+    .Some(marrow.match_crafting_3x3(dim, grid, mut rems))
+}
+
+// Preserve a native winner and its exact remainders. A refused lookup is
+// different from a completed search that found no matching recipe.
+priv fn match_workshop_grid(mut cat: TcCatalog, cfg: TcConfig, dim: i32, grid: [marrow.StackHandle; 9], mut rems: [marrow.StackHandle; 9])
+    -> marrow.StackHandle needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite } {
+    let .Some(native) = match_server_grid(mut cat, cfg.repair_kit_amount_x100, dim, grid, mut rems) else { return marrow.stack_handle_empty() }
+    if !marrow.stack_handle_is_empty(native) { return native }
+    match_chisel_grid(cat, cfg, grid, mut rems)
+}
+
+priv fn evaluate_station_recipe(ci: marrow.CraftInput) needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite } {
+    let .Ready { lease } = marrow.state_try_claim_server<std.Box<CraftScope>>() else { return }
+    defer marrow.state_release<std.Box<CraftScope>>(move lease)
+    let slot = std.Box.view_of<CraftScope>(lease.value)
+    if slot[0u64].active { evaluate_craft(slot[0u64].cat, slot[0u64].kit_units, ci) }
+}

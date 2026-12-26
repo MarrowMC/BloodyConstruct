@@ -30,6 +30,35 @@ pub fn WeaponDash.hint(dash: WeaponDash, requirement: str) -> str {
 
 priv const LONGSWORD_USE_TICKS: u32 = 200u32
 
+// A staff can sling in midair. The Earth family reverses the look vector
+// before the upward minimum is applied. Use the template for derived staves.
+priv fn try_staff_sling(st: TcLiveState, ev: marrow.EventContext, ti: u16, slot: u16,
+    hand: marrow.StackHandle) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    let pid = ev.player_id
+    if ev.hand > 1u8 || (ev.hand == 0u8 && slot > 8u16)
+        || hand.amount != 1i64 || hand.key.bits != ev.item_hash
+        || ev.meta_id == META_INVALID || hand.aux_val != ev.meta_id.to_u64() { return false }
+    if !current_hand(st, pid, slot, sh_to_stack(st.cat, hand))
+        || marrow.WorldRead.player_item_cooldown(pid, ev.item_hash) > 0.0f32 { return false }
+    let .Some(v) = marrow.WorldRead.player_vitals(pid) else { return false }
+    if v.health <= 0.0f32 || v.game_mode == marrow.GAME_MODE_SPECTATOR
+        || (v.flags & (marrow.PLAYER_FLAG_DEAD | marrow.PLAYER_FLAG_SLEEPING)) != 0u32 { return false }
+    let td = read_tool_meta(st.cat, ti, ev.meta_id)
+    if td.broken || td.unreadable || tool_has_missing_ids(td) { return false }
+    let .Some((pos, yaw, pitch)) = marrow.WorldRead.player_pose(pid) else { return false }
+    if !std.f32.is_finite(yaw) || !std.f32.is_finite(pitch) { return false }
+    let heading = yaw.to_f64() * 0.017453292519943295f64
+    let angle = std.num.clamp(pitch, -90.0f32, 90.0f32).to_f64() * 0.017453292519943295f64
+    let power = if st.cat.tools[ti.to_u64()].behavior == "earth_staff" { -1.2f64 } else { 1.3f64 }
+    let speed = power * std.f64.cos(angle)
+    let lift = std.num.max(0.55f64, 0.45f64 - power * std.f64.sin(angle))
+    if !slime_impulse(pid, (-std.f64.sin(heading) * speed).to_f32(), lift.to_f32(),
+        (std.f64.cos(heading) * speed).to_f32()) { return false }
+    let at = BlockCoord.new(marrow.WorldRead.player_dim(pid), pos.x.to_i32(), pos.y.to_i32(), pos.z.to_i32())
+    play_snd(at, "tconstruct:slime_sling", 0.9f32, 1.0f32)
+    true
+}
+
 @budget(max_heap_allocs: 0)
 priv fn can_launch(vit: marrow.PlayerVitals, yaw: f32) -> bool {
     let blocked = marrow.PLAYER_FLAG_FLYING | marrow.PLAYER_FLAG_FALL_FLYING
@@ -101,19 +130,74 @@ priv fn longsword_release(mut st: TcLiveState, pid: u32, active: WeaponUse, dash
     true
 }
 
-// GTNH applies the longsword's 1.5 multiplier before modifier damage.
-// A direct source can also be thorns. Confirm a player strike, including
-// Marrow's damage-type fallback when the source omits its weapon stack.
-priv fn sprint_bonus(tool: ToolSpec, actor: marrow.PlayerVitals, hit: marrow.CombatEventInfo) -> f32 needs { marrow.WorldRead } {
-    if tool.behavior != "longsword" || (actor.flags & marrow.PLAYER_FLAG_SPRINTING) == 0u32
-        || (hit.flags & (marrow.COMBAT_FLAG_DIRECT | marrow.COMBAT_FLAG_PROJECTILE)) != marrow.COMBAT_FLAG_DIRECT {
-        return 0.0f32
-    }
-    let .Some(source) = marrow.WorldRead.combat_damage_extra() else { return 0.0f32 }
+// A reflected hit can carry the direct flag. Only a strike with the held
+// weapon can trigger its powers, wear it out or award experience.
+priv fn melee_source(hit: marrow.CombatEventInfo, weapon: u64) -> bool needs { marrow.WorldRead } {
     let attack = full_hash("minecraft:player_attack")
-    if source.damage_type_hash != attack || source.direct_entity.bits != hit.attacker_id
-        || (hit.weapon_hash != tool.item_hash && hit.weapon_hash != attack) { return 0.0f32 }
-    hit.damage_in * 0.5f32
+    if hit.weapon_hash != weapon && hit.weapon_hash != attack { return false }
+    let .Some(source) = marrow.WorldRead.combat_damage_extra() else { return hit.weapon_hash == weapon }
+    source.damage_type_hash == attack && source.direct_entity.bits == hit.attacker_id
+}
+
+priv fn attack_with_tool(mut st: TcLiveState, ci: marrow.CombatEventInfo) needs { marrow.WorldRead, marrow.WorldWrite, marrow.Data } {
+    if ci.damage_in <= 0.0f32 || ci.target_id == 0u64 || ci.target_id == ci.attacker_id
+        || (ci.flags & (marrow.COMBAT_FLAG_DIRECT | marrow.COMBAT_FLAG_PROJECTILE)) != marrow.COMBAT_FLAG_DIRECT { return }
+    let attacker = ai.EntityId { bits: ci.attacker_id }
+    let .Some(aid) = marrow.entity_player_id(attacker) else { return }
+    let .Some(actor) = marrow.WorldRead.player_vitals(aid) else { return }
+    if actor.game_mode == marrow.GAME_MODE_SPECTATOR { return }
+    let sel = marrow.WorldRead.player_selected_slot(aid.to_u64())
+    if sel > 8u32 { return }
+    let held = sh_to_stack(st.cat, marrow.WorldRead.player_slot_get(aid, sel.to_u16()))
+    let .Some(ti) = st.cat.tool_by_hash.lookup(held.item_hash) else { return }
+    if !melee_source(ci, held.item_hash) { return }
+    let td = read_tool_meta(st.cat, ti, held.meta_id)
+    if td.broken || td.unreadable || tool_has_missing_ids(td) { return }
+    let nec: u8 = tool_mod_level(st.cat, ti, td, st.cat.m_necrotic)
+    if nec > 0u8 {
+        let _ = marrow.WorldWrite.player_heal(aid, ci.damage_in * 0.1f32 * nec.to_f32())
+    }
+    let lac: u8 = tool_mod_level(st.cat, ti, td, st.cat.m_lacerating)
+    if lac > 0u8 {
+        let _ = marrow.WorldWrite.entity_effect_ex(ci.target_id, tc_hash("bleeding"), 100i32, lac - 1u8, 0u8)
+    }
+    let behavior = st.cat.tools[ti.to_u64()].behavior
+    if behavior == "dagger" {
+        let _ = marrow.WorldWrite.entity_set_invulnerable_time(ci.target_id, 10i32)
+    }
+    if tool_mod_level(st.cat, ti, td, st.cat.m_enderference) > 0u8 {
+        let _ = marrow.WorldWrite.entity_effect_ex(ci.target_id, tc_hash("enderference"), 100i32, 0u8, 0u8)
+    }
+    let frz: u8 = tool_mod_level(st.cat, ti, td, st.cat.m_freezing)
+    if frz > 0u8 || behavior == "frying_pan" {
+        let duration = if behavior == "frying_pan" { 100i32 } else { 80i32 }
+        let level = if frz > 0u8 { std.num.min(3u8, frz - 1u8) } else { 0u8 }
+        let _ = marrow.WorldWrite.entity_effect_ex(ci.target_id, full_hash("minecraft:slowness"), duration, level, 0u8)
+    }
+    if tool_mod_level(st.cat, ti, td, st.cat.m_enderporting) > 0u8 {
+        if marrow.WorldRead.entity_details(ai.EntityId { bits: ci.target_id }) is .Some(tdet) {
+            let dim: i32 = marrow.WorldRead.player_dim(aid)
+            let _ = marrow.WorldWrite.entity_teleport(attacker, dim, tdet.pos, 0.0f32, 0.0f32, 0u32)
+        }
+    }
+    if behavior == "frying_pan" || behavior == "melting_pan" || behavior == "sledge_hammer" {
+        let p: marrow.Vec3d = marrow.WorldRead.player_pos(aid)
+        play_snd(BlockCoord.new(marrow.WorldRead.player_dim(aid), p.x.to_i32(), p.y.to_i32(), p.z.to_i32()), "tconstruct:bonk", 0.7f32, 1.0f32)
+    }
+    if actor.game_mode == marrow.GAME_MODE_CREATIVE { return }
+    practice_use(mut st, aid)
+    let bonus = practice_bonus(st, aid, 2u64)
+    // GTNH boosts the strike before adding the modifier damage.
+    let sprint = behavior == "longsword" && (actor.flags & marrow.PLAYER_FLAG_SPRINTING) != 0u32
+    let damage = (if sprint { ci.damage_in * 1.5f32 } else { ci.damage_in }) + creature_damage(st.cat, ti, td, ci)
+    let hit = direct_weapon_damage(st.cat.tools[ti.to_u64()], damage, actor, bonus, mut st.world.rng)
+    if hit != ci.damage_in { marrow.WorldWrite.set_damage_out(hit) }
+    let earned = earn_use(mut td, st.cfg.progression, 1u32)
+    let (changed, _) = damage_tool(st.cat, ti, mut td, 1i32, mut st.world.rng)
+    if changed || earned {
+        let mid = intern_tool_meta(st.cat, ti, td)
+        let _ = commit_tool_edit(mut st, aid, sel.to_u16(), held, mid)
+    }
 }
 
 priv const CREATURE_DAMAGE_PER_RANK: u8 = 7u8
@@ -133,9 +217,6 @@ priv fn funded_damage_rank(cat: TcCatalog, ti: u16, td: ToolData, mi: u16) -> f3
 /// The target tags include pack-defined creatures. These two modifiers have
 /// no backing enchantment, so the direct hit is the sole damage source.
 priv fn creature_damage(cat: TcCatalog, ti: u16, td: ToolData, hit: marrow.CombatEventInfo) -> f32 needs { marrow.WorldRead, marrow.Data } {
-    if hit.target_id == 0u64 || (hit.flags & (marrow.COMBAT_FLAG_DIRECT | marrow.COMBAT_FLAG_PROJECTILE)) != marrow.COMBAT_FLAG_DIRECT {
-        return 0.0f32
-    }
     let smite = funded_damage_rank(cat, ti, td, cat.m_smite)
     let bane = funded_damage_rank(cat, ti, td, cat.m_bane)
     if smite == 0.0f32 && bane == 0.0f32 { return 0.0f32 }

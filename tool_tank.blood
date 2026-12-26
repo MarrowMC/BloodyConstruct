@@ -110,7 +110,8 @@ priv fn try_tool_tank(mut st: TcLiveState, pid: u32, slot: u16, held: TcStack, p
 // but waits for actual damage. A blocked strike never reaches this hook.
 priv fn spill_on_hit(ev: marrow.LivingDamagedEvent) needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite } {
     let required = marrow.COMBAT_FLAG_DIRECT | marrow.COMBAT_FLAG_FULL_STRENGTH
-    if (ev.flags & required) != required || ev.weapon_hash == 0u64 || ev.attacker.bits != ev.direct_entity.bits
+    if (ev.flags & required) != required || (ev.flags & marrow.COMBAT_FLAG_PROJECTILE) != 0u32
+        || ev.weapon_hash == 0u64 || ev.attacker.bits != ev.direct_entity.bits
         || ev.attacker.bits == ev.victim.bits || ev.damage_type_hash != full_hash("minecraft:player_attack") { return }
     let .Some(pid) = marrow.entity_player_id(ev.attacker) else { return }
     let sel = marrow.WorldRead.player_selected_slot(pid.to_u64())
@@ -127,82 +128,174 @@ priv fn spill_on_hit(ev: marrow.LivingDamagedEvent) needs { marrow.Core, marrow.
     if held.item_hash != ev.weapon_hash || held.count != 1i32 { return }
     let fluid = read_fluid_item_meta(live[0u64].cat, held.meta_id)
     if fluid.is_empty() { return }
+    // A wear write leaves the liquid unchanged. A different fluid balance
+    // means the slot still mirrors a previous transfer or dose.
+    if held.meta_id.to_u64() != hand.aux_val
+        && read_fluid_item_meta(live[0u64].cat, hand.aux_val.to_u32()) != fluid { return }
     let td = read_tool_meta(live[0u64].cat, ti, held.meta_id)
     if td.broken || td.unreadable || tool_has_missing_ids(td) { return }
     let level = spilling_level(live[0u64].cat, ti, td)
     if level <= 0i64 { return }
     let .Some(v) = marrow.WorldRead.player_vitals(pid) else { return }
-    if v.game_mode == marrow.GAME_MODE_SPECTATOR || v.health <= 0.0f32 { return }
+    if v.game_mode == marrow.GAME_MODE_SPECTATOR || v.health <= 0.0f32
+        || (v.flags & marrow.PLAYER_FLAG_DEAD) != 0u32 { return }
     spill_dose(mut live[0u64], pid, slot, held, fluid, level, ev.victim, v.game_mode == marrow.GAME_MODE_CREATIVE)
 }
 
-// The four supported recipes share an additive, level-I status rule. Never
-// extend a stronger or permanent effect, or pay for an unchanged duration.
-@budget(max_heap_allocs: 0)
-priv fn spill_ticks(active: [marrow.EntityEffect], effect: u64, extra: i32) -> i32 {
-    let i = 0u64
-    while i < active.len() {
-        if active[i].effect_hash == effect {
-            let old = active[i].duration_ticks
-            if active[i].amplifier > 0i32 || old < 0i32 || old > 2_147_483_647i32 - extra { return 0i32 }
-            return old + extra
-        }
-        i += 1u64
+// A sip of food or water and a drop of slime both measure 50 mB.
+priv const SPILL_UNIT: i64 = MB_SLIMEBALL / 5i64
+
+// Resolve eligibility before paying. Each supported recipe has at most two
+// effects and both use the same dose, even when one of them is declined.
+@derive(Copy)
+priv enum SpillEffect {
+    Skip
+    Extinguish
+    CurePoison
+    Feed {
+        player: u32
+        hunger: i32
+        saturation: f32
     }
-    extra
+    Status {
+        id: u64
+        ticks: i32
+    }
+    Push { delta: marrow.Vec3d }
 }
 
-// A sip and a slime drop are both 50 mB. All effects use the same partial
-// dose. The cost is the largest amount used by one effect, never their sum.
-priv fn spill_dose(mut st: TcLiveState, pid: u32, slot: u16, held: TcStack, fluid: FluidStack, level: i64,
-    victim: ai.EntityId, creative: bool) needs { marrow.WorldRead, marrow.WorldWrite } {
-    let id = fluid.fluid_hash
+@budget(max_heap_allocs: 0)
+priv fn SpillEffect.cost(effect: SpillEffect, dose: i64) -> i64 {
+    match effect {
+        .Skip => 0i64,
+        .Extinguish | .CurePoison => SPILL_UNIT,
+        _ => dose,
+    }
+}
+
+priv fn SpillEffect.apply(effect: SpillEffect, victim: ai.EntityId, target: marrow.EntityInfo) -> bool needs { marrow.WorldWrite } {
+    match effect {
+        .Skip => false,
+        .Extinguish => marrow.WorldWrite.entity_set_fire(victim, 0i32),
+        .CurePoison => marrow.WorldWrite.entity_effect_ex(victim.bits, full_hash("minecraft:poison"), 0i32, 0u8, 0u8),
+        .Feed { player, hunger, saturation } => marrow.player_add_food(player, hunger, saturation),
+        .Status { id, ticks } => marrow.WorldWrite.entity_effect_ex(victim.bits, id, ticks, 0u8,
+            marrow.EFFECT_APPLY_SHOW_PARTICLES | marrow.EFFECT_APPLY_SHOW_ICON),
+        .Push { delta } => {
+            if (target.flags & marrow.ENTITY_FLAG_PLAYER) != 0u32 {
+                let .Some(player) = marrow.entity_network_id(victim) else { return false }
+                marrow.player_add_impulse(player, delta.x.to_f32(), delta.y.to_f32(), delta.z.to_f32())
+            } else {
+                marrow.WorldWrite.entity_set_velocity(victim, (target.vel.x + delta.x).to_f32(),
+                    (target.vel.y + delta.y).to_f32(), (target.vel.z + delta.z).to_f32())
+            }
+        },
+    }
+}
+
+// TimeAction.ADD extends level I only. A stronger or permanent effect is
+// never shortened, extended or charged against the tank.
+@budget(max_heap_allocs: 0)
+priv fn spill_status(active: [marrow.EntityEffect], effect: u64, extra: i32) -> SpillEffect {
+    for status in active {
+        if status.effect_hash == effect {
+            let old = status.duration_ticks
+            if status.amplifier > 0i32 || old < 0i32 || old > 2_147_483_647i32 - extra { return .Skip }
+            return .Status { id: effect, ticks: old + extra }
+        }
+    }
+    .Status { id: effect, ticks: extra }
+}
+
+// FoodData.eat truncates nutrition first, then converts the recipe's
+// saturation modifier into points. Marrow caps both against the new food bar.
+@budget(max_heap_allocs: 0)
+priv fn spill_food(id: u64) -> Option<(i64, f32)> {
+    if id == tc_hash("honey") { return .Some((1i64, 0.12f32)) }
+    if id == tc_hash("beetroot_soup") || id == tc_hash("mushroom_stew") { return .Some((1i64, 0.72f32)) }
+    if id == tc_hash("rabbit_stew") { return .Some((2i64, 0.60f32)) }
+    if id == tc_hash("meat_soup") { return .Some((2i64, 0.48f32)) }
+    .None
+}
+
+priv fn spill_effects(pid: u32, victim: ai.EntityId, target: marrow.EntityInfo, id: u64, dose: i64) -> [SpillEffect; 2] needs { marrow.WorldRead } {
+    let result = [SpillEffect.Skip; 2]
+    if id == full_hash("minecraft:water") {
+        if dose >= SPILL_UNIT && (target.flags & marrow.ENTITY_FLAG_ON_FIRE) != 0u32 { result[0u64] = .Extinguish }
+        return result
+    }
+    if spill_food(id) is .Some((nutrition, modifier)) {
+        if (target.flags & marrow.ENTITY_FLAG_PLAYER) != 0u32 && marrow.entity_network_id(victim) is .Some(player)
+            && marrow.WorldRead.player_can_eat(player, false) {
+            let hunger = (nutrition * dose / SPILL_UNIT).to_i32()
+            result[0u64] = .Feed { player, hunger, saturation: hunger.to_f32() * 2.0f32 * modifier }
+        }
+        if id == tc_hash("honey") && dose >= SPILL_UNIT {
+            let poison = full_hash("minecraft:poison")
+            let effects = [marrow.entity_effect_empty(); 64]
+            let count = marrow.WorldRead.entity_effects(victim, mut effects).to_u64()
+            for status in effects[0u64..count] {
+                if status.effect_hash == poison { result[1u64] = .CurePoison; break }
+            }
+        }
+        return result
+    }
     let venom = id == tc_hash("venom")
     let ichor = id == tc_hash("ichor")
     let earth = id == tc_hash("earth_slime")
-    if !venom && !ichor && !earth && id != tc_hash("sky_slime") { return }
-    let .Some(target) = marrow.WorldRead.entity_get(victim) else { return }
-    if target.health <= 0.0f32 || target.dim != marrow.WorldRead.player_dim(pid) { return }
-    let unit = MB_SLIMEBALL / 5i64
-    let used = std.num.min(fluid.amount, unit * level)
-    let primary = if venom { full_hash("minecraft:poison") } else { full_hash("minecraft:slowness") }
-    let secondary = if venom { full_hash("minecraft:strength") } else { full_hash("minecraft:slow_falling") }
+    if !venom && !ichor && !earth && id != tc_hash("sky_slime") { return result }
     let effects = [marrow.entity_effect_empty(); 64]
     let count = marrow.WorldRead.entity_effects(victim, mut effects).to_u64()
-    let first = spill_ticks(effects[0u64..count], primary, (100i64 * used / unit).to_i32())
-    let second = 0i32
-    let push = marrow.Vec3d { x: 0.0, y: 0.0, z: 0.0 }
+    let primary = if venom { full_hash("minecraft:poison") } else { full_hash("minecraft:slowness") }
+    result[0u64] = spill_status(effects[0u64..count], primary, (100i64 * dose / SPILL_UNIT).to_i32())
     if venom || ichor {
+        let secondary = if venom { full_hash("minecraft:strength") } else { full_hash("minecraft:slow_falling") }
         let ticks = if venom { 200i64 } else { 140i64 }
-        second = spill_ticks(effects[0u64..count], secondary, (ticks * used / unit).to_i32())
+        result[1u64] = spill_status(effects[0u64..count], secondary, (ticks * dose / SPILL_UNIT).to_i32())
     } else {
         let origin = marrow.WorldRead.player_pos(pid)
         let x = target.pos.x - origin.x
         let y = target.pos.y - origin.y
         let z = target.pos.z - origin.z
-        let len = std.f64.sqrt(x*x + y*y + z*z)
+        let len = std.f64.sqrt(x * x + y * y + z * z)
         if len >= 0.0001f64 {
-            let scale = (if earth { -1.0f64 } else { 1.0f64 }) * used.to_f64() / (unit.to_f64() * len)
-            push = marrow.Vec3d { x: x*scale, y: y*scale, z: z*scale }
+            let scale = (if earth { -1.0f64 } else { 1.0f64 }) * dose.to_f64() / (SPILL_UNIT.to_f64() * len)
+            result[1u64] = .Push { delta: marrow.Vec3d { x: x * scale, y: y * scale, z: z * scale } }
         }
     }
-    let move_target = push.x != 0.0f64 || push.y != 0.0f64 || push.z != 0.0f64
-    if first == 0i32 && second == 0i32 && !move_target { return }
+    result
+}
+
+priv fn spill_dose(mut st: TcLiveState, pid: u32, slot: u16, held: TcStack, fluid: FluidStack, level: i64,
+    victim: ai.EntityId, creative: bool) needs { marrow.WorldRead, marrow.WorldWrite } {
+    if level <= 0i64 || fluid.is_empty() || !current_hand(st, pid, slot, held) { return }
+    let .Some(target) = marrow.WorldRead.entity_get(victim) else { return }
+    if target.health <= 0.0f32 || target.dim != marrow.WorldRead.player_dim(pid) { return }
+    let dose = std.num.min(fluid.amount, SPILL_UNIT * level)
+    let effects = spill_effects(pid, victim, target, fluid.fluid_hash, dose)
+    let first = effects[0u64].cost(dose)
+    let second = effects[1u64].cost(dose)
+    let reserve = std.num.max(first, second)
+    if reserve == 0i64 { return }
+    // Prepare both possible balances before the first write. For example,
+    // honey can feed for several sips but curing poison costs just one.
+    let partial = 0u32
     if !creative {
-        let after = with_tool_fluid(st.cat, held.meta_id, FluidStack.new(id, fluid.amount - used))
+        let lower = std.num.min(first, second)
+        if lower > 0i64 && lower < reserve {
+            partial = with_tool_fluid(st.cat, held.meta_id, FluidStack.new(fluid.fluid_hash, fluid.amount - lower))
+            if partial == 0u32 || partial == held.meta_id { return }
+        }
+        let after = with_tool_fluid(st.cat, held.meta_id, FluidStack.new(fluid.fluid_hash, fluid.amount - reserve))
         if after == held.meta_id || !commit_tool_edit(mut st, pid, slot, held, after) { return }
     }
-    let flags = marrow.EFFECT_APPLY_SHOW_PARTICLES | marrow.EFFECT_APPLY_SHOW_ICON
-    let applied = first > 0i32 && marrow.WorldWrite.entity_effect_ex(victim.bits, primary, first, 0u8, flags)
-    if second > 0i32 && marrow.WorldWrite.entity_effect_ex(victim.bits, secondary, second, 0u8, flags) { applied = true }
-    if move_target {
-        if marrow.entity_player_id(victim) is .Some(player) {
-            if marrow.WorldWrite.player_set_move(player, marrow.MOVE_ADD_IMPULSE, push.x.to_f32(), push.y.to_f32(),
-                push.z.to_f32(), 0.0f32, 0.0f32, 0.0f32) { applied = true }
-        } else if marrow.WorldWrite.entity_set_velocity(victim, (target.vel.x + push.x).to_f32(),
-            (target.vel.y + push.y).to_f32(), (target.vel.z + push.z).to_f32()) { applied = true }
+    let spent = 0i64
+    if effects[0u64].apply(victim, target) { spent = first }
+    if effects[1u64].apply(victim, target) { spent = std.num.max(spent, second) }
+    if !creative && spent < reserve {
+        // The original weapon never left the slot. Dropping another copy
+        // would duplicate the weapon, its materials and its remaining fluid.
+        let refund = if spent == 0i64 { held.meta_id } else { partial }
+        let _ = commit_tool_edit(mut st, pid, slot, held, refund)
     }
-    // Only the fluid was reserved. Dropping a second tool on a rejected
-    // refund would duplicate its materials, XP and remaining contents.
-    if !applied && !creative { let _ = try_write_slot(mut st, pid, slot, held) }
 }

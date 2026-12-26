@@ -634,20 +634,6 @@ pub fn damage_tool(cat: TcCatalog, tool_idx: u16, mut td: ToolData, amount: i32,
     }
 }
 
-/// Repairs `td` by `amount` durability points, clearing `broken` when `damage < max_dur`.
-@budget(max_heap_allocs: 0)
-pub fn repair_tool(cat: TcCatalog, tool_idx: u16, mut td: ToolData, amount: i32) -> i32 {
-    if td.unreadable || tool_has_missing_ids(td) || amount <= 0i32 || (td.damage <= 0i32 && !td.broken) { return 0i32 }
-    let st: ToolStats = compute_tool_stats(cat, tool_idx, td)
-    let cult: i32 = tool_mod_level(cat, tool_idx, td, cat.m_cultivated).to_i32()
-    let boosted: i32 = if cult > 0i32 { (amount * (100i32 + cult * 50i32)) / 100i32 } else { amount }
-    let cur: i32 = if td.damage > st.max_dur { st.max_dur } else { td.damage }
-    let healed: i32 = if boosted > cur { cur } else { boosted }
-    td.damage = cur - healed
-    if td.damage < st.max_dur { td.broken = false }
-    healed
-}
-
 /// Computes the display name of `(tool_idx, td)` (e.g. `"Manyullyn Pickaxe"` or `"Broken Cobalt Sword"`).
 pub fn tool_display_name(cat: TcCatalog, tool_idx: u16, td: ToolData) -> str {
     if !td.custom_name.is_empty() { return td.custom_name.clone() }
@@ -1658,10 +1644,10 @@ priv fn station_recipe(
                 let .Some(kit) = cat.part_by_hash.lookup(inp.item_hash) else { return se_fail("Missing polishing kit") }
                 if !cat.accepts_part(part_mats[si], kit) || part_mats[si] != head_mat { return se_fail("Match the plating material") }
             }
-            let amt = repair_quote(cat, tidx.to_u64(), center_td, st.max_dur, part_mats[si], cfg.repair_kit_amount_x100, 100i32)
+            let amt = kit_repair(cat, tidx, center_td, st.max_dur, inp, part_mats[si], cfg.repair_kit_amount_x100)
             if amt > 0i32 {
                 let td: ToolData = ToolData.clone_of(center_td)
-                let _ = repair_tool(cat, tidx, mut td, practice_repair(amt, choice.repair_bonus))
+                let _ = repair_stack(cat, tidx, mut td, st.max_dur, practice_repair(amt, choice.repair_bonus), 1i32)
                 if !rn.is_empty() { td.custom_name = rn }
                 cons[si] = 1i32
                 return StationEval {
@@ -1768,39 +1754,23 @@ priv fn station_recipe(
             }
         }
 
-        // Overslime restore
-        let oi: u64 = 0u64
-        while oi < cat.overslime.len() {
-            if cat.overslime[oi].item_hash == inp.item_hash {
-                let td: ToolData = ToolData.clone_of(center_td)
-                if cat.m_overslime != IDX_NONE_U16 && tool_mod_level(cat, tidx, td, cat.m_overslime) == 0u8 {
-                    let _ = tool_add_mod(mut td, cat.m_overslime, 1u8)
-                }
-                let nst: ToolStats = compute_tool_stats(cat, tidx, td)
-                if nst.overslime_cap > td.overslime {
-                    let per: i32 = cat.overslime[oi].restore
-                    let need: i32 = nst.overslime_cap - td.overslime
-                    let use_n: i32 = std.num.min(inp.count, (need + per - 1i32) / per)
-                    td.overslime = std.num.min(nst.overslime_cap, td.overslime + use_n * per)
-                    cons[si] = use_n
-                    return StationEval {
-                        ok: true, tool_idx: tidx, tool_data: td, out_count: 1i32, consume: cons,
-                        swap_return_part: IDX_NONE_U16, swap_return_mat: IDX_NONE_U16, swap_return_quality: 0u8,
-                        message: "Restore Overslime".clone(),
-                    }
+        let per = slime_value(cat, inp.item_hash)
+        if per > 0i32 {
+            let td = ToolData.clone_of(center_td)
+            cons[si] = restore_overslime(cat, tidx, mut td, per, inp.count)
+            if cons[si] > 0i32 {
+                return StationEval {
+                    ok: true, tool_idx: tidx, tool_data: td, out_count: 1i32, consume: cons,
+                    swap_return_part: IDX_NONE_U16, swap_return_mat: IDX_NONE_U16, swap_return_quality: 0u8,
+                    message: "Restore Overslime".clone(),
                 }
             }
-            oi += 1u64
         }
 
-        // Armor dyeing
-        let drgb: u32 = dye_rgb_of(inp.item_hash)
-        if drgb != 0u32 && (cat.tools[tidx.to_u64()].flags & 2u32) != 0u32 {
-            let td: ToolData = ToolData.clone_of(center_td)
-            td.dye_rgb = drgb
-            if cat.m_dyed != IDX_NONE_U16 && tool_applied_level(td, cat.m_dyed) == 0u8 {
-                let _ = tool_add_mod(mut td, cat.m_dyed, 1u8)
-            }
+        let color = dye_rgb_of(inp.item_hash)
+        if color != 0u32 {
+            let td = ToolData.clone_of(center_td)
+            if !dye_armor(cat, tidx, mut td, color) { return se_fail("Cannot dye this equipment") }
             cons[si] = 1i32
             return StationEval {
                 ok: true, tool_idx: tidx, tool_data: td, out_count: 1i32, consume: cons,
@@ -1829,13 +1799,10 @@ priv fn station_recipe(
                         let per_unit = repair_quote(cat, tidx.to_u64(), center_td, st.max_dur, mr.mat_idx, mr.value, mr.needed)
                         if per_unit > 0i32 && (repair_material == IDX_NONE_U16 || repair_material == mr.mat_idx) {
                             repair_material = mr.mat_idx
-                            let k: i32 = 0i32
-                            while k < slots[s].count && (td.damage > 0i32 || td.broken) {
-                                let _ = repair_tool(cat, tidx, mut td, practice_repair(per_unit, choice.repair_bonus))
-                                k += 1i32
-                            }
-                            cons[s] = k
-                            total_used += k
+                            let (used, _) = repair_stack(cat, tidx, mut td, st.max_dur,
+                                practice_repair(per_unit, choice.repair_bonus), slots[s].count)
+                            cons[s] = used
+                            total_used += used
                         } else { all_rep = false }
                     } else { all_rep = false }
                 }
