@@ -378,7 +378,7 @@ pub fn CastJob.empty() -> CastJob {
 pub enum MeltInput {
     Empty
     Part { meta: u32, material: u16 }
-    Equipment { item: u64, meta: u32, amount: i64, byproduct: i64 }
+    Fixed { item: u64, meta: u32, amount: i64, byproduct: i64 }
 }
 
 /// One stateful Tinkers' Construct block entity.
@@ -902,6 +902,14 @@ priv fn worn_yield(amount: i64, unit: u8, damage: u32, maximum: u32) -> i64 {
     std.num.max(step, scaled - scaled % step)
 }
 
+// A filled vessel returns its empty shell when used as an ingredient.
+// It cannot also supply the metal in that shell. The Casting Tank stores
+// its own fluid even though it is not a mold on the table or basin.
+@budget(max_heap_allocs: 0)
+priv fn melt_container(cat: TcCatalog, item: u64) -> bool {
+    cat.container_fills.contains(item) || item == tc_hash("seared_casting_tank")
+}
+
 priv fn resolve_melt_input(cat: TcCatalog, it: TcStack, cached: MeltInput) -> Option<MeltInput> needs { marrow.WorldRead } {
     if it.is_empty() || it.meta_id == 0u32 || it.meta_id == META_INVALID { return .None }
     if material_form(cat, it.item_hash).is_some() {
@@ -909,15 +917,19 @@ priv fn resolve_melt_input(cat: TcCatalog, it: TcStack, cached: MeltInput) -> Op
         let (material, _quality) = read_loose_id(cat, it.meta_id, false)
         return .Some(.Part { meta: it.meta_id, material })
     }
-    if cached is .Equipment { item, meta, .. } && item == it.item_hash && meta == it.meta_id { return .None }
+    if cached is .Fixed { item, meta, .. } && item == it.item_hash && meta == it.meta_id { return .None }
     let recipe = cat.find_melting(it.item_hash)?
-    if recipe.wear_unit == 0u8 { return .None }
-    let info = marrow.WorldRead.item_details_for(it.item_hash, it.meta_id)?
-    .Some(.Equipment {
-        item: it.item_hash, meta: it.meta_id,
-        amount: worn_yield(recipe.amount, recipe.wear_unit, info.damage, info.max_damage),
-        byproduct: worn_yield(recipe.bp_amount, recipe.bp_wear_unit, info.damage, info.max_damage),
-    })
+    let amount = recipe.amount
+    let byproduct = recipe.bp_amount
+    if recipe.wear_unit != 0u8 {
+        let info = marrow.WorldRead.item_details_for(it.item_hash, it.meta_id)?
+        amount = worn_yield(amount, recipe.wear_unit, info.damage, info.max_damage)
+        byproduct = worn_yield(byproduct, recipe.bp_wear_unit, info.damage, info.max_damage)
+    } else if melt_container(cat, it.item_hash) {
+        let contents = checked_item_fluid(cat, it.meta_id)?
+        if !contents.is_empty() { amount = 0i64 }
+    } else { return .None }
+    .Some(.Fixed { item: it.item_hash, meta: it.meta_id, amount, byproduct })
 }
 
 /// Resolve components once per changed input. The hot loop is pure,
@@ -954,10 +966,10 @@ priv fn melt_recipe(n: TcNode, cat: TcCatalog, slot: u64) -> Option<MeltingRecip
     if it.is_empty() || it.meta_id == META_INVALID { return .None }
     let .Some((part, cost)) = material_form(cat, it.item_hash) else {
         let recipe = cat.find_melting(it.item_hash)?
-        if recipe.wear_unit == 0u8 || it.meta_id == 0u32 { return .Some(recipe) }
+        if it.meta_id == 0u32 || (recipe.wear_unit == 0u8 && !melt_container(cat, it.item_hash)) { return .Some(recipe) }
         if slot >= n.melt_inputs.len() { return .None }
-        let .Equipment { item, meta, amount, byproduct } = n.melt_inputs[slot] else { return .None }
-        if item != it.item_hash || meta != it.meta_id { return .None }
+        let .Fixed { item, meta, amount, byproduct } = n.melt_inputs[slot] else { return .None }
+        if item != it.item_hash || meta != it.meta_id || amount <= 0i64 { return .None }
         recipe.amount = amount
         recipe.bp_amount = byproduct
         return .Some(recipe)

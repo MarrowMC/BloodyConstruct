@@ -105,3 +105,101 @@ test "Machine heat makes one Alloyer batch from an upper tank and a side tank us
         assert v[0u64].world.nodes[south].tank.total_mb() == 0i64
     }
 }
+
+test "Foundry recycling reserves all three layers and fixed yields ignore ore settings" {
+    let cat = TcCatalog.build()
+    let cfg = TcConfig.defaults()
+    cfg.foundry_bp_nuggets = 45i32
+    cfg.foundry_bp_shards = 20i32
+    let pos = BlockCoord.new(0i32, 1i32, 64i32, 1i32)
+    let rows = [
+        ("seared_fluid_cannon", "molten_glass", 1250i64), ("scorched_fluid_cannon", "molten_quartz", 500i64),
+        ("seared_tinted_glass", "molten_amethyst", 200i64), ("scorched_tinted_glass", "molten_amethyst", 200i64),
+        ("seared_lantern", "molten_iron", 30i64), ("scorched_lantern", "molten_iron", 30i64),
+        ("seared_casting_tank", "molten_glass", 3000i64), ("scorched_proxy_tank", "molten_quartz", 300i64),
+    ]
+    assert cat.foundry_residue.len() == rows.len()
+    for row in rows {
+        let input = TcStack.new(tc_hash(row.0), 0u32, 64u16, 1i32)
+        let .Some(recipe) = cat.find_melting(input.item_hash) else { assert false; return }
+        let total = recipe.amount + recipe.bp_amount + row.2
+        let n = TcNode.new(pos, tc_hash("foundry_controller"), .Foundry, 2u8, total - 1i64, true, false)
+        let _ = resize_melting_slots(mut n, 1u32)
+        n.items[0u64] = input
+        n.melt_prog[0u64] = melt_time(recipe)
+        assert !heat_slots(mut n, cat, cfg, true)
+        assert n.items[0u64] == input && n.tank.total_mb() == 0i64
+        n.tank.capacity = total
+        n.tank.max_layers = 2u8
+        assert !heat_slots(mut n, cat, cfg, true)
+        assert n.melt_prog[0u64] == melt_time(recipe) && n.tank.total_mb() == 0i64
+        n.tank.max_layers = 3u8
+        assert heat_slots(mut n, cat, cfg, true)
+        assert n.items[0u64].is_empty() && n.tank.count == 3u8
+        assert n.tank.amount_of(recipe.fluid_hash) == recipe.amount
+        assert n.tank.amount_of(recipe.bp_fluid) == recipe.bp_amount
+        assert n.tank.amount_of(tc_hash(row.1)) == row.2
+    }
+    for recipe in cat.melting.view_of() {
+        if recipe.rate == 0u8 { assert recipe.bp_rate == 0u8 }
+    }
+    let .Some(ore) = cat.find_melting(full_hash("minecraft:raw_iron")) else { assert false; return }
+    assert ore.bp_rate == 1u8 && ore.bp_amount == 90i64
+}
+
+test "Foundry recycling melts empty fuel and ingot gauges and the melter takes only the main output" {
+    let cat = TcCatalog.build()
+    let cfg = TcConfig.defaults()
+    let pos = BlockCoord.new(0i32, 1i32, 64i32, 1i32)
+    for family in ["seared", "scorched"] {
+        for purpose in ["fuel", "ingot"] {
+            let item = tc_hash("${family}_${purpose}_gauge")
+            let .Some(recipe) = cat.find_melting(item) else { assert false; return }
+            assert recipe.fluid_hash == tc_hash("${family}_stone") && recipe.amount == MB_BUCKET
+            if family == "seared" {
+                assert recipe.temp_c == 600i32 && recipe.time == 107i32
+                assert recipe.bp_fluid == tc_hash("molten_glass") && recipe.bp_amount == 5000i64
+            } else {
+                assert recipe.temp_c == 500i32 && recipe.time == 100i32
+                assert recipe.bp_fluid == tc_hash("molten_quartz") && recipe.bp_amount == 500i64
+            }
+            let n = TcNode.new(pos, tc_hash("seared_melter"), .Melter, 2u8, MB_BUCKET, false, false)
+            n.items[0u64] = TcStack.new(item, 0u32, 64u16, 1i32)
+            n.melt_prog[0u64] = melt_time(recipe)
+            assert heat_slots(mut n, cat, cfg, true)
+            assert n.tank.amount_of(recipe.fluid_hash) == MB_BUCKET && n.items[0u64].is_empty()
+        }
+    }
+}
+
+test "Foundry recycling protects fluid components including unfinished pours and invalid contents" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let cat = TcCatalog.build()
+    let w = TcWorld.new()
+    let pos = BlockCoord.new(0i32, 1i32, 64i32, 1i32)
+    let i = w.put(TcNode.new(pos, tc_hash("seared_melter"), .Melter, 2u8, 2160i64, false, false))
+    provide { marrow.SimHost(sim) } {
+        let partial = FluidStack.new(tc_hash("molten_copper"), 1i64)
+        let filled = intern_fluid_item_meta(cat, partial, CAP_COPPER_CAN, false)
+        let p = component.ComponentPatch.new()
+        p.set_key(KEY_TC_FLUID, [1u8, 2u8, 3u8])
+        let raw = component.encode_patch(p)
+        let invalid = marrow.WorldWrite.component_merge(0u32, raw.view_of())
+        let plain = marked_container(tc_hash("copper_can"), 1i32)
+        for name in ["copper_can", "seared_fuel_tank", "scorched_ingot_tank", "seared_casting_tank",
+            "scorched_lantern", "seared_fuel_gauge", "scorched_ingot_gauge"] {
+            let item = tc_hash(name)
+            w.nodes[i].items[0u64] = TcStack.new(item, filled, 1u16, 1i32)
+            w.nodes[i].items[1u64] = TcStack.new(item, invalid, 1u16, 1i32)
+            w.nodes[i].items[2u64] = TcStack.new(item, plain.meta_id, 1u16, 1i32)
+            w.revision += 1u64
+            assert prepare_melting_inputs(mut w, cat) == 2u64
+            assert melt_recipe(w.nodes[i], cat, 0u64).is_none()
+            assert melt_recipe(w.nodes[i], cat, 1u64).is_none()
+            assert melt_recipe(w.nodes[i], cat, 2u64).is_some()
+            w.nodes[i].items[2u64] = w.nodes[i].items[0u64]
+            assert melt_recipe(w.nodes[i], cat, 2u64).is_none()
+        }
+    }
+}
