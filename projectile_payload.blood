@@ -14,28 +14,75 @@ priv fn smashing_dose(cat: TcCatalog, ti: u16, td: ToolData) -> i64 {
 // expenditure before publishing effects so later victims receive no refill.
 // On landing the spent arrow must disappear before it can be picked up.
 priv fn release_smashing(ev: marrow.ProjectileEvent, fluid: FluidStack, piercing: bool)
-    needs { marrow.WorldRead, marrow.WorldWrite } {
-    if !expendable_shot(ev.entity_type_hash) { return }
+    -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    if !expendable_shot(ev.entity_type_hash) || !marrow.entity_nav_pos_valid(ev.pos) || fluid.is_empty() { return false }
     let state = 0u16
     if piercing {
-        let .Some(bits) = shot_state(ev.projectile) else { return }
-        if (bits & SMASH_SPENT) != 0u16 {
-            if ev.kind == marrow.PROJ_EV_HIT_BLOCK { let _ = discard_projectile(ev) }
-            return
-        }
+        let .Some(bits) = shot_state(ev.projectile) else { return false }
+        if (bits & SMASH_SPENT) != 0u16 { return ev.kind == marrow.PROJ_EV_HIT_BLOCK }
         state = bits
     }
-    if ev.kind != marrow.PROJ_EV_POST_HURT { return }
-    let .Some(pid) = marrow.entity_player_id(ev.owner) else { return }
-    let .Some((target, effects)) = entity_dose(pid, ev.target, ev.dim, fluid) else { return }
-    if piercing {
-        if !write_shot_state(ev.projectile, state | SMASH_SPENT) { return }
-    } else if !discard_projectile(ev) { return }
-    if !apply_projectile_dose(ev.target, target, effects) {
-        if piercing { let _ = write_shot_state(ev.projectile, state) }
-        return
+    let .Some(pid) = marrow.entity_player_id(ev.owner) else { return false }
+    if ev.kind == marrow.PROJ_EV_HIT_BLOCK {
+        if !venom_cloud(pid, ev, fluid) { return false }
+    } else {
+        if ev.kind != marrow.PROJ_EV_POST_HURT { return false }
+        let .Some((target, effects)) = entity_dose(pid, ev.target, ev.dim, fluid) else { return false }
+        if piercing && !write_shot_state(ev.projectile, state | SMASH_SPENT) { return false }
+        if !apply_projectile_dose(ev.target, target, effects) {
+            if piercing { let _ = write_shot_state(ev.projectile, state) }
+            return false
+        }
     }
     marrow.WorldWrite.play_sound(full_hash("minecraft:entity.splash_potion.break"), 0u64, ev.dim, ev.pos, 1.0f32, 1.0f32, 0u16)
+    ev.kind == marrow.PROJ_EV_HIT_BLOCK || !piercing
+}
+
+// A fuse supplies the projectile's own block and horizontal facing. It
+// spends the shot regardless of whether its offset can receive a cloud.
+priv fn release_fused_smashing(cat: TcCatalog, ti: u16, td: ToolData, ev: marrow.ProjectileEvent)
+    needs { marrow.WorldRead, marrow.WorldWrite } {
+    let dose = smashing_dose(cat, ti, td)
+    if dose <= 0i64 { return }
+    let fluid = read_fluid_item_meta(cat, ev.item_meta_id)
+    if fluid.fluid_hash != tc_hash("venom") || fluid.amount != dose { return }
+    let .Some(arrow) = marrow.WorldRead.entity_get(ev.projectile) else { return }
+    if arrow.dim != ev.dim || !marrow.entity_nav_pos_valid(arrow.pos) || !std.f32.is_finite(arrow.yaw) { return }
+    let hit = ev
+    hit.kind = marrow.PROJ_EV_HIT_BLOCK
+    hit.pos = arrow.pos
+    hit.bx = floor_f64_i32(arrow.pos.x)
+    hit.by = floor_f64_i32(arrow.pos.y)
+    hit.bz = floor_f64_i32(arrow.pos.z)
+    let faces = [3u8, 4u8, 2u8, 5u8]
+    let quarter = floor_f64_i32(arrow.yaw.to_f64() / 90.0f64 + 0.5f64) & 3i32
+    hit.face = faces[quarter.to_u64()]
+    let _ = release_smashing(hit, fluid, true)
+}
+
+priv fn venom_cloud(pid: u32, ev: marrow.ProjectileEvent, fluid: FluidStack)
+    -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    if fluid.fluid_hash != tc_hash("venom") || ev.face > 5u8 || marrow.WorldRead.player_dim(pid) != ev.dim { return false }
+    let hit = BlockCoord.new(ev.dim, ev.bx, ev.by, ev.bz)
+    let to = hit.step(ev.face)
+    if !mining_loaded(hit) || !mining_loaded(to)
+        || !marrow.WorldRead.player_may_interact(pid, hit.dim, hit.x, hit.y, hit.z)
+        || !marrow.WorldRead.player_may_interact(pid, to.dim, to.x, to.y, to.z) { return false }
+    let state = marrow.WorldRead.get_block(to.dim, to.x, to.y, to.z)
+    if state == marrow.BLOCK_UNLOADED { return false }
+    if state != 0u32 {
+        let facts = [marrow.block_facts_empty()]
+        let required = marrow.BLOCK_KNOWN | marrow.BLOCK_REPLACEABLE
+        if marrow.WorldRead.block_facts([state], mut facts) != 1u32
+            || (facts[0u64].flags & (required | marrow.BLOCK_ENTITY)) != required { return false }
+    }
+    let .Some((hi, lo)) = marrow.WorldRead.entity_uuid(ev.owner) else { return false }
+    let owner = potion_owner(hi, lo)
+    let poison = 100i64 * fluid.amount / SPILL_UNIT
+    let strength = 200i64 * fluid.amount / SPILL_UNIT
+    let effects = "[{id:\"minecraft:poison\",duration:${poison}},{id:\"minecraft:strength\",duration:${strength}}]"
+    let tag = "{Owner:${owner},Duration:600,WaitTime:10,Radius:1.0f,RadiusOnUse:-0.5f,RadiusPerTick:-0.0016666667f,potion_contents:{custom_effects:${effects}}}"
+    marrow.WorldWrite.spawn_entity_nbt(ev.dim, ev.pos, full_hash("minecraft:area_effect_cloud"), tag).bits != 0u64
 }
 
 priv const TIPPED_KEY: str = "tconstruct:tipped"

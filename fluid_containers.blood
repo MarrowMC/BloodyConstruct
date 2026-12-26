@@ -102,23 +102,87 @@ priv fn place_source(target: BlockCoord, fluid: u64, simulate: bool) -> bool nee
     marrow.WorldWrite.fluid_place_block(target.dim, target.x, target.y, target.z, fluid, flags) != marrow.FLUID_PLACE_FAILED
 }
 
+// Both ordinary buckets and tool tanks reserve the inventory change before
+// touching the world. An already occupied source is never an empty target.
+priv fn pour_source(mut st: TcLiveState, pid: u32, slot: u16, held: TcStack, after: TcStack,
+    target: BlockCoord, fluid: u64) needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite } {
+    if !mining_loaded(target) || !marrow.WorldRead.player_may_interact(pid, target.dim, target.x, target.y, target.z)
+        || marrow.WorldWrite.fluid_pickup_block(target.dim, target.x, target.y, target.z, true).is_some()
+        || !place_source(target, fluid, true) { return }
+    if held != after && !try_write_slot(mut st, pid, slot, after) { return }
+    if place_source(target, fluid, false) {
+        let sound = if fluid == full_hash("minecraft:water") { "minecraft:item.bucket.empty" } else { "minecraft:item.bucket.empty_lava" }
+        play_snd(target, sound, 0.9f32, 1.0f32)
+    } else if held != after && !try_write_slot(mut st, pid, slot, held) {
+        marrow.Core.log(marrow.LogLevel.Error, "Could not restore the container in slot ${slot} for player ${pid} after placement failed.")
+    }
+}
+
+priv fn pour_tool_tank(mut st: TcLiveState, ev: marrow.EventContext, pos: BlockCoord, slot: u16,
+    held: TcStack, ti: u16, td: ToolData) -> bool needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite } {
+    if (ev.flags & HK_SNEAK) == 0u32 || ev.face > 5u8 { return false }
+    let .Some((fluid, _)) = tank_ability(st.cat, ti, td, "bucketing") else { return false }
+    if fluid.amount < MB_BUCKET { return false }
+    if held.count != 1i32 || !fluid_hand_matches(st, ev, slot, held, pos) { return true }
+    let offset = pos.step(ev.face)
+    if !mining_loaded(offset) || !marrow.WorldRead.player_may_interact(ev.player_id, offset.dim, offset.x, offset.y, offset.z) { return true }
+    let probe = marrow.WorldWrite.fluid_place_block(pos.dim, pos.x, pos.y, pos.z, fluid.fluid_hash, marrow.FLUID_PLACE_SIMULATE)
+    let target = if probe == marrow.FLUID_PLACE_WATERLOGGED { pos } else { offset }
+    let mid = with_tool_fluid(st.cat, held.meta_id, FluidStack.new(fluid.fluid_hash, fluid.amount - MB_BUCKET))
+    if mid == 0u32 || mid == held.meta_id { return true }
+    let after = TcStack.new(held.item_hash, mid, held.max_stack, 1i32)
+    pour_source(mut st, ev.player_id, slot, held, after, target, fluid.fluid_hash)
+    true
+}
+
+// Use the server pose for source pickup. The block supplied with a plain
+// use event can be the solid block behind the fluid.
+priv fn draw_source(mut st: TcLiveState, ev: marrow.EventContext, slot: u16, held: TcStack,
+    ti: u16, td: ToolData) -> bool needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite } {
+    if (ev.flags & HK_SNEAK) != 0u32 || ev.hand > 1u8 || held.meta_id != ev.meta_id { return false }
+    let .Some((fluid, _)) = tank_ability(st.cat, ti, td, "bucketing") else { return false }
+    if tool_tank_capacity(st.cat, ti, td) - fluid.amount < MB_BUCKET { return false }
+    let pid = ev.player_id
+    if st.save_blocked || !current_hand(st, pid, slot, held) { return true }
+    let .Some(v) = sling_ready(pid, held.item_hash) else { return true }
+    if (v.flags & (marrow.PLAYER_FLAG_SNEAKING | marrow.PLAYER_FLAG_USING_ITEM)) != 0u32
+        || (v.game_mode != marrow.GAME_MODE_SURVIVAL && v.game_mode != marrow.GAME_MODE_CREATIVE) { return false }
+    let dim = marrow.WorldRead.player_dim(pid)
+    let .Some((eye, yaw, pitch)) = marrow.WorldRead.player_pose(pid) else { return false }
+    if !marrow.entity_nav_pos_valid(eye) || !std.f32.is_finite(yaw) || !std.f32.is_finite(pitch) { return false }
+    eye.y += (marrow.WorldRead.player_eye_height(pid) ?? 1.62f32).to_f64()
+    let reach = marrow.WorldRead.entity_attr_value(marrow.player_entity(pid), full_hash("minecraft:block_interaction_range")) ?? 4.5f64
+    if !std.f64.is_finite(reach) || reach <= 0.0f64 { return false }
+    let flags = marrow.RAYCAST_OUTLINE | marrow.RAYCAST_HIT_FLUIDS | marrow.RAYCAST_FLUID_SOURCE_ONLY
+    let .Some(hit) = marrow.WorldRead.raycast_shapes(dim, eye, sling_aim(yaw, pitch), std.num.min(64.0f64, reach).to_f32(), flags) else { return false }
+    let pos = BlockCoord.new(dim, hit.x, hit.y, hit.z)
+    if !mining_loaded(pos) { return false }
+    let .Some(source) = marrow.WorldWrite.fluid_pickup_block(dim, hit.x, hit.y, hit.z, true) else { return false }
+    if source.amount_mb.to_i64() != MB_BUCKET || !st.cat.fluid_by_hash.contains(source.fluid_hash)
+        || (!fluid.is_empty() && fluid.fluid_hash != source.fluid_hash) { return false }
+    let adjacent = if hit.face <= 5u8 { pos.step(hit.face) } else { pos }
+    if !mining_loaded(adjacent) || !marrow.WorldRead.player_may_interact(pid, dim, hit.x, hit.y, hit.z)
+        || !marrow.WorldRead.player_may_interact(pid, dim, adjacent.x, adjacent.y, adjacent.z) { return true }
+    let mid = with_tool_fluid(st.cat, held.meta_id, FluidStack.new(source.fluid_hash, fluid.amount + MB_BUCKET))
+    if mid == held.meta_id || !commit_tool_edit(mut st, pid, slot, held, mid) { return true }
+    if marrow.WorldWrite.fluid_pickup_block(dim, hit.x, hit.y, hit.z, false) is .Some(taken)
+        && taken.fluid_hash == source.fluid_hash && taken.amount_mb == source.amount_mb {
+        play_snd(pos, "minecraft:item.bucket.fill", 0.9f32, 1.0f32)
+    } else if !try_write_slot(mut st, pid, slot, held) {
+        marrow.Core.log(marrow.LogLevel.Error, "Could not restore the tank in slot ${slot} for player ${pid} after pickup failed.")
+    }
+    true
+}
+
 priv fn use_world_bucket(mut st: TcLiveState, ev: marrow.EventContext, slot: u16, held: TcStack, pos: BlockCoord, fluid: u64)
     needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite } {
     if ev.face > 5u8 || held.count != 1i32 { return }
     let .Some(stored) = container_hand(st, ev, slot, held, pos) else { return }
-    let target = pos.step(ev.face)
-    let pid = ev.player_id
-    if !stored.is_empty() || !mining_loaded(target)
-        || !marrow.WorldRead.player_may_interact(pid, target.dim, target.x, target.y, target.z)
-        || !place_source(target, fluid, true) { return }
-    let survival = (ev.flags & HK_CREATIVE) == 0u32
-    let empty = TcStack.new(full_hash("minecraft:bucket"), held.meta_id, 16u16, 1i32)
-    if survival && !try_write_slot(mut st, pid, slot, empty) { return }
-    if place_source(target, fluid, false) {
-        play_snd(target, "minecraft:item.bucket.empty_lava", 0.9f32, 1.0f32)
-    } else if survival && !try_write_slot(mut st, pid, slot, held) {
-        marrow.Core.log(marrow.LogLevel.Error, "Could not restore the bucket in slot ${slot} for player ${pid} after placement failed.")
+    if !stored.is_empty() { return }
+    let after = if (ev.flags & HK_CREATIVE) != 0u32 { held } else {
+        TcStack.new(full_hash("minecraft:bucket"), held.meta_id, 16u16, 1i32)
     }
+    pour_source(mut st, ev.player_id, slot, held, after, pos.step(ev.face), fluid)
 }
 
 /// The host stages the dispenser result until the callback returns.
