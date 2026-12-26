@@ -15,7 +15,7 @@ priv fn spilling_level(cat: TcCatalog, ti: u16, td: ToolData) -> i64 {
 pub fn tool_tank_capacity(cat: TcCatalog, ti: u16, td: ToolData) -> i64 {
     if ti.to_u64() >= cat.tools.len() || td.unreadable || tool_has_missing_ids(td) { return 0i64 }
     let rank = smashing_rank(cat, ti, td)
-    if rank > 0i64 { return SPILL_UNIT * rank }
+    if rank > 0i64 { return TIP_BOTTLE }
     let ranked = ["tank", "spitting", "splashing", "slurping", "melting"]
     let buckets = spilling_level(cat, ti, td) + tool_mod_level(cat, ti, td, cat.m_wetting).to_i64()
         + tool_mod_level(cat, ti, td, cat.m_bursting).to_i64()
@@ -96,7 +96,7 @@ priv fn try_tool_tank(mut st: TcLiveState, ev: marrow.EventContext, slot: u16, h
     let .Some(cur) = checked_item_fluid(st.cat, held.meta_id) else { return true }
     let rank = smashing_rank(st.cat, ti, td)
     let shot = rank > 0i64
-    let cap = if shot { rank * SPILL_UNIT } else { tool_tank_capacity(st.cat, ti, td) }
+    let cap = if shot { rank * TIP_BOTTLE } else { tool_tank_capacity(st.cat, ti, td) }
     if cap == 0i64 && cur.is_empty() { return false }
     if held.count <= 0i32 || (!shot && held.count != 1i32) || !fluid_hand_matches(st, ev, slot, held, pos) { return true }
     // A stack shares one component patch. A transfer therefore pays for
@@ -114,6 +114,8 @@ priv fn try_tool_tank(mut st: TcLiveState, ev: marrow.EventContext, slot: u16, h
     } else {
         if td.broken || cur.amount >= cap || (shot && !cur.is_empty()) { return true }
         // Always draw the active layer, even when topping off an existing tool.
+        // A dry point has no recipe yet. Quote the active layer first,
+        // then require its exact per-projectile cost for the whole stack.
         let offered = world_fluid_drain(mut st.world, pos, 0u64, (cap - cur.amount) * count, true)
         if offered.is_empty() || (!cur.is_empty() && cur.fluid_hash != offered.fluid_hash) { return true }
         if shot {
@@ -138,7 +140,7 @@ priv fn try_tool_tank(mut st: TcLiveState, ev: marrow.EventContext, slot: u16, h
 }
 
 priv fn spill_on_hit(mut st: TcLiveState, pid: u32, slot: u16, held: TcStack, hand: marrow.StackHandle,
-    ti: u16, td: ToolData, target: ai.EntityId, creative: bool) needs { marrow.WorldRead, marrow.WorldWrite } {
+    ti: u16, td: ToolData, target: ai.EntityId, creative: bool) needs { marrow.WorldRead, marrow.WorldWrite, marrow.Data } {
     let level = spilling_level(st.cat, ti, td)
     if level <= 0i64 || !current_hand(st, pid, slot, held) { return }
     let fluid = read_fluid_item_meta(st.cat, held.meta_id)
@@ -161,6 +163,8 @@ priv enum SpillEffect {
     Damage { owner: u32, damage: f32, melee: u64, ranged: u64 }
     Extinguish
     Remove { id: u64, cost: i64 }
+    Cure { cost: i64 }
+    StrongBones { player: u32, rank: u8, ticks: i32 }
     Air { ticks: i32, cost: i64 }
     Rest { player: u32, ticks: i32 }
     Feed {
@@ -184,14 +188,15 @@ priv fn SpillEffect.cost(effect: SpillEffect, dose: i64) -> i64 {
         .Skip => 0i64,
         .Extinguish => SPILL_UNIT,
         .Remove { id, cost } => cost,
+        .Cure { cost } => cost,
         .Air { ticks, cost } => cost,
         .Status { id, ticks, amplifier, cost, flags } => if cost > 0i64 { cost } else { dose },
         _ => dose,
     }
 }
 
-priv fn SpillEffect.apply(effect: SpillEffect, victim: ai.EntityId, target: marrow.EntityInfo,
-    projectile: bool) -> bool needs { marrow.WorldWrite } {
+priv fn SpillEffect.apply(effect: SpillEffect, mut st: TcLiveState, victim: ai.EntityId, target: marrow.EntityInfo,
+    projectile: bool) -> bool needs { marrow.WorldRead, marrow.WorldWrite, marrow.Data } {
     match effect {
         .Skip => false,
         .Damage { owner, damage, melee, ranged } => {
@@ -200,6 +205,8 @@ priv fn SpillEffect.apply(effect: SpillEffect, victim: ai.EntityId, target: marr
         },
         .Extinguish => marrow.WorldWrite.entity_set_fire(victim, 0i32),
         .Remove { id, cost } => marrow.WorldWrite.entity_effect_ex(victim.bits, id, 0i32, 0u8, 0u8),
+        .Cure { cost } => cure_milk(st, victim),
+        .StrongBones { player, rank, ticks } => grant_milk(mut st, player, rank, ticks),
         .Air { ticks, cost } => marrow.WorldWrite.entity_set_air_supply(victim, ticks),
         .Rest { player, ticks } => marrow.WorldWrite.player_award_stat(player, marrow.STAT_CUSTOM, full_hash("minecraft:time_since_rest"), ticks),
         .Feed { player, hunger, saturation } => marrow.player_add_food(player, hunger, saturation),
@@ -264,6 +271,7 @@ priv fn spill_effects(cat: TcCatalog, pid: u32, victim: ai.EntityId, target: mar
     limit: i64, shot: ai.EntityId) -> [SpillEffect; 4] needs { marrow.WorldRead } {
     let id = fluid.fluid_hash
     let dose = fluid.amount
+    if milk_fluid(cat, id) { return milk_dose(cat, victim, dose) }
     if metal_spill(cat, id) is .Some(recipe) {
         return metal_effects(cat, pid, victim, target, recipe, dose, limit)
     }
@@ -335,6 +343,7 @@ priv fn spill_effects(cat: TcCatalog, pid: u32, victim: ai.EntityId, target: mar
 
 @budget(max_heap_allocs: 0)
 priv fn spill_unit(cat: TcCatalog, id: u64) -> i64 {
+    if milk_fluid(cat, id) { return MILK_DOSE }
     if metal_spill(cat, id).is_some() { return METAL_DOSE }
     if cat.brew_effects.contains(id) || id == full_hash("minecraft:water") || id == tc_hash("venom") || id == tc_hash("ichor")
         || id == tc_hash("earth_slime") || id == tc_hash("sky_slime") || spill_food(id).is_some() { return SPILL_UNIT }
@@ -354,11 +363,11 @@ priv fn resolve_dose(cat: TcCatalog, pid: u32, victim: ai.EntityId, dim: i32, fl
     .None
 }
 
-priv fn apply_projectile_dose(victim: ai.EntityId, target: marrow.EntityInfo, effects: [SpillEffect; 4])
-    -> bool needs { marrow.WorldWrite } {
+priv fn apply_projectile_dose(mut st: TcLiveState, victim: ai.EntityId, target: marrow.EntityInfo, effects: [SpillEffect; 4])
+    -> bool needs { marrow.WorldRead, marrow.WorldWrite, marrow.Data } {
     let applied = false
     for effect in effects {
-        if effect.apply(victim, target, true) { applied = true }
+        if effect.apply(mut st, victim, target, true) { applied = true }
     }
     applied
 }
@@ -366,7 +375,7 @@ priv fn apply_projectile_dose(victim: ai.EntityId, target: marrow.EntityInfo, ef
 // Return the final accepted metadata so a guard can continue using the
 // same stack. A zero result leaves any pending wear for the caller to write.
 priv fn spill_dose(mut st: TcLiveState, pid: u32, slot: u16, held: TcStack, fluid: FluidStack, level: i64,
-    victim: ai.EntityId, creative: bool) -> u32 needs { marrow.WorldRead, marrow.WorldWrite } {
+    victim: ai.EntityId, creative: bool) -> u32 needs { marrow.WorldRead, marrow.WorldWrite, marrow.Data } {
     if level <= 0i64 || fluid.is_empty() { return 0u32 }
     let limit = spill_unit(st.cat, fluid.fluid_hash) * level
     let dose = std.num.min(fluid.amount, limit)
@@ -379,7 +388,7 @@ priv fn spill_dose(mut st: TcLiveState, pid: u32, slot: u16, held: TcStack, flui
 // metadata remains the rollback point until a target accepts an effect.
 priv fn settle_dose(mut st: TcLiveState, pid: u32, slot: u16, held: TcStack, base: u32,
     fluid: FluidStack, dose: i64, victim: ai.EntityId, target: marrow.EntityInfo,
-    effects: [SpillEffect; 4], creative: bool) -> (u32, i64) needs { marrow.WorldWrite } {
+    effects: [SpillEffect; 4], creative: bool) -> (u32, i64) needs { marrow.WorldRead, marrow.WorldWrite, marrow.Data } {
     // Quote each possible accepted amount before reserving the largest.
     // Equal costs share a single component patch, including multi-effect metals.
     let costs = [0i64; 4]
@@ -408,7 +417,7 @@ priv fn settle_dose(mut st: TcLiveState, pid: u32, slot: u16, held: TcStack, bas
     let refund = held.meta_id
     i = 0u64
     while i < 4u64 {
-        if costs[i] > 0i64 && effects[i].apply(victim, target, false) && costs[i] > spent {
+        if costs[i] > 0i64 && effects[i].apply(mut st, victim, target, false) && costs[i] > spent {
             spent = costs[i]
             refund = balances[i]
         }
