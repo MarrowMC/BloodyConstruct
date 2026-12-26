@@ -27,7 +27,7 @@ priv fn release_smashing(ev: marrow.ProjectileEvent, fluid: FluidStack, piercing
     }
     if ev.kind != marrow.PROJ_EV_POST_HURT { return }
     let .Some(pid) = marrow.entity_player_id(ev.owner) else { return }
-    let .Some((target, effects)) = projectile_dose(pid, ev.target, ev.dim, fluid) else { return }
+    let .Some((target, effects)) = entity_dose(pid, ev.target, ev.dim, fluid) else { return }
     if piercing {
         if !write_shot_state(ev.projectile, state | SMASH_SPENT) { return }
     } else if !discard_projectile(ev) { return }
@@ -58,10 +58,40 @@ priv fn tip_identity(meta: u32) -> Option<u64> needs { marrow.WorldRead } {
 }
 
 @budget(max_heap_allocs: 0)
+priv fn tip_divisor(rank: u8) -> i32 {
+    if rank >= 4u8 { 1i32 } else { 1i32 << (4u8 - rank).to_i32() }
+}
+
+@budget(max_heap_allocs: 0)
 priv fn tip_duration(ticks: i32, rank: u8) -> i32 {
-    if ticks == -1i32 { return -1i32 }
-    let divisor = if rank >= 4u8 { 1i32 } else { 1i32 << (4u8 - rank).to_i32() }
-    std.num.max(1i32, ticks / divisor)
+    std.num.max(1i32, ticks / tip_divisor(rank))
+}
+
+@budget(max_heap_allocs: 0)
+priv fn instant_tip(id: u64) -> bool {
+    id == full_hash("minecraft:instant_health") || id == full_hash("minecraft:instant_damage")
+}
+
+// HealOrHarmMobEffect rounds the dose to a whole point. Tipped multiplies
+// its usual power by 1 / (0.75 * divisor). Keep the fraction until rounding.
+priv fn apply_instant_tip(ev: marrow.ProjectileEvent, rank: u8, entry: marrow.EntityEffect)
+    needs { marrow.WorldRead, marrow.WorldWrite, marrow.Data } {
+    if entry.amplifier < 0i32 || entry.amplifier > 28i32 { return }
+    let .Some(target) = marrow.WorldRead.entity_get(ev.target) else { return }
+    if target.health <= 0.0f32 || target.dim != ev.dim { return }
+    let inverted = marrow.Data.tag_has(full_hash("minecraft:inverted_healing_and_harm"), resource.key_from_bits(target.type_hash))
+    let harm = (entry.effect_hash == full_hash("minecraft:instant_damage")) != inverted
+    let base = if harm { 6i32 } else { 4i32 }
+    let denominator = 3i64 * tip_divisor(rank).to_i64()
+    let amount = ((base << entry.amplifier).to_i64() * 4i64 + denominator / 2i64) / denominator
+    if harm {
+        // Only the secondary magic dose bypasses the arrow's damage cooldown.
+        let damage = tc_hash("tipped_magic")
+        if !damage_in_tag(damage, "minecraft:bypasses_cooldown") || !damage_in_tag(damage, "minecraft:bypasses_armor") { return }
+        let _ = marrow.WorldWrite.apply_damage_ex(ev.target, damage, amount.to_f32(), ev.owner, 0u32, 0u8)
+    } else {
+        let _ = marrow.WorldWrite.entity_heal(ev.target, amount.to_f32())
+    }
 }
 
 // Resolve the base brew against the current registry. A bottle's display
@@ -73,7 +103,7 @@ priv fn base_brew(id: u64) -> u32 needs { marrow.WorldRead, marrow.WorldWrite } 
     if meta == META_INVALID { 0u32 } else { meta }
 }
 
-priv fn release_tip(ev: marrow.ProjectileEvent, rank: u8) needs { marrow.WorldRead, marrow.WorldWrite } {
+priv fn release_tip(ev: marrow.ProjectileEvent, rank: u8) needs { marrow.WorldRead, marrow.WorldWrite, marrow.Data } {
     if rank == 0u8 || ev.kind != marrow.PROJ_EV_POST_HURT || !expendable_shot(ev.entity_type_hash) { return }
     let .Some(id) = tip_identity(ev.item_meta_id) else { return }
     if id == 0u64 { return }
@@ -83,6 +113,10 @@ priv fn release_tip(ev: marrow.ProjectileEvent, rank: u8) needs { marrow.WorldRe
     let count = marrow.WorldRead.item_potion_effects(full_hash("minecraft:potion"), meta, mut effects).to_u64()
     for entry in effects[0u64..count] {
         if entry.amplifier < 0i32 || entry.amplifier > 255i32 { continue }
+        if instant_tip(entry.effect_hash) {
+            apply_instant_tip(ev, rank, entry)
+            continue
+        }
         let flags = 0u8
         if (entry.flags & marrow.ENTITY_EFFECT_FLAG_AMBIENT) != 0u32 { flags |= marrow.EFFECT_APPLY_AMBIENT }
         if (entry.flags & marrow.ENTITY_EFFECT_FLAG_VISIBLE) != 0u32 { flags |= marrow.EFFECT_APPLY_SHOW_PARTICLES }
