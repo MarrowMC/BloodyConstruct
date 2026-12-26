@@ -42,11 +42,22 @@ priv fn prepare_heater(mut w: TcWorld, cat: TcCatalog, i: u64) needs { marrow.Wo
 @derive(Copy, Eq)
 priv struct FuelOffer {
     source: u64
+    wall_index: u64
     burn: FuelRecipe
 }
 
+// Keep the last successful tank first without disturbing the order in which
+// all remaining tanks were discovered by the enclosure survey.
 @budget(max_heap_allocs: 0)
-priv fn fuel_at(w: TcWorld, cat: TcCatalog, src: BlockCoord, grade: u8) -> Option<FuelOffer> {
+priv fn wall_fuel_index(n: TcNode, order: u64) -> u64 {
+    let first = n.fuel_selected
+    if first >= n.fuel_tanks.len() || order > first { order }
+    else if order == 0u64 { first }
+    else { order - 1u64 }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn fuel_at(w: TcWorld, cat: TcCatalog, src: BlockCoord, grade: u8, wall_index: u64) -> Option<FuelOffer> {
     let .Some(si) = w.find(src) else { return .None }
     if w.nodes[si].kind == .Heater {
         // Existing saves may still have an ignited item in the heater.
@@ -60,27 +71,71 @@ priv fn fuel_at(w: TcWorld, cat: TcCatalog, src: BlockCoord, grade: u8) -> Optio
         }
         let burn = cat.fuels.lookup(0u64)?
         burn.duration = duration
-        return .Some(FuelOffer { source: si, burn })
+        return .Some(FuelOffer { source: si, wall_index, burn })
     }
     if w.nodes[si].kind != .Tank || !w.nodes[si].is_fuel_tank { return .None }
     let fuel = w.nodes[si].tank.bottom()
     let .Some(recipe) = cat.find_fuel(fuel.fluid_hash) else { return .None }
     if fuel.amount < recipe.amount { return .None }
-    .Some(FuelOffer { source: si, burn: cat.metallurgy.adjust_fuel(grade, recipe) })
+    .Some(FuelOffer { source: si, wall_index, burn: cat.metallurgy.adjust_fuel(grade, recipe) })
 }
 
 // The controller, experimental alloy quote and gauge share fuel priority.
 @budget(max_heap_allocs: 0)
 priv fn available_fuel_source(w: TcWorld, cat: TcCatalog, ni: u64) -> Option<FuelOffer> {
     let kind = w.nodes[ni].kind
-    if kind == .Melter || kind == .Alloyer { return fuel_at(w, cat, w.nodes[ni].pos.step(0u8), 0u8) }
-    let count = std.num.min(w.nodes[ni].fuel_tank_count.to_u64(), 16u64)
+    if kind == .Melter || kind == .Alloyer { return fuel_at(w, cat, w.nodes[ni].pos.step(0u8), 0u8, 0u64) }
+    if !w.nodes[ni].in_structure || w.nodes[ni].shape.dirty { return .None }
     let i = 0u64
-    while i < count {
-        if fuel_at(w, cat, w.nodes[ni].fuel_tanks[i], w.nodes[ni].shape.quality) is .Some(offer) { return .Some(offer) }
+    while i < w.nodes[ni].fuel_tanks.len() {
+        let slot = wall_fuel_index(w.nodes[ni], i)
+        if fuel_at(w, cat, w.nodes[ni].fuel_tanks[slot], w.nodes[ni].shape.quality, slot) is .Some(offer)
+            && w.nodes[offer.source].kind == .Tank { return .Some(offer) }
         i += 1u64
     }
     .None
+}
+
+@derive(Copy, Eq)
+priv struct WallGauge {
+    source: u64
+    fluid: FluidStack
+    capacity: i64
+    temperature: i32
+}
+
+// The meter sums matching fluid and compatible empty space. The cost of one
+// charge must still be available in a single physical tank.
+@budget(max_heap_allocs: 0)
+priv fn wall_gauge(w: TcWorld, cat: TcCatalog, ni: u64) -> Option<WallGauge> {
+    if !w.nodes[ni].in_structure || w.nodes[ni].shape.dirty { return .None }
+    let primary: Option<u64> = .None
+    let selected = 0u64
+    let temperature = 0i32
+    if available_fuel_source(w, cat, ni) is .Some(offer) {
+        primary = .Some(offer.source)
+        selected = offer.burn.fluid_hash
+        temperature = offer.burn.temp_c
+    }
+    let capacity = 0i64
+    let amount = 0i64
+    let i = 0u64
+    while i < w.nodes[ni].fuel_tanks.len() {
+        let slot = wall_fuel_index(w.nodes[ni], i)
+        i += 1u64
+        let .Some(fi) = w.find(w.nodes[ni].fuel_tanks[slot]) else { continue }
+        if w.nodes[fi].kind != .Tank { continue }
+        let layer = w.nodes[fi].tank.bottom()
+        if primary.is_none() { primary = .Some(fi) }
+        if !layer.is_empty() {
+            if selected == 0u64 { selected = layer.fluid_hash; primary = .Some(fi) }
+            if layer.fluid_hash != selected { continue }
+            amount += layer.amount
+        }
+        capacity += w.nodes[fi].tank.capacity
+    }
+    let source = primary?
+    .Some(WallGauge { source, fluid: FluidStack.new(selected, amount), capacity, temperature })
 }
 
 @budget(max_heap_allocs: 0)
@@ -98,6 +153,7 @@ priv fn start_burn(mut w: TcWorld, ni: u64, offer: FuelOffer) -> bool {
         w.nodes[si].active = true
     } else {
         if w.nodes[si].tank.drain(burn.fluid_hash, burn.amount, false).amount != burn.amount { return false }
+        w.nodes[ni].fuel_selected = offer.wall_index
     }
     w.nodes[si].state_dirty = true
     w.nodes[ni].fuel_ticks = burn.duration
@@ -262,6 +318,12 @@ priv fn needs_burn(mut w: TcWorld, cat: TcCatalog, ni: u64, temp: i32) -> bool {
 }
 
 @budget(max_heap_allocs: 0)
+priv fn has_melting_inputs(node: TcNode) -> bool {
+    for item in node.items.view_of() { if !item.is_empty() { return true } }
+    false
+}
+
+@budget(max_heap_allocs: 0)
 priv fn pulse_heat(mut w: TcWorld, cat: TcCatalog, cfg: TcConfig, ni: u64, tick: u64) {
     let phase = tick % 4u64
     let kind = w.nodes[ni].kind
@@ -277,7 +339,8 @@ priv fn pulse_heat(mut w: TcWorld, cat: TcCatalog, cfg: TcConfig, ni: u64, tick:
         }
     }
     let formed = w.nodes[ni].in_structure && w.nodes[ni].tank.total_mb() <= w.nodes[ni].tank.capacity
-    if phase == 0u64 && formed && w.nodes[ni].fuel_ticks <= 0i32 {
+    if phase == 0u64 && formed && w.nodes[ni].fuel_ticks <= 0i32
+        && (small || (kind == .Smeltery && w.nodes[ni].tank.count >= 2u8) || has_melting_inputs(w.nodes[ni])) {
         let offer = available_fuel_source(w, cat, ni)
         let temp = if offer is .Some(found) { found.burn.temp_c } else { 0i32 }
         if needs_burn(mut w, cat, ni, temp) && offer is .Some(charge) { let _ = start_burn(mut w, ni, charge) }

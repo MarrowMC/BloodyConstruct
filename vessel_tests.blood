@@ -20,9 +20,7 @@ priv fn vessel_fixture() needs { marrow.WorldWrite } {
     marrow.WorldWrite.set_block(0i32, 7i32, 64i32, 4i32, 903u32)
 }
 
-test "Connected smeltery preserves contents and excludes a cutout" {
-    let sim = marrow.sim_new()
-    defer marrow.sim_close(move sim)
+priv fn register_survey_blocks(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>) {
     let boxes: [f32; 6] = [0.0f32, 0.0f32, 0.0f32, 1.0f32, 1.0f32, 1.0f32]
     marrow.sim_set_chunk_loaded(sim, 0i32, 0i32, 0i32, true)
     marrow.sim_register_block_state(sim, 900u32, "tconstruct:seared_bricks", true, 0u32, 2.0f32, boxes)
@@ -33,6 +31,12 @@ test "Connected smeltery preserves contents and excludes a cutout" {
     marrow.sim_register_block_state(sim, 904u32, "tconstruct:seared_fancy_bricks", true, 0u32, 2.0f32, boxes)
     marrow.sim_register_block_state(sim, 905u32, "tconstruct:seared_fuel_gauge", true, 0u32, 2.0f32, boxes)
     marrow.sim_register_block_state(sim, 906u32, "minecraft:dirt", true, 0u32, 2.0f32, boxes)
+}
+
+test "Connected smeltery preserves contents and excludes a cutout" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    register_survey_blocks(sim)
     provide { marrow.SimHost(sim) } {
         vessel_fixture()
         let state = TcLiveState.new_boxed()
@@ -157,8 +161,8 @@ test "A direct pour preserves quality and an iron head remelts without an ore bo
         let furnace = TcNode.new(pos, tc_hash("smeltery_controller"), .Smeltery, 2u8, CAP_SMELTERY_PER_BLOCK, false, false)
         furnace.in_structure = true
         furnace.shape.quality = 2u8
-        furnace.fuel_tanks[0u64] = pos.step(4u8)
-        furnace.fuel_tank_count = 1u8
+        furnace.shape.dirty = false
+        furnace.fuel_tanks.push(pos.step(4u8))
         let _ = resize_melting_slots(mut furnace, 1u32)
         assert furnace.tank.fill(iron, 180i64, false) == 180i64
         let fi = w.put(move furnace)
@@ -421,4 +425,68 @@ test "MultiTank quotes the final free space without opening another layer or los
     assert tank.drain(layer - 1u64, 10i64, false).amount == 7i64
     assert tank.drain(0u64, 3i64, false) == FluidStack.new(1u64, 3i64)
     assert tank.total_mb() == tank.capacity && tank.bottom() == FluidStack.new(2u64, 3i64)
+}
+
+priv fn wall_offer(st: TcLiveState, ni: u64) -> Option<FuelOffer> {
+    available_fuel_source(st.world, st.cat, ni)
+}
+
+priv fn wall_payment(mut st: TcLiveState, ni: u64) -> bool {
+    ensure_node_fuel(mut st.world, st.cat, ni)
+}
+
+test "Wall fuel surveys every gauge and preserves the selected tank across reload and a missing chunk" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    register_survey_blocks(sim)
+    marrow.sim_set_chunk_loaded(sim, 0i32, 1i32, 0i32, true)
+    provide { marrow.SimHost(sim) } {
+        let ctrl = BlockCoord.new(0i32, 15i32, 64i32, 4i32)
+        marrow.WorldWrite.fill_box(0i32, 15i32, 63i32, 5i32, 17i32, 63i32, 7i32, 904u32)
+        for z in [4i32, 8i32] { marrow.WorldWrite.fill_box(0i32, 15i32, 64i32, z, 17i32, 65i32, z, 902u32) }
+        for x in [14i32, 18i32] { marrow.WorldWrite.fill_box(0i32, x, 64i32, 5i32, x, 65i32, 7i32, 902u32) }
+        marrow.WorldWrite.set_block(ctrl.dim, ctrl.x, ctrl.y, ctrl.z, 901u32)
+        let state = TcLiveState.new_boxed()
+        let v = std.Box.view_of_mut<TcLiveState>(mut state)
+        let node = TcNode.new(ctrl, tc_hash("smeltery_controller"), .Smeltery, 2u8, 0i64, false, false)
+        let ni = v[0u64].world.put(move node)
+        assert refresh_multiblocks(mut v[0u64]) == 1u64
+        assert v[0u64].world.nodes[ni].fuel_tanks.len() == 23u64
+        let first = v[0u64].world.nodes[ni].fuel_tanks[0u64]
+        let last = v[0u64].world.nodes[ni].fuel_tanks[22u64]
+        assert v[0u64].world.nodes[ni].shape.quality == 1u8
+        marrow.WorldWrite.set_block(last.dim, last.x, last.y, last.z, 905u32)
+        assert refresh_multiblocks(mut v[0u64]) == 1u64
+        assert v[0u64].world.nodes[ni].shape.quality == 2u8
+        let .Some(fi) = v[0u64].world.find(first) else { assert false; return }
+        let .Some(li) = v[0u64].world.find(last) else { assert false; return }
+        let lava = full_hash("minecraft:lava")
+        assert vessel_fill(mut v[0u64], last, lava, 150i64) == 150i64
+        assert wall_payment(mut v[0u64], ni)
+        assert v[0u64].world.nodes[li].tank.total_mb() == 100i64
+        assert v[0u64].world.nodes[ni].fuel_selected == 22u64
+        let heat = v[0u64].world.nodes[ni].fuel_ticks
+        assert heat > 0i32 && vessel_fill(mut v[0u64], first, lava, 100i64) == 100i64
+        let blob = encode_world_save(v[0u64].world, Vec.new<(u32, Vec<u8>)>())
+        let .Some(save) = decode_world_save(blob.view_of()) else { assert false; return }
+        v[0u64].world = save.world
+        assert wall_offer(v[0u64], ni).is_none()
+        assert refresh_multiblocks(mut v[0u64]) == 1u64
+        assert v[0u64].world.nodes[ni].fuel_tanks.len() == 23u64
+        assert v[0u64].world.nodes[ni].fuel_ticks == heat
+        let .Some(resumed) = wall_offer(v[0u64], ni) else { assert false; return }
+        assert resumed.source == li
+        assert world_fluid_drain(mut v[0u64].world, last, lava, 100i64, false).amount == 100i64
+        let .Some(next) = wall_offer(v[0u64], ni) else { assert false; return }
+        assert next.source == fi
+        marrow.sim_set_chunk_loaded(sim, 0i32, 1i32, 0i32, false)
+        assert refresh_multiblocks(mut v[0u64]) == 1u64
+        assert v[0u64].world.nodes[ni].mb_error == 6u8 && v[0u64].world.nodes[ni].fuel_tanks.is_empty()
+        assert wall_offer(v[0u64], ni).is_none()
+        assert v[0u64].world.nodes[fi].tank.total_mb() == 100i64
+        marrow.sim_set_chunk_loaded(sim, 0i32, 1i32, 0i32, true)
+        assert refresh_multiblocks(mut v[0u64]) == 1u64
+        assert v[0u64].world.nodes[ni].fuel_tanks.len() == 23u64
+        assert v[0u64].world.nodes[ni].fuel_ticks == heat
+    }
 }

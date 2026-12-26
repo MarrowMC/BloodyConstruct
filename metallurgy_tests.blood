@@ -5,8 +5,7 @@ priv fn trial_chamber(mut w: TcWorld) -> u64 {
     let n = TcNode.new(pos, tc_hash("smeltery_controller"), .Smeltery, 2u8, CAP_SMELTERY_PER_BLOCK, false, false)
     n.in_structure = true
     n.shape.dirty = false
-    n.fuel_tanks[0u64] = pos.step(4u8)
-    n.fuel_tank_count = 1u8
+    n.fuel_tanks.push(pos.step(4u8))
     assert n.tank.fill(tc_hash("molten_iron"), 120i64, false) == 120i64
     assert n.tank.fill(tc_hash("molten_copper"), 60i64, false) == 60i64
     let tank = TcNode.new(pos.step(4u8), tc_hash("seared_fuel_tank"), .Tank, 2u8, CAP_FUEL_TANK, false, true)
@@ -15,14 +14,18 @@ priv fn trial_chamber(mut w: TcWorld) -> u64 {
     w.put(move n)
 }
 
+priv fn trial_recipe(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>) {
+    let path = "arc:bloodyconstruct/metallurgy/blend.json"
+    marrow.sim_push_data_resource(sim, marrow.DATA_DOMAIN_SERVER, path,
+        "{\"type\":\"experiment\",\"id\":\"arc:blend\",\"temperature\":850,\"output\":\"tconstruct:molten_bronze\",\"min_batch\":90,\"max_batch\":360,\"inputs\":{\"tconstruct:molten_iron\":[55,80],\"tconstruct:molten_copper\":[20,45]}}")
+}
+
 test "Experimental alloys require explicit policy, exact components and the reviewed proportions" {
     let sim = marrow.sim_new()
     defer marrow.sim_close(move sim)
     let w = TcWorld.new()
     let ni = trial_chamber(mut w)
-    let path = "arc:bloodyconstruct/metallurgy/blend.json"
-    marrow.sim_push_data_resource(sim, marrow.DATA_DOMAIN_SERVER, path,
-        "{\"type\":\"experiment\",\"id\":\"arc:blend\",\"temperature\":850,\"output\":\"tconstruct:molten_bronze\",\"min_batch\":90,\"max_batch\":360,\"inputs\":{\"tconstruct:molten_iron\":[55,80],\"tconstruct:molten_copper\":[20,45]}}")
+    trial_recipe(sim)
     provide { marrow.SimHost(sim) } {
         let .Ok(disabled) = load_material_catalog() else { assert false; return }
         assert !disabled.metallurgy.experiments
@@ -106,5 +109,67 @@ test "Authored reactions share the exact tank simulation and reject invalid pack
             "{\"type\":\"alloy\",\"id\":\"arc:test_blend\",\"temperature\":800,\"output\":\"tconstruct:molten_bronze\",\"amount\":100,\"inputs\":{\"tconstruct:molten_iron\":60,\"tconstruct:molten_copper\":30}}")
         assert load_material_catalog() is .Err(_)
         assert next_reaction(cat, w.nodes[ni].tank, 1000i32) == .Some(recipe)
+    }
+}
+
+test "Wall fuel remote workshop quotes one payable tank and refuses a stale experimental alloy" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    trial_recipe(sim)
+    marrow.sim_push_data_resource(sim, marrow.DATA_DOMAIN_SERVER, "arc:bloodyconstruct/metallurgy/policy.json",
+        "{\"type\":\"policy\",\"experiments\":true}")
+    provide { marrow.SimHost(sim) } {
+        let server = TcLiveState.new_boxed()
+        let s = std.Box.view_of_mut<TcLiveState>(mut server)
+        let client = TcLiveState.new_boxed()
+        let c = std.Box.view_of_mut<TcLiveState>(mut client)
+        let .Ok(live_cat) = load_material_catalog() else { assert false; return }
+        let .Ok(screen_cat) = load_material_catalog() else { assert false; return }
+        s[0u64].cat = move live_cat
+        c[0u64].cat = move screen_cat
+        watch_vessels(mut s[0u64].world)
+        let ni = trial_chamber(mut s[0u64].world)
+        let at = s[0u64].world.nodes[ni].pos
+        let lava = full_hash("minecraft:lava")
+        let water = full_hash("minecraft:water")
+        assert s[0u64].world.nodes[0u64].tank.drain(lava, 975i64, false).amount == 975i64
+        let last = 0u64
+        let i = 1i32
+        while i <= 16i32 {
+            let p = at.offset(1i32, i, 0i32)
+            let tank = TcNode.new(p, tc_hash("seared_fuel_tank"), .Tank, 2u8, CAP_FUEL_TANK, false, true)
+            if i == 1i32 { assert tank.tank.fill(water, 700i64, false) == 700i64 }
+            if i == 16i32 { assert tank.tank.fill(lava, 25i64, false) == 25i64 }
+            s[0u64].world.nodes[ni].fuel_tanks.push(p)
+            last = s[0u64].world.put(move tank)
+            i += 1i32
+        }
+        open_node_screen(mut s[0u64], 1u32, at)
+        c[0u64].link.ticket = 4u32
+        let partial = workshop_frame(s[0u64], ni, 4u32)
+        assert apply_workshop_frame(mut c[0u64], partial.view_of())
+        assert c[0u64].link.view.nodes.len() == 2u64
+        assert c[0u64].link.view.nodes[1u64].tank.capacity == 16i64 * CAP_FUEL_TANK
+        assert c[0u64].link.view.nodes[1u64].tank.bottom() == FluidStack.new(lava, 50i64)
+        assert quote_experiment(c[0u64].link.view, c[0u64].cat, 0u64).is_none()
+        assert s[0u64].world.nodes[last].tank.fill(lava, 25i64, false) == 25i64
+        let ready = workshop_frame(s[0u64], ni, c[0u64].link.ticket)
+        assert apply_workshop_frame(mut c[0u64], ready.view_of())
+        let .Some(quote) = quote_experiment(c[0u64].link.view, c[0u64].cat, 0u64) else { assert false; return }
+        assert quote.charge == FluidStack.new(lava, 50i64)
+        let sid = c[0u64].screen.session_id
+        invalidate_vessels(mut s[0u64].world, at)
+        let stale = workshop_frame(s[0u64], ni, c[0u64].link.ticket)
+        assert apply_workshop_frame(mut c[0u64], stale.view_of())
+        assert quote_experiment(c[0u64].link.view, c[0u64].cat, 0u64).is_none()
+        handle_c2s(mut s[0u64], 1u32, .ExperimentAlloy { session_id: sid, quote })
+        assert s[0u64].world.nodes[last].tank.total_mb() == 50i64
+        assert s[0u64].world.nodes[ni].tank.count == 2u8
+        s[0u64].world.nodes[ni].shape.dirty = false
+        handle_c2s(mut s[0u64], 1u32, .ExperimentAlloy { session_id: sid, quote })
+        assert s[0u64].world.nodes[last].tank.total_mb() == 0i64
+        assert s[0u64].world.nodes[0u64].tank.total_mb() == 25i64
+        assert s[0u64].world.nodes[ni].tank.bottom() == FluidStack.new(tc_hash("molten_bronze"), 180i64)
     }
 }
