@@ -379,21 +379,25 @@ priv fn mining_gap_clear(cut: MiningCut, face: u8) -> bool needs { marrow.WorldR
     true
 }
 
+priv struct HarvestedArea {
+    count: i32
+    done: [bool; 76]
+}
+
 /// Commit only the server's own selection. Synchronous removal must succeed
 /// before submitting explicit-state loot. A failed link stops its descendants.
-priv fn harvest_area(mut w: TcWorld, area: MiningArea) -> i32 needs { marrow.WorldRead, marrow.WorldWrite, marrow.Core } {
+priv fn harvest_area(mut w: TcWorld, area: MiningArea) -> HarvestedArea needs { marrow.WorldRead, marrow.WorldWrite, marrow.Core } {
     let strike = area.strike
-    if !strike.server { return 0i32 }
-    let done = [false; 76]
-    done[0u64] = true
-    let total = 0i32
+    let out = HarvestedArea { count: 0i32, done: [false; 76] }
+    if !strike.server { return out }
+    out.done[0u64] = true
     let i = 1u64
     while i < area.count {
         let index = i
         let cut = area.cuts[i]
         i += 1u64
         let p = cut.pos
-        if !done[cut.parent.to_u64()] || !mining_loaded(p) || marrow.WorldRead.get_block(p.dim, p.x, p.y, p.z) != cut.state { continue }
+        if !out.done[cut.parent.to_u64()] || !mining_loaded(p) || marrow.WorldRead.get_block(p.dim, p.x, p.y, p.z) != cut.state { continue }
         if cut.gap != 0u8 && !mining_gap_clear(cut, area.face) { continue }
         if mining_candidate(w, strike, p, cut.state, area.cuts[0u64].hardness, cut.parent.to_u64()).is_none() { continue }
         let updates = marrow.SET_BLOCK_UPDATE_CLIENTS | marrow.SET_BLOCK_UPDATE_NEIGHBORS
@@ -408,17 +412,19 @@ priv fn harvest_area(mut w: TcWorld, area: MiningArea) -> i32 needs { marrow.Wor
             }
         }
         invalidate_vessels(mut w, p)
-        done[index] = true
-        total += 1i32
+        out.done[index] = true
+        out.count += 1i32
     }
-    total
+    out
 }
 
 priv fn mine_secondary(mut st: TcLiveState, ev: marrow.EventContext, pos: BlockCoord, sel: u32, ti: u16, td: ToolData) -> i32 needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Data } {
     let creative = (ev.flags & HK_CREATIVE) != 0u32
-    if (ev.flags & HK_SNEAK) != 0u32 || (!creative && !marrow.event_can_harvest(ev)) { return 0i32 }
-    let .Some(strike) = mining_strike(st.cat, ti, td, ev.player_id, sel, true) else { return 0i32 }
-    if strike.creative != creative { return 0i32 }
+    if !creative && !marrow.event_can_harvest(ev) { return 0i32 }
+    let exchange = tool_mod_level(st.cat, ti, td, find_mod_or_none(st.cat.mod_by_hash, "exchanging")) > 0u8
+    let strike_opt: Option<MiningStrike> = if (ev.flags & HK_SNEAK) == 0u32 { mining_strike(st.cat, ti, td, ev.player_id, sel, true) }
+        else { .None }
+    if !exchange && strike_opt.is_none() { return 0i32 }
     let face = ev.face
     // The block break event can carry a zero face. Prefer a ray on the same block.
     if mining_aim(ev.player_id, ev.dim) is .Some(hit) {
@@ -431,9 +437,22 @@ priv fn mine_secondary(mut st: TcLiveState, ev: marrow.EventContext, pos: BlockC
     if ev.block_hash != 0u64 {
         if state_block_hash(state) != ev.block_hash { return 0i32 }
     } else if ev.block_state_id != state { return 0i32 }
+    if state == 0u32 || state == marrow.BLOCK_UNLOADED { return 0i32 }
+    let tool = st.cat.tools[ti.to_u64()].item_hash
+    let queued = exchange && begin_exchange(mut st, ev, pos, sel.to_u16(), tool, face, creative)
+    let .Some(strike) = strike_opt else { return 0i32 }
+    if strike.creative != creative { return 0i32 }
     let .Some(area) = select_mining_area(st.world, strike, pos, state, face) else { return 0i32 }
     st.in_aoe = true
-    let n = harvest_area(mut st.world, area)
+    let result = harvest_area(mut st.world, area)
     st.in_aoe = false
-    n
+    if queued {
+        let batch = st.exchanges.len() - 1u64
+        let i = 1u64
+        while i < area.count {
+            if result.done[i] { st.exchanges[batch].targets.push(area.cuts[i].pos) }
+            i += 1u64
+        }
+    }
+    result.count
 }

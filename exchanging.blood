@@ -1,0 +1,84 @@
+namespace tinkersconstruct
+
+/// The break hook precedes removal. Keep only intent until the server can
+/// evaluate real placement against empty cells. Nothing is debited at break.
+priv struct PendingExchange {
+    priv pid: u32
+    priv slot: u16
+    priv tool: u64
+    priv stock: TcStack
+    priv creative: bool
+    priv face: u8
+    priv targets: Vec<BlockCoord>
+}
+
+priv fn begin_exchange(
+    mut st: TcLiveState, ev: marrow.EventContext, pos: BlockCoord, slot: u16,
+    tool: u64, face: u8, creative: bool
+) -> bool needs { marrow.WorldRead } {
+    let pid = ev.player_id
+    if face > 5u8 || st.exchanges.len() >= 128u64 || (ev.flags & marrow.EV_FLAG_COMMITTED) != 0u32 { return false }
+    let held = sh_to_stack(st.cat, marrow.WorldRead.player_slot_get(pid, slot))
+    if held.item_hash != tool || held.count != 1i32 || !block_hand_access(st, ev, slot, held, pos) { return false }
+    let raw = marrow.WorldRead.player_slot_get(pid, HK_OFFHAND_SLOT)
+    // The native place call takes an item ID, with no stack components.
+    if raw.aux_val != 0u64 || raw.amount <= 0i64 || raw.amount > 99i64 { return false }
+    let stock = sh_to_stack(st.cat, raw)
+    if stock.is_empty() || !current_hand(st, pid, HK_OFFHAND_SLOT, stock)
+        || marrow.WorldRead.item_to_block(stock.item_hash).is_none() || classify_node_block(stock.item_hash).is_some() {
+        return false
+    }
+    st.exchanges.push(PendingExchange { pid, slot, tool, stock, creative, face: dir_opposite(face), targets: [pos] })
+    true
+}
+
+priv fn place_exchange(mut st: TcLiveState, batch: PendingExchange) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let pid = batch.pid
+    if pid == 0u32 || st.save_blocked || !in_reach(pid, batch.targets[0u64]) { return }
+    let .Some(v) = marrow.WorldRead.player_vitals(pid) else { return }
+    let expected = if batch.creative { marrow.GAME_MODE_CREATIVE } else { marrow.GAME_MODE_SURVIVAL }
+    if v.game_mode != expected || (v.flags & marrow.PLAYER_FLAG_DEAD) != 0u32 { return }
+    if marrow.WorldRead.player_selected_slot(pid.to_u64()) != batch.slot.to_u32() { return }
+    let main = marrow.WorldRead.player_slot_get(pid, batch.slot)
+    if main.key.bits != batch.tool || main.amount != 1i64 { return }
+    let raw = marrow.WorldRead.player_slot_get(pid, HK_OFFHAND_SLOT)
+    let stock = batch.stock
+    if raw.key.bits != stock.item_hash || raw.aux_val != 0u64 || raw.amount != stock.count.to_i64() { return }
+
+    let i = 0u64
+    while i < batch.targets.len() && !stock.is_empty() {
+        let p = batch.targets[i]
+        i += 1u64
+        if !mining_loaded(p) || st.world.find(p).is_some() || marrow.WorldRead.get_block(p.dim, p.x, p.y, p.z) != 0u32 { continue }
+        if !marrow.WorldRead.player_may_interact(pid, p.dim, p.x, p.y, p.z) { continue }
+        let .Some(state) = marrow.WorldRead.block_placement_state(
+            pid, p.dim, p.x, p.y, p.z, batch.face, 0.5f32, 0.5f32, 0.5f32, stock.item_hash
+        ) else { continue }
+        if state == 0u32 || state == marrow.BLOCK_UNLOADED { continue }
+        if !reserve_items(mut st, pid, HK_OFFHAND_SLOT, stock, 1i32, batch.creative) { break }
+        if !marrow.WorldWrite.place_block_as(pid, p.dim, p.x, p.y, p.z, state, stock.item_hash) {
+            refund_items(mut st, pid, HK_OFFHAND_SLOT, stock, 1i32, batch.creative)
+            break
+        }
+        if !batch.creative { stock = stock.with_count(stock.count - 1i32) }
+        invalidate_vessels(mut st.world, p)
+    }
+}
+
+priv fn finish_exchanges(mut st: TcLiveState) needs { marrow.WorldRead, marrow.WorldWrite } {
+    if st.exchanges.is_empty() { return }
+    let batches: Vec<PendingExchange> = std.mem.take(mut st.exchanges)
+    let i = 0u64
+    while i < batches.len() {
+        place_exchange(mut st, batches[i])
+        i += 1u64
+    }
+}
+
+priv fn discard_exchanges(mut st: TcLiveState, pid: u32) {
+    let i = 0u64
+    while i < st.exchanges.len() {
+        if st.exchanges[i].pid == pid { st.exchanges[i].pid = 0u32 }
+        i += 1u64
+    }
+}
