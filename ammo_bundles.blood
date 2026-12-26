@@ -1,13 +1,14 @@
 namespace tinkersconstruct
 
-// The carrier and its tool record must agree on the projectile family.
-// Only a bound record uses the primary bar for paid shots.
+// A crafted carrier and its tool record must agree on the projectile family.
 priv struct AmmoBundle {
     ti: u16
     td: ToolData
     shots: i32
     capacity: i32
 }
+
+priv const GLASS_ARROWS: i32 = 100i32
 
 @budget(max_heap_allocs: 0)
 priv fn bundle_identity(item: u64) -> Option<(u64, ToolRecord)> {
@@ -36,6 +37,28 @@ priv fn dry_projectile(cat: TcCatalog, mid: u32) -> bool needs { marrow.WorldRea
     fluid.is_empty()
 }
 
+priv fn shot_bar(meta: u32) -> Option<(i32, i32)> needs { marrow.WorldRead } {
+    let bytes = [0u8; 4]
+    if marrow.WorldRead.component_read(meta, component.component_key_hash(KEY_BAR_VAL), mut bytes) != 4i64 { return .None }
+    let paid = wire.get_u32_le(bytes, 0u64)
+    if marrow.WorldRead.component_read(meta, component.component_key_hash(KEY_BAR_MAX), mut bytes) != 4i64 { return .None }
+    let saved = wire.get_u32_le(bytes, 0u64)
+    if saved == 0u32 || saved > 100_000u32 || paid > saved { return .None }
+    .Some((paid.to_i32(), saved.to_i32()))
+}
+
+// GTNH's creative Glass Arrows have a fixed supply and no modular parts.
+// Only an untouched item starts full. A partial bar cannot reset the count.
+priv fn glass_shots(cat: TcCatalog, stack: TcStack) -> Option<i32> needs { marrow.WorldRead } {
+    if stack.item_hash != tc_hash("glass_arrow_bundle") || stack.count != 1i32 { return .None }
+    if stack.meta_id == 0u32 { return .Some(GLASS_ARROWS) }
+    if !dry_projectile(cat, stack.meta_id) { return .None }
+    let probe: [u8; 0] = []
+    if marrow.WorldRead.component_read(stack.meta_id, cat.k_tool, mut probe) != -1i64 { return .None }
+    let .Some((shots, capacity)) = shot_bar(stack.meta_id) else { return .None }
+    if capacity == GLASS_ARROWS { .Some(shots) } else { .None }
+}
+
 priv fn load_bundle(cat: TcCatalog, stack: TcStack) -> Option<AmmoBundle> needs { marrow.WorldRead } {
     if stack.count != 1i32 || stack.meta_id == 0u32 || stack.meta_id == META_INVALID { return .None }
     let item = bundle_projectile(stack.item_hash)
@@ -44,31 +67,46 @@ priv fn load_bundle(cat: TcCatalog, stack: TcStack) -> Option<AmmoBundle> needs 
     let td = read_tool_record(cat, ti, stack.meta_id, kind)
     if td.broken || td.damage != 0i32 || !dry_projectile(cat, stack.meta_id) { return .None }
     let .Some(cap) = ammo_capacity(cat, ti.to_u64(), td) else { return .None }
-    let bytes = [0u8; 4]
-    if marrow.WorldRead.component_read(stack.meta_id, component.component_key_hash(KEY_BAR_VAL), mut bytes) != 4i64 { return .None }
-    let paid = wire.get_u32_le(bytes, 0u64)
-    if marrow.WorldRead.component_read(stack.meta_id, component.component_key_hash(KEY_BAR_MAX), mut bytes) != 4i64 { return .None }
-    let saved = wire.get_u32_le(bytes, 0u64)
-    if saved == 0u32 || saved > 100_000u32 || paid > saved { return .None }
+    let .Some((shots, _)) = shot_bar(stack.meta_id) else { return .None }
     // A lower pack limit blocks refills until the surplus has been fired.
     // A higher limit never creates free ammunition.
-    .Some(AmmoBundle { ti, td, shots: paid.to_i32(), capacity: cap.shots })
+    .Some(AmmoBundle { ti, td, shots, capacity: cap.shots })
+}
+
+priv fn ammo_tooltip(cat: TcCatalog, ctx: marrow.TooltipContext) -> bool needs { marrow.WorldRead, marrow.Ui } {
+    let glass = ctx.item_hash == tc_hash("glass_arrow_bundle")
+    if !glass && bundle_projectile(ctx.item_hash) == 0u64 { return false }
+    let carrier = TcStack.new(ctx.item_hash, ctx.meta_id, 1u16, 1i32)
+    let (shots, capacity, name) = if glass {
+        let .Some(count) = glass_shots(cat, carrier) else { return true }
+        (count, GLASS_ARROWS, "".clone())
+    } else {
+        let .Some(bundle) = load_bundle(cat, carrier) else { return true }
+        (bundle.shots, bundle.capacity, tool_display_name(cat, bundle.ti, bundle.td))
+    }
+    let _ = marrow.Ui.tooltip_add_line("${shots} / ${capacity} shots", 0xFFCA70FFu32, marrow.TOOLTIP_STYLE_AFTER_TITLE)
+    if !name.is_empty() { let _ = marrow.Ui.tooltip_add_line(name, 0xBFC7D0FFu32, 0u8) }
+    true
 }
 
 priv fn write_bundle(meta: u32, mut patch: component.ComponentPatch, shots: i32, capacity: i32) -> u32 needs { marrow.WorldWrite } {
-    primary_bar(mut patch, shots, std.num.max(shots, capacity))
+    if shots < 0i32 || shots > capacity { return 0u32 }
+    primary_bar(mut patch, shots, capacity)
     let bytes = component.encode_patch(patch)
     if bytes.is_empty() { return 0u32 }
     let mid = marrow.WorldWrite.component_merge(meta, bytes.view_of())
     if mid == META_INVALID { 0u32 } else { mid }
 }
 
-// Firing and recovery change three scalars. The part record, external
-// components and material layers stay on the same physical carrier.
-priv fn set_bundle_count(cat: TcCatalog, bundle: AmmoBundle, count: i32) -> u32 needs { marrow.WorldWrite } {
-    if count < 0i32 || count > std.num.max(bundle.shots, bundle.capacity) || bundle.ti.to_u64() >= cat.tools.len() { return 0u32 }
+// Firing and recovery replace only the primary bar.
+priv fn replace_shot_bar(meta: u32, count: i32, capacity: i32) -> u32 needs { marrow.WorldWrite } {
     let patch = component.ComponentPatch.new()
-    write_bundle(bundle.td.source_meta, mut patch, count, bundle.capacity)
+    write_bundle(meta, mut patch, count, capacity)
+}
+
+priv fn set_bundle_count(cat: TcCatalog, bundle: AmmoBundle, count: i32) -> u32 needs { marrow.WorldWrite } {
+    if bundle.ti.to_u64() >= cat.tools.len() || count > std.num.max(bundle.shots, bundle.capacity) { return 0u32 }
+    replace_shot_bar(bundle.td.source_meta, count, std.num.max(count, bundle.capacity))
 }
 
 priv fn bind_bundle(cat: TcCatalog, ti: u16, td: ToolData, count: i32) -> u32 needs { marrow.WorldRead, marrow.WorldWrite } {

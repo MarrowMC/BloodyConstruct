@@ -38,6 +38,101 @@ priv fn launch_supply(cat: TcCatalog, family: str, shots: i32) -> TcStack needs 
     TcStack.new(bundle_hash(item), mid, 1u16, 1i32)
 }
 
+test "Ranged glass arrows spend one of a hundred shots only on a successful survival release" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        on_init()
+        defer reset_live_state()
+        let cat = TcCatalog.build()
+        let ev = armed_use(sim, cat, "shortbow")
+        let full = TcStack.new(tc_hash("glass_arrow_bundle"), 0u32, 1u16, 1i32)
+        assert glass_shots(cat, full) == .Some(100i32)
+        assert marrow.WorldWrite.set_player_slot(1u32, HK_OFFHAND_SLOT, stack_to_sh(full))
+        assert press_bow(sim, ev)
+        marrow.sim_set_faults(sim, marrow.SimFaultConfig.fail_after(marrow.SIM_FAULT_SET_PLAYER_SLOT, 1u16, 1u16))
+        assert release_bow(sim, ev, 12u32)
+        assert sh_to_stack(cat, marrow.WorldRead.player_slot_get(1u32, HK_OFFHAND_SLOT)) == full
+        assert marrow.WorldRead.player_slot_get(1u32, 0u16).aux_val == ev.meta_id.to_u64()
+        assert marrow.sim_dropped_items_ex(sim).is_empty()
+        assert release_bow(sim, ev, 12u32)
+        let paid = sh_to_stack(cat, marrow.WorldRead.player_slot_get(1u32, HK_OFFHAND_SLOT))
+        assert glass_shots(cat, paid) == .Some(99i32)
+        let ctx = marrow.tooltip_context_empty()
+        ctx.item_hash = paid.item_hash
+        ctx.meta_id = paid.meta_id
+        ctx.count = 1u32
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut state: marrow.SimState| {
+            marrow.sim_set_tooltip_context(mut state, .Some(ctx))
+        })
+        on_item_tooltip()
+        let creative = marrow.player_vitals_empty()
+        creative.health = 20.0f32
+        creative.game_mode = marrow.GAME_MODE_CREATIVE
+        marrow.sim_set_player_vitals(sim, 1u32, .Some(creative))
+        ev.meta_id = marrow.WorldRead.player_slot_get(1u32, 0u16).aux_val.to_u32()
+        assert release_bow(sim, ev, 12u32)
+        assert sh_to_stack(cat, marrow.WorldRead.player_slot_get(1u32, HK_OFFHAND_SLOT)) == paid
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut state: marrow.SimState| {
+            assert state.tooltip.lines.len() == 1u64 && state.tooltip.lines[0u64].text == "99 / 100 shots"
+            assert state.entity_combat.projectiles.len() == 2u64
+            for i in [0u64, 1u64] {
+                let shot = state.entity_combat.projectiles[i].spec
+                assert shot.item_hash == tc_hash("glass_arrow") && shot.entity_type_hash == shot.item_hash
+                assert shot.meta_id == 0u32 && shot.pickup_mode == marrow.PROJ_PICKUP_DISALLOWED
+                assert shot.base_damage == 10.0f32 && shot.inaccuracy > 2.9999f32 && shot.inaccuracy < 3.0f32
+            }
+        })
+    }
+}
+
+test "Ranged glass arrows reject foreign bars and yield to loose stock once empty" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    let glass = tc_hash("glass_arrow")
+    marrow.sim_add_tag(sim, full_hash("minecraft:arrows"), resource.key_from_bits(glass))
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        on_init()
+        defer reset_live_state()
+        let cat = TcCatalog.build()
+        let ev = armed_use(sim, cat, "longbow")
+        let .Some(ti) = cat.tool_by_hash.lookup(ev.item_hash) else { assert false; return }
+        let stats = compute_tool_stats(cat, ti, read_tool_meta(cat, ti, ev.meta_id))
+        let spread = 0.8f32 * (100i32 - stats.acc_x100).to_f32() / 25.0f32
+        let loose = TcStack.new(glass, 0u32, 64u16, 2i32)
+        assert marrow.WorldWrite.set_player_slot(1u32, 2u16, stack_to_sh(loose))
+        let carrier = TcStack.new(tc_hash("glass_arrow_bundle"), 0u32, 1u16, 1i32)
+        for mid in [replace_shot_bar(0u32, 1i32, 99i32), replace_shot_bar(ev.meta_id, 1i32, 100i32)] {
+            carrier.meta_id = mid
+            assert marrow.WorldWrite.set_player_slot(1u32, 1u16, stack_to_sh(carrier))
+            assert first_ammo(cat, 1u32, 0u16, false) is .Refuse
+        }
+        carrier.meta_id = replace_shot_bar(0u32, 1i32, 100i32)
+        assert marrow.WorldWrite.set_player_slot(1u32, 1u16, stack_to_sh(carrier))
+        assert release_bow(sim, ev, 20u32)
+        let empty = sh_to_stack(cat, marrow.WorldRead.player_slot_get(1u32, 1u16))
+        assert glass_shots(cat, empty) == .Some(0i32)
+        let slots = [TcStack.empty(); 6]
+        slots[0u64] = empty
+        slots[1u64] = loose
+        assert quote_bundle(cat, TcConfig.defaults(), slots, 3u64, 0u8).is_none()
+        ev.meta_id = marrow.WorldRead.player_slot_get(1u32, 0u16).aux_val.to_u32()
+        assert release_bow(sim, ev, 20u32)
+        assert sh_to_stack(cat, marrow.WorldRead.player_slot_get(1u32, 1u16)) == empty
+        assert marrow.WorldRead.player_slot_get(1u32, 2u16).amount == 1i64
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut state: marrow.SimState| {
+            assert state.entity_combat.projectiles.len() == 2u64
+            let shot = state.entity_combat.projectiles[0u64].spec
+            assert shot.inaccuracy - spread > 2.4999f32 && shot.inaccuracy - spread < 2.5f32
+            assert state.entity_combat.projectiles[1u64].spec.inaccuracy == shot.inaccuracy
+        })
+    }
+}
+
 test "Ranged bundle starts an offhand draw and spends the last arrow without losing its materials" {
     let sim = marrow.sim_new()
     defer marrow.sim_close(move sim)
