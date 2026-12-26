@@ -1,0 +1,110 @@
+namespace tinkersconstruct
+
+priv fn lightable_state(name: str) -> Option<u32> needs { marrow.WorldRead } {
+    if name.contains("waterlogged=true") { return .None }
+    let id = state_block_id(name)
+    if id != "minecraft:campfire" && id != "minecraft:soul_campfire" && id != "minecraft:candle"
+        && id != "minecraft:candle_cake" && !id.ends_with("_candle") && !id.ends_with("_candle_cake") { return .None }
+    let pos = try { name.find("lit=false")? } catch { NotFound { .. } => return .None }
+    marrow.WorldRead.block_state_id("${name[0u64..pos]}lit=true${name[pos + 9u64..name.len()]}")
+}
+
+priv fn supported_placement(p: BlockCoord, state: u32) -> bool needs { marrow.WorldRead } {
+    if state == 0u32 || state == marrow.BLOCK_UNLOADED { return false }
+    let mask = marrow.BLOCK_CHECK_LOADED | marrow.BLOCK_CHECK_IN_BOUNDS | marrow.BLOCK_CHECK_CAN_SURVIVE
+    (marrow.WorldRead.block_can_survive(p.dim, p.x, p.y, p.z, state) & mask) == mask
+}
+
+priv fn glow_target(p: BlockCoord, face: u8) -> Option<u32> needs { marrow.WorldRead } {
+    let step = 0u8
+    while step <= 6u8 {
+        let side = if step == 0u8 { dir_opposite(face) } else { step - 1u8 }
+        step += 1u8
+        if step > 1u8 && side == dir_opposite(face) { continue }
+        let support = p.step(side)
+        if !mining_loaded(support) { continue }
+        let sid = marrow.WorldRead.get_block(p.dim, support.x, support.y, support.z)
+        if sid == 0u32 || sid == marrow.BLOCK_UNLOADED { continue }
+        if marrow.WorldRead.block_state_id("tconstruct:glow[facing=${dir_name(side)}]") is .Some(glow) {
+            if supported_placement(p, glow) { return .Some(glow) }
+        }
+    }
+    .None
+}
+
+priv fn surface_fire(p: BlockCoord) -> Option<u32> needs { marrow.WorldRead } {
+    let floor = marrow.WorldRead.get_block(p.dim, p.x, p.y - 1i32, p.z)
+    if floor == marrow.BLOCK_UNLOADED { return .None }
+    let base = state_block_hash(floor)
+    let soul = base == full_hash("minecraft:soul_sand") || base == full_hash("minecraft:soul_soil")
+    let state = marrow.WorldRead.block_state_id(if soul { "minecraft:soul_fire" } else { "minecraft:fire" })?
+    if !supported_placement(p, state) { return .None }
+    .Some(state)
+}
+
+priv fn lighting_edit(st: TcLiveState, pid: u32, p: BlockCoord, face: u8, fire: bool) -> Option<FieldEdit> needs { marrow.WorldRead } {
+    if !mining_loaded(p) || !marrow.WorldRead.player_may_interact(pid, p.dim, p.x, p.y, p.z) { return .None }
+    let state = marrow.WorldRead.get_block(p.dim, p.x, p.y, p.z)
+    if state == 0u32 || state == marrow.BLOCK_UNLOADED { return .None }
+    if fire {
+        let name = state_name_of(state)
+        if lightable_state(name) is .Some(lit) {
+            if !supported_placement(p, lit) { return .None }
+            return .Some(FieldEdit { pos: p, before: state, after: lit, seed: 0u64 })
+        }
+        if state_block_id(name) == "minecraft:tnt" { return .None }
+    }
+    let to = p.step(face)
+    if !mining_loaded(to) || st.world.find(to).is_some() || marrow.WorldRead.get_block(to.dim, to.x, to.y, to.z) != 0u32 { return .None }
+    if !marrow.WorldRead.player_may_interact(pid, to.dim, to.x, to.y, to.z) { return .None }
+    let after = if fire { surface_fire(to)? } else { glow_target(to, face)? }
+    .Some(FieldEdit { pos: to, before: 0u32, after, seed: 0u64 })
+}
+
+priv fn try_light_block(
+    mut st: TcLiveState, ev: marrow.EventContext, pos: BlockCoord, slot: u16,
+    stack: TcStack, ti: u16, data: ToolData
+) -> bool needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite } {
+    let fire = tool_mod_level(st.cat, ti, data, st.cat.m_firestarter) > 0u8
+    if !fire && tool_mod_level(st.cat, ti, data, st.cat.m_glowing) == 0u8 { return false }
+    if stack.count != 1i32 || ev.face > 5u8 || !block_hand_access(st, ev, slot, stack, pos) { return false }
+    let pid = ev.player_id
+    let .Some(v) = marrow.WorldRead.player_vitals(pid) else { return false }
+    let creative = v.game_mode == marrow.GAME_MODE_CREATIVE
+    if creative != ((ev.flags & HK_CREATIVE) != 0u32) { return false }
+    let held = stack
+    let td = ToolData.clone_of(data)
+    let center = pos
+    let range = 0u8
+    if fire {
+        let primer = tool_mod_level(st.cat, ti, data, find_mod_or_none(st.cat.mod_by_hash, "fireprimer"))
+        let expanded = tool_mod_level(st.cat, ti, data, st.cat.m_expanded)
+        range = std.num.min(5u16, expanded.to_u16() + primer.to_u16()).to_u8()
+        let block = state_block_hash(marrow.WorldRead.get_block(pos.dim, pos.x, pos.y, pos.z))
+        if block == full_hash("minecraft:fire") || block == full_hash("minecraft:soul_fire") {
+            center = pos.step(dir_opposite(ev.face))
+        }
+    }
+    let wear = if fire { 1i32 } else { 5i32 }
+    let sound = if fire { "minecraft:item.flintandsteel.use" } else { "minecraft:block.wool.place" }
+    let used = false
+    let depth = 0i32
+    let radius = (range.to_i32() + 1i32) / 2i32
+    while depth <= radius && !td.broken {
+        let rows = mining_face(CIRCLE_VOLUME, range, depth)
+        let cursor = 0i32
+        while !td.broken {
+            let .Some(p) = next_field_cell(center, ev.face, rows, mut cursor) else { break }
+            let .Some(edit) = lighting_edit(st, pid, p, ev.face, fire) else { continue }
+            if !apply_field_edit(mut st, edit, pid, slot, ti, mut held, mut td, wear, !used, creative) { return used }
+            if !used {
+                used = true
+                if !creative { practice_use(mut st, pid) }
+            }
+            play_snd(edit.pos, sound, 1.0f32, 1.0f32)
+        }
+        center = center.step(dir_opposite(ev.face))
+        depth += 1i32
+    }
+    used
+}
