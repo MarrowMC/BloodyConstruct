@@ -1,0 +1,71 @@
+namespace tinkersconstruct
+
+@derive(Copy, Eq)
+pub enum HarvestSpill {
+    Amethyst
+    Quartz
+    Diamond
+    Emerald
+    Debris
+}
+
+@budget(max_heap_allocs: 0)
+pub fn HarvestSpill.unit(recipe: HarvestSpill) -> i64 {
+    if recipe == .Debris { MB_NUGGET } else { MB_GEM_SHARD }
+}
+
+// The fluid supplies the harvest tier. The loot table sees either an
+// empty tool or a stick with the recipe's enchantment. Nothing in either
+// hand contributes a tool type, component or additional enchantment.
+priv fn harvest_tool(recipe: HarvestSpill) -> Option<(u64, u32, u32)> needs { marrow.WorldWrite } {
+    let (id, level, flags) = match recipe {
+        .Diamond => ("minecraft:fortune", 3i32, 0u32),
+        .Emerald => ("minecraft:silk_touch", 1i32, marrow.ROLL_LOOT_FORCE_SILK_TOUCH),
+        _ => return .Some((0u64, 0u32, 0u32)),
+    }
+    let enchant = component.EnchantmentEntry { id: .Named(id), level }
+    let payload = component.encode_enchantments_payload([enchant])
+    if payload.is_empty() { return .None }
+    let patch = component.ComponentPatch.new()
+    patch.set_key(component.KEY_ENCHANTMENTS, payload.view_of())
+    let bytes = component.encode_patch_checked(patch)?
+    let meta = marrow.WorldWrite.component_merge(0u32, bytes.view_of())
+    if meta == 0u32 || meta == META_INVALID { return .None }
+    .Some((full_hash("minecraft:stick"), meta, flags))
+}
+
+priv fn harvest_face(mut st: TcLiveState, pid: u32, p: BlockCoord, state: u32, recipe: HarvestSpill, amount: i64)
+    -> bool needs { marrow.WorldRead, marrow.WorldWrite, marrow.Data } {
+    let (tier, hardness) = match recipe {
+        .Amethyst => ("minecraft:incorrect_for_stone_tool", 3.0f32),
+        .Quartz => ("minecraft:incorrect_for_iron_tool", 5.0f32),
+        .Emerald => ("minecraft:incorrect_for_iron_tool", 10.0f32),
+        .Diamond => ("minecraft:incorrect_for_diamond_tool", 10.0f32),
+        .Debris => ("minecraft:incorrect_for_netherite_tool", 50.0f32),
+    }
+    let .Some((hash, facts)) = spill_break_target(st, pid, p, state) else { return false }
+    if facts.hardness / hardness > amount.to_f32() / recipe.unit().to_f32()
+        || mining_membership(hash, tier) != .Some(false) { return false }
+    let .Some((item, meta, flags)) = harvest_tool(recipe) else { return false }
+
+    // Quote once, including components, and reserve enough delivery
+    // capacity before touching the block. An exactly full buffer might
+    // represent a truncated table and cannot be committed safely.
+    let drops = [marrow.loot_stack_empty(); 256]
+    let n = marrow.WorldWrite.roll_block_loot(p.dim, p.x, p.y, p.z, state, pid, item, meta, flags, mut drops).to_u64()
+    if n >= drops.len() || st.world.pending_drops.len() + n > TC_SAVE_MAX_DROPS.to_u64() { return false }
+    for drop in drops[0u64..n] {
+        if drop.item_hash == 0u64 || drop.meta_id == META_INVALID || drop.count == 0u32 || drop.count > 99u32 { return false }
+    }
+    let edit = FieldEdit { pos: p, before: state, after: 0u32, seed: 0u64 }
+    if !set_field(edit, false) { return false }
+    invalidate_vessels(mut st.world, p)
+    for drop in drops[0u64..n] {
+        let size = std.num.max(st.cat.max_stack_of(drop.item_hash), drop.count.to_u16())
+        let stack = TcStack.new(drop.item_hash, drop.meta_id, size, drop.count.to_i32())
+        drop_or_queue(mut st, p, stack)
+    }
+    let _ = marrow.WorldWrite.block_spawn_after_break(p.dim, p.x, p.y, p.z, state, item, meta, true)
+    let _ = marrow.WorldWrite.player_award_stat(pid, marrow.STAT_BLOCK_MINED, hash, 1i32)
+    true
+}
