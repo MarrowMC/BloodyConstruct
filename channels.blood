@@ -1,0 +1,220 @@
+namespace tinkersconstruct
+
+priv const CHANNEL_NONE: u8 = 0u8
+priv const CHANNEL_IN: u8 = 1u8
+priv const CHANNEL_OUT: u8 = 2u8
+
+@budget(max_heap_allocs: 0)
+priv fn channel_accepts(n: TcNode, face: u8) -> bool {
+    face == 1u8 || face == mesh.FACE_NONE
+        || (face >= 2u8 && face <= 5u8 && n.ch_sides[(face - 2u8).to_u64()] == CHANNEL_IN)
+}
+
+// A gauge can inspect an input-only channel without granting extraction.
+@budget(max_heap_allocs: 0)
+priv fn gauge_sample(mut w: TcWorld, pos: BlockCoord, face: u8) -> FluidStack {
+    if w.find(pos) is .Some(i) && w.nodes[i].kind == .Channel && channel_accepts(w.nodes[i], face) {
+        return w.nodes[i].tank.bottom()
+    }
+    world_fluid_drain(mut w, pos, 0u64, TC_I32_MAX, true)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn channel_neighbor(w: TcWorld, pos: BlockCoord, face: u8) -> Option<u64> {
+    let i = w.find(pos.step(face))?
+    if w.nodes[i].kind == .Channel { .Some(i) } else { .None }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn set_channel_side(mut w: TcWorld, ni: u64, face: u8, mode: u8) {
+    let side = (face - 2u8).to_u64()
+    if w.nodes[ni].ch_sides[side] == mode { return }
+    w.nodes[ni].ch_sides[side] = mode
+    w.nodes[ni].state_dirty = true
+    w.revision += 1u64
+}
+
+@budget(max_heap_allocs: 0)
+priv fn pair_channel(mut w: TcWorld, ni: u64, face: u8, mode: u8) {
+    let pos = w.nodes[ni].pos
+    set_channel_side(mut w, ni, face, mode)
+    if channel_neighbor(w, pos, face) is .Some(other) {
+        let reverse = if mode == CHANNEL_NONE { CHANNEL_NONE } else if mode == CHANNEL_OUT { CHANNEL_IN } else { CHANNEL_OUT }
+        set_channel_side(mut w, other, dir_opposite(face), reverse)
+    }
+}
+
+// Earlier saves could have an output facing a closed receiver. Give that
+// output its matching input. Never invent an output, or pick a winner when
+// both ends requested the same role. Each edge is considered once.
+priv fn restore_channel_links(mut w: TcWorld) {
+    let i = 0u64
+    while i < w.nodes.len() {
+        if w.nodes[i].kind == .Channel {
+            let pos = w.nodes[i].pos
+            for face in [3u8, 5u8] {
+                let .Some(other) = channel_neighbor(w, pos, face) else { continue }
+                let a = w.nodes[i].ch_sides[(face - 2u8).to_u64()]
+                let b = w.nodes[other].ch_sides[(dir_opposite(face) - 2u8).to_u64()]
+                if a == CHANNEL_OUT && b != CHANNEL_OUT { set_channel_side(mut w, other, dir_opposite(face), CHANNEL_IN) }
+                else if b == CHANNEL_OUT && a != CHANNEL_OUT { set_channel_side(mut w, i, face, CHANNEL_IN) }
+                else { pair_channel(mut w, i, face, CHANNEL_NONE) }
+            }
+        }
+        i += 1u64
+    }
+}
+
+priv fn disconnect_channel(mut w: TcWorld, pos: BlockCoord) {
+    let face = 2u8
+    while face <= 5u8 {
+        if channel_neighbor(w, pos, face) is .Some(other) {
+            set_channel_side(mut w, other, dir_opposite(face), CHANNEL_NONE)
+        }
+        face += 1u8
+    }
+}
+
+priv fn read_channel_faces(mut node: TcNode, state: str) {
+    node.ch_down = state.contains("down=true")
+    let i = 0u64
+    for side in ["north", "south", "west", "east"] {
+        node.ch_sides[i] = if state.contains("${side}=in") { CHANNEL_IN }
+            else if state.contains("${side}=out") { CHANNEL_OUT } else { CHANNEL_NONE }
+        i += 1u64
+    }
+}
+
+priv fn channel_receiver(w: TcWorld, pos: BlockCoord, face: u8) -> bool needs { marrow.WorldRead } {
+    if w.find(pos.step(face)) is .Some(i) { return tank_owner(w, i).is_some() }
+    let port = marrow.WorldRead.port_query_neighbor(pos.dim, pos.x, pos.y, pos.z, face, marrow.PORT_DOMAIN_FLUID)
+    port.present && (port.access & marrow.PORT_ACCESS_INSERT) != 0u8
+}
+
+priv fn channel_placement(mut st: TcLiveState, ni: u64, ev: marrow.EventContext) needs { marrow.WorldRead } {
+    let pos = st.world.nodes[ni].pos
+    if ev.face > 5u8 { return }
+    let face = dir_opposite(ev.face)
+    st.world.nodes[ni].ch_down = face == 0u8 && channel_receiver(st.world, pos, face)
+    if face < 2u8 || face > 5u8 { return }
+    if channel_neighbor(st.world, pos, face).is_some() {
+        if !workshop_access(ev.player_id, pos.step(face)) { return }
+        let mode = if (ev.flags & HK_SNEAK) != 0u32 { CHANNEL_IN } else { CHANNEL_OUT }
+        pair_channel(mut st.world, ni, face, mode)
+    } else if channel_receiver(st.world, pos, face) {
+        set_channel_side(mut st.world, ni, face, CHANNEL_OUT)
+    }
+}
+
+// A click near a rim selects its horizontal side even from above. If the
+// host cannot raycast that block, keep the event face as the fallback.
+priv fn channel_face(pos: BlockCoord, ev: marrow.EventContext) -> u8 needs { marrow.WorldRead } {
+    if aimed_block(ev.player_id, false) is .Some(hit)
+        && hit.dim == pos.dim && hit.x == pos.x && hit.y == pos.y && hit.z == pos.z {
+        let z = hit.hit_pos.z - pos.z.to_f64()
+        let x = hit.hit_pos.x - pos.x.to_f64()
+        if z < 0.25f64 { return 2u8 }
+        if z > 0.75f64 { return 3u8 }
+        if x < 0.25f64 { return 4u8 }
+        if x > 0.75f64 { return 5u8 }
+    }
+    if ev.face <= 1u8 { return 0u8 }
+    if (ev.flags & HK_SNEAK) != 0u32 { dir_opposite(ev.face) } else { ev.face }
+}
+
+priv fn use_channel(mut st: TcLiveState, ni: u64, ev: marrow.EventContext)
+    needs { marrow.WorldRead, marrow.WorldWrite, marrow.Save } {
+    let pos = st.world.nodes[ni].pos
+    if !workshop_access(ev.player_id, pos) || ev.face > 5u8 { return }
+    let face = channel_face(pos, ev)
+    if face == 0u8 {
+        let down = !st.world.nodes[ni].ch_down
+        if down && !channel_receiver(st.world, pos, face) { return }
+        st.world.nodes[ni].ch_down = down
+        st.world.nodes[ni].state_dirty = true
+        st.world.revision += 1u64
+        msg_player(ev.player_id, if down { "Bottom output open" } else { "Bottom output closed" }, true)
+    } else {
+        let peer = channel_neighbor(st.world, pos, face)
+        if peer.is_some() && !workshop_access(ev.player_id, pos.step(face)) { return }
+        let step = if (ev.flags & HK_SNEAK) != 0u32 { 2u8 } else { 1u8 }
+        let mode = (st.world.nodes[ni].ch_sides[(face - 2u8).to_u64()] + step) % 3u8
+        if mode == CHANNEL_OUT && !channel_receiver(st.world, pos, face) { mode = (mode + step) % 3u8 }
+        pair_channel(mut st.world, ni, face, mode)
+        if peer is .Some(other) { sync_node_state(mut st, other) }
+        let side = match face { 2u8 => "North", 3u8 => "South", 4u8 => "West", _ => "East" }
+        let label = if mode == CHANNEL_OUT { "output" } else if mode == CHANNEL_IN { "input" } else { "closed" }
+        msg_player(ev.player_id, "${side} ${label}", true)
+    }
+    sync_node_state(mut st, ni)
+    play_snd(pos, "tconstruct:casting_clicks", 0.5f32, 1.2f32)
+    marrow.Save.mark_dirty()
+}
+
+// A channel runs once per tick. In the host pass every downstream
+// channel still needs a hold. In a local machine pass only later nodes do.
+@budget(max_heap_allocs: 0)
+priv fn defer_channel_input(mut w: TcWorld, source: u64, receiver: u64, amount: i64) {
+    if receiver > source && w.nodes[receiver].kind == .Channel { w.nodes[receiver].ch_fresh += amount }
+}
+
+priv struct ChannelFlow {
+    fluid: u64
+    remaining: i64
+    rate: i64
+    next: u8
+}
+
+@budget(max_heap_allocs: 0)
+priv fn channel_flow(n: TcNode) -> ChannelFlow {
+    let layer = n.tank.bottom()
+    let available = layer.amount - n.ch_fresh
+    let exits = 0i64
+    for mode in n.ch_sides { if mode == CHANNEL_OUT { exits += 1i64 } }
+    let rate = if exits == 0i64 { 0i64 } else { std.num.clamp(available / exits, 1i64, FAUCET_MB_PER_TICK) }
+    ChannelFlow { fluid: layer.fluid_hash, remaining: available, rate, next: if n.ch_down { 0u8 } else { 1u8 } }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn settle_channel(mut node: TcNode, mut flow: ChannelFlow, side: u8, amount: i64) {
+    if amount <= 0i64 { return }
+    let _ = node.tank.drain(flow.fluid, amount, false)
+    node.state_dirty = true
+    flow.remaining = if side == 0u8 { 0i64 } else { flow.remaining - amount }
+}
+
+// Both paths use one traversal. Pause only for a missing local destination
+// where the host may have a sided receiver. Never retry an accepted side.
+@budget(max_heap_allocs: 0)
+priv fn route_channel(mut w: TcWorld, cat: TcCatalog, ni: u64, mut flow: ChannelFlow, hosted: bool) -> Option<(u8, i64)> {
+    let order = [0u8, 2u8, 5u8, 3u8, 4u8]
+    while flow.remaining > 0i64 && flow.next < 5u8 {
+        let side = order[flow.next.to_u64()]
+        flow.next += 1u8
+        if side != 0u8 {
+            if flow.rate == 0i64 { break }
+            if w.nodes[ni].ch_sides[(side - 2u8).to_u64()] != CHANNEL_OUT { continue }
+        }
+        let amount = std.num.min(flow.remaining, if side == 0u8 { FAUCET_MB_PER_TICK } else { flow.rate })
+        let dst = w.nodes[ni].pos.step(side)
+        let .Some(ti) = w.find(dst) else {
+            if hosted { return .Some((side, amount)) }
+            continue
+        }
+        if w.nodes[ti].kind == .Channel && !channel_accepts(w.nodes[ti], dir_opposite(side)) { continue }
+        let paid = world_fluid_fill(mut w, cat, dst, flow.fluid, amount, false)
+        settle_channel(mut w.nodes[ni], mut flow, side, paid)
+        if hosted && w.nodes[ti].kind == .Channel { w.nodes[ti].ch_fresh += paid }
+        else { defer_channel_input(mut w, ni, ti, paid) }
+    }
+    .None
+}
+
+@budget(max_heap_allocs: 0)
+priv fn tick_channel(mut w: TcWorld, cat: TcCatalog, ni: u64) {
+    if w.nodes[ni].tank.bottom().amount > w.nodes[ni].ch_fresh {
+        let flow = channel_flow(w.nodes[ni])
+        let _ = route_channel(mut w, cat, ni, mut flow, false)
+    }
+    w.nodes[ni].ch_fresh = 0i64
+}

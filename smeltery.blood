@@ -450,6 +450,8 @@ pub struct TcNode {
     pub ch_down: bool
     /// Channel side modes `[N, S, W, E]`.
     pub ch_sides: [u8; 4]
+    /// Fluid received earlier in the current machine pass. Cleared on visit.
+    pub ch_fresh: i64
     /// Casting table/basin active job.
     pub cast: CastJob
     /// Selected pattern index (Part Builder), layout index (Tinker Station), or mode (Worktable).
@@ -519,7 +521,7 @@ pub fn TcNode.new(pos: BlockCoord, block_hash: u64, kind: NodeKind, facing: u8, 
         fuel_tanks: [zero; 16], fuel_tank_count: 0u8,
         master: zero, has_master: false,
         pouring: false, last_powered: false, pour_fluid: 0u64, pulse_ticks: 0u8,
-        ch_down: true, ch_sides: [0u8; 4],
+        ch_down: true, ch_sides: [0u8; 4], ch_fresh: 0i64,
         cast: CastJob.empty(),
         sel_idx: 0u32,
         retex_id: "".clone(), anvil_metal: .None, tool_forge: false,
@@ -688,6 +690,7 @@ pub fn TcWorld.remove(mut w: TcWorld, pos: BlockCoord) -> Option<TcNode> {
     let .Some(idx) = w.find(pos) else { return .None }
     if !w.nodes[idx].retex_id.is_empty() { w.finish_revision += 1u64 }
     if vessel_controller(w.nodes[idx].kind) { forget_controller(mut w, pos) }
+    if w.nodes[idx].kind == .Channel { disconnect_channel(mut w, pos) }
     let _ = w.index.remove(pos)
     let last: u64 = w.nodes.len() - 1u64
     if idx == last {
@@ -1122,6 +1125,8 @@ priv fn fill_from_source(mut w: TcWorld, cat: TcCatalog, pos: BlockCoord, fluid_
 pub fn world_fluid_drain(mut w: TcWorld, pos: BlockCoord, want_fluid: u64, max_amount: i64, simulate: bool) -> FluidStack {
     if max_amount <= 0i64 { return FluidStack.empty() }
     let .Some(port) = w.find(pos) else { return FluidStack.empty() }
+    // Channels push their own contents. Ports and faucets cannot pull them out.
+    if w.nodes[port].kind == .Channel { return FluidStack.empty() }
     let fluid = if w.nodes[port].kind == .Duct {
         let filter = w.nodes[port].filter_fluid
         if filter == 0u64 || (want_fluid != 0u64 && want_fluid != filter) { return FluidStack.empty() }
@@ -1176,7 +1181,8 @@ pub fn tick_smeltery_world(mut w: TcWorld, cat: TcCatalog, cfg: TcConfig, tick: 
                 let fac: u8 = w.nodes[ni].facing
                 let src: BlockCoord = pos.step(dir_opposite(fac))
                 let dst: BlockCoord = pos.offset(0i32, -1i32, 0i32)
-                if w.find(dst).is_none() || w.find(src).is_none() {
+                let target = w.find(dst)
+                if target.is_none() || w.find(src).is_none() {
                     // External PortBus endpoint handled by tick_faucets_portbus in hooks.blood
                 } else {
                 let avail: FluidStack = world_fluid_drain(mut w, src, 0u64, FAUCET_MB_PER_TICK, true)
@@ -1192,6 +1198,7 @@ pub fn tick_smeltery_world(mut w: TcWorld, cat: TcCatalog, cfg: TcConfig, tick: 
                         let got: FluidStack = world_fluid_drain(mut w, src, avail.fluid_hash, can_fill, false)
                         let grade: u8 = pour_quality(w, src)
                         let put: i64 = fill_from_source(mut w, cat, dst, got.fluid_hash, got.amount, false, grade)
+                        if target is .Some(ti) { defer_channel_input(mut w, ni, ti, put) }
                         // Strict conservation guard: return any unaccepted remainder
                         if put < got.amount {
                             let _ = world_fluid_fill(mut w, cat, src, got.fluid_hash, got.amount - put, false)
@@ -1208,46 +1215,7 @@ pub fn tick_smeltery_world(mut w: TcWorld, cat: TcCatalog, cfg: TcConfig, tick: 
                 w.nodes[ni].pour_fluid = 0u64
             }
         } else if k == .Channel {
-            let bot: FluidStack = w.nodes[ni].tank.bottom()
-            if !bot.is_empty() {
-                let pos: BlockCoord = w.nodes[ni].pos
-                let flowed: bool = false
-                if w.nodes[ni].ch_down {
-                    let dst: BlockCoord = pos.offset(0i32, -1i32, 0i32)
-                    let want: i64 = std.num.min(bot.amount, FAUCET_MB_PER_TICK)
-                    let can: i64 = world_fluid_fill(mut w, cat, dst, bot.fluid_hash, want, true)
-                    if can > 0i64 {
-                        let got: FluidStack = w.nodes[ni].tank.drain(bot.fluid_hash, can, false)
-                        let _ = world_fluid_fill(mut w, cat, dst, got.fluid_hash, got.amount, false)
-                        flowed = true
-                    }
-                }
-                let rem_b: FluidStack = w.nodes[ni].tank.bottom()
-                if !flowed && !rem_b.is_empty() {
-                    let outs: i64 = 0i64
-                    let s: u64 = 0u64
-                    while s < 4u64 { if w.nodes[ni].ch_sides[s] == 2u8 { outs += 1i64 }; s += 1u64 }
-                    if outs > 0i64 {
-                        let per: i64 = std.num.clamp(rem_b.amount / outs, 1i64, FAUCET_MB_PER_TICK)
-                        let dirs: [u8; 4] = [2u8, 3u8, 4u8, 5u8]
-                        s = 0u64
-                        while s < 4u64 {
-                            if w.nodes[ni].ch_sides[s] == 2u8 {
-                                let cur: FluidStack = w.nodes[ni].tank.bottom()
-                                if cur.is_empty() { break }
-                                let dst: BlockCoord = pos.step(dirs[s])
-                                let want: i64 = std.num.min(cur.amount, per)
-                                let can: i64 = world_fluid_fill(mut w, cat, dst, cur.fluid_hash, want, true)
-                                if can > 0i64 {
-                                    let got: FluidStack = w.nodes[ni].tank.drain(cur.fluid_hash, can, false)
-                                    let _ = world_fluid_fill(mut w, cat, dst, got.fluid_hash, got.amount, false)
-                                }
-                            }
-                            s += 1u64
-                        }
-                    }
-                }
-            }
+            tick_channel(mut w, cat, ni)
         } else if k == .CastingTable || k == .CastingBasin {
             let job: CastJob = w.nodes[ni].cast
             if job.kind != 0u8 && job.target_mb > 0i64 && w.nodes[ni].tank.total_mb() >= job.target_mb {
