@@ -377,7 +377,7 @@ pub fn CastJob.empty() -> CastJob {
 @derive(Copy)
 pub enum MeltInput {
     Empty
-    Part { meta: u32, material: u16 }
+    Part { item: u64, meta: u32, material: u16, cost: i32, time: i32 }
     Fixed { item: u64, meta: u32, amount: i64, byproduct: i64 }
 }
 
@@ -910,12 +910,27 @@ priv fn melt_container(cat: TcCatalog, item: u64) -> bool {
     cat.container_fills.contains(item) || item == tc_hash("seared_casting_tank")
 }
 
+// Match the single-precision volume factor used by the recipe. Calculate
+// this once when the part enters the slot, never inside a heating pass.
+@budget(max_heap_allocs: 0)
+priv fn part_heating_time(temp_c: i32, amount: i64) -> i32 {
+    let volume = amount.to_f32() / MB_INGOT.to_f32()
+    let factor = std.f64.sqrt(volume.to_f64()).to_f32()
+    let exponent = 0.585f32
+    (std.f64.pow(temp_c.to_f64() + 300.0f64, exponent.to_f64()) * factor.to_f64() + 0.5f64).to_i32()
+}
+
 priv fn resolve_melt_input(cat: TcCatalog, it: TcStack, cached: MeltInput) -> Option<MeltInput> needs { marrow.WorldRead } {
     if it.is_empty() || it.meta_id == 0u32 || it.meta_id == META_INVALID { return .None }
-    if material_form(cat, it.item_hash).is_some() {
-        if cached is .Part { meta, .. } && meta == it.meta_id { return .None }
+    if cached is .Part { item, meta, .. } && item == it.item_hash && meta == it.meta_id { return .None }
+    if material_form(cat, it.item_hash) is .Some((part, cost)) {
         let (material, _quality) = read_loose_id(cat, it.meta_id, false)
-        return .Some(.Part { meta: it.meta_id, material })
+        if !cat.accepts_part(material, part) { return .None }
+        let product = cat.find_mat_melting(material)?
+        if cost <= 0i32 || cost > 10000i32 || product.amount <= 0i64 || product.bp_amount < 0i64 { return .None }
+        if std.num.max(product.amount, product.bp_amount) > 1_000_000_000i64 / cost.to_i64() { return .None }
+        let time = part_heating_time(product.temp_c, product.amount * cost.to_i64())
+        return .Some(.Part { item: it.item_hash, meta: it.meta_id, material, cost, time })
     }
     if cached is .Fixed { item, meta, .. } && item == it.item_hash && meta == it.meta_id { return .None }
     let recipe = cat.find_melting(it.item_hash)?
@@ -964,28 +979,24 @@ pub fn prepare_melting_inputs(mut w: TcWorld, cat: TcCatalog) -> u64 needs { mar
 priv fn melt_recipe(n: TcNode, cat: TcCatalog, slot: u64) -> Option<MeltingRecipe> {
     let it: TcStack = n.items[slot]
     if it.is_empty() || it.meta_id == META_INVALID { return .None }
-    let .Some((part, cost)) = material_form(cat, it.item_hash) else {
-        let recipe = cat.find_melting(it.item_hash)?
-        if it.meta_id == 0u32 || (recipe.wear_unit == 0u8 && !melt_container(cat, it.item_hash)) { return .Some(recipe) }
-        if slot >= n.melt_inputs.len() { return .None }
-        let .Fixed { item, meta, amount, byproduct } = n.melt_inputs[slot] else { return .None }
-        if item != it.item_hash || meta != it.meta_id || amount <= 0i64 { return .None }
-        recipe.amount = amount
-        recipe.bp_amount = byproduct
-        return .Some(recipe)
+    if it.meta_id != 0u32 && slot < n.melt_inputs.len()
+        && n.melt_inputs[slot] is .Part { item, meta, material, cost, time }
+        && item == it.item_hash && meta == it.meta_id {
+        let product = cat.find_mat_melting(material)?
+        return .Some(MeltingRecipe {
+            item_hash: item, fluid_hash: product.fluid_hash, amount: product.amount * cost.to_i64(),
+            temp_c: product.temp_c, time, rate: 0u8, wear_unit: 0u8, bp_wear_unit: 0u8,
+            bp_fluid: product.bp_fluid, bp_amount: product.bp_amount * cost.to_i64(), bp_rate: 0u8,
+        })
     }
-    if slot >= n.melt_inputs.len() || it.meta_id == 0u32 { return .None }
-    let .Part { meta, material: mat } = n.melt_inputs[slot] else { return .None }
-    if it.meta_id != meta { return .None }
-    if !cat.accepts_part(mat, part) { return .None }
-    let .Some(recipe) = cat.find_mat_melting(mat) else { return .None }
-    if cost <= 0i32 || cost > 10000i32 || recipe.amount <= 0i64 || recipe.bp_amount < 0i64 { return .None }
-    if std.num.max(recipe.amount, recipe.bp_amount) > 1_000_000_000i64 / cost.to_i64() { return .None }
-    .Some(MeltingRecipe {
-        item_hash: it.item_hash, fluid_hash: recipe.fluid_hash, amount: recipe.amount * cost.to_i64(),
-        temp_c: recipe.temp_c, time: 20i32 * cost, rate: 0u8, wear_unit: 0u8, bp_wear_unit: 0u8,
-        bp_fluid: recipe.bp_fluid, bp_amount: recipe.bp_amount * cost.to_i64(), bp_rate: 0u8,
-    })
+    let recipe = cat.find_melting(it.item_hash)?
+    if it.meta_id == 0u32 || (recipe.wear_unit == 0u8 && !melt_container(cat, it.item_hash)) { return .Some(recipe) }
+    if slot >= n.melt_inputs.len() { return .None }
+    let .Fixed { item, meta, amount, byproduct } = n.melt_inputs[slot] else { return .None }
+    if item != it.item_hash || meta != it.meta_id || amount <= 0i64 { return .None }
+    recipe.amount = amount
+    recipe.bp_amount = byproduct
+    .Some(recipe)
 }
 
 // A port, faucet and hand interaction must all observe the same tank.
