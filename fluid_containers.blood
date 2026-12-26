@@ -10,6 +10,14 @@ priv fn exchange_container(mut st: TcLiveState, pid: u32, slot: u16, held: TcSta
     true
 }
 
+priv fn container_hand(st: TcLiveState, ev: marrow.EventContext, slot: u16, held: TcStack, pos: BlockCoord)
+    -> Option<FluidStack> needs { marrow.WorldRead } {
+    if held.is_empty() || held.count > held.max_stack.to_i32() || ev.hand != 0u8 || ev.item_hash == 0u64
+        || ev.meta_id != held.meta_id || !block_hand_access(st, ev, slot, held, pos)
+        || marrow.WorldRead.player_slot_get(ev.player_id, slot) != stack_to_sh(held) { return .None }
+    checked_item_fluid(st.cat, held.meta_id)
+}
+
 // Return true for a refused transfer too. A stale hand or failed write must
 // never fall through to the casting table's pattern insertion path.
 priv fn try_fluid_container_interact(
@@ -21,10 +29,7 @@ priv fn try_fluid_container_interact(
     if !can && held.item_hash != bucket && filled.is_none() { return false }
     let pid = ev.player_id
     let pos = st.world.nodes[ni].pos
-    if held.is_empty() || held.count > held.max_stack.to_i32() || ev.hand != 0u8 || ev.item_hash == 0u64
-        || ev.meta_id != held.meta_id || !block_hand_access(st, ev, slot, held, pos)
-        || marrow.WorldRead.player_slot_get(pid, slot) != stack_to_sh(held) { return true }
-    let .Some(stored) = checked_item_fluid(st.cat, held.meta_id) else { return true }
+    let .Some(stored) = container_hand(st, ev, slot, held, pos) else { return true }
     if !can && !stored.is_empty() { return true }
     let capacity = if can { CAP_COPPER_CAN } else { MB_BUCKET }
     let current = if filled is .Some(fi) { FluidStack.new(st.cat.fluids[fi.to_u64()].hash, MB_BUCKET) } else { stored }
@@ -75,4 +80,53 @@ priv fn try_fluid_container_interact(
     play_snd(pos, sound, 0.8f32, if can { 1.2f32 } else { 1.0f32 })
     marrow.Save.mark_dirty()
     true
+}
+
+// Vanilla and external buckets retain their provider's world behavior.
+@budget(max_heap_allocs: 0)
+priv fn placeable_fluid(cat: TcCatalog, bucket: u64) -> Option<u64> {
+    let .Some(fi) = cat.fluid_by_bucket.lookup(bucket) else { return .None }
+    if fi >= TC_FLUID_COUNT || (cat.fluids[fi.to_u64()].flags & 4u32) != 0u32 { return .None }
+    .Some(cat.fluids[fi.to_u64()].hash)
+}
+
+priv fn place_source(target: BlockCoord, fluid: u64, simulate: bool) -> bool needs { marrow.WorldWrite } {
+    let flags = if simulate { marrow.FLUID_PLACE_SIMULATE } else { marrow.FLUID_PLACE_DROP_REPLACED }
+    marrow.WorldWrite.fluid_place_block(target.dim, target.x, target.y, target.z, fluid, flags) != marrow.FLUID_PLACE_FAILED
+}
+
+priv fn use_world_bucket(mut st: TcLiveState, ev: marrow.EventContext, slot: u16, held: TcStack, pos: BlockCoord, fluid: u64)
+    needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite } {
+    if ev.face > 5u8 || held.count != 1i32 { return }
+    let .Some(stored) = container_hand(st, ev, slot, held, pos) else { return }
+    let target = pos.step(ev.face)
+    let pid = ev.player_id
+    if !stored.is_empty() || !mining_loaded(target)
+        || !marrow.WorldRead.player_may_interact(pid, target.dim, target.x, target.y, target.z)
+        || !place_source(target, fluid, true) { return }
+    let survival = (ev.flags & HK_CREATIVE) == 0u32
+    let empty = TcStack.new(full_hash("minecraft:bucket"), held.meta_id, 16u16, 1i32)
+    if survival && !try_write_slot(mut st, pid, slot, empty) { return }
+    if place_source(target, fluid, false) {
+        play_snd(target, "minecraft:item.bucket.empty_lava", 0.9f32, 1.0f32)
+    } else if survival && !try_write_slot(mut st, pid, slot, held) {
+        marrow.Core.log(marrow.LogLevel.Error, "Could not restore the bucket in slot ${slot} for player ${pid} after placement failed.")
+    }
+}
+
+/// The host stages the dispenser result until the callback returns.
+pub fn on_dispense(ev: marrow.DispenseEvent) needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite } {
+    if ev.is_dropper || ev.count != 1u32 || ev.facing > 5u8 { return }
+    let .Some(lease) = hk_claim() else { return }
+    defer marrow.state_release<std.Box<TcLiveState>>(move lease)
+    let sl = std.Box.view_of<TcLiveState>(lease.value)
+    let .Some(fluid) = placeable_fluid(sl[0u64].cat, ev.item_hash) else { return }
+    marrow.Core.cancel_event()
+    let .Some(stored) = checked_item_fluid(sl[0u64].cat, ev.meta_id) else { return }
+    let target = BlockCoord.new(ev.dim, ev.x, ev.y, ev.z).step(ev.facing)
+    if !stored.is_empty() || !mining_loaded(target) || !place_source(target, fluid, true) { return }
+    if !marrow.WorldWrite.dispense_set_result(full_hash("minecraft:bucket"), ev.meta_id, 1u32) { return }
+    if !place_source(target, fluid, false) && !marrow.WorldWrite.dispense_set_result(ev.item_hash, ev.meta_id, 1u32) {
+        marrow.Core.log(marrow.LogLevel.Error, "Could not restore the bucket in dispenser slot ${ev.slot} after placement failed.")
+    }
 }
