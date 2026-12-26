@@ -1,0 +1,87 @@
+namespace tinkersconstruct
+
+// A physical shot and its launcher contribute to the same effect. Roll
+// duration once for the combined rank, using the server's contact RNG.
+@derive(Copy, Eq)
+priv struct HitEffects {
+    decay: u16
+    spectral: u16
+    venom: u16
+    conductive: u16
+}
+
+@budget(max_heap_allocs: 0)
+priv fn empty_hit_effects() -> HitEffects {
+    HitEffects { decay: 0u16, spectral: 0u16, venom: 0u16, conductive: 0u16 }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn add_hit_effect(mut fx: HitEffects, cat: TcCatalog, entry: ModEntry) {
+    if entry.mod_idx == IDX_NONE_U16 { return }
+    let rank = entry.level.to_u16()
+    if entry.mod_idx == cat.m_decay { fx.decay += rank }
+    else if entry.mod_idx == cat.m_spectral { fx.spectral += rank }
+    else if entry.mod_idx == cat.m_venom { fx.venom += rank }
+    else if entry.mod_idx == cat.m_conductive { fx.conductive += rank }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn item_hit_effects(cat: TcCatalog, ti: u16, td: ToolData) -> HitEffects {
+    let fx = empty_hit_effects()
+    let cursor = trait_cursor()
+    while true {
+        let .Some(entry) = next_trait(cat, ti, td, mut cursor) else { break }
+        add_hit_effect(mut fx, cat, entry)
+    }
+    fx
+}
+
+priv fn status_target(target: ai.EntityId, id: u64, ticks: i32, level: u16) needs { marrow.WorldWrite } {
+    if ticks <= 0i32 || level == 0u16 { return }
+    let _ = marrow.WorldWrite.entity_effect_ex(target.bits, id, ticks, std.num.min(255u16, level - 1u16).to_u8(),
+        marrow.EFFECT_APPLY_SHOW_PARTICLES | marrow.EFFECT_APPLY_SHOW_ICON)
+}
+
+// Only the primary use exposes its owner. Pay and launch first so a
+// rejected shot never spends a roll or inflicts an effect.
+priv fn decay_exposure(pid: u32, level: u8, mut rng: u64) needs { marrow.WorldWrite } {
+    if level > 0u8 && rng_fraction(mut rng) < 0.25f32 {
+        status_target(marrow.player_entity(pid), full_hash("minecraft:wither"), 120i32, level.to_u16())
+    }
+}
+
+// Venom and Conductive extend the possible duration with each level.
+// Their effect amplifier stays at zero regardless of the modifier rank.
+@budget(max_heap_allocs: 0)
+priv fn exposure_ticks(rank: u16, mut rng: u64) -> i32 {
+    if rank == 0u16 { return 0i32 }
+    (100.0f32 + rng_fraction(mut rng) * rank.to_f32() * 100.0f32).to_i32()
+}
+
+priv fn apply_hit_effects(target: ai.EntityId, fx: HitEffects, melee: Option<u32>, mut rng: u64) needs { marrow.WorldWrite } {
+    status_target(target, full_hash("minecraft:wither"), 120i32, fx.decay)
+    if melee is .Some(pid) { decay_exposure(pid, std.num.min(255u16, fx.decay).to_u8(), mut rng) }
+    status_target(target, full_hash("minecraft:glowing"), 200i32 * fx.spectral.to_i32(), 1u16)
+    status_target(target, tc_hash("venom"), exposure_ticks(fx.venom, mut rng), 1u16)
+    status_target(target, tc_hash("conductive"), exposure_ticks(fx.conductive, mut rng), 1u16)
+}
+
+// Use the same damage type tags as armor enchantments, including pack
+// additions. Only matching damage needs a live status read.
+priv fn exposed_damage(target: ai.EntityId, source: u64, raw: f32) -> f32 needs { marrow.Data, marrow.WorldRead } {
+    let fire = damage_in_tag(source, "tconstruct:protection/fire")
+    let magic = damage_in_tag(source, "tconstruct:protection/magic")
+    if !fire && !magic { return raw }
+    let effects = [marrow.entity_effect_empty(); 64]
+    let n = marrow.WorldRead.entity_effects(target, mut effects).to_u64()
+    let levels = 0i32
+    for status in effects[0u64..n] {
+        if status.duration_ticks == 0i32 || status.amplifier < 0i32 { continue }
+        if (fire && status.effect_hash == tc_hash("conductive")) || (magic && status.effect_hash == tc_hash("venom")) {
+            levels += 1i32 + std.num.min(255i32, status.amplifier)
+        }
+    }
+    if levels == 0i32 { return raw }
+    let result = (raw.to_f64() * std.f64.pow(2.0f64, levels.to_f64())).to_f32()
+    if std.f32.is_finite(result) { result } else { raw }
+}
