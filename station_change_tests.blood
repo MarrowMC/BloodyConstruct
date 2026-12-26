@@ -1,0 +1,113 @@
+namespace tinkersconstruct
+
+test "Station change combines equal ingredients only across the available input slots" {
+    let cat = TcCatalog.build()
+    let .Some(ti) = cat.tool_by_hash.lookup(tc_hash("pickaxe")) else { assert false; return }
+    let base = ToolData.default_for(cat, ti)
+    let blank = [IDX_NONE_U16; 6]
+    let slots = [TcStack.empty(); 6]
+    let cfg = TcConfig.defaults()
+    slots[0u64] = TcStack.new(tc_hash("pickaxe"), 1u32, 1u16, 1i32)
+    slots[1u64] = worktable_input("minecraft:redstone", 12i32)
+    slots[3u64] = worktable_input("minecraft:redstone", 20i32)
+    slots[5u64] = worktable_input("minecraft:redstone", 18i32)
+    let early = eval_tinker_station(cat, cfg, false, slots, base, blank, blank, "")
+    assert early.ok && early.consume == [1i32, 12i32, 0i32, 20i32, 0i32, 0i32]
+    assert early.tool_data.used_upg == 1i16 && early.tool_data.mods[0u64].progress == 32u16
+    let full = eval_tinker_station(cat, cfg, true, slots, base, blank, blank, "")
+    assert full.ok && full.consume == [1i32, 12i32, 0i32, 20i32, 0i32, 13i32]
+    assert full.tool_data.used_upg == 1i16 && tool_applied_level(full.tool_data, cat.m_haste) == 1u8
+    for id in ["minecraft:redstone_block", "minecraft:quartz"] {
+        slots[2u64] = worktable_input(id, 1i32)
+        assert !eval_tinker_station(cat, cfg, true, slots, base, blank, blank, "").ok
+    }
+    slots[2u64] = slots[1u64]
+    slots[5u64].meta_id = META_INVALID
+    assert !eval_tinker_station(cat, cfg, true, slots, base, blank, blank, "").ok
+}
+
+test "Station change rolls back a refused return and cannot duplicate loose dust on replay" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let _ = marrow.sim_add_player(sim, 1u32, 0i32, marrow.Vec3d { x: 0.5, y: 64.0, z: 0.5 })
+    provide { marrow.SimHost(sim) } {
+        let box = TcLiveState.new_boxed()
+        let s = std.Box.view_of_mut<TcLiveState>(mut box)
+        let at = BlockCoord.new(0i32, 0i32, 64i32, 0i32)
+        let n = s[0u64].world.put(TcNode.new(at, tc_hash("tinker_station"), .TinkerStation, 2u8, 0i64, false, false))
+        let h = tc_hash("pickaxe")
+        let .Some(ti) = s[0u64].cat.tool_by_hash.lookup(h) else { assert false; return }
+        let td = ToolData.default_for(s[0u64].cat, ti)
+        let part = offer_payment(s[0u64].cat, s[0u64].cfg, td, "minecraft:redstone", 44i32)
+        assert part.ok
+        let mid = intern_tool_meta(s[0u64].cat, ti, part.tool_data)
+        assert admit_component(mut s[0u64].world, mid)
+        let held = TcStack.new(h, mid, 1u16, 1i32)
+        let blocks = worktable_input("minecraft:redstone_block", 2i32)
+        s[0u64].world.nodes[n].items[0u64] = held
+        s[0u64].world.nodes[n].items[3u64] = blocks
+        open_node_screen(mut s[0u64], 1u32, at)
+        assert s[0u64].screen.station_preview.item_hash == h
+        let click = TcC2s.Click { session_id: s[0u64].screen.session_id, zone: ZONE_RESULT, slot: s[0u64].screen.quote.id, action: CLICK_LEFT, arg: 0u8 }
+        let revision = s[0u64].world.revision
+        marrow.sim_set_faults(sim, marrow.SimFaultConfig.fail_next(marrow.SIM_FAULT_SET_PLAYER_SLOT, 1u16))
+        handle_c2s(mut s[0u64], 1u32, click)
+        assert s[0u64].world.revision == revision && s[0u64].screen.carried.is_empty()
+        assert s[0u64].world.nodes[n].items[0u64] == held && s[0u64].world.nodes[n].items[3u64] == blocks
+        assert marrow.stack_handle_is_empty(marrow.WorldRead.player_slot_get(1u32, 0u16))
+        handle_c2s(mut s[0u64], 1u32, click)
+        handle_c2s(mut s[0u64], 1u32, click)
+        let done = read_tool_meta(s[0u64].cat, ti, s[0u64].screen.carried.meta_id)
+        assert done.used_upg == 1i16 && tool_applied_level(done, s[0u64].cat.m_haste) == 1u8
+        assert s[0u64].world.nodes[n].items[3u64] == blocks.with_count(1i32)
+        assert s[0u64].world.nodes[n].items[0u64].is_empty()
+        assert marrow.WorldRead.player_slot_get(1u32, 0u16) == stack_to_sh(worktable_input("minecraft:redstone", 8i32))
+        assert s[0u64].world.pending_drops.is_empty()
+    }
+}
+
+test "Station change refuses a circular block tag before replacing a valid catalog" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    marrow.sim_add_named_tag(sim, marrow.TAG_KIND_ITEM, "c:storage_blocks/redstone", [full_hash("minecraft:redstone")])
+    provide { marrow.SimHost(sim) } {
+        let .Err(reason) = load_material_catalog() else { assert false; return }
+        assert reason.contains("Haste") && reason.contains("compressed input")
+    }
+}
+
+test "Station change refreshes a stale return and fills the last spent input slot exactly once" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let _ = marrow.sim_add_player(sim, 1u32, 0i32, marrow.Vec3d { x: 0.5, y: 64.0, z: 0.5 })
+    provide { marrow.SimHost(sim) } {
+        let box = TcLiveState.new_boxed()
+        let s = std.Box.view_of_mut<TcLiveState>(mut box)
+        let at = BlockCoord.new(0i32, 0i32, 64i32, 0i32)
+        let n = s[0u64].world.put(TcNode.new(at, tc_hash("tinker_station"), .TinkerStation, 2u8, 0i64, false, false))
+        let .Some(ti) = s[0u64].cat.tool_by_hash.lookup(tc_hash("pickaxe")) else { assert false; return }
+        let td = ToolData.default_for(s[0u64].cat, ti)
+        let part = offer_payment(s[0u64].cat, s[0u64].cfg, td, "minecraft:quartz", 30i32)
+        assert part.ok
+        let mid = intern_tool_meta(s[0u64].cat, ti, part.tool_data)
+        assert admit_component(mut s[0u64].world, mid)
+        let block = worktable_input("minecraft:quartz_block", 1i32)
+        s[0u64].world.nodes[n].items[0u64] = TcStack.new(tc_hash("pickaxe"), mid, 1u16, 1i32)
+        s[0u64].world.nodes[n].items[1u64] = block
+        s[0u64].world.nodes[n].items[2u64] = block
+        open_node_screen(mut s[0u64], 1u32, at)
+        let old = s[0u64].screen.quote.id
+        let session = s[0u64].screen.session_id
+        s[0u64].screen.quote.output = .Tool
+        handle_c2s(mut s[0u64], 1u32, .Click { session_id: session, zone: ZONE_RESULT, slot: old, action: CLICK_LEFT, arg: 0u8 })
+        assert s[0u64].screen.carried.is_empty() && s[0u64].screen.quote.id != old
+        assert s[0u64].world.nodes[n].items[1u64] == block && s[0u64].world.nodes[n].items[2u64] == block
+        let current = s[0u64].screen.quote.id
+        handle_c2s(mut s[0u64], 1u32, .Click { session_id: session, zone: ZONE_RESULT, slot: current, action: CLICK_LEFT, arg: 0u8 })
+        let done = read_tool_meta(s[0u64].cat, ti, s[0u64].screen.carried.meta_id)
+        assert tool_applied_level(done, s[0u64].cat.m_sharpness) == 1u8
+        assert s[0u64].world.nodes[n].items[1u64].is_empty()
+        assert s[0u64].world.nodes[n].items[2u64] == worktable_input("minecraft:quartz", 2i32)
+        assert marrow.stack_handle_is_empty(marrow.WorldRead.player_slot_get(1u32, 0u16))
+    }
+}

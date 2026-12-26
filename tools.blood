@@ -1757,6 +1757,7 @@ pub fn read_retex_meta(cat: TcCatalog, meta_id: u32) -> str needs { marrow.World
 pub enum StationOutput {
     Tool
     Exchange { ingredient: u64, container: TcStack }
+    Change { paid_slot: u64, stack: TcStack }
     Bundle { shots: i32 }
     Tipped { id: u64 }
 }
@@ -2301,74 +2302,13 @@ priv fn station_recipe(
         ri += 1u64
     }
 
-    // B4: Incremental modifier recipes (e.g. redstone -> haste, quartz -> sharpness)
-    if non_empty == 1u64 {
-        let si: u64 = 1u64
-        while si <= max_in && slots[si].is_empty() { si += 1u64 }
-        let inp: TcStack = slots[si]
-        if station_payment(cat, cfg.progression, tidx, inp.item_hash, center_td) is .Some(ir) {
-            if guard_upgrade_error(cat, tidx, center_td, ir.mod_idx) is .Some(problem) { return se_fail(problem) }
-            if ir.max_lvl == 0u8 { return se_fail("Max level reached") }
-            if ir.amt_per == 0u16 || ir.needed_per_lvl == 0u16 { return se_fail("Invalid modifier cost") }
-            if modifier_conflict(cat, tidx, center_td, ir.mod_idx) {
-                return se_fail("Luck conflicts with Silky")
-            }
-            let td: ToolData = ToolData.clone_of(center_td)
-            let found_m: u64 = MAX_TOOL_MODS
-            let m: u64 = 0u64
-            while m < td.mod_count.to_u64() {
-                if td.mods[m].mod_idx == ir.mod_idx { found_m = m; break }
-                m += 1u64
-            }
-            let cur_l: u8 = if found_m < MAX_TOOL_MODS { td.mods[found_m].level } else { 0u8 }
-            let cur_p: u16 = if found_m < MAX_TOOL_MODS { td.mods[found_m].progress } else { 0u16 }
-            if cur_l >= ir.max_lvl {
-                err_msg = "Max level reached".clone()
-            } else if cur_p == 0u16 && !has_free_slot(st, ir.slot_kind, ir.slot_cost) {
-                err_msg = "Needs ${ir.slot_cost} ${slot_kind_name(ir.slot_kind)} slot"
-            } else {
-                // A rank in progress keeps its original quote across pack changes.
-                let needed: u16 = if cur_p > 0u16 && td.mods[found_m].needed > cur_p {
-                    td.mods[found_m].needed
-                } else if ir.mod_idx == cat.m_luck { lapis_price(cfg.progression, cur_l) }
-                else { ir.needed_per_lvl }
-                let need: i32 = needed.to_i32() - cur_p.to_i32()
-                if need <= 0i32 { return se_fail("Invalid modifier balance") }
-                let per: i32 = ir.amt_per.to_i32()
-                // Accept only whole items that fit this rank's quote.
-                let use_n = std.num.min(inp.count, need / per)
-                if use_n == 0i32 { return se_fail(payment_balance(cat, ir.mod_idx, need.to_u16())) }
-                if found_m == MAX_TOOL_MODS {
-                    if td.mod_count.to_u64() >= MAX_TOOL_MODS { return se_fail("Too many modifiers") }
-                    found_m = td.mod_count.to_u64()
-                    td.mods[found_m] = ModEntry { mod_idx: ir.mod_idx, level: 0u8, flags: 0u8, progress: 0u16, needed }
-                    td.mod_count += 1u8
-                }
-                let luck = ir.mod_idx == cat.m_luck
-                if cur_p == 0u16 {
-                    td.mods[found_m].needed = needed
-                    td.mods[found_m].flags = if luck {
-                        luck_flags(td.mods[found_m].flags, cur_l + 1u8, if ir.slot_kind == SLOT_UPGRADE { LUCK_UPGRADE } else { LUCK_BASIC })
-                    } else { td.mods[found_m].flags | 1u8 }
-                    spend_slot(mut td, ir.slot_kind, ir.slot_cost)
-                }
-                if !credit_payment(mut td.mods[found_m], (use_n * per).to_u16(), luck) { return se_fail("Invalid modifier balance") }
-                if cur_p == 0u16 { record_rank_slot(cat, mut td, ir.mod_idx, ir.slot_kind, ir.slot_cost) }
-                let rem_p = td.mods[found_m].progress
-                if !rn.is_empty() { td.custom_name = rn }
-                let cons: [i32; 6] = [0i32; 6]
-                cons[0u64] = 1i32
-                cons[si] = use_n
-                return StationEval {
-                    ok: true, tool_idx: tidx, tool_data: td, out_count: 1i32, output: .Tool, consume: cons,
-                    swap_return_part: IDX_NONE_U16, swap_return_mat: IDX_NONE_U16, swap_return_quality: 0u8,
-                    message: if rem_p > 0u16 { payment_balance(cat, ir.mod_idx, needed - rem_p) }
-                        else { "+ ${cat.modifiers[ir.mod_idx.to_u64()].name}" },
-                }
-            }
+    if non_empty > 0u64 {
+        let first = 1u64
+        while first <= max_in && slots[first].is_empty() { first += 1u64 }
+        if station_payment(cat, cfg.progression, tidx, slots[first].item_hash, center_td) is .Some(recipe) {
+            return quote_installment(cat, cfg.progression, tidx, center_td, st, slots, max_in, recipe, rn)
         }
     }
-
     se_fail(err_msg)
 }
 
@@ -2609,7 +2549,7 @@ priv fn station_product(cat: TcCatalog, ev: StationEval) -> TcStack needs { marr
     let (item, mid) = match ev.output {
         .Bundle { shots } => (bundle_hash(base), bind_bundle(cat, ev.tool_idx, ev.tool_data, shots)),
         .Tipped { id } => (base, with_tip(intern_tool_meta(cat, ev.tool_idx, ev.tool_data), id)),
-        .Exchange { .. } => (base, intern_tool_meta(cat, ev.tool_idx, ev.tool_data)),
+        .Exchange { .. } | .Change { .. } => (base, intern_tool_meta(cat, ev.tool_idx, ev.tool_data)),
         .Tool => {
             if ammo && ev.consume[0u64] > 0i32 && ev.consume[0u64] != ev.out_count {
                 let stats = compute_tool_stats(cat, ev.tool_idx, ev.tool_data)
