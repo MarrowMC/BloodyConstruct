@@ -259,6 +259,7 @@ pub fn load_tc_config() -> TcConfig needs { marrow.Save } {
 pub fn save_tc_config(c: TcConfig) needs { marrow.Save } {
     let b = c.clamped()
     marrow.Save.cfg_set("tinkersconstruct.spawn_with_book", if b.spawn_with_book { "true" } else { "false" })
+    marrow.Save.cfg_set("tinkersconstruct.drop_dragon_scales", if b.drop_dragon_scales { "true" } else { "false" })
     marrow.Save.cfg_set("tinkersconstruct.wither_bone_drop", if b.wither_bone_drop { "true" } else { "false" })
     marrow.Save.cfg_set("tinkersconstruct.allow_ingotless_alloys", if b.allow_ingotless_alloys { "true" } else { "false" })
     marrow.Save.cfg_set("tinkersconstruct.render_aoe_outline", if b.render_aoe_outline { "true" } else { "false" })
@@ -2256,9 +2257,13 @@ pub fn on_item_action() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite
     let held: TcStack = sh_to_stack(sl[0u64].cat, marrow.WorldRead.player_slot_get(pid, sel))
     let ih: u64 = if !held.is_empty() { held.item_hash } else { ev.item_hash }
     if use_essence_berry(mut sl[0u64], ev, sel, held) { marrow.Core.cancel_event(); return }
+    if sl[0u64].cat.tool_by_hash.lookup(ev.item_hash) is .Some(bow) && bow_family(sl[0u64].cat.tools[bow.to_u64()].behavior) {
+        bow_action(mut sl[0u64], ev, bow, 0u32, false)
+        return
+    }
 
     if !held.is_empty() && (ev.item_hash == 0u64 || ev.item_hash == held.item_hash)
-        && try_weapon_dash(mut sl[0u64], pid, held) {
+        && try_weapon_dash(mut sl[0u64], pid, held, ev.hand) {
         marrow.Core.cancel_event()
         return
     }
@@ -2520,7 +2525,7 @@ pub fn on_combat_damage() needs { marrow.Core, marrow.WorldRead, marrow.WorldWri
     }
 }
 
-/// Handles `necrotic_bone`, `dragon_scale`, `sky_slime`/`ender_slime`/`terracube` drops, and `severing` modifier!
+/// Apply death drops and Severing once the host confirms death.
 pub fn on_living_death() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite } {
     let .Some(ev) = marrow.WorldRead.living_death_event() else { return }
     if ev.kind != marrow.LIVING_DEATH_EV_DEATH { return }
@@ -2539,8 +2544,6 @@ pub fn on_living_death() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrit
     else if ev.entity_type_hash == tc_hash("terracube") { drop_vec(ev.dim, ev.pos, full_hash("minecraft:clay_ball"), 1i32 + (rng_next(mut rng) % 3u64).to_i32()) }
     else if ev.entity_type_hash == full_hash("minecraft:wither_skeleton") && sl[0u64].cfg.wither_bone_drop {
         if rng_next(mut rng) % 2u64 == 0u64 { drop_vec(ev.dim, ev.pos, tc_hash("necrotic_bone"), 1i32) }
-    } else if ev.entity_type_hash == full_hash("minecraft:ender_dragon") && sl[0u64].cfg.drop_dragon_scales {
-        drop_vec(ev.dim, ev.pos, tc_hash("dragon_scale"), 4i32 + (rng_next(mut rng) % 5u64).to_i32())
     }
     // Severing modifier
     let aid: u32 = (ev.attacker_id.bits & 0xFFFF_FFFFu64).to_u32()
@@ -2901,7 +2904,7 @@ pub fn on_hud_2d() needs { marrow.Core, marrow.Ui, marrow.Input, marrow.WorldRea
         inspection_caption(sl[0u64].inspection, sl[0u64].cfg.still_inspect)
         draw_guide_hud(sl[0u64].guide)
         let us: marrow.PlayerUseState = marrow.WorldRead.local_player_use_state(0.0f32)
-        let denom = if us.is_using && !marrow.Ui.gui_screen_open() { draw_ticks(sl[0u64].cat, us.item_hash) } else { 0.0f32 }
+        let denom = if us.is_using && !marrow.Ui.gui_screen_open() { draw_duration(sl[0u64].cat, sl[0u64].local_pid, us) } else { 0.0f32 }
         let is_ranged = denom > 0.0f32
         let inspecting = sl[0u64].inspection.active && sl[0u64].inspection.hidden
         set_crosshair_hidden(mut sl[0u64].crosshair_suppressed, is_ranged || inspecting)
@@ -3738,11 +3741,12 @@ pub fn on_projectile_event(ev: marrow.ProjectileEvent) needs { marrow.Core, marr
             let sl: [TcLiveState] = std.Box.view_of_mut<TcLiveState>(mut lease.value)
             let wh: u64 = if ev.weapon_hash != 0u64 { ev.weapon_hash } else { ev.item_hash }
             let wm: u32 = if ev.weapon_hash != 0u64 { ev.weapon_meta_id } else { ev.item_meta_id }
-            let bonus = bolt_bonus(sl[0u64].cat, ev)
+            let bonus = ammo_bonus(sl[0u64].cat, ev)
             if sl[0u64].cat.tool_by_hash.lookup(wh) is .Some(ti) {
                 let td: ToolData = read_tool_meta(sl[0u64].cat, ti, wm)
-                let pwr: u8 = tool_mod_level(sl[0u64].cat, ti, td, sl[0u64].cat.m_power)
-                bonus += pwr.to_f32()
+                if !td.broken && !td.unreadable && !tool_has_missing_ids(td) {
+                    bonus += compute_tool_stats(sl[0u64].cat, ti, td).projectile_x100.to_f32() / 100.0f32
+                }
                 if tool_mod_level(sl[0u64].cat, ti, td, sl[0u64].cat.m_enderference) > 0u8 {
                     let _ = marrow.WorldWrite.entity_effect_ex(ev.target.bits, tc_hash("enderference"), 100i32, 0u8, 0u8)
                 }
@@ -3755,7 +3759,7 @@ pub fn on_projectile_event(ev: marrow.ProjectileEvent) needs { marrow.Core, marr
                     let _ = marrow.WorldWrite.entity_set_fire(ev.target, fl.to_i32() * 100i32)
                 }
             }
-            if bonus > 0.0f32 { marrow.WorldWrite.set_damage_out(ev.damage + bonus) }
+            if bonus != 0.0f32 { marrow.WorldWrite.set_damage_out(std.num.max(0.0f32, ev.damage + bonus)) }
         }
     }
 }
@@ -3763,6 +3767,19 @@ pub fn on_projectile_event(ev: marrow.ProjectileEvent) needs { marrow.Core, marr
 /// Handles post-mitigation living damage (`thorns` reflection via `apply_damage_ex`).
 pub fn on_living_damaged(ev: marrow.LivingDamagedEvent) needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite } {
     if ev.damage <= 0.0f32 || ev.victim.bits == 0u64 { return }
+    if ev.damage >= 2.0f32 && (ev.flags & marrow.COMBAT_FLAG_IS_EXPLOSION) != 0u32 {
+        if marrow.WorldRead.entity_get(ev.victim) is .Some(target) && target.type_hash == full_hash("minecraft:ender_dragon") {
+            if marrow.entity_player_id(ev.attacker).is_none() { return }
+            let .Some(lease) = hk_claim() else { return }
+            defer marrow.state_release<std.Box<TcLiveState>>(move lease)
+            let live = std.Box.view_of_mut<TcLiveState>(mut lease.value)
+            if !live[0u64].cfg.drop_dragon_scales { return }
+            let hearts = std.num.min(10.0f32, ev.damage).to_u64() / 2u64
+            let count = 1i32 + (rng_next(mut live[0u64].world.rng) % hearts).to_i32()
+            drop_vec(target.dim, target.pos, tc_hash("dragon_scale"), count)
+            return
+        }
+    }
     let vid: u32 = (ev.victim.bits & 0xFFFF_FFFFu64).to_u32()
     if vid == 0u32 { return }
     let .Some(vitals) = marrow.WorldRead.player_vitals(vid) else { return }

@@ -27,22 +27,21 @@ test "Blade actions use unique station recipes, layered previews, repair, marks 
     }
 }
 
-test "Blade actions move only along grounded yaw and never grant flight" {
+test "Blade actions require firm ground and only the rapier retreats immediately" {
     let vit = marrow.player_vitals_empty()
     vit.health = 20.0f32
     vit.game_mode = marrow.GAME_MODE_SURVIVAL
     let forward = WeaponDash.for_family("longsword")
     let back = WeaponDash.for_family("rapier")
-    assert dash_vector(forward, vit, 0.0f32) is .None
+    assert retreat_vector(back, vit, 0.0f32) is .None
     vit.flags = marrow.PLAYER_FLAG_ON_GROUND
-    let .Some((x, z)) = dash_vector(forward, vit, 90.0f32) else { assert false; return }
-    assert x == -1.2f32 && z < 0.0001f32 && z > -0.0001f32
-    let .Some((rx, rz)) = dash_vector(back, vit, 0.0f32) else { assert false; return }
+    assert retreat_vector(forward, vit, 90.0f32) is .None
+    let .Some((rx, rz)) = retreat_vector(back, vit, 0.0f32) else { assert false; return }
     assert rx == 0.0f32 && rz == -0.95f32
     vit.flags |= marrow.PLAYER_FLAG_FLYING
-    assert dash_vector(back, vit, 0.0f32) is .None
+    assert retreat_vector(back, vit, 0.0f32) is .None
     vit.flags = marrow.PLAYER_FLAG_ON_GROUND | marrow.PLAYER_FLAG_ON_CLIMBABLE
-    assert dash_vector(forward, vit, 0.0f32) is .None
+    assert retreat_vector(back, vit, 0.0f32) is .None
 }
 
 test "Blade actions share recovery across stacks, reject broken gear and trigger the native sweep" {
@@ -64,33 +63,114 @@ test "Blade actions share recovery across stacks, reject broken gear and trigger
         let blade = TcStack.new(tc_hash("longsword"), intern_tool_meta(sl[0u64].cat, ti, td), 1u16, 1i32)
         td.broken = true
         let damaged = TcStack.new(blade.item_hash, intern_tool_meta(sl[0u64].cat, ti, td), 1u16, 1i32)
-        assert !try_weapon_dash(mut sl[0u64], 1u32, damaged)
+        assert !try_weapon_dash(mut sl[0u64], 1u32, damaged, 0u8)
         assert marrow.WorldRead.player_item_cooldown(1u32, blade.item_hash) == 0.0f32
         assert marrow.WorldWrite.set_player_slot(1u32, 0u16, stack_to_sh(blade))
         marrow.state_release<std.Box<TcLiveState>>(move lease)
         let ev = marrow.event_context_empty()
         ev.player_id = 1u32
         ev.item_hash = blade.item_hash
+        ev.meta_id = blade.meta_id
+        marrow.sim_set_event_context(sim, ev)
+        on_item_action()
+        assert marrow.WorldRead.player_item_cooldown(1u32, blade.item_hash) == 0.0f32
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut state: marrow.SimState| {
+            assert state.entity_combat.last_use_hand == marrow.USE_HAND_MAIN
+            assert state.players[0u64].move_flags == 0u32
+        })
+        ev.flags = marrow.EV_FLAG_ITEM_USE_TICK
+        ev.block_state_id = LONGSWORD_USE_TICKS
+        hold_weapon(sim, mut ev, 19u32)
+        ev.flags = marrow.EV_FLAG_ITEM_RELEASE_USE
         marrow.sim_set_event_context(sim, ev)
         on_item_action()
         assert marrow.WorldRead.player_item_cooldown(1u32, blade.item_hash) == 1.0f32
         let moved = std.sync.Shared.with_mutex<marrow.SimState, bool>(sim, |mut state: marrow.SimState| -> bool {
             let p = state.players[0u64]
-            p.move_flags == marrow.MOVE_ADD_IMPULSE && p.thrust_y == 0.0f32 && p.thrust_z == 1.2f32
+            p.move_flags == marrow.MOVE_SET_THRUST && p.thrust_y == 0.56f32 && p.thrust_z == 0.925f32
         })
         assert moved
         let .Some(next) = hk_claim() else { assert false; return }
         let state = std.Box.view_of_mut<TcLiveState>(mut next.value)
         let second = TcStack.new(tc_hash("rapier"), 0u32, 1u16, 1i32)
         state[0u64].server_tick += 29u64
-        assert !try_weapon_dash(mut state[0u64], 1u32, second)
+        assert !try_weapon_dash(mut state[0u64], 1u32, second, 0u8)
         state[0u64].server_tick += 1u64
-        assert !try_weapon_dash(mut state[0u64], 1u32, blade)
-        assert try_weapon_dash(mut state[0u64], 1u32, second)
+        assert !try_weapon_dash(mut state[0u64], 1u32, blade, 0u8)
+        assert try_weapon_dash(mut state[0u64], 1u32, second, 0u8)
         assert marrow.WorldRead.player_item_cooldown(1u32, second.item_hash) == 1.0f32
         marrow.state_release<std.Box<TcLiveState>>(move next)
         reset_live_state()
     }
+}
+
+test "Longsword grants a launch only after six matching grounded ticks and spends the charge once" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        on_init()
+        defer reset_live_state()
+        let cat = TcCatalog.build()
+        let ev = armed_use(sim, cat, "longsword")
+        ev.block_state_id = LONGSWORD_USE_TICKS
+        hold_weapon(sim, mut ev, 5u32)
+        ev.flags = marrow.EV_FLAG_ITEM_RELEASE_USE
+        marrow.sim_set_event_context(sim, ev)
+        on_item_action()
+        assert marrow.WorldRead.player_item_cooldown(1u32, ev.item_hash) == 0.0f32
+        ev.flags = marrow.EV_FLAG_ITEM_USE_TICK
+        ev.block_state_id = LONGSWORD_USE_TICKS
+        hold_weapon(sim, mut ev, 6u32)
+        let .Some(vit) = marrow.WorldRead.player_vitals(1u32) else { assert false; return }
+        vit.flags = marrow.PLAYER_FLAG_USING_ITEM
+        marrow.sim_set_player_vitals(sim, 1u32, .Some(vit))
+        ev.flags = marrow.EV_FLAG_ITEM_RELEASE_USE
+        marrow.sim_set_event_context(sim, ev)
+        on_item_action()
+        assert marrow.WorldRead.player_item_cooldown(1u32, ev.item_hash) == 0.0f32
+        vit.flags |= marrow.PLAYER_FLAG_ON_GROUND
+        marrow.sim_set_player_vitals(sim, 1u32, .Some(vit))
+        on_item_action()
+        assert marrow.WorldRead.player_item_cooldown(1u32, ev.item_hash) == 0.0f32
+        ev.flags = marrow.EV_FLAG_ITEM_USE_TICK
+        ev.block_state_id = LONGSWORD_USE_TICKS
+        hold_weapon(sim, mut ev, 6u32)
+        ev.flags = marrow.EV_FLAG_ITEM_RELEASE_USE
+        marrow.sim_set_event_context(sim, ev)
+        on_item_action()
+        on_item_action()
+        assert marrow.WorldRead.player_exhaustion(1u32) == .Some(0.2f32)
+        assert marrow.sim_player_effect_get(sim, 1u64, full_hash("minecraft:speed")) is .None
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut host: marrow.SimState| {
+            assert host.players[0u64].thrust_z == 0.3f32
+            assert host.players[0u64].thrust_y == 0.32f32
+        })
+    }
+}
+
+test "Longsword registers an explicit draw alongside sweeping and honors a pack speed cap" {
+    let raw = build_content_defs()
+    let .Ok(view) = content.ContentPackView.open(raw.view_of()) else { assert false; return }
+    let start = view.tab_off[content.TBL_ITEM].to_u64()
+    let step = view.tab_stride[content.TBL_ITEM].to_u64()
+    let i = 0u32
+    while i < view.count(content.TBL_ITEM) && wire.get_u64_le(raw.view_of(), start + i.to_u64() * step) != tc_hash("longsword") {
+        i += 1u32
+    }
+    let .Some(ex) = view.item_extras(raw.view_of(), i) else { assert false; return }
+    assert ex.continuous_use_ticks == 200u32 && ex.use_anim == content.USE_ANIM_BOW
+    assert (ex.flags & content.MITX_FLAG_CAN_SWEEP) != 0u32
+    assert (ex.flags & content.MITX_FLAG_EXPLICIT_START_USE) != 0u32
+    let dash = WeaponDash.for_family("longsword")
+    assert dash.set("dash_speed", 60u64)
+    let vit = marrow.player_vitals_empty()
+    vit.health = 20.0f32
+    vit.flags = marrow.PLAYER_FLAG_ON_GROUND
+    let cap = dash.speed_milli.to_f64() / 1000.0f64
+    let .Some((x, y, z)) = charged_leap(40u32, vit, 90.0f32, 60.0f32, 0.05f64, cap) else { assert false; return }
+    assert x == -0.3f32 && y == 0.56f32 && z < 0.00001f32 && z > -0.00001f32
 }
 
 test "Blade actions accept equipment overrides and reject unsafe recovery" {
@@ -104,8 +184,8 @@ test "Blade actions accept equipment overrides and reject unsafe recovery" {
         let .Ok(cat) = load_material_catalog() else { assert false; return }
         let .Some(ti) = cat.tool_by_hash.lookup(tc_hash("rapier")) else { assert false; return }
         let .Some(li) = cat.tool_by_hash.lookup(tc_hash("longsword")) else { assert false; return }
-        assert cat.tools[li.to_u64()].dash.speed == 0u16
-        assert cat.tools[ti.to_u64()].dash.speed == 60u16
+        assert cat.tools[li.to_u64()].dash.speed_milli == 0u16
+        assert cat.tools[ti.to_u64()].dash.speed_milli == 600u16
         let .Ok(quote) = quote_guide(cat, TcConfig.defaults(), ti, cat.tools[ti.to_u64()].def_mats, false) else { assert false; return }
         assert quote.plan.note.contains("42 ticks")
         marrow.sim_push_data_resource(sim, marrow.DATA_DOMAIN_SERVER, "field:bloodyconstruct/equipment/bad.json",

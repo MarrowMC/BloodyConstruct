@@ -51,7 +51,7 @@ priv fn still_wielded(cat: TcCatalog, pid: u32, ti: u16, active: WeaponUse) -> b
 
 /// The charge count is observed, never reconstructed from a client duration.
 /// A release consumes the record before effects are issued, even on refusal.
-priv fn weapon_use_event(ev: marrow.EventContext) needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite } {
+priv fn weapon_use_event(ev: marrow.EventContext) needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Data } {
     let pid = ev.player_id
     if pid == 0u32 || ev.hand > 1u8 { return }
     let .Some(lease) = hk_claim() else { return }
@@ -62,11 +62,25 @@ priv fn weapon_use_event(ev: marrow.EventContext) needs { marrow.Core, marrow.Wo
     if stage == marrow.EV_FLAG_ITEM_USE_TICK {
         if sl[0u64].cat.tool_by_hash.lookup(ev.item_hash) is .Some(ti) {
             let t = ti.to_u64()
-            if sl[0u64].cat.tools[t].charge_limit > 0u32 || sl[0u64].cat.tools[t].guard_ticks > 0u16 {
+            if sl[0u64].cat.tools[t].charge_limit > 0u32 || sl[0u64].cat.tools[t].guard_ticks > 0u16
+                || sl[0u64].cat.tools[t].dash.direction > 0i32
+                || bow_family(sl[0u64].cat.tools[t].behavior) {
                 let next = next_weapon_use(last, ev, sl[0u64].server_tick)
                 sl[0u64].weapon_use.insert(pid, next)
                 return
             }
+        }
+    }
+    if stage == marrow.EV_FLAG_ITEM_RELEASE_USE {
+        if sl[0u64].cat.tool_by_hash.lookup(ev.item_hash) is .Some(ti) && bow_family(sl[0u64].cat.tools[ti.to_u64()].behavior) {
+            let _ = sl[0u64].weapon_use.remove(pid)
+            let elapsed = 0u32
+            if last is .Some(drawing) && current_weapon_use(drawing, ev, sl[0u64].server_tick)
+                && drawing.remaining > 0u32 && drawing.remaining - 1u32 == ev.block_state_id {
+                elapsed = drawing.elapsed
+            }
+            bow_action(mut sl[0u64], ev, ti, elapsed, true)
+            return
         }
     }
     let .Some(active) = last else { return }
@@ -74,6 +88,13 @@ priv fn weapon_use_event(ev: marrow.EventContext) needs { marrow.Core, marrow.Wo
     if stage != marrow.EV_FLAG_ITEM_RELEASE_USE || !current_weapon_use(active, ev, sl[0u64].server_tick) { return }
     if active.remaining == 0u32 || active.remaining - 1u32 != ev.block_state_id { return }
     let .Some(ti) = sl[0u64].cat.tool_by_hash.lookup(active.item) else { return }
+    let dash = sl[0u64].cat.tools[ti.to_u64()].dash
+    if dash.direction > 0i32 {
+        if still_wielded(sl[0u64].cat, pid, ti, active) && longsword_release(mut sl[0u64], pid, active, dash) {
+            marrow.Core.cancel_event()
+        }
+        return
+    }
     let ticks = std.num.min(active.elapsed, sl[0u64].cat.tools[ti.to_u64()].charge_limit)
     if ticks == 0u32 || !still_wielded(sl[0u64].cat, pid, ti, active) { return }
     let .Some(vit) = marrow.WorldRead.player_vitals(pid) else { return }
@@ -87,10 +108,15 @@ priv fn weapon_use_event(ev: marrow.EventContext) needs { marrow.Core, marrow.Wo
 /// reach but never turns the upward kick into a dive.
 @budget(max_heap_allocs: 0)
 priv fn battleaxe_leap(ticks: u32, vit: marrow.PlayerVitals, yaw: f32, pitch: f32) -> Option<(f32, f32, f32)> {
+    charged_leap(ticks, vit, yaw, pitch, 0.025f64, 0.925f64)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn charged_leap(ticks: u32, vit: marrow.PlayerVitals, yaw: f32, pitch: f32, rate: f64, cap: f64) -> Option<(f32, f32, f32)> {
     if ticks <= 5u32 || !std.f32.is_finite(pitch) || !can_launch(vit, yaw) { return .None }
     let heading = yaw.to_f64() * 0.017453292519943295f64
     let angle = std.num.clamp(pitch, -90.0f32, 90.0f32).to_f64() * 0.017453292519943295f64
-    let speed = std.num.min(0.925f64, 0.025f64 * ticks.to_f64()) * std.f64.cos(angle)
+    let speed = std.num.min(cap, rate * ticks.to_f64()) * std.f64.cos(angle)
     let rise = std.num.min(0.56f32, 0.2f32 + 0.02f32 * ticks.to_f32())
     .Some(((-std.f64.sin(heading) * speed).to_f32(), rise, (std.f64.cos(heading) * speed).to_f32()))
 }

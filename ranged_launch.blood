@@ -1,0 +1,235 @@
+namespace tinkersconstruct
+
+// The native launcher starts the hand-use lifecycle. Only a server release
+// with supported ammunition takes over the shot. Foreign ammo keeps its own
+// ArrowItem factory and the host's loading, spread and consumption rules.
+priv const DRAWN_CROSSBOW: str = "tconstruct:drawn_crossbow"
+priv const LONGBOW_DRAW: u16 = 20u16
+priv const CROSSBOW_DRAW: u16 = 25u16
+priv const SHORTBOW_VELOCITY: f32 = 0.9f32
+priv const LONGBOW_VELOCITY: f32 = 1.15f32
+priv const CROSSBOW_VELOCITY: f32 = 1.1f32
+
+@budget(max_heap_allocs: 0)
+priv fn bow_family(family: str) -> bool {
+    family == "shortbow" || family == "longbow" || family == "crossbow"
+}
+
+@budget(max_heap_allocs: 0)
+priv fn bow_ticks(family: str, draw: i32) -> u32 {
+    let base = if family == "crossbow" { CROSSBOW_DRAW } else if family == "longbow" { LONGBOW_DRAW } else { SHORTBOW_DRAW }
+    let rate = std.num.max(10i32, draw).to_u32()
+    (base.to_u32() * 100u32 + rate - 1u32) / rate
+}
+
+priv fn draw_duration(cat: TcCatalog, pid: u32, use_state: marrow.PlayerUseState) -> f32 needs { marrow.WorldRead } {
+    let .Some(ti) = cat.tool_by_hash.lookup(use_state.item_hash) else { return 0.0f32 }
+    if !bow_family(cat.tools[ti.to_u64()].behavior) { return draw_ticks(cat, use_state.item_hash) }
+    let slot = if use_state.hand == 1u8 { HK_OFFHAND_SLOT } else { marrow.WorldRead.player_selected_slot(pid.to_u64()).to_u16() }
+    let hand = marrow.WorldRead.player_slot_get(pid, slot)
+    if hand.key.bits != use_state.item_hash || hand.aux_val >= META_INVALID.to_u64() { return draw_ticks(cat, use_state.item_hash) }
+    let td = read_tool_meta(cat, ti, hand.aux_val.to_u32())
+    if td.broken || td.unreadable || tool_has_missing_ids(td) { return 0.0f32 }
+    bow_ticks(cat.tools[ti.to_u64()].behavior, compute_tool_stats(cat, ti, td).draw_x100).to_f32()
+}
+
+// A drawn crossbow stores tension, never an extra copy of a projectile.
+// Reborn selects and pays for its bolt on firing. Transferring or editing a
+// loaded weapon cannot erase a reserved stack.
+priv fn crossbow_drawn(meta: u32) -> bool needs { marrow.WorldRead } {
+    if meta == 0u32 || meta == META_INVALID { return false }
+    let flag = [0u8; 1]
+    marrow.WorldRead.component_read(meta, component.component_key_hash(DRAWN_CROSSBOW), mut flag) == 1i64 && flag[0u64] == 1u8
+}
+
+priv fn set_drawn(meta: u32, drawn: bool) -> u32 needs { marrow.WorldWrite } {
+    let p = component.ComponentPatch.new()
+    if drawn { component.ComponentPatch.set_key(mut p, DRAWN_CROSSBOW, [1u8]) }
+    else { component.ComponentPatch.remove_key(mut p, DRAWN_CROSSBOW) }
+    let encoded = component.encode_patch(p)
+    marrow.WorldWrite.component_merge(meta, encoded.view_of())
+}
+
+@derive(Copy, Eq)
+priv struct RangedAmmo {
+    pub slot: u16
+    pub stack: TcStack
+    pub entity: u64
+    pub tool: u16
+}
+
+// Prefer the other hand, followed by the hotbar and main inventory. Stop
+// at the first compatible item even if the host must fire it itself.
+priv fn first_ammo(cat: TcCatalog, pid: u32, hand: u16, cross: bool) -> Option<RangedAmmo> needs { marrow.WorldRead, marrow.Data } {
+    let tag = if cross { tc_hash("crossbow_ammo") } else { full_hash("minecraft:arrows") }
+    let other = if hand == HK_OFFHAND_SLOT { marrow.WorldRead.player_selected_slot(pid.to_u64()).to_u16() } else { HK_OFFHAND_SLOT }
+    let i = 0u16
+    while i <= 36u16 {
+        let slot = if i == 0u16 { other } else { i - 1u16 }
+        i += 1u16
+        if slot == hand || (i > 1u16 && slot == other) { continue }
+        let raw = marrow.WorldRead.player_slot_get(pid, slot)
+        if raw.amount <= 0i64 || raw.key.bits == 0u64 { continue }
+        let item = raw.key.bits
+        if slot == other && cross && item == full_hash("minecraft:firework_rocket") { return .None }
+        if !marrow.Data.tag_has(tag, raw.key) { continue }
+        let ti = cat.tool_by_hash.lookup(item) ?? IDX_NONE_U16
+        let entity = if item == full_hash("minecraft:arrow") { tc_hash("arrow") }
+            else if item == tc_hash("glass_arrow") { item }
+            else if ti.to_u64() < cat.tools.len() && cat.tools[ti.to_u64()].behavior == "bolt" { tc_hash("bolt") }
+            else if ti.to_u64() < cat.tools.len() && cat.tools[ti.to_u64()].behavior == "arrow" { tc_hash("arrow") }
+            else { return .None }
+        // Preserve invalid metadata as a refusal. TcStack.new would normalize
+        // it to zero and allow a damaged item to become a showcase stack.
+        let stack = TcStack {
+            item_hash: item, meta_id: if raw.aux_val >= META_INVALID.to_u64() { META_INVALID } else { raw.aux_val.to_u32() },
+            max_stack: cat.max_stack_of(item), count: std.num.min(100i64, raw.amount).to_i32(),
+        }
+        return .Some(RangedAmmo { slot, stack, entity, tool: ti })
+    }
+    .None
+}
+
+// BowCore quantizes the draw to twentieths and multiplies the usual bow
+// curve by the fraction drawn. A full draw keeps the registered speed.
+@budget(max_heap_allocs: 0)
+priv fn shot_power(elapsed: u32, required: u32) -> f32 {
+    if elapsed >= required { return 1.0f32 }
+    let progress = elapsed.to_f32() / required.to_f32()
+    let f = (elapsed * 20u32 / required).to_f32() / 20.0f32
+    progress * (f * f + 2.0f32 * f) / 3.0f32
+}
+
+priv fn launch_spec(
+    cat: TcCatalog, pid: u32, ti: u16, bow: TcStack, stats: ToolStats,
+    ammo: RangedAmmo, power: f32, creative: bool,
+) -> Option<marrow.ProjectileSpawnSpec> needs { marrow.WorldRead } {
+    let shot = ammo.stack
+    if shot.meta_id == META_INVALID || shot.count > shot.max_stack.to_i32() || shot.count < 1i32 { return .None }
+    let .Some((p, yaw, pitch)) = marrow.WorldRead.player_pose(pid) else { return .None }
+    if !std.f32.is_finite(yaw) || !std.f32.is_finite(pitch) { return .None }
+    let cross = cat.tools[ti.to_u64()].behavior == "crossbow"
+    let longbow = cat.tools[ti.to_u64()].behavior == "longbow"
+    let nominal = if cross { 3.15f32 * CROSSBOW_VELOCITY } else if longbow { 3.0f32 * LONGBOW_VELOCITY } else { 3.0f32 * SHORTBOW_VELOCITY }
+    let velocity = nominal * power * stats.vel_x100.to_f32() / 100.0f32
+    let precision = 100i32
+    if ammo.tool.to_u64() < cat.tools.len() {
+        let data = read_tool_meta(cat, ammo.tool, shot.meta_id)
+        if data.unreadable || data.broken || tool_has_missing_ids(data) { return .None }
+        let projectile = compute_tool_stats(cat, ammo.tool, data)
+        velocity *= projectile.vel_x100.to_f32() / 100.0f32
+        precision = projectile.acc_x100
+    }
+    let speed = std.num.min(16.0f32, velocity)
+    let heading = yaw.to_f64() * 0.017453292519943295f64
+    let angle = pitch.to_f64() * 0.017453292519943295f64
+    let horizontal = std.f64.cos(angle) * speed.to_f64()
+    let spec = marrow.projectile_spawn_spec_default()
+    spec.dim = marrow.WorldRead.player_dim(pid)
+    spec.entity_type_hash = ammo.entity
+    spec.owner_eid = pid.to_u64()
+    spec.pos = marrow.Vec3d { x: p.x, y: p.y + 1.5f64, z: p.z }
+    spec.vel = marrow.Vec3d {
+        x: -std.f64.sin(heading) * horizontal, y: -std.f64.sin(angle) * speed.to_f64(),
+        z: std.f64.cos(heading) * horizontal,
+    }
+    spec.item_hash = shot.item_hash
+    spec.meta_id = shot.meta_id
+    spec.weapon_hash = bow.item_hash
+    spec.weapon_meta_id = bow.meta_id
+    spec.pickup_mode = if creative { marrow.PROJ_PICKUP_CREATIVE_ONLY } else { marrow.PROJ_PICKUP_ALLOWED }
+    spec.flags = if !cross && power >= 1.0f32 { marrow.PROJ_SPAWN_CRIT } else { 0u8 }
+    // Native arrows multiply base damage by impact speed. Convert the
+    // flat limb bonus to a per-speed value at the nominal full draw.
+    let bolt = ammo.entity == tc_hash("bolt")
+    let base = if bolt { 2.5f32 } else if ammo.entity == tc_hash("glass_arrow") { 10.0f32 } else { 2.0f32 }
+    spec.base_damage = std.num.max(0.0f32, base + stats.limb_damage_x100.to_f32() / (100.0f32 * nominal))
+    if bolt { spec.armor_pierce_pct = 0.2f32 }
+    let spread = if longbow { 0.8f32 } else { 1.0f32 }
+    spec.inaccuracy = spread * (100i32 - stats.acc_x100).to_f32() / 25.0f32
+        + (100.0f32 / precision.to_f32() - 1.0f32) * speed / 2.0f32
+    .Some(spec)
+}
+
+// Prepare every component before reserving anything. Refusal of the shot
+// restores the weapon and returns the original ammunition through the normal
+// inventory refund path, including the saved-drop fallback.
+priv fn commit_shot(
+    mut st: TcLiveState, pid: u32, slot: u16, bow: TcStack, updated: u32,
+    ammo: RangedAmmo, spec: marrow.ProjectileSpawnSpec, creative: bool,
+) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    if updated == META_INVALID || !current_hand(st, pid, slot, bow) { return false }
+    if !reserve_items(mut st, pid, ammo.slot, ammo.stack, 1i32, creative) { return false }
+    let changed = updated != bow.meta_id
+    if changed && !try_write_slot(mut st, pid, slot, TcStack.new(bow.item_hash, updated, 1u16, 1i32)) {
+        refund_items(mut st, pid, ammo.slot, ammo.stack, 1i32, creative)
+        return false
+    }
+    if marrow.WorldWrite.spawn_projectile_ex(spec) == 0u64 {
+        if changed { let _ = try_write_slot(mut st, pid, slot, bow) }
+        refund_items(mut st, pid, ammo.slot, ammo.stack, 1i32, creative)
+        return false
+    }
+    true
+}
+
+priv fn bow_action(
+    mut st: TcLiveState, ev: marrow.EventContext, ti: u16, elapsed: u32, release: bool,
+) needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Data } {
+    let pid = ev.player_id
+    let cross = st.cat.tools[ti.to_u64()].behavior == "crossbow"
+    let slot = if ev.hand == 1u8 { HK_OFFHAND_SLOT } else { marrow.WorldRead.player_selected_slot(pid.to_u64()).to_u16() }
+    let raw = marrow.WorldRead.player_slot_get(pid, slot)
+    if raw.key.bits != ev.item_hash || raw.amount != 1i64 || raw.aux_val >= META_INVALID.to_u64()
+        || (release && raw.aux_val != ev.meta_id.to_u64()) { marrow.Core.cancel_event(); return }
+    let bow = TcStack.new(ev.item_hash, raw.aux_val.to_u32(), 1u16, 1i32)
+    if !current_hand(st, pid, slot, bow) { marrow.Core.cancel_event(); return }
+    let td = read_tool_meta(st.cat, ti, bow.meta_id)
+    if td.unreadable || td.broken || tool_has_missing_ids(td) { marrow.Core.cancel_event(); return }
+    let drawn = cross && crossbow_drawn(bow.meta_id)
+    if !release && !drawn { return }
+    if release && (elapsed == 0u32 || drawn) { marrow.Core.cancel_event(); return }
+
+    let .Some(ammo) = first_ammo(st.cat, pid, slot, cross) else {
+        if drawn {
+            marrow.Core.cancel_event()
+            msg_player(pid, "Insert a bolt or arrow to fire the drawn crossbow.", true)
+        }
+        return
+    }
+    // Both MarrowBowItem.releaseUsing and MarrowCrossbowItem.use honor this
+    // veto before calling vanilla. Failures below must never fall through.
+    marrow.Core.cancel_event()
+    let .Some(vital) = marrow.WorldRead.player_vitals(pid) else { return }
+    if vital.health <= 0.0f32 || vital.game_mode == marrow.GAME_MODE_SPECTATOR
+        || (vital.flags & marrow.PLAYER_FLAG_DEAD) != 0u32 { return }
+    let creative = vital.game_mode == marrow.GAME_MODE_CREATIVE || (ev.flags & HK_CREATIVE) != 0u32
+    let stats = compute_tool_stats(st.cat, ti, td)
+    let required = bow_ticks(st.cat.tools[ti.to_u64()].behavior, stats.draw_x100)
+    if release && cross {
+        if elapsed < required { return }
+        let base = if bow.meta_id == 0u32 { intern_tool_meta(st.cat, ti, td) } else { bow.meta_id }
+        if base == 0u32 || base == META_INVALID { return }
+        let meta = set_drawn(base, true)
+        if commit_tool_edit(mut st, pid, slot, bow, meta) {
+            play_snd(BlockCoord.new(ev.dim, ev.x, ev.y, ev.z), "minecraft:item.crossbow.loading_end", 0.8f32, 1.0f32)
+        }
+        return
+    }
+    let power = if drawn { 1.0f32 } else { shot_power(elapsed, required) }
+    if power < 0.1f32 { return }
+    let .Some(spec) = launch_spec(st.cat, pid, ti, bow, stats, ammo, power, creative) else { return }
+    let next = bow.meta_id
+    let rng = st.world.rng
+    if !creative {
+        let _ = earn_use(mut td, st.cfg.progression, 1u32)
+        let _ = damage_tool(st.cat, ti, mut td, 1i32, mut rng)
+        next = intern_tool_meta(st.cat, ti, td)
+        if next == 0u32 || next == META_INVALID { return }
+    }
+    if drawn { next = set_drawn(next, false) }
+    if !commit_shot(mut st, pid, slot, bow, next, ammo, spec, creative) { return }
+    st.world.rng = rng
+    let sound = if cross { "minecraft:item.crossbow.shoot" } else { "minecraft:entity.arrow.shoot" }
+    marrow.WorldWrite.play_sound(full_hash(sound), 0u64, spec.dim, spec.pos, 1.0f32, 1.0f32, 0u16)
+}
