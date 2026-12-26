@@ -30,9 +30,9 @@ priv fn armor_enchantments(mut ench: str, cat: TcCatalog, ti: u16, td: ToolData,
     let indices = [
         cat.m_fire_protection, cat.m_blast_protection, cat.m_magic_protection, cat.m_nightmare_protection,
         cat.m_melee_protection, cat.m_shulking, cat.m_dragonborn, cat.m_turtle_shell, cat.m_airborn,
-        cat.m_consecrated, cat.m_tempered_protection, cat.m_stalwart, cat.m_overshield,
+        cat.m_consecrated, cat.m_tempered_protection, cat.m_stalwart, cat.m_overshield, cat.m_rugged,
     ]
-    let ranks = [0u8; 13]
+    let ranks = [0u8; 14]
     protection_ranks(cat, ti, td, indices, mut ranks)
     let i = 0u64
     while i < indices.len() {
@@ -86,33 +86,55 @@ priv fn prevent_fall(st: TcLiveState, target: u64) -> bool needs { marrow.Core, 
     true
 }
 
-// Marrow exposes health and the live entity registry to the combat hook.
-// The native equipment predicates cannot express either of these tests.
-priv fn defended_damage(st: TcLiveState, ci: marrow.CombatEventInfo, damage: f32) -> f32 needs { marrow.WorldRead, marrow.Data } {
+// Copper uses the wearer's precise height. The neutral band extends up
+// from sea level. Below Y -64 and above Y 160 the effect stops scaling.
+@budget(max_heap_allocs: 0)
+priv fn depth_protection(y: f64, ranks: u16) -> f32 {
+    if !std.f64.is_finite(y) { return 0.0f32 }
+    let height = y.to_f32()
+    let offset = if height < 64.0f32 { 64.0f32 - height } else { std.num.min(0.0f32, 96.0f32 - height) }
+    std.num.clamp(offset / 64.0f32, -1.0f32, 2.0f32) * 1.25f32 * ranks.to_f32()
+}
+
+// Use the live health, height and creature registry for conditions the
+// native equipment predicates cannot express.
+priv fn defended_damage(mut st: TcLiveState, ci: marrow.CombatEventInfo, damage: f32)
+    -> f32 needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Data } {
     if damage <= 0.0f32 || !std.f32.is_finite(damage) || (ci.flags & marrow.COMBAT_FLAG_BYPASSES_INVULN) != 0u32 { return damage }
     let .Some(pid) = marrow.entity_player_id(ai.EntityId { bits: ci.target_id }) else { return damage }
     let .Some(v) = marrow.WorldRead.player_vitals(pid) else { return damage }
     if !std.f32.is_finite(v.health) || v.health <= 0.0f32 || v.game_mode == marrow.GAME_MODE_CREATIVE
         || v.game_mode == marrow.GAME_MODE_SPECTATOR || (v.flags & marrow.PLAYER_FLAG_DEAD) != 0u32 { return damage }
     let full = full_health(v.health, v.max_health)
-    if !full && v.health >= 11.0f32 && ci.attacker_id == 0u64 { return damage }
+    let dodge = dodge_chance(ci, false, 1u8) > 0.0f32
     let warded = 0u16
     let vital = 0u16
     let scorch = 0u16
-    let indices = [st.cat.m_warded, st.cat.m_vital_protection, st.cat.m_scorch_protection]
+    let depth = 0u16
+    let indices = [st.cat.m_warded, st.cat.m_vital_protection, st.cat.m_scorch_protection, st.cat.m_enderdodging, st.cat.m_depth_protection]
     for slot in [36u16, 37u16, 38u16, 39u16] {
         let gear = sh_to_stack(st.cat, marrow.WorldRead.player_slot_get(pid, slot))
         if gear.count != 1i32 || !current_hand(st, pid, slot, gear) { continue }
         let .Some(ti) = st.cat.tool_by_hash.lookup(gear.item_hash) else { continue }
         let td = read_tool_meta(st.cat, ti, gear.meta_id)
         if !active_armor_piece(st.cat, ti, td, slot) { continue }
-        let ranks = [0u8; 3]
+        let ranks = [0u8; 5]
         protection_ranks(st.cat, ti, td, indices, mut ranks)
+        if dodge && ranks[3u64] > 0u8 && dodge_hit(mut st, ci, damage, pid, slot, gear, ti, mut td, ranks[3u64], .None) {
+            return 0.0f32
+        }
         warded += ranks[0u64].to_u16()
         vital += ranks[1u64].to_u16()
         scorch += ranks[2u64].to_u16()
+        depth += ranks[4u64].to_u16()
+    }
+    if dodge {
+        let selected = marrow.WorldRead.player_selected_slot(pid.to_u64())
+        if selected < 9u32 && dodge_shield(mut st, ci, damage, pid, selected.to_u16(), v.flags) { return 0.0f32 }
+        if dodge_shield(mut st, ci, damage, pid, HK_OFFHAND_SLOT, v.flags) { return 0.0f32 }
     }
     let points = std.num.clamp((11.0f32 - v.health) / 10.0f32, 0.0f32, 1.0f32) * 2.5f32 * vital.to_f32()
+    if depth != 0u16 { points += depth_protection(marrow.WorldRead.player_pos(pid).y, depth) }
     if scorch > 0u16 && ci.attacker_id != 0u64 {
         if marrow.WorldRead.entity_get(ai.EntityId { bits: ci.attacker_id }) is .Some(attacker)
             && (attacker.flags & marrow.ENTITY_FLAG_LIVING) != 0u32 && st.cat.fire_immune_types.contains(attacker.type_hash) {
@@ -120,7 +142,7 @@ priv fn defended_damage(st: TcLiveState, ci: marrow.CombatEventInfo, damage: f32
         }
     }
     let result = damage
-    if points > 0.0f32 {
+    if points != 0.0f32 {
         let source = if marrow.WorldRead.combat_damage_extra() is .Some(extra) { extra.damage_type_hash } else { ci.weapon_hash }
         if !protection_bypassed(ci.flags, source) {
             result *= 1.0f32 - 0.04f32 * std.num.min(20.0f32, points)

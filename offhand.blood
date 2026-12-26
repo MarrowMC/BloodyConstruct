@@ -78,22 +78,28 @@ priv fn route_hand_use(mut st: TcLiveState, ev: marrow.EventContext, ti: u16, ha
     true
 }
 
-priv fn offhand_equipment(st: TcLiveState, ev: marrow.EntityInteractEvent) -> Option<(u16, ToolData, TcStack)>
-    needs { marrow.WorldRead } {
-    let pid = ev.player_id
-    let hand = marrow.WorldRead.player_slot_get(pid, HK_OFFHAND_SLOT)
+priv fn interaction_hand(st: TcLiveState, ev: marrow.EntityInteractEvent, slot: u16) -> Option<TcStack> needs { marrow.WorldRead } {
+    let hand = marrow.WorldRead.player_slot_get(ev.player_id, slot)
     if hand.key.bits != ev.item_hash || hand.amount != ev.item_count.to_i64() || hand.aux_val != ev.item_meta_id.to_u64() {
         return .None
     }
-    if hand.key.bits == 0u64 && hand.amount == 0i64 {
+    if hand.key.bits == 0u64 && hand.amount == 0i64 { return .Some(TcStack.empty()) }
+    if hand.amount != 1i64 || ev.item_meta_id == META_INVALID { return .None }
+    let held = sh_to_stack(st.cat, hand)
+    if !current_hand(st, ev.player_id, slot, held) { return .None }
+    .Some(held)
+}
+
+priv fn offhand_equipment(st: TcLiveState, ev: marrow.EntityInteractEvent) -> Option<(u16, ToolData, TcStack)>
+    needs { marrow.WorldRead } {
+    let pid = ev.player_id
+    let held = interaction_hand(st, ev, HK_OFFHAND_SLOT)?
+    if held.is_empty() {
         let .Some((ti, td)) = fist_equipment(st, pid, HK_OFFHAND_SLOT) else { return .None }
         if tool_mod_level(st.cat, ti, td, find_mod_or_none(st.cat.mod_by_hash, "ambidextrous")) == 0u8 { return .None }
         return .Some((ti, move td, TcStack.empty()))
     }
-    if hand.amount != 1i64 || ev.item_meta_id == META_INVALID { return .None }
     let .Some(ti) = st.cat.tool_by_hash.lookup(ev.item_hash) else { return .None }
-    let held = sh_to_stack(st.cat, hand)
-    if !current_hand(st, pid, HK_OFFHAND_SLOT, held) { return .None }
     let td = read_tool_meta(st.cat, ti, ev.item_meta_id)
     if !offhand_weapon(st.cat, ti, td) || defer_use(st, pid, ev.hand, ti, td) { return .None }
     .Some((ti, move td, held))
@@ -108,8 +114,22 @@ priv fn melee_wear(family: str) -> i32 {
     }
 }
 
-// Damage is synchronous. Reserve only the offhand's changed components
-// before damaging the target. Restore that same stack on a refused hit.
+// Damage and shearing are synchronous. Reserve the complete tool change
+// before the host acts, then restore the previous stack on refusal.
+priv fn reserve_contact(mut st: TcLiveState, pid: u32, slot: u16, held: TcStack, ti: u16, paid: ToolData,
+    mid: u32, heat: f32, mut rng: u64) -> Option<(u32, Option<u32>)> needs { marrow.WorldRead, marrow.WorldWrite } {
+    let next = if mid == 0u32 { held.meta_id } else { mid }
+    let xp = smelt_tool(st.cat, ti, paid, pid, mut next, heat, mut rng)
+    if next != held.meta_id && !commit_tool_edit(mut st, pid, slot, held, next) { return .None }
+    .Some((next, xp))
+}
+
+priv fn restore_contact(mut st: TcLiveState, pid: u32, slot: u16, held: TcStack, next: u32) needs { marrow.Core, marrow.WorldWrite } {
+    if next != held.meta_id && !try_write_slot(mut st, pid, slot, held) {
+        marrow.Core.log(marrow.LogLevel.Error, "Could not restore held tool for player ${pid} in slot ${slot}")
+    }
+}
+
 priv fn strike_offhand(mut st: TcLiveState, pid: u32, v: marrow.PlayerVitals, held: TcStack,
     ti: u16, td: ToolData, target: ai.EntityId, base: f32) -> bool
     needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Data } {
@@ -139,17 +159,14 @@ priv fn strike_offhand(mut st: TcLiveState, pid: u32, v: marrow.PlayerVitals, he
         let paid = ToolData.clone_of(td)
         let .Some(mid) = prepare_weapon_use(st.cat, rules, pid, ti, mut paid, wear, points, luck_hit_rolls(rules, damage), mut rng)
             else { return false }
-        if mid != 0u32 { next = mid }
+        let .Some(payment) = reserve_contact(mut st, pid, HK_OFFHAND_SLOT, held, ti, paid, mid, damage, mut rng)
+            else { return false }
+        next = payment.0
+        xp = payment.1
         broken = paid.broken
-        if next != 0u32 && next != META_INVALID {
-            xp = smelt_tool(st.cat, ti, paid, pid, mut next, damage, mut rng)
-        }
-        if next != held.meta_id && !commit_tool_edit(mut st, pid, HK_OFFHAND_SLOT, held, next) { return false }
     }
     if !marrow.WorldWrite.apply_damage_ex(target, full_hash("minecraft:player_attack"), damage, marrow.player_entity(pid), 0u32, 0u8) {
-        if next != held.meta_id && !try_write_slot(mut st, pid, HK_OFFHAND_SLOT, held) {
-            marrow.Core.log(marrow.LogLevel.Error, "Could not restore offhand weapon for player ${pid}")
-        }
+        restore_contact(mut st, pid, HK_OFFHAND_SLOT, held, next)
         return false
     }
     st.world.rng = rng
@@ -174,24 +191,31 @@ priv fn strike_offhand(mut st: TcLiveState, pid: u32, v: marrow.PlayerVitals, he
     true
 }
 
-priv fn offhand_attack(mut st: TcLiveState, ev: marrow.EntityInteractEvent) -> bool
-    needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Data } {
+priv fn interaction_target(ev: marrow.EntityInteractEvent) -> bool needs { marrow.WorldRead } {
     let pid = ev.player_id
     let flags = marrow.ENTITY_INTERACT_FLAG_TARGET_PLAYER | marrow.ENTITY_INTERACT_FLAG_TARGET_TAMED
         | marrow.ENTITY_INTERACT_FLAG_TARGET_LIVING
-    if ev.kind != marrow.ENTITY_INTERACT_EV_INTERACT_ON || st.save_blocked
+    if ev.kind != marrow.ENTITY_INTERACT_EV_INTERACT_ON
         || (ev.flags & flags) != marrow.ENTITY_INTERACT_FLAG_TARGET_LIVING || ev.target_id.bits == 0u64
-        || (st.offhand_ready.lookup(pid) ?? 0u64) > st.server_tick || marrow.WorldRead.player_dim(pid) != ev.dim { return false }
-    let .Some((ti, td, held)) = offhand_equipment(st, ev) else { return false }
-    let .Some(v) = sling_ready(pid, st.cat.tools[ti.to_u64()].item_hash) else { return false }
-    if (v.flags & marrow.PLAYER_FLAG_USING_ITEM) != 0u32 { return false }
+        || marrow.WorldRead.player_dim(pid) != ev.dim { return false }
     let .Some((pos, yaw, pitch)) = marrow.WorldRead.player_pose(pid) else { return false }
     if !marrow.entity_nav_pos_valid(pos) || !std.f32.is_finite(yaw) || !std.f32.is_finite(pitch) { return false }
     let actor = marrow.player_entity(pid)
     let reach = marrow.WorldRead.entity_attr_value(actor, full_hash("minecraft:entity_interaction_range")) ?? 3.0f64
     if !std.f64.is_finite(reach) || reach <= 0.0f64 { return false }
     let .Some(target) = facing_mob(pid, ev.dim, pos, sling_aim(yaw, pitch), std.num.min(64.0f64, reach).to_f32()) else { return false }
-    if target.bits != ev.target_id.bits { return false }
+    target.bits == ev.target_id.bits
+}
+
+priv fn offhand_attack(mut st: TcLiveState, ev: marrow.EntityInteractEvent) -> bool
+    needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Data } {
+    let pid = ev.player_id
+    if st.save_blocked || (st.offhand_ready.lookup(pid) ?? 0u64) > st.server_tick { return false }
+    let .Some((ti, td, held)) = offhand_equipment(st, ev) else { return false }
+    let .Some(v) = sling_ready(pid, st.cat.tools[ti.to_u64()].item_hash) else { return false }
+    if (v.flags & marrow.PLAYER_FLAG_USING_ITEM) != 0u32 || !interaction_target(ev) { return false }
+    let target = ev.target_id
+    let actor = marrow.player_entity(pid)
     // A sword in the opposite hand must not lend its attack damage.
     let base = marrow.WorldRead.entity_attr_base_value(actor, full_hash("minecraft:attack_damage")) ?? 1.0f64
     if !held.is_empty() { return strike_offhand(mut st, pid, v, held, ti, td, target, base.to_f32()) }

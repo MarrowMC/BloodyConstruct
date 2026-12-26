@@ -66,3 +66,76 @@ priv fn ender_counter(cat: TcCatalog, ti: u16, td: ToolData, pid: u32, attacker:
         enderclearance(pid, attacker, rank.to_u16(), mut rng)
     }
 }
+
+priv fn ender_locked(st: TcLiveState, pid: u32) -> bool needs { marrow.WorldRead } {
+    if accepted_effects(st, pid).enderference { return true }
+    let effects = [marrow.active_effect_empty(); 64]
+    let n = marrow.WorldRead.player_effects(pid, mut effects).to_u64()
+    if n >= effects.len() { return true }
+    for effect in effects[0u64..n] {
+        if effect.effect_hash == tc_hash("enderference") && effect.duration_ticks != 0i32 { return true }
+    }
+    false
+}
+
+@budget(max_heap_allocs: 0)
+priv fn dodge_chance(ci: marrow.CombatEventInfo, raised: bool, level: u8) -> f32 {
+    if ci.attacker_id == ci.target_id || (ci.flags & marrow.COMBAT_FLAG_IS_FALL) != 0u32 { return 0.0f32 }
+    let projectile = (ci.flags & marrow.COMBAT_FLAG_PROJECTILE) != 0u32
+    if !projectile && ci.attacker_id == 0u64 { return 0.0f32 }
+    let rate = if projectile { 0.15f32 } else { 0.075f32 }
+    rate * level.to_f32() * (if raised { 2.0f32 } else { 1.0f32 })
+}
+
+// Enderference prevents teleportation in the live host. Apply it only
+// after moving. A refused teleport must keep both the hit and the wear
+// balance exactly as they were before the attempt.
+priv fn dodge_hit(mut st: TcLiveState, ci: marrow.CombatEventInfo, damage: f32, pid: u32, slot: u16,
+    gear: TcStack, ti: u16, mut td: ToolData, rank: u8, guard: Option<WeaponUse>)
+    -> bool needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite } {
+    let raised = if guard is .Some(active) { active.elapsed >= 5u32 } else { false }
+    let chance = dodge_chance(ci, raised, rank)
+    if chance <= 0.0f32 || ender_locked(st, pid) || rng_fraction(mut st.world.rng) >= chance { return false }
+    let .Some((pos, yaw, pitch)) = marrow.WorldRead.player_pose(pid) else { return false }
+    let dim = marrow.WorldRead.player_dim(pid)
+    let .Some(to) = ender_landing(pid, dim, pos, 16i32, mut st.world.rng) else { return false }
+    let rng = st.world.rng
+    let wear = std.num.min(damage, 2147483520.0f32).to_i32()
+    let (changed, broken) = damage_tool(st.cat, ti, mut td, wear, mut rng)
+    let mid = gear.meta_id
+    if changed {
+        mid = intern_tool_meta(st.cat, ti, td)
+        if mid == gear.meta_id || !commit_tool_edit(mut st, pid, slot, gear, mid) { return false }
+    }
+    if !marrow.WorldWrite.player_teleport(pid, dim, to, yaw, pitch) {
+        if changed { let _ = try_write_slot(mut st, pid, slot, gear) }
+        return false
+    }
+    if marrow.WorldWrite.player_effect(pid.to_u64(), tc_hash("enderference"), 200i32, 0u8, false, true) {
+        let writes = accepted_effects(st, pid)
+        writes.enderference = true
+        st.effect_writes.insert(pid, writes)
+    } else if marrow.WorldWrite.player_teleport(pid, dim, pos, yaw, pitch) {
+        if changed { let _ = try_write_slot(mut st, pid, slot, gear) }
+        return false
+    }
+    if changed && guard is .Some(active) { update_guard_use(mut st, pid, active, mid, broken) }
+    st.world.rng = rng
+    ender_sounds(dim, pos, to)
+    marrow.Core.cancel_event()
+    true
+}
+
+priv fn dodge_shield(mut st: TcLiveState, ci: marrow.CombatEventInfo, damage: f32, pid: u32, slot: u16, flags: u32)
+    -> bool needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite } {
+    let gear = sh_to_stack(st.cat, marrow.WorldRead.player_slot_get(pid, slot))
+    if gear.count != 1i32 || !current_hand(st, pid, slot, gear) { return false }
+    let .Some(ti) = st.cat.tool_by_hash.lookup(gear.item_hash) else { return false }
+    if (st.cat.tools[ti.to_u64()].flags & 4u32) == 0u32 { return false }
+    let td = read_tool_meta(st.cat, ti, gear.meta_id)
+    if td.broken || td.unreadable || tool_has_missing_ids(td) { return false }
+    let rank = tool_mod_level(st.cat, ti, td, st.cat.m_enderdodging)
+    if rank == 0u8 { return false }
+    let guard = guarding_hand(st, pid, slot, flags, gear)
+    dodge_hit(mut st, ci, damage, pid, slot, gear, ti, mut td, rank, guard)
+}

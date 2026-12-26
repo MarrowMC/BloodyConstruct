@@ -1,0 +1,135 @@
+namespace tinkersconstruct
+
+priv fn shearable_sheep(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, x: f64, y: f64) -> ai.EntityId {
+    let id = marrow.sim_add_entity(sim, "minecraft:sheep", 0i32, marrow.Vec3d { x, y, z: 6.5 }, 0.4f32, 1.3f32, 8.0f32)
+    marrow.sim_set_entity_flags(sim, id, marrow.ENTITY_FLAG_LIVING)
+    let details = marrow.entity_details_empty()
+    details.flags = marrow.ED_FLAG_LIVING | marrow.ED_FLAG_SHEARABLE
+    details.type_hash = full_hash("minecraft:sheep")
+    details.health = 8.0f32
+    details.max_health = 8.0f32
+    marrow.sim_set_entity_details(sim, id, .Some(details))
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut host: marrow.SimState| {
+        host.world_ops.industry.shear_drops.insert(id.bits, Vec.new<marrow.LootStack>())
+    })
+    id
+}
+
+priv fn shear_available(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, id: ai.EntityId) -> bool {
+    std.sync.Shared.with_mutex<marrow.SimState, bool>(sim, |mut host: marrow.SimState| -> bool {
+        host.world_ops.industry.shear_drops.contains(id.bits)
+    })
+}
+
+priv fn shear_event(target: ai.EntityId, slot: u16) -> marrow.EntityInteractEvent needs { marrow.WorldRead } {
+    let raw = marrow.WorldRead.player_slot_get(1u32, slot)
+    marrow.EntityInteractEvent {
+        kind: marrow.ENTITY_INTERACT_EV_INTERACT_ON, hand: if slot == HK_OFFHAND_SLOT { marrow.HAND_OFF } else { marrow.HAND_MAIN },
+        flags: marrow.ENTITY_INTERACT_FLAG_TARGET_LIVING, dim: 0i32, player_id: 1u32, target_id: target,
+        target_type_hash: full_hash("minecraft:sheep"), item_hash: raw.key.bits, item_meta_id: raw.aux_val.to_u32(),
+        item_count: raw.amount.to_i32(), hit_pos: marrow.Vec3d { x: 8.5, y: 65.0, z: 6.5 },
+    }
+}
+
+test "Shearing needs active Silky on blades and uses the installed rank and Expanded only once" {
+    let cat = TcCatalog.build()
+    for family in ["kama", "scythe", "sword", "dagger", "cleaver", "swasher", "longsword", "rapier"] {
+        let .Some(ti) = cat.tool_by_hash.lookup(tc_hash(family)) else { assert false; return }
+        let td = ToolData.default_for(cat, ti)
+        let plain = family == "kama"
+        assert shearing_radius(cat, ti, td).is_some() == plain
+        assert tool_add_mod(mut td, cat.m_silky, 1u8)
+        let extra = if family == "scythe" || family == "cleaver" { 1u8 } else { 0u8 }
+        assert shearing_radius(cat, ti, td) == .Some(extra)
+        assert tool_add_mod(mut td, cat.m_expanded, 2u8)
+        assert shearing_radius(cat, ti, td) == .Some(extra + 2u8)
+        td.disabled_mask = 1u32
+        assert shearing_radius(cat, ti, td).is_some() == plain
+        td.broken = true
+        assert shearing_radius(cat, ti, td).is_none()
+    }
+}
+
+test "Shearing spends one wear and heat per accepted mob and skips protected and out of reach neighbors" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    marrow.sim_set_player_eye_height(sim, 1u32, .Some(1.0f32))
+    let center = shearable_sheep(sim, 8.5f64, 64.0f64)
+    let neighbor = shearable_sheep(sim, 7.5f64, 64.0f64)
+    let protected = shearable_sheep(sim, 9.5f64, 64.0f64)
+    let above = shearable_sheep(sim, 8.5f64, 66.0f64)
+    let outside = shearable_sheep(sim, 11.5f64, 64.0f64)
+    marrow.sim_set_player_may_interact(sim, 1u32, 0i32, 9i32, 64i32, 6i32, false)
+    smelt_fixture(sim, 20u32, 0u32)
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        on_init()
+        on_world_load()
+        defer reset_live_state()
+        let cat = TcCatalog.build()
+        let item = tc_hash("scythe")
+        let .Some(ti) = cat.tool_by_hash.lookup(item) else { assert false; return }
+        let td = ToolData.default_for(cat, ti)
+        armor_trait_slot(cat, ti, td, 0u16)
+        assert !try_offhand_use(sim, shear_event(center, 0u16))
+        assert shear_available(sim, center)
+        assert tool_add_mod(mut td, cat.m_silky, 1u8) && tool_add_mod(mut td, cat.m_smelting, 1u8)
+        let mid = intern_tool_meta(cat, ti, td)
+        empty_gear_inventory(sim, mid)
+        let .Some(loaded) = bag_action(sim, smelt_click(item, mid, 1u32)) else { assert false; return }
+        assert marrow.WorldWrite.set_player_slot(1u32, 0u16, stack_to_sh(TcStack.new(item, loaded.self_meta_id, 1u16, 1i32)))
+        assert try_offhand_use(sim, shear_event(center, 0u16))
+        assert !shear_available(sim, center) && !shear_available(sim, neighbor)
+        assert shear_available(sim, protected) && shear_available(sim, above) && shear_available(sim, outside)
+        let after = marrow.WorldRead.player_slot_get(1u32, 0u16)
+        let paid = read_tool_meta(cat, ti, after.aux_val.to_u32())
+        assert paid.damage == 2i32 && paid.xp == 2u32
+        let xp = marrow.sim_spawned_xp_orbs(sim)
+        assert xp.len() == 1u64 && xp[0u64].amount == 2i32
+        // SimHost still advertises the stale readiness flag, but the host
+        // has consumed its shear result. A second attempt must roll back.
+        assert try_offhand_use(sim, shear_event(center, 0u16))
+        assert marrow.WorldRead.player_slot_get(1u32, 0u16) == after
+        assert marrow.sim_spawned_xp_orbs(sim).len() == 1u64
+    }
+}
+
+test "Shearing reserves offhand wear before drops and stops when the Kama breaks" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    marrow.sim_set_player_eye_height(sim, 1u32, .Some(1.0f32))
+    let center = shearable_sheep(sim, 8.5f64, 64.0f64)
+    let neighbor = shearable_sheep(sim, 7.5f64, 64.0f64)
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        on_init()
+        on_world_load()
+        defer reset_live_state()
+        let cat = TcCatalog.build()
+        let .Some(ti) = cat.tool_by_hash.lookup(tc_hash("kama")) else { assert false; return }
+        let td = ToolData.default_for(cat, ti)
+        assert tool_add_mod(mut td, cat.m_expanded, 1u8)
+        td.damage = compute_tool_stats(cat, ti, td).max_dur - 1i32
+        armor_trait_slot(cat, ti, td, HK_OFFHAND_SLOT)
+        let before = marrow.WorldRead.player_slot_get(1u32, HK_OFFHAND_SLOT)
+        let ev = shear_event(center, HK_OFFHAND_SLOT)
+        let stale = ev
+        stale.item_meta_id = 0u32
+        assert try_offhand_use(sim, stale) && shear_available(sim, center)
+        marrow.sim_set_player_may_interact(sim, 1u32, 0i32, 8i32, 64i32, 6i32, false)
+        assert try_offhand_use(sim, ev) && shear_available(sim, center)
+        marrow.sim_set_player_may_interact(sim, 1u32, 0i32, 8i32, 64i32, 6i32, true)
+        marrow.sim_set_faults(sim, marrow.SimFaultConfig.fail_next(marrow.SIM_FAULT_SET_PLAYER_SLOT, 1u16))
+        assert try_offhand_use(sim, ev) && shear_available(sim, center)
+        assert marrow.WorldRead.player_slot_get(1u32, HK_OFFHAND_SLOT) == before
+        assert try_offhand_use(sim, ev)
+        assert !shear_available(sim, center) && shear_available(sim, neighbor)
+        let after = marrow.WorldRead.player_slot_get(1u32, HK_OFFHAND_SLOT)
+        let paid = read_tool_meta(cat, ti, after.aux_val.to_u32())
+        assert paid.broken && paid.xp == 1u32
+        assert try_offhand_use(sim, shear_event(center, HK_OFFHAND_SLOT))
+        assert marrow.WorldRead.player_slot_get(1u32, HK_OFFHAND_SLOT) == after
+    }
+}

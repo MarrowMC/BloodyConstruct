@@ -110,7 +110,7 @@ pub struct TcLiveState {
     pub weapon_use: Map<u32, WeaponUse>
     pub impact: Option<WeaponImpact>
     /// Accepted effect writes that have not reached Marrow's next tick snapshot.
-    pub insatiable: Map<u32, (u8, u8)>
+    pub effect_writes: Map<u32, EffectWrites>
     /// Integrated-server C2S queue when `Net.send_server` returns `false`.
     pub local_c2s: Vec<(u32, TcC2s)>
     /// Coordinates undergoing internal `set_block` updates (suppresses recursive `on_block_place`).
@@ -182,7 +182,7 @@ pub fn TcLiveState.new_boxed() -> std.Box<TcLiveState> {
         offhand_ready: Map.new<u32, u64>(),
         weapon_use: Map.new<u32, WeaponUse>(),
         impact: .None,
-        insatiable: Map.new<u32, (u8, u8)>(),
+        effect_writes: Map.new<u32, EffectWrites>(),
         local_c2s: Vec.new<(u32, TcC2s)>(),
         suppress_pos: Vec.new<BlockCoord>(),
         in_aoe: false,
@@ -1562,7 +1562,7 @@ pub fn on_player_leave() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrit
     let _ = sl[0u64].dash_ready.remove(ev.player_id)
     let _ = sl[0u64].offhand_ready.remove(ev.player_id)
     let _ = sl[0u64].weapon_use.remove(ev.player_id)
-    let _ = sl[0u64].insatiable.remove(ev.player_id)
+    let _ = sl[0u64].effect_writes.remove(ev.player_id)
     let _ = sl[0u64].last_traits.remove(ev.player_id)
     let _ = sl[0u64].trail_cells.remove(ev.player_id)
     discard_exchanges(mut sl[0u64], ev.player_id)
@@ -1582,7 +1582,7 @@ pub fn on_server_tick() needs { marrow.Net, marrow.Core, marrow.WorldRead, marro
     sl[0u64].server_tick += 1u64
     finish_exchanges(mut sl[0u64])
     sl[0u64].impact = .None
-    sl[0u64].insatiable.clear()
+    sl[0u64].effect_writes.clear()
     if sl[0u64].server_tick % 20u64 == 1u64 && marrow.Data.data_revision() != sl[0u64].catalog_revision {
         reload_catalog(mut sl[0u64], false)
     }
@@ -2454,13 +2454,17 @@ priv fn hk_on_block_event(mut st: TcLiveState, bev: marrow.BlockHookEvent) needs
     }
 }
 
-/// The offhand may strike a mob. The main hand can carry it with a backpack.
+/// Shear before an offhand strike or the host's default mob interaction.
 pub fn on_entity_interact() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Data } {
     let .Some(ev) = marrow.WorldRead.entity_interact_event() else { return }
     if ev.player_id == 0u32 || ev.hand > marrow.HAND_OFF { return }
     let .Some(lease) = hk_claim() else { return }
     defer marrow.state_release<std.Box<TcLiveState>>(move lease)
     let sl: [TcLiveState] = std.Box.view_of_mut<TcLiveState>(mut lease.value)
+    if shear_interaction(mut sl[0u64], ev) {
+        marrow.Core.cancel_event()
+        return
+    }
     if ev.hand == marrow.HAND_OFF {
         if offhand_attack(mut sl[0u64], ev) { marrow.Core.cancel_event() }
         return
@@ -2490,7 +2494,7 @@ pub fn on_combat_damage() needs { marrow.Core, marrow.WorldRead, marrow.WorldWri
     } else {
         attack_with_tool(mut sl[0u64], ci, mut damage)
     }
-    let result = defended_damage(sl[0u64], ci, damage)
+    let result = defended_damage(mut sl[0u64], ci, damage)
     if result != ci.damage_in { marrow.WorldWrite.set_damage_out(result) }
 }
 
@@ -2499,11 +2503,11 @@ pub fn on_combat_damage() needs { marrow.Core, marrow.WorldRead, marrow.WorldWri
 priv fn refresh_respawned_player(mut st: TcLiveState, old: u32, pid: u32) needs { marrow.WorldRead, marrow.WorldWrite, marrow.Data } {
     if pid == 0u32 { return }
     let _ = st.last_traits.remove(pid)
-    let _ = st.insatiable.remove(pid)
+    let _ = st.effect_writes.remove(pid)
     let _ = st.offhand_ready.remove(pid)
     if old != 0u32 && old != pid {
         let _ = st.last_traits.remove(old)
-        let _ = st.insatiable.remove(old)
+        let _ = st.effect_writes.remove(old)
         let _ = st.offhand_ready.remove(old)
         if st.local_pid == old { st.local_pid = pid }
         if practice_slot(st, old) is .Some(k) && practice_slot(st, pid).is_none() {
@@ -2710,7 +2714,7 @@ pub fn on_world_load() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite,
     sl[0u64].offhand_ready.clear()
     sl[0u64].weapon_use.clear()
     sl[0u64].impact = .None
-    sl[0u64].insatiable.clear()
+    sl[0u64].effect_writes.clear()
     sl[0u64].draw_timing = .None
     sl[0u64].sights = Sights.new()
     sl[0u64].rate.clear()
@@ -3310,6 +3314,7 @@ priv fn publish_equipment_traits(mut cache: Map<u32, EquipmentTraits>, pid: u32,
     if full || old.mask != next.mask || old.fortune != next.fortune || old.looting != next.looting {
         let managed = marrow.TRAIT_NO_AIR_MINE_PENALTY | marrow.TRAIT_NO_WATER_MINE_PENALTY
             | marrow.TRAIT_PIGLIN_SAFE | marrow.TRAIT_GAZE_DISGUISED | marrow.TRAIT_REPEL_CREEPERS | marrow.TRAIT_NO_FREEZE
+            | marrow.TRAIT_WALK_ON_SNOW
         ok = marrow.WorldWrite.entity_set_traits(eid, next.mask, managed & (~next.mask), next.fortune, next.looting)
     }
     if full || old.aimed != next.aimed {
@@ -3396,7 +3401,12 @@ priv fn refresh_player_traits(mut st: TcLiveState, pid: u32, now: u64, broken: [
             }
             if active_armor_piece(st.cat, ati, atd, as_i) {
                 if as_i == 39u16 { night = night_vision_active(st.cat, ati, atd) }
-                if as_i == 36u16 { trails = has_boot_trail(st.cat, ati, atd) }
+                if as_i == 36u16 {
+                    trails = has_boot_trail(st.cat, ati, atd)
+                    if tool_mod_level(st.cat, ati, atd, st.cat.m_snow_boots) > 0u8 || tool_mod_level(st.cat, ati, atd, st.cat.m_rugged) > 0u8 {
+                        set_m = set_m | marrow.TRAIT_WALK_ON_SNOW
+                    }
+                }
                 magnetic += tool_mod_level(st.cat, ati, atd, st.cat.m_magnetic).to_u16()
                 if as_i == 36u16 && tool_mod_level(st.cat, ati, atd, st.cat.m_bouncy) > 0u8 {
                     bouncy = 0.9f32
@@ -3407,6 +3417,9 @@ priv fn refresh_player_traits(mut st: TcLiveState, pid: u32, now: u64, broken: [
                 let lucky = tool_mod_level(st.cat, ati, atd, st.cat.m_fortunate)
                 if lucky > 0u8 { fortune += 1i16 }
                 if lucky >= 2u8 { looting += 1i16 }
+                let looter = tool_mod_level(st.cat, ati, atd, st.cat.m_looter)
+                if looter > 0u8 { looting += 1i16 }
+                if looter >= 2u8 { xp_mult += 0.25f32 }
                 include_worn_protections(mut wards, st.cat, ati, atd)
                 if tool_mod_level(st.cat, ati, atd, st.cat.m_aqua_affinity) > 0u8 { set_m = set_m | marrow.TRAIT_NO_WATER_MINE_PENALTY }
                 if tool_mod_level(st.cat, ati, atd, st.cat.m_golden) > 0u8 { set_m = set_m | marrow.TRAIT_PIGLIN_SAFE }
