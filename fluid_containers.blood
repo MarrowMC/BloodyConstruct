@@ -61,33 +61,100 @@ priv fn prepare_port_input(mut node: TcNode, cat: TcCatalog) needs { marrow.Worl
     }
 }
 
-// Return true for a refused transfer too. A stale hand or failed write must
-// never fall through to the casting table's pattern insertion path.
+// A single measure governs both hand transfers and the Casting Tank.
+// The empty item identifies the returned vessel, including non-potion bottles.
+@derive(Copy, Eq)
+priv struct ContainerMeasure {
+    empty: u64
+    capacity: i64
+    current: FluidStack
+}
+
+priv fn measured_item(cat: TcCatalog, item: u64) -> bool {
+    if item == tc_hash("copper_can") || item == full_hash("minecraft:bucket") || cat.fluid_by_bucket.contains(item)
+        || item == full_hash("minecraft:bowl") || cat.servings.contains(item) { return true }
+    if brew_container(item) is .Some(form) { return form.amount == TIP_BOTTLE }
+    false
+}
+
+priv fn measure_container(cat: TcCatalog, input: TcStack, stored: FluidStack) -> Option<ContainerMeasure>
+    needs { marrow.WorldRead, marrow.WorldWrite } {
+    let item = input.item_hash
+    if item == tc_hash("copper_can") {
+        if stored.amount > CAP_COPPER_CAN { return .None }
+        return .Some(ContainerMeasure { empty: item, capacity: CAP_COPPER_CAN, current: stored })
+    }
+    if item == full_hash("minecraft:bucket") || cat.fluid_by_bucket.contains(item) {
+        let .Some(current) = bucket_fluid(cat, item, stored) else { return .None }
+        return .Some(ContainerMeasure { empty: full_hash("minecraft:bucket"), capacity: MB_BUCKET, current })
+    }
+    if !stored.is_empty() { return .None }
+    if input.meta_id == 0u32 {
+        if item == full_hash("minecraft:bowl") {
+            return .Some(ContainerMeasure { empty: item, capacity: TIP_BOTTLE, current: FluidStack.empty() })
+        }
+        if cat.servings.lookup(item) is .Some(key) {
+            return .Some(ContainerMeasure { empty: key.mold, capacity: TIP_BOTTLE, current: FluidStack.new(key.fluid, TIP_BOTTLE) })
+        }
+    }
+    let .Some(form) = brew_container(item) else { return .None }
+    if form.amount != TIP_BOTTLE { return .None }
+    let .Some(current) = bottled_fluid(cat, input, form) else { return .None }
+    .Some(ContainerMeasure { empty: form.empty, capacity: TIP_BOTTLE, current })
+}
+
+priv fn transferred_container(cat: TcCatalog, input: TcStack, measure: ContainerMeasure, fluid: FluidStack) -> Option<TcStack>
+    needs { marrow.WorldRead, marrow.WorldWrite } {
+    let pour = !measure.current.is_empty()
+    if fluid.is_empty() || !cat.fluid_by_hash.contains(fluid.fluid_hash)
+        || (pour && fluid != measure.current) || (!pour && fluid.amount != measure.capacity) { return .None }
+    let item = measure.empty
+    let mid = input.meta_id
+    if measure.capacity == TIP_BOTTLE {
+        mid = 0u32
+        if !pour {
+            let key = CastKey { mold: item, fluid: fluid.fluid_hash }
+            if cat.cast_table.lookup(key) is .Some(job) && cat.servings.lookup(job.result_hash) == .Some(key) {
+                item = job.result_hash
+            } else {
+                let .Some(form) = brew_container(item) else { return .None }
+                mid = fill_bottle(cat, fluid.fluid_hash)
+                if mid == 0u32 { return .None }
+                item = form.filled
+            }
+        }
+    } else {
+        let can = item == tc_hash("copper_can")
+        if can || cat.brew_by_fluid.contains(fluid.fluid_hash) {
+            mid = if pour { emptied_container_meta(input.meta_id, can) }
+                else { filled_container_meta(cat, input.meta_id, fluid, measure.capacity, can) }
+            if mid == META_INVALID || mid == input.meta_id || (!pour && mid == 0u32) { return .None }
+            if !can && !pour { item = tc_hash("potion_bucket") }
+        } else if !pour {
+            let .Some(fi) = cat.fluid_by_hash.lookup(fluid.fluid_hash) else { return .None }
+            item = cat.fluids[fi.to_u64()].bucket_hash
+            if item == 0u64 { return .None }
+        }
+    }
+    .Some(TcStack.new(item, mid, cat.max_stack_of(item), 1i32))
+}
+
+// A stale hand or failed write must never fall through to the casting
+// table's pattern insertion path.
 priv fn try_fluid_container_interact(
     mut st: TcLiveState, ev: marrow.EventContext, slot: u16, held: TcStack, ni: u64,
 ) -> bool needs { marrow.WorldRead, marrow.WorldWrite, marrow.Save } {
-    let can = held.item_hash == tc_hash("copper_can")
-    let bucket = full_hash("minecraft:bucket")
-    let potion = full_hash("minecraft:potion")
-    let form = brew_container(held.item_hash)
-    let bottle = if form is .Some(vessel) { vessel.amount == TIP_BOTTLE } else { false }
-    if !can && !bottle && held.item_hash != bucket && !st.cat.fluid_by_bucket.contains(held.item_hash) { return false }
-    if bottle && st.world.nodes[ni].kind == .CastingTable && held.item_hash == potion
+    if !measured_item(st.cat, held.item_hash) { return false }
+    if st.world.nodes[ni].kind == .CastingTable && held.item_hash == full_hash("minecraft:potion")
         && st.cat.tool_by_hash.contains(st.world.nodes[ni].items[0u64].item_hash) { return false }
     let pid = ev.player_id
     let pos = st.world.nodes[ni].pos
     let .Some(stored) = container_hand(st, ev, slot, held, pos) else { return true }
-    let brew_bucket = held.item_hash == tc_hash("potion_bucket") && !stored.is_empty()
-    let capacity = if can { CAP_COPPER_CAN } else if bottle { TIP_BOTTLE } else { MB_BUCKET }
-    let current = if can { stored } else if bottle {
-        if !stored.is_empty() { return true }
-        let .Some(vessel) = form else { return true }
-        let .Some(contents) = bottled_fluid(st.cat, held, vessel) else { return true }
-        contents
-    } else {
-        let .Some(contents) = bucket_fluid(st.cat, held.item_hash, stored) else { return true }
-        contents
-    }
+    let .Some(measure) = measure_container(st.cat, held, stored) else { return true }
+    let capacity = measure.capacity
+    let current = measure.current
+    let can = held.item_hash == tc_hash("copper_can")
+    let bottle = capacity == TIP_BOTTLE
     let pour = !current.is_empty()
     let fluid = if pour {
         if current.amount > capacity || !st.cat.fluid_by_hash.contains(current.fluid_hash) { return true }
@@ -109,31 +176,7 @@ priv fn try_fluid_container_interact(
 
     let creative = (ev.flags & HK_CREATIVE) != 0u32
     if !creative || !pour {
-        let out = if bottle {
-            let .Some(vessel) = form else { return true }
-            if pour { TcStack.new(vessel.empty, 0u32, st.cat.max_stack_of(vessel.empty), 1i32) }
-            else {
-                let mid = fill_bottle(st.cat, fluid.fluid_hash)
-                if mid == 0u32 { return true }
-                TcStack.new(vessel.filled, mid, 1u16, 1i32)
-            }
-        } else if can {
-            let mid = if pour { emptied_container_meta(held.meta_id, true) }
-                else { filled_container_meta(st.cat, held.meta_id, fluid, capacity, true) }
-            if mid == META_INVALID || mid == held.meta_id || (!pour && mid == 0u32) { return true }
-            TcStack.new(held.item_hash, mid, held.max_stack, 1i32)
-        } else if brew_bucket || (!pour && st.cat.brew_by_fluid.contains(fluid.fluid_hash)) {
-            let mid = if pour { emptied_container_meta(held.meta_id, false) }
-                else { filled_container_meta(st.cat, held.meta_id, fluid, MB_BUCKET, false) }
-            if mid == META_INVALID || mid == held.meta_id || (!pour && mid == 0u32) { return true }
-            let item = if pour { bucket } else { tc_hash("potion_bucket") }
-            TcStack.new(item, mid, st.cat.max_stack_of(item), 1i32)
-        } else {
-            let .Some(fi) = st.cat.fluid_by_hash.lookup(fluid.fluid_hash) else { return true }
-            let item = if pour { bucket } else { st.cat.fluids[fi.to_u64()].bucket_hash }
-            if item == 0u64 { return true }
-            TcStack.new(item, held.meta_id, st.cat.max_stack_of(item), 1i32)
-        }
+        let .Some(out) = transferred_container(st.cat, held, measure, fluid) else { return true }
         if !exchange_container(mut st, pid, slot, held, out, creative) { return true }
     }
 

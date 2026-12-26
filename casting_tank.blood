@@ -1,0 +1,109 @@
+namespace tinkersconstruct
+
+// The top 5/16 of the block is the item tray. Older event providers
+// without fractional hits still distinguish the top face.
+priv fn casting_tray_hit(face: u8) -> bool needs { marrow.Core } {
+    if marrow.Core.event_hit() is .Some(hit) && hit.valid == 1u8 { return hit.hit_y >= 0.6875f32 }
+    face == 1u8
+}
+
+priv fn tray_accepts(cat: TcCatalog, n: TcNode, item: TcStack) -> bool needs { marrow.WorldRead } {
+    if n.items.len() != 2u64 || !n.items[0u64].is_empty() || !n.items[1u64].is_empty()
+        || item.is_empty() || item.meta_id == META_INVALID { return false }
+    if measured_item(cat, item.item_hash) { return true }
+    proxy_contents(cat, item.with_count(1i32)).is_some()
+}
+
+// Quote on a local copy. A failed component write or a full inventory save
+// must leave the same item and liquid available for collection.
+priv fn tray_exchange(cat: TcCatalog, input: TcStack, mut reservoir: MultiTank) -> Option<TcStack>
+    needs { marrow.WorldRead, marrow.WorldWrite } {
+    if input.count != 1i32 { return .None }
+    if measured_item(cat, input.item_hash) {
+        let .Some(stored) = checked_item_fluid(cat, input.meta_id) else { return .None }
+        let .Some(measure) = measure_container(cat, input, stored) else { return .None }
+        let fluid = if measure.current.is_empty() {
+            reservoir.drain(0u64, measure.capacity, false)
+        } else {
+            let held = measure.current
+            if reservoir.fill(held.fluid_hash, held.amount, false) != held.amount { return .None }
+            held
+        }
+        return transferred_container(cat, input, measure, fluid)
+    }
+    // Variable tanks can transfer a partial volume. Use the same packing
+    // rules and capacity checks as a mounted Tinker Tank container.
+    let .Some(original) = proxy_contents(cat, input) else { return .None }
+    let vessel = original
+    let carried = vessel.bottom()
+    if carried.is_empty() {
+        let fluid = reservoir.drain(0u64, vessel.capacity, false)
+        if fluid.is_empty() || vessel.fill(fluid.fluid_hash, fluid.amount, false) != fluid.amount { return .None }
+    } else {
+        let taken = reservoir.fill(carried.fluid_hash, carried.amount, false)
+        if taken <= 0i64 || vessel.drain(carried.fluid_hash, taken, false).amount != taken { return .None }
+    }
+    repack_container(cat, input, vessel.bottom())
+}
+
+priv fn process_tray(mut w: TcWorld, cat: TcCatalog, ni: u64) needs { marrow.WorldRead, marrow.WorldWrite } {
+    if w.nodes[ni].kind != .CastingTank || w.nodes[ni].items.len() != 2u64
+        || w.nodes[ni].items[0u64].is_empty() || !w.nodes[ni].items[1u64].is_empty() { return }
+    let .Some(item) = live_stack(w.components, w.nodes[ni].items[0u64]) else { return }
+    let tank = w.nodes[ni].tank
+    let .Some(out) = tray_exchange(cat, item, mut tank) else { return }
+    if !admit_component(mut w, out.meta_id) { return }
+    let filling = tank.total_mb() < w.nodes[ni].tank.total_mb()
+    w.nodes[ni].tank = tank
+    w.nodes[ni].items[0u64] = TcStack.empty()
+    w.nodes[ni].items[1u64] = out
+    w.nodes[ni].state_dirty = true
+    w.revision += 1u64
+    play_snd(w.nodes[ni].pos, if filling { "minecraft:item.bucket.fill" } else { "minecraft:item.bucket.empty" }, 1.0f32, 1.0f32)
+}
+
+priv fn use_casting_tray(mut st: TcLiveState, ni: u64, ev: marrow.EventContext, slot: u16, held: TcStack)
+    needs { marrow.WorldRead, marrow.WorldWrite, marrow.Save } {
+    let pos = st.world.nodes[ni].pos
+    if !fluid_hand_matches(st, ev, slot, held, pos) || st.world.nodes[ni].items.len() != 2u64 { return }
+    let take = if st.world.nodes[ni].items[1u64].is_empty() { 0u64 } else { 1u64 }
+    let stored = st.world.nodes[ni].items[take]
+    if !stored.is_empty() {
+        let .Some(out) = live_stack(st.world.components, stored) else { return }
+        if held.is_empty() {
+            if !try_write_slot(mut st, ev.player_id, slot, out) { return }
+        } else {
+            if st.world.pending_drops.len() >= TC_SAVE_MAX_DROPS.to_u64() { return }
+            give_or_drop(mut st, ev.player_id, out)
+        }
+        st.world.nodes[ni].items[take] = TcStack.empty()
+    } else {
+        if !tray_accepts(st.cat, st.world.nodes[ni], held) || !admit_component(mut st.world, held.meta_id) { return }
+        if !try_write_slot(mut st, ev.player_id, slot, held.with_count(held.count - 1i32)) { return }
+        st.world.nodes[ni].items[0u64] = held.with_count(1i32)
+        process_tray(mut st.world, st.cat, ni)
+    }
+    st.world.nodes[ni].state_dirty = true
+    st.world.revision += 1u64
+    marrow.Save.mark_dirty()
+}
+
+priv fn tray_power(mut w: TcWorld, ni: u64, powered: bool) {
+    if powered == w.nodes[ni].last_powered { return }
+    w.nodes[ni].last_powered = powered
+    if powered && w.nodes[ni].swap_ticks == 0u8 { w.nodes[ni].swap_ticks = 2u8 }
+    w.revision += 1u64
+}
+
+priv fn tick_tray(mut w: TcWorld, cat: TcCatalog, ni: u64) needs { marrow.WorldRead, marrow.WorldWrite } {
+    if w.nodes[ni].swap_ticks == 0u8 { return }
+    w.nodes[ni].swap_ticks -= 1u8
+    w.revision += 1u64
+    if w.nodes[ni].swap_ticks != 0u8 || w.nodes[ni].items.len() != 2u64 { return }
+    let old = w.nodes[ni].items[0u64]
+    w.nodes[ni].items[0u64] = w.nodes[ni].items[1u64]
+    w.nodes[ni].items[1u64] = old
+    w.nodes[ni].state_dirty = true
+    process_tray(mut w, cat, ni)
+    play_snd(w.nodes[ni].pos, "tconstruct:casting_clicks", 1.0f32, 1.0f32)
+}
