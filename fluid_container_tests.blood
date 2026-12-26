@@ -323,3 +323,147 @@ test "World bucket dispenser places one source, keeps components and leaves drop
         })
     }
 }
+
+test "Gauge transfer uses the displayed layer and a fresh cursor token even on a large Smeltery" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    provide { marrow.SimHost(sim) } {
+        let box = TcLiveState.new_boxed()
+        let live = std.Box.view_of_mut<TcLiveState>(mut box)
+        let pos = BlockCoord.new(0i32, 8i32, 64i32, 8i32)
+        let water = full_hash("minecraft:water")
+        let lava = full_hash("minecraft:lava")
+        let node = TcNode.new(pos, tc_hash("smeltery_controller"), .Smeltery, 2u8, 12000i64, false, false)
+        let _ = resize_melting_slots(mut node, 12u32)
+        node.in_structure = true
+        node.shape.dirty = false
+        let _ = node.tank.fill(water, MB_BUCKET, false)
+        let _ = node.tank.fill(lava, MB_BUCKET, false)
+        watch_vessels(mut live[0u64].world)
+        let ni = live[0u64].world.put(move node)
+        open_node_screen(mut live[0u64], 1u32, pos)
+        let sid = live[0u64].screen.session_id
+        let bucket = marked_container(full_hash("minecraft:bucket"), 1i32)
+        assert marrow.WorldWrite.set_player_slot(1u32, 0u16, stack_to_sh(bucket))
+        handle_c2s(mut live[0u64], 1u32, .Click { session_id: sid, zone: ZONE_PLAYER, slot: 0u16, action: CLICK_LEFT, arg: 0u8 })
+        assert live[0u64].screen.carried == bucket
+        let token = live[0u64].screen.quote.id
+        assert token != 0u16
+        let packet: Option<TcC2s> = .None
+        let tip = Vec.new<(str, u32)>()
+        marrow.sim_click(sim, "tc.sm.container")
+        g_vessel_tank(live[0u64].world, live[0u64].cat, live[0u64].cfg, ni, 10.0f32, 10.0f32, live[0u64].screen, mut packet, mut tip)
+        let .Some(request) = packet else { assert false; return }
+        let bytes = encode_c2s(request)
+        assert bytes.len() == 16u64 && decode_c2s(bytes.view_of()[0u64..15u64]).is_none()
+        let .Some(decoded) = decode_c2s(bytes.view_of()) else { assert false; return }
+        // Reordering before the request arrives must not fill the bucket with lava.
+        handle_c2s(mut live[0u64], 1u32, .ReorderFluid { session_id: sid, layer: 1u8 })
+        handle_c2s(mut live[0u64], 1u32, decoded)
+        assert live[0u64].world.nodes[ni].tank.bottom() == FluidStack.new(lava, MB_BUCKET)
+        assert live[0u64].screen.carried == bucket
+        handle_c2s(mut live[0u64], 1u32, .TransferContainer { session_id: sid + 1u32, quote: token, bottom: lava, shift: false })
+        assert live[0u64].screen.carried == bucket
+        handle_c2s(mut live[0u64], 1u32, .TransferContainer { session_id: sid, quote: token, bottom: lava, shift: false })
+        let full = live[0u64].screen.carried
+        assert full.item_hash == full_hash("minecraft:lava_bucket") && full.meta_id == bucket.meta_id
+        assert live[0u64].world.nodes[ni].tank.amount_of(lava) == 0i64
+        let current = live[0u64].screen.quote.id
+        assert current != token
+        handle_c2s(mut live[0u64], 1u32, .TransferContainer { session_id: sid, quote: token, bottom: water, shift: false })
+        assert live[0u64].screen.carried == full
+        handle_c2s(mut live[0u64], 1u32, .TransferContainer { session_id: sid, quote: current, bottom: water, shift: false })
+        assert live[0u64].screen.carried == bucket
+        assert live[0u64].world.nodes[ni].tank.bottom() == FluidStack.new(water, MB_BUCKET)
+        assert live[0u64].world.nodes[ni].tank.amount_of(lava) == MB_BUCKET
+        bytes[15u64] = 2u8
+        assert decode_c2s(bytes.view_of()).is_none()
+    }
+}
+
+test "Gauge transfer sends one marked can to inventory only after a complete authorized exchange" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    provide { marrow.SimHost(sim) } {
+        let box = TcLiveState.new_boxed()
+        let live = std.Box.view_of_mut<TcLiveState>(mut box)
+        let pos = BlockCoord.new(0i32, 8i32, 64i32, 8i32)
+        let iron = tc_hash("molten_iron")
+        let node = TcNode.new(pos, tc_hash("tinker_tank_controller"), .TinkerTank, 2u8, 2000i64, false, false)
+        node.in_structure = true
+        let _ = node.tank.fill(iron, CAP_COPPER_CAN * 2i64, false)
+        watch_vessels(mut live[0u64].world)
+        let ni = live[0u64].world.put(move node)
+        open_node_screen(mut live[0u64], 1u32, pos)
+        let sid = live[0u64].screen.session_id
+        let can = marked_container(tc_hash("copper_can"), 2i32)
+        assert admit_component(mut live[0u64].world, can.meta_id)
+        live[0u64].screen.carried = can
+        let token = live[0u64].screen.quote.id
+        live[0u64].world.nodes[ni].shape.dirty = true
+        handle_c2s(mut live[0u64], 1u32, .TransferContainer { session_id: sid, quote: token, bottom: iron, shift: false })
+        assert live[0u64].screen.carried == can
+        live[0u64].world.nodes[ni].shape.dirty = false
+        marrow.sim_set_faults(sim, marrow.SimFaultConfig.fail_next(marrow.SIM_FAULT_SET_PLAYER_SLOT, 1u16))
+        handle_c2s(mut live[0u64], 1u32, .TransferContainer { session_id: sid, quote: token, bottom: iron, shift: false })
+        assert live[0u64].screen.carried == can && live[0u64].world.nodes[ni].tank.total_mb() == CAP_COPPER_CAN * 2i64
+        assert live[0u64].world.pending_drops.is_empty()
+        handle_c2s(mut live[0u64], 1u32, .TransferContainer { session_id: sid, quote: token, bottom: iron, shift: false })
+        assert live[0u64].screen.carried == can.with_count(1i32)
+        let given = sh_to_stack(live[0u64].cat, marrow.WorldRead.player_slot_get(1u32, 0u16))
+        assert has_container_mark(given.meta_id) && given.count == 1i32
+        assert read_fluid_item_meta(live[0u64].cat, given.meta_id) == FluidStack.new(iron, CAP_COPPER_CAN)
+        let packet: Option<TcC2s> = .None
+        let tip = Vec.new<(str, u32)>()
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut st: marrow.SimState| { st.key_mods = marrow.MOD_SHIFT })
+        marrow.sim_click(sim, "tc.sm.container")
+        g_vessel_tank(live[0u64].world, live[0u64].cat, live[0u64].cfg, ni, 10.0f32, 10.0f32, live[0u64].screen, mut packet, mut tip)
+        let .Some(quick) = packet else { assert false; return }
+        handle_c2s(mut live[0u64], 1u32, quick)
+        assert live[0u64].screen.carried.is_empty() && live[0u64].world.nodes[ni].tank.count == 0u8
+        let held = read_player_inv(live[0u64], 1u32)
+        assert held[0u64].count + held[1u64].count == 2i32
+        assert live[0u64].world.pending_drops.is_empty()
+    }
+}
+
+test "Gauge transfer leaves full inventories and unformed or protected Foundries unchanged" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    provide { marrow.SimHost(sim) } {
+        let box = TcLiveState.new_boxed()
+        let live = std.Box.view_of_mut<TcLiveState>(mut box)
+        let pos = BlockCoord.new(0i32, 8i32, 64i32, 8i32)
+        let water = full_hash("minecraft:water")
+        let node = TcNode.new(pos, tc_hash("foundry_controller"), .Foundry, 2u8, 2000i64, true, false)
+        node.shape.dirty = false
+        let _ = node.tank.fill(water, MB_BUCKET, false)
+        watch_vessels(mut live[0u64].world)
+        let ni = live[0u64].world.put(move node)
+        open_node_screen(mut live[0u64], 1u32, pos)
+        let sid = live[0u64].screen.session_id
+        let token = live[0u64].screen.quote.id
+        let bucket = TcStack.new(full_hash("minecraft:bucket"), 0u32, 16u16, 1i32)
+        live[0u64].screen.carried = bucket
+        handle_c2s(mut live[0u64], 1u32, .TransferContainer { session_id: sid, quote: token, bottom: water, shift: false })
+        assert live[0u64].screen.carried == bucket
+        live[0u64].world.nodes[ni].in_structure = true
+        let slot = 0u16
+        let blocked = TcStack.new(full_hash("minecraft:stone"), 0u32, 64u16, 64i32)
+        while slot < 36u16 {
+            assert marrow.WorldWrite.set_player_slot(1u32, slot, stack_to_sh(blocked))
+            slot += 1u16
+        }
+        handle_c2s(mut live[0u64], 1u32, .TransferContainer { session_id: sid, quote: token, bottom: water, shift: true })
+        assert live[0u64].screen.carried == bucket && live[0u64].world.pending_drops.is_empty()
+        assert marrow.WorldWrite.set_player_slot(1u32, 0u16, marrow.stack_handle_empty())
+        marrow.sim_set_player_may_interact(sim, 1u32, pos.dim, pos.x, pos.y, pos.z, false)
+        handle_c2s(mut live[0u64], 1u32, .TransferContainer { session_id: sid, quote: token, bottom: water, shift: false })
+        assert live[0u64].screen.kind == .None
+        assert marrow.WorldRead.player_slot_get(1u32, 0u16) == stack_to_sh(bucket)
+        assert live[0u64].world.nodes[ni].tank.bottom() == FluidStack.new(water, MB_BUCKET)
+    }
+}
