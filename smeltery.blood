@@ -765,6 +765,20 @@ priv fn material_form(cat: TcCatalog, item: u64) -> Option<(u16, i32)> {
     .Some((pi, if block { cost * 9i32 } else { cost }))
 }
 
+// All material pours cool according to the paid volume and the active
+// fluid recipe. Keep both values on the job when accepting the first drop.
+@budget(max_heap_allocs: 0)
+priv fn material_pour(cat: TcCatalog, mf: MatFluidRecipe, units: i32, kind: u8, consume: bool, result: u64, base: u16) -> CastJob {
+    if units <= 0i32 || mf.amount <= 0i64 || mf.amount > 100_000_000i64 / units.to_i64() { return CastJob.empty() }
+    let amount = mf.amount * units.to_i64()
+    CastJob {
+        kind, consume_cast: consume, switch_slots: false,
+        fluid_hash: mf.fluid_hash, target_mb: amount, result_hash: result, result_count: 1i32,
+        result_key: material_id_key(cat, mf.output_mat), base_key: material_id_key(cat, base),
+        quality: 0u8, cool_ticks: 0i32, cool_total: part_heating_time(mf.temp_c, amount),
+    }
+}
+
 /// Resolves a casting recipe for `(is_basin, is_scorched, cast_stack, cast_part_mat, fluid_hash)`.
 @budget(max_heap_allocs: 0)
 pub fn match_casting_job(
@@ -828,13 +842,7 @@ priv fn match_pour(cat: TcCatalog, is_basin: bool, is_scorched: bool, cast: TcSt
             if mc.is_basin == is_basin && mc.cast_hash == ch {
                 if material_form(cat, mc.result_hash) is .Some((pi, units)) && cat.accepts_part(mf.output_mat, pi) {
                     let cost = if mc.result_hash == tc_hash("fake_storage_block") { units } else { mc.item_cost }
-                    let amt: i64 = mf.amount * cost.to_i64()
-                    let cool: i32 = std.num.clamp(20i32 + (mf.temp_c * cost) / 25i32, 20i32, 300i32)
-                    return CastJob {
-                        kind: 2u8, consume_cast: mc.consume_cast, switch_slots: false,
-                        fluid_hash, target_mb: amt, result_hash: mc.result_hash, result_count: 1i32,
-                        result_key: material_id_key(cat, mf.output_mat), base_key: 0u64, quality: 0u8, cool_ticks: 0i32, cool_total: cool,
-                    }
+                    return material_pour(cat, mf, cost, 2u8, mc.consume_cast, mc.result_hash, IDX_NONE_U16)
                 }
             }
             i += 1u64
@@ -848,7 +856,8 @@ priv fn match_pour(cat: TcCatalog, is_basin: bool, is_scorched: bool, cast: TcSt
                 let base = cast_part_mat
                 let consume = tc.consume_cast
                 if tc.result_hash == tc_hash("plate_shield") {
-                    if !valid_plate_shield(cat, cast, base, mf.output_mat) { return CastJob.empty() }
+                    // A non-plating fluid may still form a composite core.
+                    if !valid_plate_shield(cat, cast, base, mf.output_mat) { i += 1u64; continue }
                     consume = true
                 }
                 if cat.tool_by_hash.lookup(tc.result_hash) is .Some(ti) && slime_suit(cat.tools[ti.to_u64()].behavior) {
@@ -858,13 +867,7 @@ priv fn match_pour(cat: TcCatalog, is_basin: bool, is_scorched: bool, cast: TcSt
                     base = core
                     consume = true
                 }
-                let amt: i64 = mf.amount * tc.item_cost.to_i64()
-                return CastJob {
-                    kind: 4u8, consume_cast: consume, switch_slots: false,
-                    fluid_hash, target_mb: amt, result_hash: tc.result_hash, result_count: 1i32,
-                    result_key: material_id_key(cat, mf.output_mat),
-                    base_key: material_id_key(cat, base), quality: 0u8, cool_ticks: 0i32, cool_total: 80i32,
-                }
+                return material_pour(cat, mf, tc.item_cost, 4u8, consume, tc.result_hash, base)
             }
             i += 1u64
         }
@@ -877,15 +880,11 @@ priv fn match_pour(cat: TcCatalog, is_basin: bool, is_scorched: bool, cast: TcSt
             while i < cat.comp_cast.len() {
                 let cc: CompCastRecipe = cat.comp_cast[i]
                 if cc.is_basin == is_basin && cc.part_hash == ch {
-                    let .Some(pi) = cat.part_by_hash.lookup(cc.part_hash) else { return CastJob.empty() }
-                    if !cat.accepts_part(mf.output_mat, pi) { return CastJob.empty() }
-                    let amt: i64 = mf.amount * cc.item_cost.to_i64()
-                    return CastJob {
-                        kind: 3u8, consume_cast: true, switch_slots: false,
-                        fluid_hash, target_mb: amt, result_hash: cc.part_hash, result_count: 1i32,
-                        result_key: material_id_key(cat, mf.output_mat),
-                        base_key: material_id_key(cat, cast_part_mat), quality: 0u8, cool_ticks: 0i32, cool_total: 60i32,
-                    }
+                    let .Some((pi, units)) = material_form(cat, ch) else { return CastJob.empty() }
+                    if cast.count != 1i32 || cast.meta_id == 0u32 || cast.meta_id == META_INVALID
+                        || !cat.accepts_part(cast_part_mat, pi) || !cat.accepts_part(mf.output_mat, pi) { return CastJob.empty() }
+                    let cost = if ch == tc_hash("fake_storage_block") { units } else { cc.item_cost }
+                    return material_pour(cat, mf, cost, 3u8, true, ch, cast_part_mat)
                 }
                 i += 1u64
             }
@@ -914,8 +913,8 @@ priv fn melt_container(cat: TcCatalog, item: u64) -> bool {
     cat.container_fills.contains(item) || item == tc_hash("seared_casting_tank")
 }
 
-// Match the single-precision volume factor used by the recipe. Calculate
-// this once when the part enters the slot, never inside a heating pass.
+// Melting and casting share the same volume factor and exponent. The
+// furnace progresses at its heating rate and the mold advances every tick.
 @budget(max_heap_allocs: 0)
 priv fn part_heating_time(temp_c: i32, amount: i64) -> i32 {
     let volume = amount.to_f32() / MB_INGOT.to_f32()
@@ -1295,8 +1294,13 @@ priv fn cast_metadata(n: TcNode, cat: TcCatalog) -> u32 needs { marrow.WorldRead
     if n.pending_cast_meta == 1u8 {
         let .Some((pi, _)) = material_form(cat, n.cast.result_hash) else { return 0u32 }
         if !cat.accepts_part(n.pending_cast_mat, pi) { return 0u32 }
+        if n.cast.kind == 3u8 {
+            let input = n.items[0u64]
+            if input.item_hash != n.cast.result_hash || input.count != 1i32 || !n.cast.consume_cast
+                || material_id_key(cat, read_part_meta(cat, pi, input.meta_id)) != n.cast.base_key { return 0u32 }
+        }
         if n.cast.result_hash == tc_hash("fake_storage_block") {
-            if n.kind != .CastingBasin || n.cast.kind != 2u8 || n.cast.result_count != 1i32 { return 0u32 }
+            if n.kind != .CastingBasin || n.cast.result_count != 1i32 { return 0u32 }
             return intern_material_block(cat, n.pending_cast_mat, n.pending_cast_quality)
         }
         return intern_part_meta_quality(cat, pi, n.pending_cast_mat, n.pending_cast_quality)
