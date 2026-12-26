@@ -1,0 +1,176 @@
+namespace tinkersconstruct
+
+/// Client-only inspection of the actual held stack. Never changes its
+/// inventory position, wear or combat state.
+pub struct Inspection {
+    pub active: bool
+    pub hidden: bool
+    pub player: u32
+    pub slot: u16
+    pub stack: TcStack
+    pub tool: u16
+    pub mark: u64
+    pub started: u64
+    pub turn: f32
+}
+
+pub fn Inspection.idle() -> Inspection {
+    Inspection {
+        active: false, hidden: false, player: 0u32, slot: 0u16, stack: TcStack.empty(),
+        tool: IDX_NONE_U16, mark: 0u64, started: 0u64, turn: 0.0f32,
+    }
+}
+
+// Player join notifications also arrive for visitors. Resolve the local
+// mirror on the rising edge instead of inspecting the last visitor's hand.
+priv fn inspect_player(last: u32) -> u32 needs { marrow.WorldRead } {
+    let name = marrow.WorldRead.player_name(marrow.LOCAL_PLAYER_ID)
+    if name.is_empty() || (last != 0u32 && marrow.WorldRead.player_name(last) == name) { return last }
+    let players: [u32; 1024] = [0u32; 1024]
+    let count = marrow.WorldRead.player_list(mut players)
+    let i = 0u64
+    while i < count.to_u64() && i < players.len() {
+        if marrow.WorldRead.player_name(players[i]) == name { return players[i] }
+        i += 1u64
+    }
+    0u32
+}
+
+priv fn inspection_interrupted() -> bool needs { marrow.Input, marrow.WorldRead } {
+    (marrow.Input.mouse_buttons() & 3u32) != 0u32
+        || marrow.Input.action_down(marrow.ACTION_ATTACK)
+        || marrow.Input.action_down(marrow.ACTION_USE)
+        || marrow.Input.action_down(marrow.ACTION_SWAP_HANDS)
+        || marrow.Input.action_down(marrow.ACTION_DROP)
+        || marrow.Input.action_down(marrow.ACTION_INVENTORY)
+        || marrow.WorldRead.local_player_use_state(0.0f32).is_using
+}
+
+/// A cancelled gesture requires a new key press even if the player keeps
+/// holding the inspect key through a swing or a slot change.
+priv fn update_inspection(mut st: TcLiveState) needs { marrow.Input, marrow.Ui, marrow.WorldRead } {
+    let key = tc_hash("inspect")
+    if !marrow.Input.keybind_down(key) || st.screen.kind != .None || marrow.Ui.gui_screen_open() || inspection_interrupted() {
+        st.inspection.active = false
+        return
+    }
+    if !st.inspection.active {
+        if !marrow.Input.keybind_just_pressed(key) { return }
+        let pid = inspect_player(st.local_pid)
+        if pid == 0u32 { return }
+        let slot = marrow.WorldRead.player_selected_slot(pid.to_u64())
+        if slot > 8u32 { return }
+        let held = sh_to_stack(st.cat, marrow.WorldRead.player_slot_get(pid, slot.to_u16()))
+        let .Some(ti) = st.cat.tool_by_hash.lookup(held.item_hash) else { return }
+        let td = read_tool_meta(st.cat, ti, held.meta_id)
+        if td.unreadable { return }
+        st.inspection = Inspection {
+            active: true, hidden: st.inspection.hidden, player: pid, slot: slot.to_u16(),
+            stack: held, tool: ti, mark: td.mark, started: st.client_tick, turn: 0.0f32,
+        }
+    }
+    if marrow.Input.key_down(marrow.KEY_LEFT) { st.inspection.turn -= 4.0f32 }
+    if marrow.Input.key_down(marrow.KEY_RIGHT) { st.inspection.turn += 4.0f32 }
+    if st.inspection.turn > 180.0f32 { st.inspection.turn -= 360.0f32 }
+    if st.inspection.turn < -180.0f32 { st.inspection.turn += 360.0f32 }
+}
+
+@derive(Copy, Eq)
+pub struct InspectionPose {
+    pub roll: f32
+    pub yaw: f32
+    pub lift: f32
+    pub support: bool
+}
+
+/// A short wrist turn for tools, a spin for light blades, and a supported
+/// lift for broad heads and bows. Manual rotation also works in still mode.
+@budget(max_heap_allocs: 0)
+pub fn inspection_pose(flags: u32, ticks: f32, turn: f32, still: bool) -> InspectionPose {
+    let support = (flags & 9u32) != 0u32 && (flags & 6u32) == 0u32
+    let fixed = (flags & 14u32) != 0u32
+    let blade = !support && !fixed && (flags & 16u32) != 0u32
+    let duration = if support { 15.0f32 } else { 11.0f32 }
+    let t = if still { 1.0f32 } else { std.num.clamp(ticks / duration, 0.0f32, 1.0f32) }
+    let ease = t * t * (3.0f32 - 2.0f32 * t)
+    let rest = if fixed { 0.0f32 } else if support { 8.0f32 } else { 15.0f32 }
+    let sweep = if blade { 360.0f32 } else if support || fixed { 15.0f32 } else { 48.0f32 }
+    InspectionPose {
+        roll: rest - sweep * (1.0f32 - ease),
+        yaw: turn + (if fixed { 25.0f32 } else { 65.0f32 }) * (1.0f32 - ease),
+        lift: 0.22f32 * ease - 0.22f32,
+        support,
+    }
+}
+
+priv fn release_inspection_hand(mut view: Inspection) needs { marrow.Gpu } {
+    if view.hidden && marrow.Gpu.set_hand_hidden(false) { view.hidden = false }
+}
+
+/// Camera-space draws share hand depth, so both skin and tool follow the
+/// unscaled HUD field of view. Suppress the ordinary hand only after the host
+/// accepts the replacement. Third person uses the avatar's real held item.
+priv fn render_inspection(mut st: TcLiveState) needs { marrow.Gpu, marrow.Input, marrow.WorldRead } {
+    if st.inspection.active {
+        let view = st.inspection.stack
+        let pid = st.inspection.player
+        let slot = st.inspection.slot
+        if st.screen.kind != .None || !marrow.Input.keybind_down(tc_hash("inspect")) || inspection_interrupted()
+            || marrow.WorldRead.player_selected_slot(pid.to_u64()) != slot.to_u32()
+            || sh_to_stack(st.cat, marrow.WorldRead.player_slot_get(pid, slot)) != view
+            || st.inspection.tool.to_u64() >= st.cat.tools.len() {
+            st.inspection.active = false
+        }
+    }
+    if !st.inspection.active {
+        release_inspection_hand(mut st.inspection)
+        return
+    }
+    let flags = st.cat.tools[st.inspection.tool.to_u64()].flags
+    let ticks = (st.client_tick - st.inspection.started).to_f32() + marrow.Gpu.camera_pose().partial_tick
+    let pose = inspection_pose(flags, ticks, st.inspection.turn, st.cfg.still_inspect)
+    let camera = marrow.Gpu.camera_state()
+    if camera.camera_type != marrow.CAMERA_TYPE_FIRST_PERSON {
+        release_inspection_hand(mut st.inspection)
+        let player = marrow.player_entity(st.inspection.player)
+        let tilt = std.num.clamp(pose.yaw * 0.006f32, -0.45f32, 0.45f32)
+        let _ = marrow.Gpu.entity_pose_offset(player, marrow.POSE_PART_RIGHT_ARM, [-1.25f32 - pose.lift, -0.42f32 + tilt, 0.12f32], [0.0f32; 3])
+        if pose.support {
+            let _ = marrow.Gpu.entity_pose_offset(player, marrow.POSE_PART_LEFT_ARM, [-1.18f32 - pose.lift, 0.53f32, -0.12f32], [0.0f32; 3])
+        }
+        return
+    }
+    let scale = if pose.support { 0.56f32 } else { 0.49f32 }
+    let instance = marrow.WorldItemInstance.at(st.inspection.stack.item_hash, 0.0f64, pose.lift.to_f64(), -0.68f64)
+    instance.meta_id = st.inspection.stack.meta_id
+    instance.display_ctx = marrow.ITEM_DISPLAY_NONE
+    instance.space = marrow.WORLD_ITEM_SPACE_CAMERA
+    instance.quat = marrow.quat_from_euler_deg(-5.0f32, pose.yaw, pose.roll)
+    instance.scale = [scale; 3]
+    if marrow.Gpu.world_item_draw([instance]) != 1u32 {
+        release_inspection_hand(mut st.inspection)
+        return
+    }
+    if !st.inspection.hidden { st.inspection.hidden = marrow.Gpu.set_hand_hidden(true) }
+    if st.inspection.hidden {
+        let _ = marrow.Gpu.player_arm_draw(true, [0.36f32, -0.50f32 + pose.lift, -0.46f32],
+            marrow.quat_from_euler_deg(-19.0f32, 4.0f32, 22.0f32), [0.65f32; 3])
+        if pose.support {
+            let _ = marrow.Gpu.player_arm_draw(false, [-0.48f32, -0.56f32 + pose.lift, -0.48f32],
+                marrow.quat_from_euler_deg(-20.0f32, -5.0f32, -9.0f32), [0.61f32; 3])
+        }
+    }
+}
+
+priv fn inspection_caption(view: Inspection, still: bool) needs { marrow.Ui } {
+    if !view.active || marrow.Ui.gui_screen_open() { return }
+    let (vw, vh) = marrow.Ui.viewport()
+    if vw < 166.0f32 || vh < 96.0f32 { return }
+    let x = kit_vanilla.snap_px(vw * 0.5f32) - 79.0f32
+    let y = 12.0f32
+    g_fill(marrow.rect(x, y, 158.0f32, 32.0f32), 0x1814_1BE0u32)
+    draw_mark(view.mark, x + 4.0f32, y + 4.0f32, 3.0f32)
+    let caption = if view.mark == 0u64 { "Blood drop" } else { "Maker's mark" }
+    g_text("tc.inspect.mark", caption, x + 34.0f32, y + 6.0f32, 0xFFDF_96FFu32, true)
+    g_text("tc.inspect.turn", if still { "Still view" } else { "Arrow keys to turn" }, x + 34.0f32, y + 18.0f32, 0xE6DD_D6FFu32, true)
+}

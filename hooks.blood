@@ -40,6 +40,10 @@ pub struct TcLiveState {
     pub cat: TcCatalog
     /// Active common/client config.
     pub cfg: TcConfig
+    /// Active practice profiles. One entry per connected player.
+    pub practice: Vec<(u32, Practice)>
+    /// Last data revision examined, including a rejected revision.
+    pub catalog_revision: u64
     /// Authoritative world block-entity state.
     pub world: TcWorld
     /// Registered dynamic `PortBus` endpoints.
@@ -56,6 +60,8 @@ pub struct TcLiveState {
     pub server_tick: u64
     /// Monotonic client tick.
     pub client_tick: u64
+    /// Local hold-to-inspect gesture and host hand visibility.
+    pub inspection: Inspection
     /// Network channel hash (`xxh64("tinkersconstruct:main", 0)`).
     pub net_ch: u64
     /// Last saved `world.revision`.
@@ -113,7 +119,7 @@ pub fn TcLiveState.new_boxed() -> std.Box<TcLiveState> {
     std.Box.new<TcLiveState>(TcLiveState {
         initialized: false,
         cat: TcCatalog.build(),
-        cfg: TcConfig.defaults(),
+        cfg: TcConfig.defaults(), practice: Vec.new<(u32, Practice)>(), catalog_revision: 0u64,
         world: TcWorld.new(),
         ports: Vec.new<TcPortEp>(),
         render: TcRenderCache.new(),
@@ -122,6 +128,7 @@ pub fn TcLiveState.new_boxed() -> std.Box<TcLiveState> {
         next_sid: 1u32,
         server_tick: 0u64,
         client_tick: 0u64,
+        inspection: Inspection.idle(),
         net_ch: full_hash("tinkersconstruct:main"),
         saved_rev: 0u64,
         local_pid: 0u32,
@@ -202,6 +209,9 @@ pub fn load_tc_config() -> TcConfig needs { marrow.Save } {
     d.progression.slot_interval = std.num.clamp(cfg_i32("tinkersconstruct.slot_interval", d.progression.slot_interval.to_i32()), 0i32, 1000i32).to_u16()
     d.progression.lapis_per_rank = std.num.clamp(cfg_i32("tinkersconstruct.lapis_per_rank", d.progression.lapis_per_rank.to_i32()), 0i32, 65535i32).to_u16()
     d.progression.luck_cap = std.num.clamp(cfg_i32("tinkersconstruct.luck_cap", d.progression.luck_cap.to_i32()), 0i32, 255i32).to_u8()
+    d.progression.practice_interval = std.num.clamp(cfg_i32("tinkersconstruct.practice_interval", 250i32), 0i32, 1000000i32).to_u32()
+    d.progression.perk_cap = std.num.clamp(cfg_i32("tinkersconstruct.perk_cap", 5i32), 0i32, 10i32).to_u8()
+    d.progression.perk_percent = std.num.clamp(cfg_i32("tinkersconstruct.perk_percent", 2i32), 0i32, 10i32).to_u8()
     d.spawn_with_book = cfg_bool("tinkersconstruct.spawn_with_book", d.spawn_with_book)
     d.repair_kit_amount_x100 = cfg_i32("tinkersconstruct.repair_kit_amount_x100", d.repair_kit_amount_x100)
     d.wither_bone_drop = cfg_bool("tinkersconstruct.wither_bone_drop", d.wither_bone_drop)
@@ -217,6 +227,7 @@ pub fn load_tc_config() -> TcConfig needs { marrow.Save } {
     d.foundry_bp_shards = cfg_i32("tinkersconstruct.foundry_bp_shards", d.foundry_bp_shards)
     d.modifier_ids_in_tooltips = cfg_bool("tinkersconstruct.modifier_ids_in_tooltips", d.modifier_ids_in_tooltips)
     d.render_aoe_outline = cfg_bool("tinkersconstruct.render_aoe_outline", d.render_aoe_outline)
+    d.still_inspect = cfg_bool("tinkersconstruct.still_inspect", d.still_inspect)
     d.render_world_items = cfg_bool("tinkersconstruct.render_world_items", d.render_world_items)
     d.gen_cobalt_ore = cfg_bool("tinkersconstruct.gen_cobalt_ore", d.gen_cobalt_ore)
     d.gen_slime_geodes = cfg_bool("tinkersconstruct.gen_slime_geodes", d.gen_slime_geodes)
@@ -232,6 +243,7 @@ pub fn save_tc_config(c: TcConfig) needs { marrow.Save } {
     marrow.Save.cfg_set("tinkersconstruct.wither_bone_drop", if b.wither_bone_drop { "true" } else { "false" })
     marrow.Save.cfg_set("tinkersconstruct.allow_ingotless_alloys", if b.allow_ingotless_alloys { "true" } else { "false" })
     marrow.Save.cfg_set("tinkersconstruct.render_aoe_outline", if b.render_aoe_outline { "true" } else { "false" })
+    marrow.Save.cfg_set("tinkersconstruct.still_inspect", if b.still_inspect { "true" } else { "false" })
     marrow.Save.cfg_set("tinkersconstruct.render_world_items", if b.render_world_items { "true" } else { "false" })
     marrow.Save.cfg_set("tinkersconstruct.temp_celsius", if b.temp_celsius { "true" } else { "false" })
     marrow.Save.cfg_set("tinkersconstruct.smeltery_nuggets", "${b.smeltery_nuggets}")
@@ -732,6 +744,8 @@ priv fn eval_station_live(st: TcLiveState, ni: u64) -> StationEval needs { marro
     let slots: [TcStack; 6] = [TcStack.empty(); 6]
     let choice = StationChoice.automatic()
     choice.target = st.screen.swap_target
+    choice.repair_bonus = practice_bonus(st, st.screen.player_id, 3u64)
+    choice.mark = st.screen.stamp.proposed
     let pmats: [u16; 6] = [IDX_NONE_U16; 6]
     let cmods: [u16; 6] = [IDX_NONE_U16; 6]
     let i: u64 = 0u64
@@ -915,6 +929,7 @@ priv fn handle_c2s(mut st: TcLiveState, sender: u32, pkt: TcC2s) needs { marrow.
             if ok {
                 st.screen.pos = tp
                 st.screen.swap_target = 255u8
+                st.screen.stamp.proposed = .None
                 st.screen.scroll = 0u32
                 st.screen.rename_text = "".clone()
                 refresh_screen_preview(mut st)
@@ -945,6 +960,13 @@ priv fn handle_c2s(mut st: TcLiveState, sender: u32, pkt: TcC2s) needs { marrow.
                 marrow.Save.mark_dirty()
                 play_snd(pos, "minecraft:ui.button.click", 0.4f32, 1.1f32)
             }
+        },
+        .Mark { session_id, mark } => {
+            if session_id != st.screen.session_id { return }
+            let kind = st.world.nodes[ni].kind
+            if kind != .TinkerStation && kind != .TinkersAnvil && kind != .ScorchedAnvil { return }
+            st.screen.stamp.proposed = .Some(mark)
+            refresh_screen_preview(mut st)
         },
         .Rename { session_id, name } => {
             if session_id != st.screen.session_id { return }
@@ -1230,6 +1252,7 @@ priv fn handle_c2s(mut st: TcLiveState, sender: u32, pkt: TcC2s) needs { marrow.
                 st.screen.carried = car
                 if !orig_items.is_empty() && !orig_items[0u64].same_kind(st.world.nodes[ni].items[0u64]) {
                     st.screen.swap_target = 255u8
+                    st.screen.stamp.proposed = .None
                 }
                 let di: u64 = 0u64
                 while di < click_drops.len() {
@@ -1355,6 +1378,7 @@ pub fn on_shutdown() needs { marrow.Core, marrow.Gpu, marrow.WorldRead, marrow.W
     let sl: [TcLiveState] = std.Box.view_of_mut<TcLiveState>(mut lease.value)
     close_screen_server(mut sl[0u64])
     portbus_unregister_all(mut sl[0u64].ports)
+    release_inspection_hand(mut sl[0u64].inspection)
     sl[0u64].render.destroy()
 }
 
@@ -1374,26 +1398,18 @@ pub fn on_player_join() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite
     let sl: [TcLiveState] = std.Box.view_of_mut<TcLiveState>(mut lease.value)
     if ev.player_id != 0u32 {
         sl[0u64].local_pid = ev.player_id
-        if sl[0u64].cfg.spawn_with_book {
-            let key: u64 = match marrow.WorldRead.player_uuid(ev.player_id) {
-                .Some((hi, lo)) => hi ^ lo,
-                .None => ev.player_id.to_u64(),
-            }
-            if !sl[0u64].world.book_given.contains(key) {
-                let _ = sl[0u64].world.book_given.insert(key)
-                give_or_drop(mut sl[0u64], ev.player_id, TcStack.new(tc_hash("materials_and_you"), 0u32, 1u16, 1i32))
-                marrow.Save.mark_dirty()
-            }
-        }
+        track_player(mut sl[0u64], ev.player_id)
+        practice_join(mut sl[0u64], ev.player_id)
     }
 }
 
 /// Refunds any carried stack when the owning player disconnects.
-pub fn on_player_leave() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite } {
+pub fn on_player_leave() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Save } {
     let ev: marrow.EventContext = marrow.Core.event_context()
     let .Some(lease) = hk_claim() else { return }
     defer marrow.state_release<std.Box<TcLiveState>>(move lease)
     let sl: [TcLiveState] = std.Box.view_of_mut<TcLiveState>(mut lease.value)
+    practice_leave(mut sl[0u64], ev.player_id)
     if sl[0u64].screen.kind == .Node && sl[0u64].screen.player_id == ev.player_id {
         close_screen_server(mut sl[0u64])
     }
@@ -1407,6 +1423,9 @@ pub fn on_server_tick() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite
     let sl: [TcLiveState] = std.Box.view_of_mut<TcLiveState>(mut lease.value)
     sl[0u64].has_server = true
     sl[0u64].server_tick += 1u64
+    if sl[0u64].server_tick % 20u64 == 1u64 && marrow.Data.data_revision() != sl[0u64].catalog_revision {
+        reload_catalog(mut sl[0u64], false)
+    }
     let now: u64 = sl[0u64].server_tick
     sl[0u64].suppress_pos.clear()
 
@@ -1531,11 +1550,12 @@ pub fn on_server_tick() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite
 }
 
 /// Client tick: advances animation counter, opens deferred local screens, saves config drafts, and checks keybinds.
-pub fn on_client_tick() needs { marrow.Core, marrow.Input, marrow.Ui, marrow.Save, marrow.Net } {
+pub fn on_client_tick() needs { marrow.Core, marrow.Input, marrow.Ui, marrow.Save, marrow.Net, marrow.WorldRead } {
     let .Some(lease) = hk_claim() else { return }
     defer marrow.state_release<std.Box<TcLiveState>>(move lease)
     let sl: [TcLiveState] = std.Box.view_of_mut<TcLiveState>(mut lease.value)
     sl[0u64].client_tick += 1u64
+    update_inspection(mut sl[0u64])
     if sl[0u64].ctab_ready && !sl[0u64].ctab_pushed {
         sl[0u64].ctab_pushed = true
         if !sl[0u64].ctab_tools.is_empty() {
@@ -1603,6 +1623,11 @@ pub fn on_input() needs { marrow.Core, marrow.Input } {
     defer marrow.state_release<std.Box<TcLiveState>>(move lease)
     let sl: [TcLiveState] = std.Box.view_of_mut<TcLiveState>(mut lease.value)
     if sl[0u64].screen.kind != .None && marrow.Input.key_just_pressed(marrow.KEY_ESCAPE) {
+        if sl[0u64].screen.stamp.open {
+            sl[0u64].screen.stamp.open = false
+            marrow.Core.cancel_event()
+            return
+        }
         if sl[0u64].screen.text_focused {
             sl[0u64].screen.text_focused = false
         } else {
@@ -1812,6 +1837,7 @@ pub fn on_block_break() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite
 
     if !creative {
         let rng: u64 = sl[0u64].world.rng
+        practice_use(mut sl[0u64], pid)
         let earned = earn_use(mut td, sl[0u64].cfg.progression, 1u32)
         let (ch, broke) = damage_tool(sl[0u64].cat, ti, mut td, dmg_total, mut rng)
         sl[0u64].world.rng = rng
@@ -2475,6 +2501,9 @@ pub fn on_combat_damage() needs { marrow.Core, marrow.WorldRead, marrow.WorldWri
                         }
                         let rng: u64 = sl[0u64].world.rng
                         if actor.game_mode == marrow.GAME_MODE_CREATIVE || actor.game_mode == marrow.GAME_MODE_SPECTATOR { return }
+                        practice_use(mut sl[0u64], aid)
+                        let bonus = practice_bonus(sl[0u64], aid, 2u64)
+                        if bonus > 0u8 { marrow.WorldWrite.set_damage_out(ci.damage_in * (1.0f32 + bonus.to_f32() / 100.0f32)) }
                         let earned = earn_use(mut td, sl[0u64].cfg.progression, 1u32)
                         let (ch, _brk) = damage_tool(sl[0u64].cat, ti, mut td, 1i32, mut rng)
                         sl[0u64].world.rng = rng
@@ -2753,7 +2782,12 @@ pub fn on_world_load() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite,
     let .Some(lease) = hk_claim() else { return }
     defer marrow.state_release<std.Box<TcLiveState>>(move lease)
     let sl: [TcLiveState] = std.Box.view_of_mut<TcLiveState>(mut lease.value)
+    sl[0u64].practice.clear()
+    sl[0u64].players.clear()
+    sl[0u64].last_traits.clear()
+    sl[0u64].momentum.clear()
     initialize_catalog(mut sl[0u64])
+    sl[0u64].inspection.active = false
     sl[0u64].save_blocked = true
     sl[0u64].screen = TcScreen.closed()
     sl[0u64].local_c2s.clear()
@@ -2785,6 +2819,11 @@ pub fn on_world_save() needs { marrow.Core, marrow.WorldRead, marrow.Save } {
     defer marrow.state_release<std.Box<TcLiveState>>(move lease)
     let sl: [TcLiveState] = std.Box.view_of_mut<TcLiveState>(mut lease.value)
     if sl[0u64].save_blocked { return }
+    let player = 0u64
+    while player < sl[0u64].practice.len() {
+        if !save_practice(mut sl[0u64].practice[player].1) { marrow.Core.log(marrow.LogLevel.Error, "Could not save Tinkers practice.") }
+        player += 1u64
+    }
     let .Some(metas) = export_inventory(sl[0u64]) else {
         marrow.Core.log(marrow.LogLevel.Error, "Could not export all Tinkers item metadata. The previous save was retained.")
         return
@@ -2798,10 +2837,11 @@ pub fn on_world_save() needs { marrow.Core, marrow.WorldRead, marrow.Save } {
 }
 
 /// Renders 3D stacked molten fluids, animated faucet streams, 3D table/casting items, and AoE outlines.
-pub fn on_world_render_instanced() needs { marrow.Core, marrow.WorldRead, marrow.Gpu, marrow.Assets, marrow.Data } {
+pub fn on_world_render_instanced() needs { marrow.Core, marrow.WorldRead, marrow.Gpu, marrow.Assets, marrow.Data, marrow.Input } {
     let .Some(lease) = hk_claim() else { return }
     defer marrow.state_release<std.Box<TcLiveState>>(move lease)
     let sl: [TcLiveState] = std.Box.view_of_mut<TcLiveState>(mut lease.value)
+    render_inspection(mut sl[0u64])
     let pid: u32 = sl[0u64].local_pid
     let dim: i32 = marrow.WorldRead.player_dim(pid)
     let aoe: Vec<BlockCoord> = Vec.new<BlockCoord>()
@@ -2848,6 +2888,7 @@ pub fn on_hud_2d() needs { marrow.Core, marrow.Ui, marrow.Input, marrow.WorldRea
     defer marrow.state_release<std.Box<TcLiveState>>(move lease)
     let sl: [TcLiveState] = std.Box.view_of_mut<TcLiveState>(mut lease.value)
     if sl[0u64].screen.kind == .None {
+        inspection_caption(sl[0u64].inspection, sl[0u64].cfg.still_inspect)
         let us: marrow.PlayerUseState = marrow.WorldRead.local_player_use_state(0.0f32)
         let is_ranged: bool = us.is_using && !marrow.Ui.gui_screen_open()
             && (us.item_hash == tc_hash("longbow") || us.item_hash == tc_hash("crossbow")
@@ -2969,8 +3010,13 @@ pub fn on_command_exec() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrit
     let perm: u8 = ev.perm_level
     let sub: str = if tok.len() >= 2u64 { tok[1u64].clone() } else { "help".clone() }
 
+    if sub == "practice" {
+        let choice = if tok.len() > 2u64 { tok[2u64].clone() } else { "".clone() }
+        practice_command(mut sl[0u64], pid, choice)
+        return
+    }
     if sub == "help" {
-        msg_player(pid, "Tinkers' Construct: /tconstruct [help|config|stats|smeltery|spawns|modifiers|materials|slots|durability|give|reload]", false)
+        msg_player(pid, "Tinkers' Construct: /tconstruct [help|config|practice|stats|smeltery|spawns|modifiers|materials|slots|durability|give|reload]", false)
         return
     }
     if sub == "config" {
@@ -3328,6 +3374,11 @@ priv fn tick_player_traits(mut st: TcLiveState, now: u64) needs { marrow.WorldRe
                     mult = 0.05f32
                 } else {
                     let ts: ToolStats = compute_tool_stats(st.cat, ti, td)
+                    let mask = st.cat.tools[ti.to_u64()].eff_mask
+                    if (mask & 15u8) != 0u8 {
+                        let skill = if (mask & 8u8) != 0u8 { 1u64 } else { 0u64 }
+                        mult += practice_bonus(st, pid, skill).to_f32() / 100.0f32
+                    }
                     let dw: u8 = tool_mod_level(st.cat, ti, td, st.cat.m_dwarven)
                     if dw > 0u8 && pp.y < 64.0f64 {
                         let depth: f32 = std.num.clamp((64.0f64 - pp.y).to_f32(), 0.0f32, 128.0f32)
@@ -3859,7 +3910,12 @@ pub fn on_entity_spawn() needs { marrow.Core, marrow.WorldRead } {
 }
 
 /// A catalog belongs to one world. Never leak the previous world's pack into a failed load.
-priv fn initialize_catalog(mut st: TcLiveState) needs { marrow.Core, marrow.Data } {
+priv fn initialize_catalog(mut st: TcLiveState) needs { marrow.Core, marrow.Data, marrow.WorldRead, marrow.WorldWrite } {
+    reload_catalog(mut st, true)
+}
+
+priv fn reload_catalog(mut st: TcLiveState, initial: bool) needs { marrow.Core, marrow.Data, marrow.WorldRead, marrow.WorldWrite } {
+    st.catalog_revision = marrow.Data.data_revision()
     match load_material_catalog() {
         .Ok(cat) => {
             let i = 0u64
@@ -3871,8 +3927,13 @@ priv fn initialize_catalog(mut st: TcLiveState) needs { marrow.Core, marrow.Data
         },
         .Err(msg) => {
             marrow.Core.log(marrow.LogLevel.Error, "Tinkers material definitions rejected. ${msg}")
+            if !initial { return }
             st.cat = embedded_catalog()
         },
+    }
+    if !initial {
+        rebind_metallurgy(mut st.world, st.cat)
+        if st.screen.kind == .Node { refresh_screen_preview(mut st) }
     }
     st.ctab_ready = false
     st.ctab_pushed = false

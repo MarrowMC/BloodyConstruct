@@ -1,0 +1,99 @@
+namespace tinkersconstruct
+
+test "mark layers are present on the actual item and never affect equipment stats" {
+    let cat = TcCatalog.build()
+    let .Some(pick) = cat.tool_by_hash.lookup(tc_hash("pickaxe")) else { assert false; return }
+    let td = ToolData.default_for(cat, pick)
+    let before = compute_tool_stats(cat, pick, td)
+    let layers = build_tool_item_layers(cat, pick, td, false)
+    assert layers[layers.len() - 1u64].sprite == "tconstruct:item/mark/blood"
+    td.mark = 0x8000000000000001u64
+    let marked = build_tool_item_layers(cat, pick, td, false)
+    assert marked[marked.len() - 2u64].sprite == "tconstruct:item/mark/row_1"
+    assert marked[marked.len() - 1u64].sprite == "tconstruct:item/mark/row_8"
+    let after = compute_tool_stats(cat, pick, td)
+    assert after.max_dur == before.max_dur && after.atk_x100 == before.atk_x100 && after.reach_x100 == before.reach_x100
+}
+
+test "station mark preview changes no inputs and commits only the center item" {
+    let cat = TcCatalog.build()
+    let .Some(pick) = cat.tool_by_hash.lookup(tc_hash("pickaxe")) else { assert false; return }
+    let td = ToolData.default_for(cat, pick)
+    td.custom_name = "Quartz".clone()
+    td.xp = 42u32
+    td.damage = 12i32
+    let input = [TcStack.empty(); 6]
+    input[0u64] = TcStack.new(tc_hash("pickaxe"), 1u32, 1u16, 1i32)
+    let blank = [IDX_NONE_U16; 6]
+    let choice = StationChoice.automatic()
+    choice.mark = .Some(toggle_mark_cell(0u64, 7u8, 7u8))
+    let preview = quote_station(cat, TcConfig.defaults(), false, input, td, blank, blank, "", choice)
+    assert preview.ok && preview.tool_data.mark == 0x8000000000000000u64
+    assert preview.tool_data.custom_name == "Quartz" && preview.tool_data.damage == 12i32 && preview.tool_data.xp == 42u32
+    assert td.mark == 0u64 && input[0u64].count == 1i32
+    assert preview.consume[0u64] == 1i32 && preview.consume[1u64] == 0i32
+    assert !quote_station(cat, TcConfig.defaults(), false, input, preview.tool_data, blank, blank, "", choice).ok
+    choice.mark = .Some(0u64)
+    let reset = quote_station(cat, TcConfig.defaults(), false, input, preview.tool_data, blank, blank, "", choice)
+    assert reset.ok && reset.tool_data.mark == 0u64
+    assert toggle_mark_cell(1u64, 0u8, 0u8) == 0u64 && toggle_mark_cell(7u64, 8u8, 0u8) == 7u64
+    let packet = encode_c2s(.Mark { session_id: 32u32, mark: preview.tool_data.mark })
+    let .Some(.Mark { session_id, mark }) = decode_c2s(packet.view_of()) else { assert false; return }
+    assert session_id == 32u32 && mark == preview.tool_data.mark
+    assert decode_c2s(packet.view_of()[0u64..12u64]) is .None
+    packet.push(0u8)
+    assert decode_c2s(packet.view_of()) is .None
+}
+
+test "inspect holds the actual tool in camera space and immediately yields to normal actions" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let _ = marrow.sim_add_player(sim, 1u32, 0i32, marrow.Vec3d { x: 0.5, y: 64.0, z: 0.5 })
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut state: marrow.SimState| {
+        marrow.sim_set_keybind(mut state, tc_hash("inspect"), true)
+    })
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        on_init()
+        let .Some(lease) = hk_claim() else { assert false; return }
+        let sl = std.Box.view_of_mut<TcLiveState>(mut lease.value)
+        sl[0u64].local_pid = 1u32
+        let .Some(ti) = sl[0u64].cat.tool_by_hash.lookup(tc_hash("sledge_hammer")) else { assert false; return }
+        let td = ToolData.default_for(sl[0u64].cat, ti)
+        td.mark = 3u64
+        let mid = intern_tool_meta(sl[0u64].cat, ti, td)
+        let tool = TcStack.new(tc_hash("sledge_hammer"), mid, 1u16, 1i32)
+        assert marrow.WorldWrite.set_player_slot(1u32, 0u16, stack_to_sh(tool))
+        marrow.state_release<std.Box<TcLiveState>>(move lease)
+        on_client_tick()
+        on_world_render_instanced()
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut state: marrow.SimState| {
+            assert state.hand_hidden && state.world_item_draws.len() == 1u64
+            assert state.world_item_draws[0u64].meta_id == mid && state.world_item_draws[0u64].space == marrow.WORLD_ITEM_SPACE_CAMERA
+            assert state.player_arm_draws.len() == 2u64
+            state.mouse_buttons = 1u32
+        })
+        marrow.sim_advance_frame(sim)
+        on_world_render_instanced()
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut state: marrow.SimState| {
+            assert !state.hand_hidden && state.world_item_draws.is_empty()
+        })
+        reset_live_state()
+    }
+}
+
+test "inspection respects reduced motion and lets the smith rotate a held design" {
+    assert inspection_pose(16u32, 0.0f32, 0.0f32, true) == inspection_pose(16u32, 18.0f32, 0.0f32, true)
+    assert inspection_pose(16u32, 0.0f32, 0.0f32, false) != inspection_pose(16u32, 18.0f32, 0.0f32, false)
+    assert inspection_pose(1u32, 0.0f32, -42.0f32, true).yaw == -42.0f32
+    assert inspection_pose(1u32, 0.0f32, 0.0f32, true).support
+    assert !inspection_pose(4u32, 0.0f32, 0.0f32, true).support
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    provide { marrow.SimHost(sim) } {
+        let cfg = TcConfig.defaults()
+        cfg.still_inspect = true
+        save_tc_config(cfg)
+        assert load_tc_config().still_inspect
+    }
+}
