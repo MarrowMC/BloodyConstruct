@@ -1,0 +1,91 @@
+namespace tinkersconstruct
+
+priv const SEARED_FLOOR: u32 = 1u32
+priv const SEARED_WALL: u32 = 2u32
+priv const SCORCHED_FLOOR: u32 = 4u32
+priv const SCORCHED_WALL: u32 = 8u32
+priv const SEARED_SHELL: u32 = SEARED_FLOOR | SEARED_WALL
+priv const SCORCHED_SHELL: u32 = SCORCHED_FLOOR | SCORCHED_WALL
+
+// A block can be placed by a differently named item. Zero stock means the
+// assembled structure is valid, but Echo cannot quote a purchase for it.
+@derive(Copy, Eq)
+pub struct ShellMember {
+    pub roles: u32
+    pub stock: u64
+}
+
+@budget(max_heap_allocs: 0)
+priv fn shell_face(foundry: bool, floor: bool) -> u32 {
+    if foundry {
+        if floor { SCORCHED_FLOOR } else { SCORCHED_WALL }
+    } else if floor { SEARED_FLOOR } else { SEARED_WALL }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn shell_roles(cat: TcCatalog, block: u64) -> u32 {
+    let .Some(member) = cat.shell.lookup(block) else { return 0u32 }
+    member.roles
+}
+
+// Tank support is resolved against native handlers first. Controllers and
+// eligible fuel tanks are explicit wall checks in HeatingStructureMultiblock.
+priv fn load_shell_roles(mut cat: TcCatalog, items: Map<u64, str>) -> Option<str> needs { marrow.Data, marrow.WorldRead } {
+    if load_tank_roles(mut cat) is .Some(err) { return .Some(err) }
+    let entries = Map.new<u64, u32>()
+    let replaced = 0u32
+    let members = [0u64; 512]
+    for pair in [("smeltery/floor", SEARED_FLOOR), ("smeltery/wall", SEARED_WALL),
+            ("foundry/floor", SCORCHED_FLOOR), ("foundry/wall", SCORCHED_WALL)] {
+        let count = match registry_tag_override(marrow.TAG_KIND_BLOCK, pair.0, mut members) {
+            .Err(err) => return .Some(err.clone()),
+            .Ok(.None) => continue,
+            .Ok(.Some(n)) => n,
+        }
+        replaced |= pair.1
+        for h in members[0u64..count] {
+            let flags = entries.lookup(h) ?? 0u32
+            entries.insert(h, flags | pair.1)
+        }
+    }
+    if replaced == 0u32 { return .None }
+    let next = Map.new<u64, ShellMember>()
+    for h in cat.shell.keys_view() {
+        let base = shell_roles(cat, h)
+        let roles = (base & ~replaced) | (entries.lookup(h) ?? 0u32)
+        if classify_node_block(h) is .Some((kind, _, scorched, _)) {
+            // Never promote a different family's port, nor a controller into a floor.
+            roles &= base
+            let owner = if scorched { NodeKind.Foundry } else { NodeKind.Smeltery }
+            if vessel_controller(kind) || tank_fuel(cat, owner, h) { roles |= shell_face(scorched, false) }
+        }
+        if roles != 0u32 { next.insert(h, ShellMember { roles, stock: h }) }
+    }
+
+    // External blocks are inert lining only. Resolve the registry and item
+    // mapping once per revision, never when inspecting a face in the world.
+    let custom = false
+    for h in entries.keys_view() {
+        if !cat.shell.contains(h) && classify_node_block(h).is_none() { custom = true; break }
+    }
+    if custom {
+        let blocks = match registry_names("minecraft:block") { .Ok(ids) => ids, .Err(reason) => return .Some(reason) }
+        for id in blocks {
+            let h = full_hash(id)
+            let .Some(roles) = entries.lookup(h) else { continue }
+            if cat.shell.contains(h) || classify_node_block(h).is_some() { continue }
+            let .Some(state) = marrow.WorldRead.block_state_id(id) else { continue }
+            let .Some(flags) = support_flags(state) else { continue }
+            if (flags & (marrow.BLOCK_FULL_CUBE | marrow.BLOCK_AIR | marrow.BLOCK_FLUID_ANY)) != marrow.BLOCK_FULL_CUBE { continue }
+            let item = marrow.WorldRead.block_to_item(state)
+            let stock = 0u64
+            if item != 0u64 && item != full_hash("minecraft:air") && items.get_cloned(item) is .Some(key) {
+                stock = item
+                if !cat.item_id_by_hash.contains(item) { cat.item_id_by_hash.insert(item, key.clone()) }
+            }
+            next.insert(h, ShellMember { roles, stock })
+        }
+    }
+    cat.shell = move next
+    .None
+}
