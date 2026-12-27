@@ -57,8 +57,9 @@ priv fn wall_fuel_index(n: TcNode, order: u64) -> u64 {
 }
 
 @budget(max_heap_allocs: 0)
-priv fn fuel_at(w: TcWorld, cat: TcCatalog, src: BlockCoord, grade: u8, wall_index: u64) -> Option<FuelOffer> {
+priv fn fuel_at(w: TcWorld, cat: TcCatalog, owner: NodeKind, src: BlockCoord, grade: u8, wall_index: u64) -> Option<FuelOffer> {
     let .Some(si) = w.find(src) else { return .None }
+    if !w.projected && !tank_fuel(cat, owner, w.nodes[si].block_hash) { return .None }
     if w.nodes[si].kind == .Heater {
         // Existing saves may still have an ignited item in the heater.
         let duration = if w.nodes[si].fuel_ticks > 0i32 {
@@ -73,7 +74,8 @@ priv fn fuel_at(w: TcWorld, cat: TcCatalog, src: BlockCoord, grade: u8, wall_ind
         burn.duration = duration
         return .Some(FuelOffer { source: si, wall_index, burn })
     }
-    if w.nodes[si].kind != .Tank || !w.nodes[si].is_fuel_tank { return .None }
+    if w.nodes[si].kind != .Tank { return .None }
+    if w.projected && vessel_controller(owner) && !w.nodes[si].is_fuel_tank { return .None }
     let fuel = w.nodes[si].tank.bottom()
     let .Some(recipe) = cat.find_fuel(fuel.fluid_hash) else { return .None }
     if fuel.amount < recipe.amount { return .None }
@@ -84,12 +86,12 @@ priv fn fuel_at(w: TcWorld, cat: TcCatalog, src: BlockCoord, grade: u8, wall_ind
 @budget(max_heap_allocs: 0)
 priv fn available_fuel_source(w: TcWorld, cat: TcCatalog, ni: u64) -> Option<FuelOffer> {
     let kind = w.nodes[ni].kind
-    if kind == .Melter || kind == .Alloyer { return fuel_at(w, cat, w.nodes[ni].pos.step(0u8), 0u8, 0u64) }
+    if kind == .Melter || kind == .Alloyer { return fuel_at(w, cat, kind, w.nodes[ni].pos.step(0u8), 0u8, 0u64) }
     if !w.nodes[ni].in_structure || w.nodes[ni].shape.dirty { return .None }
     let i = 0u64
     while i < w.nodes[ni].fuel_tanks.len() {
         let slot = wall_fuel_index(w.nodes[ni], i)
-        if fuel_at(w, cat, w.nodes[ni].fuel_tanks[slot], w.nodes[ni].shape.quality, slot) is .Some(offer)
+        if fuel_at(w, cat, kind, w.nodes[ni].fuel_tanks[slot], w.nodes[ni].shape.quality, slot) is .Some(offer)
             && w.nodes[offer.source].kind == .Tank { return .Some(offer) }
         i += 1u64
     }
@@ -124,7 +126,7 @@ priv fn wall_gauge(w: TcWorld, cat: TcCatalog, ni: u64) -> Option<WallGauge> {
         let slot = wall_fuel_index(w.nodes[ni], i)
         i += 1u64
         let .Some(fi) = w.find(w.nodes[ni].fuel_tanks[slot]) else { continue }
-        if w.nodes[fi].kind != .Tank { continue }
+        if w.nodes[fi].kind != .Tank || (!w.projected && !tank_fuel(cat, w.nodes[ni].kind, w.nodes[fi].block_hash)) { continue }
         let layer = w.nodes[fi].tank.bottom()
         if primary.is_none() { primary = .Some(fi) }
         if !layer.is_empty() {
@@ -248,21 +250,13 @@ priv fn heat_slots(mut n: TcNode, cat: TcCatalog, cfg: TcConfig, formed: bool) -
 // MixerAlloyTank exposes just the active layer of a tank above or beside the
 // Alloyer. Its lower face belongs exclusively to the fuel source.
 @budget(max_heap_allocs: 0)
-priv fn mixer_feed(n: TcNode) -> bool {
-    n.kind == .Melter || n.kind == .Alloyer || (n.kind == .Tank && (n.is_fuel_tank
-        || n.block_hash == tc_hash("seared_ingot_tank") || n.block_hash == tc_hash("seared_ingot_gauge")
-        || n.block_hash == tc_hash("scorched_ingot_tank") || n.block_hash == tc_hash("scorched_ingot_gauge")))
-}
-
-@budget(max_heap_allocs: 0)
 priv fn mixer_batch(w: TcWorld, cat: TcCatalog, ni: u64, temperature: i32) -> Option<(AlloyRecipe, [u64; 4])> {
-    let pos = w.nodes[ni].pos
     let tanks = [0u64; 5]
     let feeds = [FluidStack.empty(); 5]
     let count = 0u64
     let face = 1u8
     while face <= 5u8 {
-        if w.find(pos.step(face)) is .Some(i) && mixer_feed(w.nodes[i]) && w.nodes[i].tank.count > 0u8 {
+        if compact_port(w, cat, ni, face + 1u8) is .Some(i) && w.nodes[i].tank.count > 0u8 {
             tanks[count] = i
             feeds[count] = w.nodes[i].tank.bottom()
             count += 1u64
@@ -343,10 +337,7 @@ priv fn pulse_heat(mut w: TcWorld, cat: TcCatalog, cfg: TcConfig, ni: u64, tick:
     let kind = w.nodes[ni].kind
     let small = kind == .Melter || kind == .Alloyer
     if small {
-        let below = w.nodes[ni].pos.step(0u8)
-        let supported = if w.find(below) is .Some(i) {
-            w.nodes[i].kind == .Heater || (w.nodes[i].kind == .Tank && w.nodes[i].is_fuel_tank)
-        } else { false }
+        let supported = compact_port(w, cat, ni, 0u8).is_some()
         if w.nodes[ni].in_structure != supported {
             w.nodes[ni].in_structure = supported
             w.nodes[ni].state_dirty = true
