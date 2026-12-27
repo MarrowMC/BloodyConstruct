@@ -12,6 +12,17 @@ priv fn crossbow_returns(iron: u64) -> Recovery {
     ingredients([(full_hash("minecraft:string"), 2i32), (iron, 1i32), (full_hash("minecraft:stick"), 3i32)])
 }
 
+priv const STAFF_RETURNS: [(str, str, str, str); 4] = [
+    ("earth_staff", "earth_slime_crystal", "greenheart_log", "cobalt"),
+    ("sky_staff", "sky_slime_crystal", "skyroot_log", "rose_gold"),
+    ("ichor_staff", "ichor_slime_crystal", "bloodshroom_log", "queens_slime"),
+    ("ender_staff", "ender_slime_crystal", "enderbark_log", "netherite"),
+]
+
+priv fn staff_returns(crystal: str, log: str, metal: u64) -> Recovery {
+    ingredients([(tc_hash(crystal), 2i32), (tc_hash(log), 2i32), (metal, 1i32)])
+}
+
 priv fn ordinary_recovery() -> Map<u64, Recovery> {
     let rows = Map.new<u64, Recovery>()
     let thread = full_hash("minecraft:string")
@@ -31,6 +42,11 @@ priv fn ordinary_recovery() -> Map<u64, Recovery> {
     for (shape, units, sticks) in TOOL_RETURNS {
         rows.insert(full_hash("minecraft:wooden_${shape}"), ingredients([(stick, sticks)]))
         rows.insert(full_hash("minecraft:stone_${shape}"), ingredients([(stone, units)]))
+    }
+    rows.insert(tc_hash("flint_and_brick"), ingredients([(full_hash("minecraft:flint"), 1i32)]))
+    for (staff, crystal, log, metal) in STAFF_RETURNS {
+        let output = if metal == "netherite" { full_hash("minecraft:netherite_ingot") } else { tc_hash("${metal}_ingot") }
+        rows.insert(tc_hash(staff), staff_returns(crystal, log, output))
     }
     move rows
 }
@@ -57,6 +73,26 @@ priv fn bind_recovery_stock(mut cat: TcCatalog, items: Map<u64, str>) -> Option<
             }
         },
         .Ok(.None) => {},
+    }
+    for (staff, crystal, log, metal) in STAFF_RETURNS {
+        match cast_inputs(cat, items, "c:ingots/${metal}", "forge:ingots/${metal}") {
+            .Err(reason) => return .Some(reason.clone()),
+            .Ok(.Some(list)) => {
+                let item = tc_hash(staff)
+                if list.is_empty() { let _ = cat.bindings.recovery.remove(item) }
+                else { cat.bindings.recovery.insert(item, staff_returns(crystal, log, list[0u64])) }
+            },
+            .Ok(.None) => {},
+        }
+    }
+    // Provider templates use their own item ID but inherit the original
+    // ingredient bill until a pack replaces or removes it.
+    for tool in cat.tools.view_of() {
+        if tool.part_count != 0u8 || !tool.recyclable { continue }
+        let template = tc_hash(tool.behavior)
+        if tool.item_hash != template && cat.bindings.recovery.lookup(template) is .Some(row) {
+            cat.bindings.recovery.insert(tool.item_hash, row)
+        }
     }
     if !has_loaded_mod("twilightforest") { return .None }
     let ironwood = match cast_members(cat, items, "c:ingots/ironwood", "forge:ingots/ironwood",
@@ -92,4 +128,83 @@ priv fn ordinary_returns(cat: TcCatalog, input: TcStack) -> Recovery needs { mar
     let .Some(fluid) = checked_item_fluid(cat, mid) else { return empty_recovery() }
     if !fluid.is_empty() { return empty_recovery() }
     scale_ingredients(recipe, info.damage.to_i64(), info.max_damage.to_i64())
+}
+
+// The registry supplies the item maxima. Preview, collection and shift
+// crafting all use the same limits after catalog publication.
+priv fn check_recovery_stock(mut cat: TcCatalog, items: Map<u64, str>) -> Option<str> needs { marrow.WorldRead } {
+    let disabled = Vec.new<u64>()
+    let seen = Set.new<u64>()
+    for item in cat.bindings.recovery.keys_view() {
+        let .Some(row) = cat.bindings.recovery.lookup(item) else { continue }
+        let omit = cat.bindings.excluded.contains(item)
+        let i = 0u64
+        while i < row.n && !omit {
+            let output = row.parts[i].item_hash
+            if cat.bindings.excluded.contains(output) || item == output || row.n != row.shapes
+                || cat.fluid_by_bucket.contains(output) || cat.container_fills.contains(output) {
+                omit = true
+                break
+            }
+            if seen.insert(output) {
+                if items.get_cloned(output) is .Some(id) {
+                    cat.item_id_by_hash.insert(output, id)
+                    if marrow.WorldRead.item_details_for(output, 0u32) is .Some(info) {
+                        let limit = std.num.min(info.max_stack, cat.max_stack_of(output).to_u32())
+                        cat.item_max_stack.insert(output, limit.to_u16())
+                    }
+                }
+            }
+            if row.parts[i].count > cat.max_stack_of(output).to_i32() {
+                let name = items.get_cloned(item) ?? cat.item_id_of(item)
+                return .Some("recovery ${name} exceeds the stack limit of ${cat.item_id_of(output)}")
+            }
+            i += 1u64
+        }
+        if omit { disabled.push(item) }
+    }
+    for item in disabled.view_of() { let _ = cat.bindings.recovery.remove(item) }
+    .None
+}
+
+// A rule replaces the complete bill. Combining entries from two providers
+// would let an override leave an unintended second ingredient behind.
+priv fn apply_recovery_rule(mut cat: TcCatalog, items: Map<u64, str>, mut writers: Map<str, str>, r: MaterialRule) -> Option<str> {
+    let root = r.doc.root()
+    let id = rule_string(root, "id")
+    let item = full_hash(id)
+    if !content.is_strict_resource_id(id) || cat.bindings.excluded.contains(item)
+        || (!cat.bindings.recovery.contains(item) && !valid_recipe_stock(cat, items, item)) {
+        return .Some("unknown or ineligible recovery input ${id}")
+    }
+    let fields = root.fields()
+    let seen = Set.new<str>()
+    loop {
+        let .Some(field) = fields.next(root) else { break }
+        let key = field.key_str()
+        if !seen.insert(key.clone()) { return .Some("recovery ${id} repeats ${key}") }
+        if key != "returns" && key != "id" && key != "priority" && key != "layer" {
+            return .Some("unknown recovery field ${key} for ${id}")
+        }
+    }
+    if record_rule(mut cat, mut writers, r, id, "recovery") is .Some(reason) { return .Some(reason.clone()) }
+    let .Some(bill) = root.get("returns") else { return .Some("missing returns for ${id}") }
+    let row = empty_recovery()
+    if !bill.is_object() || bill.len() > row.parts.len() { return .Some("expected up to five returns for ${id}") }
+    let entries = bill.fields()
+    loop {
+        let .Some(entry) = entries.next(bill) else { break }
+        let name = entry.key_str()
+        let hash = full_hash(name)
+        let count = entry.value.as_u64() ?? 0u64
+        if count == 0u64 || count > 64u64 || hash == item || !content.is_strict_resource_id(name)
+            || !valid_recipe_stock(cat, items, hash) || cat.fluid_by_bucket.contains(hash) {
+            return .Some("invalid recovery return ${name} for ${id}")
+        }
+        row.add(product(hash, count.to_i32(), .Plain))
+        if row.n != row.shapes { return .Some("duplicate recovery return ${name} for ${id}") }
+    }
+    if row.n == 0u64 { let _ = cat.bindings.recovery.remove(item) }
+    else { cat.bindings.recovery.insert(item, row) }
+    .None
 }
