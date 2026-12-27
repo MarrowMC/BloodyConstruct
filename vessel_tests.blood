@@ -33,6 +33,91 @@ priv fn register_survey_blocks(sim: std.sync.Shared<std.sync.Mutex<marrow.SimSta
     marrow.sim_register_block_state(sim, 906u32, "minecraft:dirt", true, 0u32, 2.0f32, boxes)
 }
 
+priv fn fault_position(n: TcNode) -> Option<BlockCoord> {
+    if n.mb_fault is .Some(p) { return .Some(p) }
+    .None
+}
+
+test "Chamber diagnosis follows a moving floor fault and clears when the controller is repaired" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    register_survey_blocks(sim)
+    provide { marrow.SimHost(sim) } {
+        vessel_fixture()
+        let state = TcLiveState.new_boxed()
+        let v = std.Box.view_of_mut<TcLiveState>(mut state)
+        let pos = BlockCoord.new(0i32, 5i32, 64i32, 4i32)
+        let ci = v[0u64].world.put(TcNode.new(pos, tc_hash("smeltery_controller"), .Smeltery, 2u8, 0i64, false, false))
+        for x in [5i32, 6i32] {
+            let floor = BlockCoord.new(0i32, x, 63i32, 6i32)
+            marrow.WorldWrite.set_block(0i32, x, 63i32, 6i32, 906u32)
+            let before = v[0u64].world.revision
+            assert refresh_multiblocks(mut v[0u64]) == 1u64
+            assert v[0u64].world.nodes[ci].mb_error == 1u8
+            assert fault_position(v[0u64].world.nodes[ci]) == .Some(floor)
+            assert v[0u64].world.revision > before
+            let unchanged = v[0u64].world.revision
+            scan_multiblock(mut v[0u64], pos)
+            assert v[0u64].world.revision == unchanged
+            marrow.WorldWrite.set_block(0i32, x, 63i32, 6i32, 900u32)
+        }
+        marrow.WorldWrite.set_block(0i32, 4i32, 64i32, 5i32, 901u32)
+        assert refresh_multiblocks(mut v[0u64]) == 1u64
+        assert v[0u64].world.nodes[ci].mb_error == 8u8
+        assert fault_position(v[0u64].world.nodes[ci]) == .Some(BlockCoord.new(0i32, 4i32, 64i32, 5i32))
+        marrow.WorldWrite.set_block(0i32, 4i32, 64i32, 5i32, 900u32)
+        assert refresh_multiblocks(mut v[0u64]) == 1u64
+        assert v[0u64].world.nodes[ci].in_structure && fault_position(v[0u64].world.nodes[ci]).is_none()
+        // An invalid trial rim above a complete level sets the height. It is not a fault.
+        marrow.WorldWrite.set_block(0i32, 4i32, 65i32, 5i32, 906u32)
+        assert refresh_multiblocks(mut v[0u64]) == 1u64
+        assert v[0u64].world.nodes[ci].shape.volume == 9u32 && fault_position(v[0u64].world.nodes[ci]).is_none()
+    }
+}
+
+test "Chamber diagnosis binds coordinates to the invalid controller and rejects misplaced packets" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let _ = marrow.sim_add_player(sim, 7u32, 0i32, marrow.Vec3d { x: 5.5, y: 64.0, z: 4.5 })
+    provide { marrow.SimHost(sim) } {
+        let state = TcLiveState.new_boxed()
+        let v = std.Box.view_of_mut<TcLiveState>(mut state)
+        let pos = BlockCoord.new(0i32, 5i32, 64i32, 4i32)
+        let ci = v[0u64].world.put(TcNode.new(pos, tc_hash("smeltery_controller"), .Smeltery, 2u8, 0i64, false, false))
+        let floor = pos.offset(-1i32, -1i32, 3i32)
+        v[0u64].world.nodes[ci].mb_error = 1u8
+        v[0u64].world.nodes[ci].mb_fault = .Some(floor)
+        open_node_screen(mut v[0u64], 7u32, pos)
+        assert v[0u64].screen.player_id == 7u32 && v[0u64].screen.session_id != 0u32
+        let frame = workshop_frame(v[0u64], ci, 3u32)
+        let client = TcLiveState.new_boxed()
+        let c = std.Box.view_of_mut<TcLiveState>(mut client)
+        c[0u64].link.ticket = 3u32
+        assert !frame.is_empty() && get_coord(frame.view_of(), 31u64) == floor
+        for pair in [(31u64, 1u8), (35u64, 82u8), (39u64, 200u8), (17u64, 4u8)] {
+            let old = frame[pair.0]
+            frame[pair.0] = pair.1
+            assert !apply_workshop_frame(mut c[0u64], frame.view_of())
+            assert c[0u64].screen.kind == .None && c[0u64].link.view.nodes.is_empty()
+            frame[pair.0] = old
+        }
+        assert apply_workshop_frame(mut c[0u64], frame.view_of())
+        assert fault_position(c[0u64].link.view.nodes[0u64]) == .Some(floor)
+        assert !c[0u64].screen.has_side_chest && c[0u64].screen.side_chest_pos == pos
+        let advice = machine_advice(c[0u64].screen, c[0u64].link.view, 0u64, c[0u64].cat, c[0u64].cfg)
+        assert advice.contains("X 4 Y 63 Z 7")
+        v[0u64].world.nodes[ci].mb_fault = .None
+        let legacy = workshop_frame(v[0u64], ci, c[0u64].link.ticket)
+        assert get_coord(legacy.view_of(), 31u64) == pos
+        legacy[9u64] = 2u8
+        assert !apply_workshop_frame(mut c[0u64], legacy.view_of())
+        assert fault_position(c[0u64].link.view.nodes[0u64]) == .Some(floor)
+        legacy[9u64] = 7u8
+        assert apply_workshop_frame(mut c[0u64], legacy.view_of())
+        assert fault_position(c[0u64].link.view.nodes[0u64]).is_none()
+    }
+}
+
 test "Connected smeltery preserves contents and excludes a cutout" {
     let sim = marrow.sim_new()
     defer marrow.sim_close(move sim)
@@ -271,12 +356,15 @@ test "Foundry checks the whole padded shell and pauses on an unloaded boundary c
         marrow.WorldWrite.set_block(0i32, 14i32, 64i32, -2i32, 0u32)
         assert refresh_multiblocks(mut sl[0u64]) == 1u64
         assert sl[0u64].world.nodes[ci].mb_error == 5u8
+        assert fault_position(sl[0u64].world.nodes[ci]) == .Some(BlockCoord.new(0i32, 14i32, 64i32, -2i32))
         marrow.WorldWrite.set_block(0i32, 14i32, 64i32, -2i32, 900u32)
         assert refresh_multiblocks(mut sl[0u64]) == 1u64
         assert sl[0u64].world.nodes[ci].in_structure
         marrow.sim_set_chunk_loaded(sim, 0i32, 1i32, -1i32, false)
         assert refresh_multiblocks(mut sl[0u64]) == 1u64
         assert !sl[0u64].world.nodes[ci].in_structure && sl[0u64].world.nodes[ci].mb_error == 6u8
+        let .Some(fault) = fault_position(sl[0u64].world.nodes[ci]) else { assert false; return }
+        assert fault.x == 16i32
         marrow.sim_set_chunk_loaded(sim, 0i32, 1i32, -1i32, true)
         assert refresh_multiblocks(mut sl[0u64]) == 1u64
         assert sl[0u64].world.nodes[ci].in_structure

@@ -735,21 +735,26 @@ priv fn ch_side_name(v: u8) -> str {
     if v == 1u8 { "in" } else if v == 2u8 { "out" } else { "none" }
 }
 
-priv fn mb_mark_fail(mut s: TcLiveState, ctrl_pos: BlockCoord, err: u8) {
-    if s.world.find(ctrl_pos) is .Some(idx) {
-        if s.world.nodes[idx].in_structure || s.world.nodes[idx].mb_error != err || !s.world.nodes[idx].fuel_tanks.is_empty() {
-            s.world.nodes[idx].in_structure = false
-            s.world.nodes[idx].active = false
-            s.world.nodes[idx].mb_error = err
-            s.world.nodes[idx].fuel_tanks.clear()
-            s.world.nodes[idx].fuel_selected = 0u64
-            s.world.nodes[idx].shape = VesselShape.empty(false)
-            let none: Set<BlockCoord> = Set.new<BlockCoord>()
-            release_servants(mut s.world, ctrl_pos, none)
-            s.world.revision += 1u64
-            s.world.nodes[idx].state_dirty = true
+priv fn mb_mark_fail(mut w: TcWorld, ci: u64, err: u8, fault: Option<BlockCoord>) {
+    if !w.nodes[ci].in_structure && w.nodes[ci].mb_error == err && w.nodes[ci].fuel_tanks.is_empty() {
+        if w.nodes[ci].mb_fault != fault {
+            w.nodes[ci].mb_fault = fault
+            w.revision += 1u64
         }
+        return
     }
+    let pos = w.nodes[ci].pos
+    w.nodes[ci].in_structure = false
+    w.nodes[ci].active = false
+    w.nodes[ci].mb_error = err
+    w.nodes[ci].mb_fault = fault
+    w.nodes[ci].fuel_tanks.clear()
+    w.nodes[ci].fuel_selected = 0u64
+    w.nodes[ci].shape = VesselShape.empty(false)
+    let none = Set.new<BlockCoord>()
+    release_servants(mut w, pos, none)
+    w.revision += 1u64
+    w.nodes[ci].state_dirty = true
 }
 
 priv fn drop_vec(dim: i32, pos: marrow.Vec3d, ih: u64, cnt: i32) needs { marrow.WorldWrite } {
@@ -792,24 +797,13 @@ priv fn sync_node_state(mut st: TcLiveState, ni: u64) needs { marrow.WorldRead, 
 
 // ---- Smeltery and foundry containment ----
 
-/// A controller can be embedded anywhere on a retaining wall. Edits outside
-/// this envelope cannot alter a valid structure, even after a total rebuild.
 pub fn invalidate_vessels(mut w: TcWorld, p: BlockCoord) {
-    let span: i64 = MAX_MULTIBLOCK_SPAN.to_i64() + 1i64
-    let height: i64 = MAX_MULTIBLOCK_HEIGHT.to_i64()
     let i: u64 = 0u64
     while i < w.controllers.len() {
-        let c: BlockCoord = w.controllers[i]
-        if c.dim == p.dim {
-            let dx: i64 = c.x.to_i64() - p.x.to_i64()
-            let dy: i64 = c.y.to_i64() - p.y.to_i64()
-            let dz: i64 = c.z.to_i64() - p.z.to_i64()
-            if dx >= -span && dx <= span && dz >= -span && dz <= span && dy >= -height && dy <= height {
-                if w.find(c) is .Some(ci) {
-                    w.nodes[ci].shape.dirty = true
-                    w.recheck = true
-                }
-            }
+        let c = w.controllers[i]
+        if survey_reaches(c, p) && w.find(c) is .Some(ci) {
+            w.nodes[ci].shape.dirty = true
+            w.recheck = true
         }
         i += 1u64
     }
@@ -893,7 +887,7 @@ pub fn refresh_multiblocks(mut st: TcLiveState) -> u64 needs { marrow.WorldRead,
                     scans += 1u64
                     st.world.scan_cursor = (i + start + 1u64) % len
                 } else {
-                    mb_mark_fail(mut st, c, 7u8)
+                    mb_mark_fail(mut st.world, ci, 7u8, .None)
                     st.world.nodes[ci].shape.dirty = true
                     st.world.recheck = true
                 }
@@ -914,14 +908,14 @@ pub fn scan_multiblock(mut st: TcLiveState, ctrl_pos: BlockCoord) needs { marrow
     let storage = k == .TinkerTank
     let cnm: str = state_name_of(marrow.WorldRead.get_block(ctrl_pos.dim, ctrl_pos.x, ctrl_pos.y, ctrl_pos.z))
     if cnm.is_empty() || full_hash(state_block_id(cnm)) != st.world.nodes[ci].block_hash {
-        mb_mark_fail(mut st, ctrl_pos, if cnm.is_empty() { 6u8 } else { 2u8 })
+        mb_mark_fail(mut st.world, ci, if cnm.is_empty() { 6u8 } else { 2u8 }, .None)
         return
     }
     let fac: u8 = state_facing_of(cnm, st.world.nodes[ci].facing)
     st.world.nodes[ci].facing = fac
     let inside: BlockCoord = ctrl_pos.step(dir_opposite(fac))
     let survey: VesselSurvey = survey_vessel(st.cat, inside, k)
-    if survey.error != 0u8 { mb_mark_fail(mut st, ctrl_pos, survey.error); return }
+    if survey.error != 0u8 { mb_mark_fail(mut st.world, ci, survey.error, survey.fault); return }
 
     let tanks = Vec.new<BlockCoord>()
     let selected = 0u64
@@ -937,7 +931,7 @@ pub fn scan_multiblock(mut st: TcLiveState, ctrl_pos: BlockCoord) needs { marrow
         let grade: u8 = st.cat.machine_grade(h)
         if classify_node_block(h) is .Some((kind, _cap, _sc, _)) {
             if vessel_controller(kind) && p != ctrl_pos {
-                mb_mark_fail(mut st, ctrl_pos, 8u8)
+                mb_mark_fail(mut st.world, ci, 8u8, .Some(p))
                 return
             }
             if tank_fuel(st.cat, k, h) {
@@ -958,27 +952,27 @@ pub fn scan_multiblock(mut st: TcLiveState, ctrl_pos: BlockCoord) needs { marrow
         }
         i += 1u64
     }
-    if !storage && tanks.is_empty() { mb_mark_fail(mut st, ctrl_pos, 4u8); return }
+    if !storage && tanks.is_empty() { mb_mark_fail(mut st.world, ci, 4u8, .None); return }
     let shape: VesselShape = pack_shape(survey.cells.view_of(), survey.lo, survey.hi)
     let size = vessel_size(st.cat.metallurgy, k, shape.volume, survey.shell.len(), lining, premium, gauge)
     shape.quality = size.quality
     shape.fuel_cost = size.fuel_cost
     i = 0u64
     while i < tanks.len() {
-        let .Some(ti) = ensure_node_from_world(mut st, tanks[i]) else { mb_mark_fail(mut st, ctrl_pos, 6u8); return }
+        let .Some(ti) = ensure_node_from_world(mut st, tanks[i]) else { mb_mark_fail(mut st.world, ci, 6u8, .Some(tanks[i])); return }
         if st.world.nodes[ti].kind != .Tank || !tank_fuel(st.cat, k, st.world.nodes[ti].block_hash) {
-            mb_mark_fail(mut st, ctrl_pos, 4u8)
+            mb_mark_fail(mut st.world, ci, 4u8, .None)
             return
         }
         i += 1u64
     }
     let slots = size.slots
     if slots.to_u64() > st.world.nodes[ci].items.len() && !can_expand_vessel(st.world, ci, slots) {
-        mb_mark_fail(mut st, ctrl_pos, 10u8)
+        mb_mark_fail(mut st.world, ci, 10u8, .None)
         return
     }
     if slots.to_u64() < st.world.nodes[ci].items.len() && !return_block_items(mut st, ci, slots.to_u64(), true) {
-        mb_mark_fail(mut st, ctrl_pos, 9u8)
+        mb_mark_fail(mut st.world, ci, 9u8, .None)
         st.world.nodes[ci].shape.dirty = true
         st.world.recheck = true
         return
@@ -1009,6 +1003,7 @@ pub fn scan_multiblock(mut st: TcLiveState, ctrl_pos: BlockCoord) needs { marrow
     }
     st.world.nodes[ci].in_structure = true
     st.world.nodes[ci].mb_error = 0u8
+    st.world.nodes[ci].mb_fault = .None
     st.world.nodes[ci].mb_min = survey.lo
     st.world.nodes[ci].mb_max = survey.hi
     st.world.nodes[ci].shape = move shape

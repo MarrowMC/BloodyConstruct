@@ -179,6 +179,19 @@ pub fn pack_shape(cells: [BlockCoord], lo: BlockCoord, hi: BlockCoord) -> Vessel
     move shape
 }
 
+// The controller can sit anywhere on a retaining wall. The same envelope
+// bounds change notifications and any fault position sent to a visitor.
+@budget(max_heap_allocs: 0)
+priv fn survey_reaches(c: BlockCoord, p: BlockCoord) -> bool {
+    if c.dim != p.dim { return false }
+    let span = MAX_MULTIBLOCK_SPAN.to_i64() + 1i64
+    let height = MAX_MULTIBLOCK_HEIGHT.to_i64()
+    let dx = c.x.to_i64() - p.x.to_i64()
+    let dy = c.y.to_i64() - p.y.to_i64()
+    let dz = c.z.to_i64() - p.z.to_i64()
+    dx >= -span && dx <= span && dz >= -span && dz <= span && dy >= -height && dy <= height
+}
+
 // Read each 8x8 tile at most once during a survey. Marrow's 64-state
 // batch path fits its fixed response buffer, even across chunk boundaries.
 priv struct VesselTile {
@@ -195,7 +208,7 @@ pub struct VesselSurvey {
     pub lo: BlockCoord
     pub hi: BlockCoord
     pub error: u8
-    unknown: bool
+    pub fault: Option<BlockCoord>
     foundry: bool
 }
 
@@ -222,9 +235,13 @@ priv fn probe_face(mut s: VesselSurvey, cat: TcCatalog, pos: BlockCoord, error: 
     if s.seen.contains(pos) { return 0u8 }
     let _ = s.seen.insert(pos)
     let state: u32 = survey_state(mut s, pos)
-    if state == marrow.BLOCK_UNLOADED { s.unknown = true; return 0u8 }
+    if state == marrow.BLOCK_UNLOADED {
+        // Retain the first unreadable face unless a known defect takes precedence.
+        if s.fault.is_none() { s.fault = .Some(pos) }
+        return 0u8
+    }
     if state == 0u32 {
-        if error == 5u8 { return error }
+        if error == 5u8 { s.fault = .Some(pos); return error }
         s.lo.x = std.num.min(s.lo.x, pos.x)
         s.lo.y = std.num.min(s.lo.y, pos.y)
         s.lo.z = std.num.min(s.lo.z, pos.z)
@@ -232,7 +249,11 @@ priv fn probe_face(mut s: VesselSurvey, cat: TcCatalog, pos: BlockCoord, error: 
         s.hi.y = std.num.max(s.hi.y, pos.y)
         s.hi.z = std.num.max(s.hi.z, pos.z)
         if s.hi.x - s.lo.x >= MAX_MULTIBLOCK_SPAN || s.hi.z - s.lo.z >= MAX_MULTIBLOCK_SPAN
-            || s.hi.y - s.lo.y >= MAX_MULTIBLOCK_HEIGHT { return 3u8 }
+            || s.hi.y - s.lo.y >= MAX_MULTIBLOCK_HEIGHT {
+            // The first cell outside the size limit need not be the breach.
+            s.fault = .None
+            return 3u8
+        }
         s.cells.push(pos)
         return 0u8
     }
@@ -245,7 +266,7 @@ priv fn probe_face(mut s: VesselSurvey, cat: TcCatalog, pos: BlockCoord, error: 
         },
     }
     let ok: bool = if s.foundry { cat.scorched_blocks.contains(hash) } else { cat.seared_blocks.contains(hash) }
-    if !ok { return error }
+    if !ok { s.fault = .Some(pos); return error }
     s.shell.push((pos, hash))
     0u8
 }
@@ -286,7 +307,7 @@ priv fn flood_level(mut s: VesselSurvey, cat: TcCatalog, start: u64, ceiling: i3
             i += 1u64
         }
     }
-    if s.unknown { 6u8 } else { 0u8 }
+    if s.fault.is_some() { 6u8 } else { 0u8 }
 }
 
 /// Storage and batch cooking require a roof. Open vessels stop at the first spill.
@@ -295,10 +316,14 @@ pub fn survey_vessel(cat: TcCatalog, inside: BlockCoord, kind: NodeKind) -> Vess
     let s: VesselSurvey = VesselSurvey {
         tiles: Vec.with_capacity<VesselTile>(8u64), tile_index: Map.new<BlockCoord, u32>(), hashes: Map.new<u32, u64>(),
         seen: Set.new<BlockCoord>(), cells: Vec.with_capacity<BlockCoord>(32u64), shell: Vec.with_capacity<(BlockCoord, u64)>(48u64),
-        lo: inside, hi: inside, error: 0u8, unknown: false, foundry: kind == .Foundry,
+        lo: inside, hi: inside, error: 0u8, fault: .None, foundry: kind == .Foundry,
     }
     let state: u32 = survey_state(mut s, inside)
-    if state != 0u32 { s.error = if state == marrow.BLOCK_UNLOADED { 6u8 } else { 2u8 }; return move s }
+    if state != 0u32 {
+        s.error = if state == marrow.BLOCK_UNLOADED { 6u8 } else { 2u8 }
+        s.fault = .Some(inside)
+        return move s
+    }
     let _ = s.seen.insert(inside)
     s.cells.push(inside)
     if kind == .TinkerTank || kind == .Furnace {
@@ -322,7 +347,7 @@ pub fn survey_vessel(cat: TcCatalog, inside: BlockCoord, kind: NodeKind) -> Vess
             if p.y == ceiling {
                 let above: BlockCoord = p.step(1u8)
                 let sid: u32 = survey_state(mut s, above)
-                if sid == marrow.BLOCK_UNLOADED { s.error = 6u8; return move s }
+                if sid == marrow.BLOCK_UNLOADED { s.fault = .Some(above); s.error = 6u8; return move s }
                 if sid == 0u32 {
                     let _ = s.seen.insert(above)
                     s.cells.push(above)
@@ -337,6 +362,7 @@ pub fn survey_vessel(cat: TcCatalog, inside: BlockCoord, kind: NodeKind) -> Vess
         err = flood_level(mut s, cat, start, ceiling)
         if err == 6u8 { s.error = err; return move s }
         if err != 0u8 {
+            s.fault = .None
             s.lo = lo
             s.hi = hi
             s.cells.truncate(end)
