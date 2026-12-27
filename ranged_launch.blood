@@ -191,6 +191,7 @@ priv enum AmmoSupply {
     Bound { bundle: AmmoBundle }
     Glass { shots: i32 }
     Loaded { paid: bool }
+    Split
     Crystal
     Fluid
 }
@@ -206,8 +207,7 @@ priv struct RangedAmmo {
 
 @budget(max_heap_allocs: 0)
 priv fn external_ammo(ammo: RangedAmmo) -> bool {
-    !ammo.quiver && !(ammo.supply is .Some(.Crystal)) && !(ammo.supply is .Some(.Fluid))
-        && !(ammo.supply is .Some(.Loaded { .. }))
+    !ammo.quiver && (ammo.supply.is_none() || ammo.supply is .Some(.Bound { .. }) || ammo.supply is .Some(.Glass { .. }))
 }
 
 priv enum AmmoChoice {
@@ -439,6 +439,9 @@ priv struct ShotPayment {
 // refundable quantity excludes partial points retained by the carrier.
 priv fn shot_payment(st: TcLiveState, pid: u32, ammo: RangedAmmo, projectile: TcStack,
     creative: bool, mut rng: u64) -> Option<ShotPayment> needs { marrow.WorldRead, marrow.WorldWrite } {
+    if ammo.supply is .Some(.Split) {
+        return .Some(ShotPayment { after: ammo.stack, refund: TcStack.empty(), recoverable: false })
+    }
     let after = if creative { ammo.stack } else { ammo.stack.with_count(ammo.stack.count - 1i32) }
     let refund = if creative { 0i32 } else { 1i32 }
     let recoverable = !creative
@@ -456,7 +459,7 @@ priv fn shot_payment(st: TcLiveState, pid: u32, ammo: RangedAmmo, projectile: Tc
                 (next, spent, std.num.min(spent, cost / AMMO_WEAR))
             },
             .Glass { shots } => (replace_shot_bar(ammo.stack.meta_id, shots - 1i32, GLASS_ARROWS), 1i32, 1i32),
-            .Loaded { .. } | .Crystal | .Fluid => return .None,
+            .Loaded { .. } | .Split | .Crystal | .Fluid => return .None,
         }
         if mid == 0u32 || mid == META_INVALID || (count > 0i32 && mid == ammo.stack.meta_id) { return .None }
         refund = whole
@@ -668,15 +671,26 @@ priv fn shoot_bow(mut st: TcLiveState, pid: u32, slot: u16, initial: TcStack, ti
     let .Some((spec, effects)) = launch else { return }
     let porting_bow = tool_mod_level(st.cat, ti, td, st.cat.m_enderporting) > 0u8
     let plan = quote_volley(st, pid, slot, ti, td, ammo, creative)
+    // Split the primary once, after pricing the paid fan. A dose belongs
+    // to a single projectile. Only an accepted shot commits this roll.
+    let split = effects.splitting && plan.count > 0u64 && (ammo.entity == tc_hash("arrow") || ammo.entity == tc_hash("bolt"))
+        && dry_projectile(st.cat, spec.meta_id) && rng_fraction(mut seed) < 0.5f32
+    let count = plan.count + (if split { 1u64 } else { 0u64 })
     let loaded = ammo.supply is .Some(.Loaded { .. })
     let crystal = ammo.supply is .Some(.Crystal)
     let spit = ammo.supply is .Some(.Fluid)
     let variant = if crystal { crystal_variant(st.cat, td) } else { 0u8 }
     let rules = st.cfg.progression.for_item(st.cat, ti, td)
     let index = 0u64
-    while index < plan.count && !td.broken {
-        if index > 0u64 && creative && loaded { ammo.supply = .Some(.Loaded { paid: false }) }
-        if index > 0u64 && !creative && !next_projectile(st, pid, plan.sources[index], mut ammo) { break }
+    while index < count && !td.broken {
+        let extra = index == plan.count
+        if extra {
+            ammo.quiver = false
+            ammo.supply = .Some(.Split)
+        } else if index > 0u64 {
+            if creative && loaded { ammo.supply = .Some(.Loaded { paid: false }) }
+            if !creative && !next_projectile(st, pid, plan.sources[index], mut ammo) { break }
+        }
         let port = index == 0u64 && !spit && (porting_bow || effects.enderporting)
         let next = bow.meta_id
         let rng = if index == 0u64 { seed } else { st.world.rng }
@@ -721,14 +735,17 @@ priv fn shoot_bow(mut st: TcLiveState, pid: u32, slot: u16, initial: TcStack, ti
         }
         let shot = spec
         if crystal && !crystal_projectile(variant, mut rng, mut shot) { break }
-        shot.vel = volley_velocity(spec.vel, index, plan.count, cross || spit)
+        if extra {
+            shot.inaccuracy += 3.0f32
+            shot.pickup_mode = marrow.PROJ_PICKUP_DISALLOWED
+        } else { shot.vel = volley_velocity(spec.vel, index, plan.count, cross || spit) }
         // The projectile restricts its heading first. The bow then adds
         // its own ranks to that restriction without resampling spread.
         restrict_shot(mut shot, effects.crystalbound, mut rng)
         if stats.crystalbound > 0u8 { restrict_shot(mut shot, stats.crystalbound + effects.crystalbound, mut rng) }
         let xp: Option<u32> = if !creative { smelt_tool(st.cat, ti, td, pid, mut next, shot.base_damage, mut rng) } else { .None }
         let train = rules.damage_xp && rules.base_xp > 0.0f64 && td.level < rules.max_level
-        let credit = index + 1u64 == plan.count && !ball && !spit && !creative && !td.broken
+        let credit = index + 1u64 == count && !ball && !spit && !creative && !td.broken
             && (train || enabled_rank(td, st.cat.m_smelting) > 0i32 || tool_mod_level(st.cat, ti, td, st.cat.m_melting) > 0u8)
         let punch = if effects.punch > 0u8 && st.cat.arrow_types.contains(shot.entity_type_hash) { effects.punch } else { 0u8 }
         if port || credit || punch > 0u8 {
