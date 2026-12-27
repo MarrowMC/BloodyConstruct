@@ -1,0 +1,79 @@
+namespace tinkersconstruct
+
+// Port 0 is heat from below, 1 is the main tank. An Alloyer additionally
+// exposes faces 1 to 5 as ports 2 to 6. Never trust a client display index.
+@budget(max_heap_allocs: 0)
+priv fn compact_port(w: TcWorld, ni: u64, port: u8) -> Option<u64> {
+    let kind = w.nodes[ni].kind
+    if kind != .Melter && kind != .Alloyer { return .None }
+    if port == 1u8 { return .Some(ni) }
+    if port == 0u8 {
+        let idx = w.find(w.nodes[ni].pos.step(0u8))?
+        if w.nodes[idx].kind == .Heater || (w.nodes[idx].kind == .Tank && w.nodes[idx].is_fuel_tank) { return .Some(idx) }
+    } else if kind == .Alloyer && port <= 6u8 {
+        let idx = w.find(w.nodes[ni].pos.step(port - 1u8))?
+        if mixer_feed(w.nodes[idx]) { return .Some(idx) }
+    }
+    .None
+}
+
+// Reach is checked against the open controller. A wall may extend farther
+// away, so check permission and current block identity at each actual debit.
+priv fn gauge_access(pid: u32, node: TcNode) -> bool needs { marrow.WorldRead } {
+    let p = node.pos
+    mining_loaded(p) && marrow.WorldRead.player_may_interact(pid, p.dim, p.x, p.y, p.z)
+        && state_block_hash(marrow.WorldRead.get_block(p.dim, p.x, p.y, p.z)) == node.block_hash
+}
+
+priv fn exchange_gauge(mut st: TcLiveState, pid: u32, ni: u64, port: u8, source: BlockCoord,
+    fluid: u64, pour: bool, shift: bool) -> bool needs { marrow.WorldRead, marrow.WorldWrite, marrow.Save } {
+    let kind = st.world.nodes[ni].kind
+    if kind == .Melter || kind == .Alloyer {
+        let .Some(target) = compact_port(st.world, ni, port) else { return false }
+        if st.world.nodes[target].kind == .Heater || st.world.nodes[target].pos != source
+            || st.world.nodes[target].tank.bottom().fluid_hash != fluid || (!pour && fluid == 0u64)
+            || !gauge_access(pid, st.world.nodes[ni]) || (target != ni && !gauge_access(pid, st.world.nodes[target])) { return false }
+        let direction: ContainerDirection = if pour { .Empty } else { .Fill { fluid } }
+        return transfer_single_gauge(mut st, pid, target, shift, direction)
+    }
+    if port != 0u8 || (kind != .Smeltery && kind != .Foundry && kind != .Furnace) { return false }
+    watch_vessels(mut st.world)
+    let .Some(meter) = wall_gauge(st.world, st.cat, ni) else { return false }
+    if st.world.nodes[meter.source].pos != source || meter.fluid.fluid_hash != fluid || (!pour && fluid == 0u64) { return false }
+    let .Some((held, measure)) = cursor_measure(st) else { return false }
+    let id = if pour { measure.current.fluid_hash } else { fluid }
+    let requested = if pour { measure.current.amount } else { measure.capacity - measure.current.amount }
+    if requested <= 0i64 || id == 0u64 || (!measure.current.is_empty() && measure.current.fluid_hash != id) { return false }
+
+    // The fuel module transfers across matching tanks in survey order.
+    // Heat still comes from one complete charge in a single physical tank.
+    let parts = Vec.new<(u64, i64)>()
+    let remaining = requested
+    let i = 0u64
+    while remaining > 0i64 && i < st.world.nodes[ni].fuel_tanks.len() {
+        let pos = st.world.nodes[ni].fuel_tanks[i]
+        i += 1u64
+        let .Some(fi) = st.world.find(pos) else { return false }
+        if st.world.nodes[fi].kind != .Tank || !st.world.nodes[fi].is_fuel_tank { return false }
+        let amount = if pour { st.world.nodes[fi].tank.fill(id, remaining, true) }
+            else { st.world.nodes[fi].tank.drain(id, remaining, true).amount }
+        if amount == 0i64 { continue }
+        if !gauge_access(pid, st.world.nodes[fi]) { return false }
+        parts.push((fi, amount))
+        remaining -= amount
+    }
+    if remaining == requested || (!measure.partial && remaining > 0i64) { return false }
+    let moved = FluidStack.new(id, requested - remaining)
+    if !pay_cursor_transfer(mut st, pid, shift, held, measure, moved, pour) { return false }
+    i = 0u64
+    while i < parts.len() {
+        let (fi, amount) = parts[i]
+        if pour { let _ = st.world.nodes[fi].tank.fill(id, amount, false) }
+        else { let _ = st.world.nodes[fi].tank.drain(id, amount, false) }
+        st.world.nodes[fi].state_dirty = true
+        i += 1u64
+    }
+    st.world.revision += 1u64
+    finish_container(st.world.nodes[ni].pos, measure, pour)
+    true
+}
