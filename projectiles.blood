@@ -143,8 +143,31 @@ priv fn death_traits(mut st: TcLiveState, ev: marrow.LivingDeathEvent) -> KillTr
 
 priv const KNIFE_WINDUP: u32 = 15u32
 
-// Stackable throws use a registered entity. Modular throws preserve the
-// exact stack and its traits through flight and pickup.
+// Damage enters the same stat pass as material traits, before the
+// family multiplier. The item and its named derivatives share a profile.
+@derive(Copy)
+pub struct ThrowProfile {
+    pub base: i32
+    pub multiplier: u8
+    pub cooldown: u16
+    pub inertia: f32
+}
+
+@budget(max_heap_allocs: 0)
+pub fn ThrowProfile.for_family(family: str) -> Option<ThrowProfile> {
+    let (multiplier, inertia) = match family {
+        "shuriken" => (2u8, 0.8f32),
+        "throwing_axe" => (3u8, 0.5f32),
+        _ => return .None,
+    }
+    .Some(ThrowProfile { base: 150i32, multiplier, cooldown: 10u16, inertia })
+}
+
+@budget(max_heap_allocs: 0)
+priv fn throw_power(stats: ToolStats) -> i32 {
+    std.num.max(0i32, stats.projectile_x100)
+}
+
 @budget(max_heap_allocs: 0)
 priv fn plain_shuriken(item: u64) -> bool {
     item == tc_hash("flint_shuriken") || item == tc_hash("quartz_shuriken")
@@ -190,8 +213,7 @@ priv fn begin_tool_use(mut st: TcLiveState, ev: marrow.EventContext, ti: u16, sl
 priv fn instant_throw(cat: TcCatalog, item: u64) -> bool {
     if plain_shuriken(item) || impact_ball(item) { return true }
     let .Some(ti) = cat.tool_by_hash.lookup(item) else { return false }
-    let family = cat.tools[ti.to_u64()].behavior
-    family == "shuriken" || family == "throwing_axe" || family == "javelin"
+    cat.tools[ti.to_u64()].thrown.is_some() || cat.tools[ti.to_u64()].behavior == "javelin"
 }
 
 // A thrown tool has its own release hook. Ordinary ammunition only has a
@@ -233,7 +255,7 @@ priv fn thrown_spec(cat: TcCatalog, pid: u32, item: TcStack, creative: bool, ela
     let charged = throwing_family(family)
     if charged {
         if elapsed <= 10u32 { return .None }
-    } else if !javelin && !knife && family != "throwing_axe" && family != "shuriken" { return .None }
+    } else if !javelin && !knife && cat.tools[ti.to_u64()].thrown.is_none() { return .None }
     if knife && elapsed * 5u32 < KNIFE_WINDUP * 3u32 { return .None }
     let td = read_tool_meta(cat, ti, item.meta_id)
     if td.broken || td.unreadable || tool_has_missing_ids(td) { return .None }
@@ -250,10 +272,7 @@ priv fn thrown_spec(cat: TcCatalog, pid: u32, item: TcStack, creative: bool, ela
         let time = std.num.min(elapsed, ticks).to_f64() / ticks.to_f64()
         let power = time * (time + 2.0f64) / 3.0f64
         std.num.min(16.0f64, power * ts.vel_x100.to_f64() / 50.0f64)
-    } else if javelin || knife { 2.2f64 } else {
-        let neutral = if family == "shuriken" { 150.0f64 } else { 75.0f64 }
-        std.num.min(16.0f64, 1.85f64 * (ts.vel_x100.to_f64() / neutral))
-    }
+    } else if javelin || knife { 2.2f64 } else { ts.vel_x100.to_f64() / 100.0f64 }
     let spec: marrow.ProjectileSpawnSpec = marrow.projectile_spawn_spec_default()
     spec.dim = dim
     spec.entity_type_hash = if charged || javelin || knife { tc_hash("thrown_tool") } else { tc_hash("thrown_shuriken") }
@@ -266,6 +285,7 @@ priv fn thrown_spec(cat: TcCatalog, pid: u32, item: TcStack, creative: bool, ela
     spec.weapon_meta_id = item.meta_id
     spec.pickup_mode = if creative { marrow.PROJ_PICKUP_CREATIVE_ONLY } else { marrow.PROJ_PICKUP_ALLOWED }
     spec.flags = 0u8
+    if cat.tools[ti.to_u64()].thrown is .Some(profile) { spec.water_inertia = profile.inertia }
     let effects = flight_modifiers(cat, ti, td, mut spec)
     thrown_properties(cat, ti, td, ts, mut spec)
     if knife {
@@ -290,44 +310,48 @@ priv fn throw_from(mut st: TcLiveState, pid: u32, slot: u16, before: TcStack, af
     item: TcStack, creative: bool, elapsed: u32) -> bool needs { marrow.WorldRead, marrow.WorldWrite, marrow.Data } {
     let shard = plain_shuriken(item.item_hash)
     let ball = impact_ball(item.item_hash)
-    if !shard && !ball && st.cat.tool_by_hash.lookup(item.item_hash).is_none() { return false }
+    let tool = st.cat.tool_by_hash.lookup(item.item_hash)
+    if !shard && !ball && tool.is_none() { return false }
+    let cooldown = if shard || item.item_hash != before.item_hash { 4i32 } else { 0i32 }
+    if tool is .Some(ti) && st.cat.tools[ti.to_u64()].thrown is .Some(profile) { cooldown = profile.cooldown.to_i32() }
+    if cooldown > 0i32 && marrow.WorldRead.player_item_cooldown(pid, item.item_hash) > 0.0f32 { return false }
     let .Some((pp, yaw, pitch)) = marrow.WorldRead.player_pose(pid) else { return false }
     if !std.f32.is_finite(yaw) || !std.f32.is_finite(pitch) { return false }
     let dim = marrow.WorldRead.player_dim(pid)
-    let ok = false
+    let plan: Option<(marrow.ProjectileSpawnSpec, LaunchEffects)> =
+        if ball || shard { .Some((ball_spec(pid, item, dim, pp, yaw, pitch), plain_launch())) }
+        else { thrown_spec(st.cat, pid, item, creative, elapsed, dim, pp, yaw, pitch) }
+    let .Some((spec, effects)) = plan else { return false }
     if shard {
-        let .Some(id) = marrow.Data.find_def_id(content.TBL_ENTITY.to_u8(), item.item_hash) else { return false }
-        let origin = marrow.Vec3d { x: pp.x, y: pp.y + 1.5f64, z: pp.z }
-        if !reserve_stack_change(mut st, pid, slot, before, after, creative) { return false }
-        ok = marrow.WorldWrite.spawn_projectile(id, pid, dim, origin, yaw, pitch, 1.8f32, 1.0f32)
-    } else {
-        let plan: Option<(marrow.ProjectileSpawnSpec, LaunchEffects)> =
-            if ball { .Some((ball_spec(pid, item, dim, pp, yaw, pitch), plain_launch())) }
-            else { thrown_spec(st.cat, pid, item, creative, elapsed, dim, pp, yaw, pitch) }
-        let .Some((spec, effects)) = plan else { return false }
-        if effects.enderporting && !record_draw(mut spec, item.meta_id, pid, 0u32, true) { return false }
-        if !reserve_stack_change(mut st, pid, slot, before, after, creative) { return false }
-        let rng = st.world.rng
-        restrict_shot(mut spec, effects.crystalbound, mut rng)
-        ok = marrow.WorldWrite.spawn_projectile_ex(spec) != 0u64
-        if ok {
-            st.world.rng = rng
-            if !creative { spiny_recoil(pid, effects.spiny) }
-            accept_launch(mut st, pid, effects.decay, effects.momentum)
-        }
+        spec.entity_type_hash = tc_hash("thrown_shuriken")
+        spec.pickup_mode = if creative { marrow.PROJ_PICKUP_CREATIVE_ONLY } else { marrow.PROJ_PICKUP_ALLOWED }
+        spec.base_damage = if item.item_hash == tc_hash("flint_shuriken") { 3.0f32 } else { 5.0f32 }
+        spec.damage_type_hash = full_hash("minecraft:thrown")
     }
-    if !ok {
+    if effects.enderporting && !record_draw(mut spec, item.meta_id, pid, 0u32, true) { return false }
+    if !reserve_stack_change(mut st, pid, slot, before, after, creative) { return false }
+    let rng = st.world.rng
+    restrict_shot(mut spec, effects.crystalbound, mut rng)
+    let ready = cooldown == 0i32 || marrow.WorldWrite.player_set_item_cooldown(pid, item.item_hash, cooldown)
+    if !ready || marrow.WorldWrite.spawn_projectile_ex(spec) == 0u64 {
+        if ready && cooldown > 0i32 { let _ = marrow.WorldWrite.player_set_item_cooldown(pid, item.item_hash, 0i32) }
         refund_stack_change(mut st, pid, slot, before, item.with_count(1i32), creative)
         return false
     }
+    st.world.rng = rng
+    if !creative { spiny_recoil(pid, effects.spiny) }
+    accept_launch(mut st, pid, effects.decay, effects.momentum)
     let sound = if ball { "tconstruct:throw.throwball" } else { "tconstruct:throw.shuriken" }
-    let volume = if ball { 0.5f32 } else if shard { 0.7f32 } else { 0.8f32 }
+    let volume = if ball || shard || spec.entity_type_hash == tc_hash("thrown_shuriken") { 0.5f32 } else { 0.8f32 }
     play_snd(BlockCoord.new(dim, pp.x.to_i32(), pp.y.to_i32(), pp.z.to_i32()), sound, volume, 1.0f32)
     true
 }
 
 priv fn thrown_properties(cat: TcCatalog, ti: u16, td: ToolData, ts: ToolStats, mut spec: marrow.ProjectileSpawnSpec) {
-    spec.base_damage = std.num.max(1.0f32, (ts.atk_x100 + 100i32 + ts.shooter.released).to_f32() * 0.01f32)
+    if cat.tools[ti.to_u64()].thrown.is_some() {
+        spec.base_damage = throw_power(ts).to_f32() / 100.0f32
+        spec.damage_type_hash = full_hash("minecraft:thrown")
+    } else { spec.base_damage = std.num.max(1.0f32, (ts.atk_x100 + 100i32 + ts.shooter.released).to_f32() * 0.01f32) }
     let ret_l: u8 = tool_mod_level(cat, ti, td, cat.m_returning)
     if ret_l > 0u8 { spec.loyalty_level = std.num.min(3u8, ret_l) }
     let f_l: u8 = tool_mod_level(cat, ti, td, cat.m_fiery)
@@ -357,7 +381,8 @@ priv fn empty_shot_bonus() -> ShotBonus {
 @budget(max_heap_allocs: 0)
 priv fn collect_shot_traits(cat: TcCatalog, ti: u16, td: ToolData, stats: ToolStats, mut bonus: ShotBonus) {
     let ammo = (cat.tools[ti.to_u64()].flags & 64u32) != 0u32
-    bonus.damage += stats.projectile_x100.to_f32() / 100.0f32
+    // A thrown stack already locked its complete projectile power at release.
+    if cat.tools[ti.to_u64()].thrown.is_none() { bonus.damage += stats.projectile_x100.to_f32() / 100.0f32 }
     bonus.power.holy_x100 += stats.holy_x100
     let cursor = trait_cursor()
     while true {
