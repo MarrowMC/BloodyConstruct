@@ -1,0 +1,88 @@
+namespace tinkersconstruct
+
+// The load response needs 12 bytes for its envelope. A workshop save is
+// useful only if the same service can read the complete record back.
+priv const TC_SAVE_LIMIT: u64 = TC_SAVE_MAX_BYTES - 12u64
+priv const SAVE_NODE_BYTES: u64 = 195u64
+priv const SAVE_SLOT_BYTES: u64 = 24u64
+priv const SAVE_DROP_BYTES: u64 = 34u64
+
+@budget(max_heap_allocs: 0)
+priv fn sparse_inventory(kind: NodeKind) -> bool {
+    melting_inventory(kind) || kind == .Furnace || kind == .PartChest || kind == .CastChest || kind == .TinkersChest
+}
+
+// The chamber index already tracks every committed slot. Small inventories
+// have no index, so count them directly, including staged screen changes.
+@budget(max_heap_allocs: 0)
+priv fn saved_slot_count(n: TcNode) -> u64 {
+    let count = 0u64
+    if n.occupied.is_empty() {
+        for stack in n.items { if !stack.is_empty() { count += 1u64 } }
+    } else {
+        for word in n.occupied { count += std.u64.popcount(word) }
+    }
+    count
+}
+
+// A full tray, an output completing, another fluid layer or a new survey
+// may enlarge a machine's record without any new item entering the workshop.
+// Reserve those fixed-size fields. Empty storage and chamber slots cost zero.
+@budget(max_heap_allocs: 0)
+priv fn save_node_cost(n: TcNode) -> u64 {
+    let slots = if sparse_inventory(n.kind) { saved_slot_count(n) } else { n.items.len() }
+    let fuel = if vessel_controller(n.kind) && n.kind != .TinkerTank { 16u64 } else { std.num.min(n.fuel_tanks.len(), 16u64) }
+    let bytes = SAVE_NODE_BYTES + n.retex_id.len() + slots * SAVE_SLOT_BYTES
+    if n.anvil_metal.is_some() { bytes += 9u64 }
+    bytes + (n.tank.max_layers.to_u64() + fuel) * 16u64
+}
+
+// Most worlds fit even at maximum occupancy. Only approach the real sparse
+// records when the coarse bound cannot guarantee the requested growth.
+// Keep the entire deferred-drop section available for denied returns and
+// open cursors, including the count word that appears with the first one.
+@budget(max_heap_allocs: 0)
+priv fn workshop_save_usage(w: TcWorld, growth: u64) -> u64 {
+    let used = 28u64 + w.components.bytes + w.book_given.len() * 8u64 + 4u64 + TC_SAVE_MAX_DROPS.to_u64() * SAVE_DROP_BYTES
+    let fixed = SAVE_NODE_BYTES + 120u64 + 9u64 + (MAX_TANK_FLUIDS.to_u64() + 16u64) * 16u64 + 256u64 * SAVE_SLOT_BYTES
+    let batches = w.controllers.len() * heating_slot_limit(.Furnace).to_u64() * SAVE_SLOT_BYTES
+    let bound = used + w.nodes.len() * fixed + batches
+    if bound + growth <= TC_SAVE_LIMIT { return bound }
+    let i = 0u64
+    while i < w.nodes.len() { used += save_node_cost(w.nodes[i]); i += 1u64 }
+    used
+}
+
+priv fn can_store_node(w: TcWorld, n: TcNode) -> bool {
+    let growth = save_node_cost(n)
+    if w.find(n.pos) is .Some(i) {
+        let old = save_node_cost(w.nodes[i])
+        if old >= growth { return true }
+        growth -= old
+    } else if w.nodes.len() >= TC_SAVE_MAX_NODES.to_u64() { return false }
+    workshop_save_usage(w, growth) + growth <= TC_SAVE_LIMIT
+}
+
+// One quote covers the entire insertion, including one uncommitted canonical
+// patch. A merge into an already occupied slot never needs another row.
+priv fn insertion_rows(w: TcWorld, ni: u64, patch: u64) -> u64 {
+    let slots = w.nodes[ni].items.len()
+    if !sparse_inventory(w.nodes[ni].kind) { return slots }
+    let bytes = if patch == 0u64 { 0u64 } else { patch + 8u64 }
+    let used = workshop_save_usage(w, bytes + slots * SAVE_SLOT_BYTES) + bytes
+    if used >= TC_SAVE_LIMIT { return 0u64 }
+    std.num.min(slots, (TC_SAVE_LIMIT - used) / SAVE_SLOT_BYTES)
+}
+
+priv fn click_fits_save(w: TcWorld, ni: u64, before: Vec<(u64, TcStack)>) -> bool {
+    if before.is_empty() || !sparse_inventory(w.nodes[ni].kind) { return true }
+    let added = 0u64
+    for change in before {
+        if change.1.is_empty() && !w.nodes[ni].items[change.0].is_empty() { added += 1u64 }
+    }
+    if added == 0u64 { return true }
+    // At this point the items have changed in memory but the large chamber
+    // index still describes the previous contents until the host accepts.
+    let growth = if w.nodes[ni].occupied.is_empty() { 0u64 } else { added * SAVE_SLOT_BYTES }
+    workshop_save_usage(w, growth) + growth <= TC_SAVE_LIMIT
+}
