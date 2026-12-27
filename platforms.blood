@@ -1,0 +1,155 @@
+namespace tinkersconstruct
+
+// A tag can authorize a neighboring attachment without transferring control
+// of that provider's block to our placement or weathering hooks.
+priv const PLATFORM: u32 = 1u32
+priv const COPPER_PLATFORM: u32 = 2u32
+priv const PLATFORM_STACK: u32 = 4u32
+priv const PLATFORM_SIDE: u32 = 8u32
+priv const PLATFORM_WEATHERS: u32 = 16u32
+
+priv fn load_platforms(mut cat: TcCatalog) -> Option<str> needs { marrow.Data } {
+    let flags = Map.new<u64, u32>()
+    for metal in ["gold", "iron", "cobalt"] {
+        flags.insert(tc_hash("${metal}_platform"), PLATFORM)
+    }
+    for stage in ["", "exposed_", "weathered_", "oxidized_"] {
+        let ticks = if stage == "oxidized_" { 0u32 } else { PLATFORM_WEATHERS }
+        flags.insert(tc_hash("${stage}copper_platform"), PLATFORM | COPPER_PLATFORM | ticks)
+        flags.insert(tc_hash("waxed_${stage}copper_platform"), PLATFORM | COPPER_PLATFORM)
+    }
+    if bind_tag_flags(mut flags, marrow.TAG_KIND_BLOCK, "tconstruct:copper_platforms", PLATFORM_STACK) is .Some(err) { return .Some(err) }
+    if bind_tag_flags(mut flags, marrow.TAG_KIND_BLOCK, "tconstruct:platform_connections", PLATFORM_SIDE) is .Some(err) { return .Some(err) }
+    cat.platforms = move flags
+    .None
+}
+
+priv fn owned_platform(cat: TcCatalog, hash: u64) -> bool {
+    ((cat.platforms.lookup(hash) ?? 0u32) & PLATFORM) != 0u32
+}
+
+priv fn copper_platform(cat: TcCatalog, hash: u64) -> bool {
+    ((cat.platforms.lookup(hash) ?? 0u32) & COPPER_PLATFORM) != 0u32
+}
+
+priv fn register_platform(mut b: content.ContentPackBuilder, id: str) {
+    // Match the stored property order up, down, north, south, east, west.
+    // A vertical connection opens a plate. A horizontal one adds a plate.
+    let plates = [
+        qb(0i16, 14i16, 0i16, 16i16, 16i16, 16i16), qb(0i16, 0i16, 0i16, 16i16, 2i16, 16i16),
+        qb(0i16, 2i16, 0i16, 16i16, 14i16, 1i16), qb(0i16, 2i16, 15i16, 16i16, 14i16, 16i16),
+        qb(15i16, 2i16, 0i16, 16i16, 14i16, 16i16), qb(0i16, 2i16, 0i16, 1i16, 14i16, 16i16),
+    ]
+    let boxes = [plates[0u64]; 10]
+    boxes[0u64] = qb(0i16, 0i16, 0i16, 2i16, 16i16, 2i16)
+    boxes[1u64] = qb(14i16, 0i16, 0i16, 16i16, 16i16, 2i16)
+    boxes[2u64] = qb(0i16, 0i16, 14i16, 2i16, 16i16, 16i16)
+    boxes[3u64] = qb(14i16, 0i16, 14i16, 16i16, 16i16, 16i16)
+    let key = 0u16
+    while key < 64u16 {
+        let present = key ^ 3u16
+        let n = 4u64
+        let side = 0u64
+        while side < plates.len() {
+            if (present & (1u16 << side.to_u16())) != 0u16 {
+                boxes[n] = plates[side]
+                n += 1u64
+            }
+            side += 1u64
+        }
+        // MC264 uses each state's outline for collision unless overridden.
+        let _ = b.set_block_shape_msh2(TC_NS, id, key, boxes[0u64..n])
+        key += 1u16
+    }
+}
+
+priv fn platform_attachment(name: str, face: u8) -> bool {
+    let side = dir_name(dir_opposite(face))
+    if name.contains("${side}=true") { return true }
+    if name.contains("${side}=false") || name.contains("face=floor") || name.contains("face=ceiling") { return false }
+    state_facing_of(name, face) == face
+}
+
+priv fn platform_join(cat: TcCatalog, hash: u64, copper: bool, p: BlockCoord, face: u8)
+    -> Option<bool> needs { marrow.WorldRead } {
+    let q = p.step(face)
+    let sid = marrow.WorldRead.get_block(q.dim, q.x, q.y, q.z)
+    if sid == 0u32 { return .Some(false) }
+    if sid == marrow.BLOCK_UNLOADED { return .None }
+    let name = state_name_of(sid)
+    if name.is_empty() { return .None }
+    let neighbor = full_hash(state_block_id(name))
+    let flags = cat.platforms.lookup(neighbor) ?? 0u32
+    if face >= 2u8 { return .Some((flags & PLATFORM_SIDE) != 0u32 && platform_attachment(name, face)) }
+    let connected = if copper { (flags & PLATFORM_STACK) != 0u32 } else { hash == neighbor }
+    if face == 1u8 || connected { return .Some(connected) }
+    // A platform below is a full support even when its own top is open.
+    if (flags & PLATFORM) != 0u32 { return .Some(true) }
+    let .Some(support) = support_flags(sid) else { return .None }
+    .Some(marrow.block_face_sturdy(support, 1u8))
+}
+
+priv fn update_platform(cat: TcCatalog, hash: u64, state: u32, name: str, pid: u32, p: BlockCoord, changed: u8)
+    needs { marrow.WorldRead, marrow.WorldWrite } {
+    if full_hash(state_block_id(name)) != hash { return }
+    let copper = copper_platform(cat, hash)
+    let next = state
+    let face = 0u8
+    while face < 6u8 {
+        if (changed == 255u8 || changed == face) && platform_join(cat, hash, copper, p, face) is .Some(join) {
+            let prop = dir_name(face)
+            if name.contains("${prop}=true") != join {
+                let value = if join { "true" } else { "false" }
+                let .Some(target) = marrow.WorldRead.block_state_with(next, prop, value) else { return }
+                next = target
+            }
+        }
+        face += 1u8
+    }
+    if next != state { let _ = grow_slime_block(pid, p, state, next) }
+}
+
+priv fn platform_event(mut st: TcLiveState, ev: marrow.BlockHookEvent, p: BlockCoord) needs { marrow.WorldRead, marrow.WorldWrite } {
+    if ev.kind == marrow.BEV_RANDOM_TICK {
+        // The vanilla random tick gate comes before the neighborhood scan.
+        // Acid already pays for the attempt and enters weather_copper directly.
+        if ((st.cat.platforms.lookup(ev.block_hash) ?? 0u32) & PLATFORM_WEATHERS) == 0u32
+            || rng_fraction(mut st.world.rng) >= 0.05688889f32 { return }
+        let .Some(pid) = growth_event_actor(ev, p) else { return }
+        if state_block_hash(ev.state) == ev.block_hash { let _ = weather_copper(mut st, pid, p, ev.state) }
+    } else if growth_event_actor(ev, p) is .Some(pid) {
+        update_platform(st.cat, ev.block_hash, ev.state, state_name_of(ev.state), pid, p, ev.face)
+    }
+}
+
+priv fn treat_platform(mut st: TcLiveState, ev: marrow.EventContext, slot: u16, held: TcStack,
+    p: BlockCoord, state: u32, name: str) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    if held.is_empty() || held.item_hash != ev.item_hash || held.meta_id == META_INVALID || !name.starts_with("tconstruct:") { return false }
+    if held.item_hash == full_hash("minecraft:honeycomb") {
+        if name.starts_with("tconstruct:waxed_") { return false }
+        let .Some(after) = marrow.WorldRead.block_state_id("tconstruct:waxed_${name[11u64..name.len()]}") else { return true }
+        if apply_block_item(mut st, ev, slot, held, p, state, after) {
+            invalidate_vessels(mut st.world, p)
+            play_snd(p, "minecraft:item.honeycomb.wax_on", 1.0f32, 1.0f32)
+            let _ = marrow.WorldWrite.level_event(p.dim, 3003u32, p.x, p.y, p.z, 0u32)
+        }
+        return true
+    }
+    // Modular axes go through normal field use, which handles area, wear
+    // and experience. Native axes use their own host durability rules.
+    if st.cat.tool_by_hash.contains(held.item_hash) { return false }
+    let .Some(action) = axe_action(state_block_id(name)) else { return false }
+    let .Some(info) = marrow.WorldRead.player_item_details(ev.player_id, slot) else { return false }
+    if (info.flags & marrow.ITEM_FLAG_TRANSFORMER_AXE) == 0u32 { return false }
+    if !block_hand_access(st, ev, slot, held, p) { return true }
+    let .Some(edit) = field_edit(st, p, ev.player_id, action) else { return true }
+    if edit.cell.before != state || edit.above.is_some() || !set_field(edit.cell, false) { return true }
+    if (ev.flags & HK_CREATIVE) == 0u32 && (info.flags & marrow.ITEM_FLAG_UNBREAKABLE) == 0u32
+        && !marrow.WorldWrite.damage_player_item(ev.player_id, slot, 1u32).applied {
+        let _ = set_field(edit.cell, true)
+        return true
+    }
+    invalidate_vessels(mut st.world, p)
+    field_effect(p, action)
+    true
+}

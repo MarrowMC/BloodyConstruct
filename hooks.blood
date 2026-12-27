@@ -578,7 +578,8 @@ priv fn current_hand(st: TcLiveState, pid: u32, slot: u16, held: TcStack) -> boo
 }
 
 priv fn block_hand_access(st: TcLiveState, ev: marrow.EventContext, slot: u16, held: TcStack, p: BlockCoord) -> bool needs { marrow.WorldRead } {
-    if st.save_blocked || slot > 8u16 || !mining_loaded(p) || !in_reach(ev.player_id, p) { return false }
+    let hand = if ev.hand == marrow.HAND_OFF { slot == HK_OFFHAND_SLOT } else { ev.hand == 0u8 && slot <= 8u16 }
+    if st.save_blocked || !hand || !mining_loaded(p) || !in_reach(ev.player_id, p) { return false }
     if ev.item_hash != 0u64 && ev.item_hash != held.item_hash { return false }
     let .Some(v) = marrow.WorldRead.player_vitals(ev.player_id) else { return false }
     if (v.flags & marrow.PLAYER_FLAG_DEAD) != 0u32 || (v.game_mode != marrow.GAME_MODE_SURVIVAL && v.game_mode != marrow.GAME_MODE_CREATIVE) { return false }
@@ -608,6 +609,21 @@ priv fn reserve_items(mut st: TcLiveState, pid: u32, slot: u16, held: TcStack, c
 
 priv fn refund_items(mut st: TcLiveState, pid: u32, slot: u16, held: TcStack, count: i32, creative: bool) needs { marrow.WorldRead, marrow.WorldWrite } {
     refund_stack_change(mut st, pid, slot, held, held.with_count(count), creative)
+}
+
+priv fn apply_block_item(mut st: TcLiveState, ev: marrow.EventContext, slot: u16, held: TcStack,
+    p: BlockCoord, before: u32, after: u32) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    if after == 0u32 || after == before || after == marrow.BLOCK_UNLOADED || st.world.find(p).is_some()
+        || !block_hand_access(st, ev, slot, held, p) { return false }
+    let required = marrow.BLOCK_CHECK_LOADED | marrow.BLOCK_CHECK_IN_BOUNDS | marrow.BLOCK_CHECK_CAN_SURVIVE
+    if (marrow.WorldRead.block_can_survive(p.dim, p.x, p.y, p.z, after) & required) != required { return false }
+    let creative = (ev.flags & HK_CREATIVE) != 0u32
+    if !reserve_items(mut st, ev.player_id, slot, held, 1i32, creative) { return false }
+    if !set_field(FieldEdit { pos: p, before, after, seed: 0u64 }, false) {
+        refund_items(mut st, ev.player_id, slot, held, 1i32, creative)
+        return false
+    }
+    true
 }
 
 // Commands operate on an existing stack. A failed component write must not
@@ -2008,6 +2024,12 @@ pub fn on_block_place() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite
         if ev.player_id != 0u32 && ev.item_hash == bh && !place_stone_fixture(ev, pos, sid, nm) { marrow.Core.cancel_event() }
         return
     }
+    if owned_platform(sl[0u64].cat, bh) {
+        if ev.player_id != 0u32 && ev.item_hash == bh {
+            update_platform(sl[0u64].cat, bh, sid, nm, ev.player_id, pos, 255u8)
+        }
+        return
+    }
     if is_slime_vine(bh) {
         if ev.player_id != 0u32 && ev.item_hash == bh && vine_faces(nm) == 0u8 {
             let .Some(attached) = vine_placement(sl[0u64].cat, pos, bh, ev.face) else { marrow.Core.cancel_event(); return }
@@ -2189,7 +2211,7 @@ pub fn on_block_break() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite
 /// Handles right-click interactions on all Tinkers' blocks (stations, smeltery, tanks, faucets, channels, casting, cakes, gauges, buckets).
 pub fn on_block_interact() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Save, marrow.Net, marrow.Data } {
     let ev: marrow.EventContext = marrow.Core.event_context()
-    if ev.hand != 0u8 || ev.player_id == 0u32 { return }
+    if ev.hand > marrow.HAND_OFF || ev.player_id == 0u32 { return }
     let pid: u32 = ev.player_id
     let pos: BlockCoord = BlockCoord.new(ev.dim, ev.x, ev.y, ev.z)
     let sneak: bool = (ev.flags & HK_SNEAK) != 0u32
@@ -2197,12 +2219,18 @@ pub fn on_block_interact() needs { marrow.Core, marrow.WorldRead, marrow.WorldWr
     let .Some(lease) = hk_claim() else { return }
     defer marrow.state_release<std.Box<TcLiveState>>(move lease)
     let sl: [TcLiveState] = std.Box.view_of_mut<TcLiveState>(mut lease.value)
+    if ev.hand == marrow.HAND_OFF && !copper_platform(sl[0u64].cat, ev.block_hash) { return }
     if sl[0u64].local_pid == 0u32 { sl[0u64].local_pid = pid }
     track_player(mut sl[0u64], pid)
 
-    let sel: u16 = marrow.WorldRead.player_selected_slot(pid.to_u64()).to_u16()
+    let sel = if ev.hand == marrow.HAND_OFF { HK_OFFHAND_SLOT } else { marrow.WorldRead.player_selected_slot(pid.to_u64()).to_u16() }
     let held: TcStack = sh_to_stack(sl[0u64].cat, marrow.WorldRead.player_slot_get(pid, sel))
     let .Some((bh, sid, nm)) = block_target(ev, pos) else { return }
+    if copper_platform(sl[0u64].cat, bh) && treat_platform(mut sl[0u64], ev, sel, held, pos, sid, nm) {
+        marrow.Core.cancel_event()
+        return
+    }
+    if ev.hand == marrow.HAND_OFF { return }
 
     // 0. Vanilla lectern holding any of the 6 Tinkers' guidebooks (BOK-01, MITX_FLAG_LECTERN_BOOK)
     if bh == full_hash("minecraft:lectern") {
@@ -2529,6 +2557,11 @@ priv fn hk_on_block_event(mut st: TcLiveState, bev: marrow.BlockHookEvent) needs
         else if bev.kind == marrow.BEV_NEIGHBOR_CHANGED { transport_power(bev, pos) }
         return
     }
+    if stone_fixture(bev.block_hash) { stone_fixture_event(bev, pos); return }
+    if (bev.kind == marrow.BEV_NEIGHBOR_CHANGED || bev.kind == marrow.BEV_RANDOM_TICK) && owned_platform(st.cat, bev.block_hash) {
+        platform_event(mut st, bev, pos)
+        return
+    }
 
     if bev.kind == marrow.BEV_ENTITY_INSIDE || bev.kind == marrow.BEV_STEP_ON {
         if bev.kind == marrow.BEV_ENTITY_INSIDE && st.cat.slime_surfaces.lookup(bev.block_hash) is .Some(surface) {
@@ -2564,7 +2597,6 @@ priv fn hk_on_block_event(mut st: TcLiveState, bev: marrow.BlockHookEvent) needs
         }
         return
     }
-    if stone_fixture(bev.block_hash) { stone_fixture_event(bev, pos); return }
 
     let growth = bev.kind == marrow.BEV_BONEMEAL_CHECK || bev.kind == marrow.BEV_BONEMEAL_APPLY || bev.kind == marrow.BEV_RANDOM_TICK
     if growth || bev.kind == marrow.BEV_PLACE_CHECK || bev.kind == marrow.BEV_NEIGHBOR_CHANGED {
