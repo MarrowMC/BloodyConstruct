@@ -74,8 +74,23 @@ priv fn no_build() -> PartBuilderEval {
     builder_plan(product(0u64, 0i32, .Plain), 0i32, 0i32)
 }
 
-/// Static shapes are grouped once at catalog load. Recycling depends on the
-/// materials of the actual piece of equipment in the second slot.
+/// A cut refers to the live part cost. A fixed output can instead require
+/// a particular material, or spend only the pattern in the first slot.
+@derive(Copy)
+pub enum BuilderRecipe {
+    Cut { index: u64 }
+    Fixed { recipe: ItemPartRecipe }
+}
+
+priv fn add_builder_recipe(mut cat: TcCatalog, pattern: u64, recipe: BuilderRecipe) {
+    let group = cat.builder_groups.lookup(pattern) ?? cat.builder_items.len()
+    if group == cat.builder_items.len() {
+        cat.builder_groups.insert(pattern, group)
+        cat.builder_items.push(Vec.new<BuilderRecipe>())
+    }
+    cat.builder_items[group].push(recipe)
+}
+
 @derive(Copy)
 pub struct BuilderMenu {
     pub count: u64
@@ -86,19 +101,22 @@ pub struct BuilderMenu {
 
 @budget(max_heap_allocs: 0)
 pub fn builder_menu(cat: TcCatalog, pattern: TcStack) -> BuilderMenu {
-    let key = if pattern.is_empty() { tc_hash("pattern") } else { cat.sand_blank.lookup(pattern.item_hash) ?? pattern.item_hash }
+    let blank = tc_hash("pattern")
+    let id = pattern.item_hash
+    let key = if pattern.is_empty() || cat.blank_patterns.contains(id) { blank }
+        else if id == blank { 0u64 }
+        else { cat.sand_blank.lookup(id) ?? id }
     let group = cat.builder_groups.lookup(key)
-    let shapes = if key == tc_hash("pattern") { cat.part_builder.len() } else { 0u64 }
-    let fixed = if group is .Some(g) { cat.builder_items[g].len() } else { 0u64 }
-    BuilderMenu { count: shapes + fixed, pinned: .None, group, recovery: .None }
+    let count = if group is .Some(g) { cat.builder_items[g].len() } else { 0u64 }
+    BuilderMenu { count, pinned: .None, group, recovery: .None }
 }
 
 @budget(max_heap_allocs: 0)
-pub fn BuilderMenu.fixed(menu: BuilderMenu, cat: TcCatalog, slot: u64) -> Option<ItemPartRecipe> {
-    let .Some(g) = menu.group else { return .None }
-    let start = menu.count - cat.builder_items[g].len()
-    if slot < start || slot >= menu.count { return .None }
-    .Some(cat.builder_items[g][slot - start])
+pub fn BuilderMenu.choice(menu: BuilderMenu, cat: TcCatalog, slot: u64) -> Option<BuilderRecipe> {
+    if slot >= menu.count { return .None }
+    if menu.pinned is .Some(index) { return .Some(.Cut { index }) }
+    let g = menu.group?
+    .Some(cat.builder_items[g][slot])
 }
 
 @budget(max_heap_allocs: 0)
@@ -127,8 +145,11 @@ priv fn builder_choices(cat: TcCatalog, node: TcNode) -> BuilderMenu needs { mar
 pub fn BuilderMenu.icon(menu: BuilderMenu, cat: TcCatalog, slot: u64) -> u64 {
     if slot >= menu.count { return 0u64 }
     if menu.recovery is .Some(r) { return r.parts[r.indices[slot]].item_hash }
-    if menu.fixed(cat, slot) is .Some(r) { return r.result_hash }
-    cat.part_builder[menu.pinned ?? slot].result_hash
+    match menu.choice(cat, slot) {
+        .Some(.Fixed { recipe }) => recipe.result_hash,
+        .Some(.Cut { index }) => cat.part_builder[index].result_hash,
+        .None => 0u64,
+    }
 }
 
 pub fn BuilderMenu.description(menu: BuilderMenu, cat: TcCatalog, slot: u64) -> str {
@@ -142,42 +163,57 @@ pub fn BuilderMenu.description(menu: BuilderMenu, cat: TcCatalog, slot: u64) -> 
         }
         return "Recover ingredient".clone()
     }
-    if menu.fixed(cat, slot) is .Some(recipe) {
-        if recipe.material != IDX_NONE_U16 { return "Needs ${recipe.units(cat)} ${cat.materials[recipe.material.to_u64()].name}" }
-        return "Makes ${recipe.result_count}"
+    match menu.choice(cat, slot) {
+        .Some(.Fixed { recipe }) => {
+            if recipe.material != IDX_NONE_U16 { "Needs ${recipe.units(cat)} ${cat.materials[recipe.material.to_u64()].name}" }
+            else { "Makes ${recipe.result_count}" }
+        },
+        .Some(.Cut { index }) => "Cost: ${cat.part_builder[index].cost}",
+        .None => "".clone(),
     }
-    "Cost: ${cat.part_builder[menu.pinned ?? slot].cost}"
 }
 
 @budget(max_heap_allocs: 0)
 pub fn eval_part_builder(cat: TcCatalog, pat: TcStack, mat: TcStack, sel_idx: u32) -> PartBuilderEval {
     if pat.is_empty() { return no_build() }
-    let slot = sel_idx.to_u64()
     let menu = builder_menu(cat, pat)
-    if slot >= menu.count { return no_build() }
-    let fixed = menu.fixed(cat, slot)
-    if fixed is .Some(r) && r.material == IDX_NONE_U16 {
-        return builder_plan(product(r.result_hash, r.result_count, .Plain), 1i32, 0i32)
+    let .Some(choice) = menu.choice(cat, sel_idx.to_u64()) else { return no_build() }
+    builder_payment(cat, choice, mat, cat.reusable_patterns.contains(pat.item_hash))
+}
+
+@budget(max_heap_allocs: 0)
+priv fn builder_payment(cat: TcCatalog, choice: BuilderRecipe, mat: TcStack, reusable: bool) -> PartBuilderEval {
+    let payment = if reusable { 0i32 } else { 1i32 }
+    if choice is .Fixed { recipe } && recipe.material == IDX_NONE_U16 {
+        return builder_plan(product(recipe.result_hash, recipe.result_count, .Plain), payment, 0i32)
     }
     if mat.is_empty() { return no_build() }
     let .Some(i) = cat.mat_item_by_hash.lookup(mat.item_hash) else { return no_build() }
     let stock = cat.mat_items[i.to_u64()]
     let cost = 0i32
-    let plan = no_build()
-    if fixed is .Some(r) {
-        if stock.mat_idx != r.material { return no_build() }
-        cost = r.units(cat)
-        let payment = if pat.item_hash == tc_hash("pattern") { 1i32 } else { 0i32 }
-        plan = builder_plan(product(r.result_hash, r.result_count, .Plain), payment, 0i32)
-    } else {
-        let shape = cat.part_builder[slot]
-        if !cat.accepts_part(stock.mat_idx, shape.part_idx) || (cat.materials[stock.mat_idx.to_u64()].flags & 1u32) == 0u32 { return no_build() }
-        cost = shape.cost
-        let part = product(shape.result_hash, shape.result_count, .Part { index: shape.part_idx, material: stock.mat_idx, quality: 0u8 })
-        plan = builder_plan(part, 1i32, 0i32)
+    let output = match choice {
+        .Fixed { recipe } => {
+            if stock.mat_idx != recipe.material { return no_build() }
+            cost = recipe.units(cat)
+            product(recipe.result_hash, recipe.result_count, .Plain)
+        },
+        .Cut { index } => {
+            let shape = cat.part_builder[index]
+            if !cat.accepts_part(stock.mat_idx, shape.part_idx) { return no_build() }
+            if !shape.allow_uncraftable && (cat.materials[stock.mat_idx.to_u64()].flags & 1u32) == 0u32 { return no_build() }
+            cost = shape.cost
+            // Return change as items when possible. Otherwise the unused
+            // value of a single input buys more of this exact part.
+            let count = shape.result_count
+            if stock.leftover_hash == 0u64 && stock.value > cost {
+                count = count * stock.value / cost
+                if count > cat.max_stack_of(shape.result_hash).to_i32() { return no_build() }
+            }
+            product(shape.result_hash, count, .Part { index: shape.part_idx, material: stock.mat_idx, quality: 0u8 })
+        },
     }
     let batches = (cost + stock.value - 1i32) / stock.value
-    plan.cons_mat = batches * stock.needed
+    let plan = builder_plan(output, payment, batches * stock.needed)
     if mat.count < plan.cons_mat { return no_build() }
     let spare = batches * stock.value - cost
     if spare > 0i32 && stock.leftover_hash != 0u64 {
@@ -197,6 +233,7 @@ pub fn quote_builder(cat: TcCatalog, w: TcWorld, ni: u64) -> PartBuilderEval nee
         return recoverable_parts(cat, mat).quote(sel.to_u64(), w.rng)
     }
     if !pat.is_empty() && pat.item_hash != blank { return eval_part_builder(cat, pat, mat, sel) }
+    if !pat.is_empty() && pat.meta_id == 0u32 && !cat.blank_patterns.contains(blank) { return no_build() }
     let reusable = pat.is_empty() || pat.meta_id != 0u32
     if pat.is_empty() {
         if mat.is_empty() || sel.to_u64() >= cat.part_builder.len() { return no_build() }
@@ -212,15 +249,16 @@ pub fn quote_builder(cat: TcCatalog, w: TcWorld, ni: u64) -> PartBuilderEval nee
         if !can_cut_stencil(w, w.nodes[ni].pos) { return no_build() }
         return builder_plan(product(blank, 1i32, .Design { index }), 1i32, 0i32)
     }
-    quote_shape(cat, mat, sel, reusable)
+    if reusable { return quote_shape(cat, mat, sel) }
+    eval_part_builder(cat, pat, mat, sel)
 }
 
 // A stencil changes the pattern debit only. The selected shape retains its
 // material restrictions, price and change in the builder and crafting grid.
-priv fn quote_shape(cat: TcCatalog, mat: TcStack, sel: u32, reusable: bool) -> PartBuilderEval {
-    let result = eval_part_builder(cat, TcStack.new(tc_hash("pattern"), 0u32, 64u16, 1i32), mat, sel)
-    if reusable { result.cons_pattern = 0i32 }
-    result
+priv fn quote_shape(cat: TcCatalog, mat: TcStack, sel: u32) -> PartBuilderEval {
+    let index = sel.to_u64()
+    if index >= cat.part_builder.len() { return no_build() }
+    builder_payment(cat, .Cut { index }, mat, true)
 }
 
 /// Resolve both products before changing the cursor, inventory or workshop.
