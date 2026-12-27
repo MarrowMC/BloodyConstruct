@@ -1,0 +1,91 @@
+namespace tinkersconstruct
+
+// Every machine still fits the existing unsigned 16-bit slot fields. The
+// Seared Furnace has three batch cells per chamber block plus nine more.
+@budget(max_heap_allocs: 0)
+priv fn vessel_slots(kind: NodeKind, volume: u32) -> u32 {
+    if kind == .TinkerTank { return 0u32 }
+    if kind == .Furnace { return volume * 3u32 + 9u32 }
+    std.num.min(volume, MAX_SMELTERY_SLOTS)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn heating_slot_limit(kind: NodeKind) -> u32 {
+    if kind == .Furnace {
+        let cells = MAX_MULTIBLOCK_SPAN * MAX_MULTIBLOCK_SPAN * MAX_MULTIBLOCK_HEIGHT
+        return vessel_slots(kind, cells.to_u32())
+    }
+    if kind == .Smeltery || kind == .Foundry { return MAX_SMELTERY_SLOTS }
+    256u32
+}
+
+// Preserve the old world-wide upper bound of 256 slots per saved node.
+// Reserve the largest fixed inventory (64) for every possible position.
+// Only a validated large controller may use the shared remainder.
+@budget(max_heap_allocs: 0)
+priv fn extra_slot_budget() -> u64 {
+    TC_SAVE_MAX_NODES.to_u64() * (256u64 - 64u64)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn reserve_slots(kind: NodeKind, block: u64, count: u64, mut remaining: u64) -> bool {
+    if count <= 64u64 { return true }
+    if count > heating_slot_limit(kind).to_u64() || count - 64u64 > remaining { return false }
+    if count > 256u64 {
+        let .Some((owner, _, _, _)) = classify_node_block(block) else { return false }
+        if kind != owner { return false }
+    }
+    remaining -= count - 64u64
+    true
+}
+
+priv fn can_expand_vessel(w: TcWorld, ci: u64, slots: u32) -> bool {
+    let remaining = extra_slot_budget()
+    // Small worlds fit even if every controller reaches its maximum size.
+    if w.controllers.len() * heating_slot_limit(.Furnace).to_u64() <= remaining { return true }
+    let i = 0u64
+    while i < w.nodes.len() {
+        let count = if i == ci { slots.to_u64() } else { w.nodes[i].items.len() }
+        if !reserve_slots(w.nodes[i].kind, w.nodes[i].block_hash, count, mut remaining) { return false }
+        i += 1u64
+    }
+    true
+}
+
+// Small machines keep the contiguous loop. Larger machines index occupied
+// slots in ascending order so a lone late input costs at most one scan of
+// the words, with no recipe probes on the intervening empty cells.
+@budget(max_heap_allocs: 0)
+priv fn index_slot(mut n: TcNode, slot: u64) {
+    let word = slot >> 6u64
+    if word >= n.occupied.len() { return }
+    let mask = 1u64 << (slot & 63u64)
+    if n.items[slot].is_empty() { n.occupied[word] &= ~mask }
+    else { n.occupied[word] |= mask }
+}
+
+priv fn index_vessel(mut n: TcNode) {
+    n.occupied.clear()
+    if n.items.len() <= 256u64 { return }
+    let words = (n.items.len() + 63u64) >> 6u64
+    while n.occupied.len() < words { n.occupied.push(0u64) }
+    let i = 0u64
+    while i < n.items.len() {
+        if !n.items[i].is_empty() { index_slot(mut n, i) }
+        i += 1u64
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn next_input_slot(n: TcNode, start: u64) -> u64 {
+    if n.occupied.is_empty() { return start }
+    let word = start >> 6u64
+    let mask = 0xFFFF_FFFF_FFFF_FFFFu64 << (start & 63u64)
+    while word < n.occupied.len() {
+        let bits = n.occupied[word] & mask
+        if bits != 0u64 { return (word << 6u64) + std.u64.trailing_zeros(bits) }
+        word += 1u64
+        mask = 0xFFFF_FFFF_FFFF_FFFFu64
+    }
+    n.items.len()
+}

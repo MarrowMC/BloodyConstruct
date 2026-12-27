@@ -1,0 +1,151 @@
+namespace tinkersconstruct
+
+test "Large vessels heat past slot 256 and keep the final chamber input and its progress on reload" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    register_survey_blocks(sim)
+    provide { marrow.SimHost(sim) } {
+        vessel_fixture()
+        let y = 66i32
+        while y < 94i32 {
+            let edge = 4i32
+            while edge <= 8i32 {
+                marrow.WorldWrite.set_block(0i32, edge, y, 4i32, 900u32)
+                marrow.WorldWrite.set_block(0i32, edge, y, 8i32, 900u32)
+                marrow.WorldWrite.set_block(0i32, 4i32, y, edge, 900u32)
+                marrow.WorldWrite.set_block(0i32, 8i32, y, edge, 900u32)
+                edge += 1i32
+            }
+            y += 1i32
+        }
+        let server = TcLiveState.new_boxed()
+        let live = std.Box.view_of_mut<TcLiveState>(mut server)
+        let pos = BlockCoord.new(0i32, 5i32, 64i32, 4i32)
+        let ci = live[0u64].world.put(TcNode.new(pos, tc_hash("smeltery_controller"), .Smeltery, 2u8, 0i64, false, false))
+        assert refresh_multiblocks(mut live[0u64]) == 1u64
+        assert live[0u64].world.nodes[ci].shape.volume == 270u32
+        assert live[0u64].world.nodes[ci].items.len() == 270u64
+        assert !has_melting_inputs(live[0u64].world.nodes[ci])
+        let raw = TcStack.new(full_hash("minecraft:iron_ingot"), 0u32, 64u16, 1i32)
+        live[0u64].world.nodes[ci].items[269u64] = raw
+        batch_changed(mut live[0u64].world.nodes[ci], 269u64, TcStack.empty())
+        assert next_input_slot(live[0u64].world.nodes[ci], 0u64) == 269u64
+        live[0u64].world.nodes[ci].fuel_temp = 1500i32
+        live[0u64].world.nodes[ci].fuel_ticks = 10i32
+        live[0u64].world.nodes[ci].fuel_rate = 7i32
+        let cat = TcCatalog.build()
+        let cfg = TcConfig.defaults()
+        assert heat_slots(mut live[0u64].world.nodes[ci], cat, cfg, true)
+        assert live[0u64].world.nodes[ci].melt_prog[269u64] == 7i32
+        let bytes = encode_world_save(live[0u64].world, Vec.new<(u32, Vec<u8>)>())
+        let .Some(saved) = decode_world_save(bytes.view_of()) else { assert false; return }
+        live[0u64].world = saved.world
+        assert refresh_multiblocks(mut live[0u64]) == 1u64
+        assert next_input_slot(live[0u64].world.nodes[ci], 0u64) == 269u64
+        assert live[0u64].world.nodes[ci].melt_prog[269u64] == 7i32
+        live[0u64].world.nodes[ci].melt_prog[269u64] = 100000i32
+        assert heat_slots(mut live[0u64].world.nodes[ci], cat, cfg, true)
+        assert live[0u64].world.nodes[ci].tank.bottom() == FluidStack.new(tc_hash("molten_iron"), MB_INGOT)
+        assert !has_melting_inputs(live[0u64].world.nodes[ci])
+        assert next_input_slot(live[0u64].world.nodes[ci], 0u64) == 270u64
+    }
+}
+
+test "Large vessels index sparse late inputs in slot order and retain the modern ceiling" {
+    let pos = BlockCoord.new(0i32, 1i32, 1i32, 1i32)
+    let n = TcNode.new(pos, tc_hash("foundry_controller"), .Foundry, 2u8, 0i64, true, false)
+    assert vessel_slots(.Foundry, 12544u32) == 10920u32
+    assert vessel_slots(.Smeltery, 12544u32) == 10920u32
+    assert vessel_slots(.TinkerTank, 12544u32) == 0u32
+    let _ = resize_melting_slots(mut n, 12544u32)
+    assert n.items.len() == 10920u64 && n.occupied.len() == 171u64
+    let ingot = TcStack.new(full_hash("minecraft:gold_ingot"), 0u32, 64u16, 1i32)
+    for slot in [10919u64, 64u64, 63u64, 256u64] {
+        n.items[slot] = ingot
+        batch_changed(mut n, slot, TcStack.empty())
+    }
+    assert next_input_slot(n, 0u64) == 63u64
+    assert next_input_slot(n, 64u64) == 64u64
+    assert next_input_slot(n, 65u64) == 256u64
+    assert next_input_slot(n, 257u64) == 10919u64
+    n.items[64u64] = TcStack.empty()
+    batch_changed(mut n, 64u64, ingot)
+    assert next_input_slot(n, 64u64) == 256u64
+    let excess = resize_melting_slots(mut n, 257u32)
+    assert excess.len() == 1u64 && excess[0u64] == ingot
+    assert next_input_slot(n, 257u64) == 257u64
+    assert resize_melting_slots(mut n, 256u32).len() == 1u64
+    assert n.occupied.is_empty() && n.items[63u64] == ingot
+    let _ = resize_melting_slots(mut n, 1024u32)
+    assert next_input_slot(n, 0u64) == 63u64
+}
+
+test "Large vessels reserve the old aggregate allowance and reject forged counts on unrelated nodes" {
+    let invalid = encode_c2s(.Click { session_id: 1u32, zone: ZONE_NODE, slot: 37641u16, action: CLICK_LEFT, arg: 0u8 })
+    assert decode_c2s(invalid.view_of()).is_none()
+    let room = extra_slot_budget()
+    let original = room
+    let ctrl = tc_hash("foundry_controller")
+    assert !reserve_slots(.Foundry, ctrl, 10921u64, mut room)
+    assert !reserve_slots(.Foundry, tc_hash("seared_table"), 300u64, mut room)
+    assert !reserve_slots(.Melter, tc_hash("seared_melter"), 257u64, mut room)
+    assert room == original
+    while room >= 10920u64 - 64u64 { assert reserve_slots(.Foundry, ctrl, 10920u64, mut room) }
+    let remaining = room
+    assert !reserve_slots(.Foundry, ctrl, 10920u64, mut room)
+    assert remaining == room
+    let w = TcWorld.new()
+    let pos = BlockCoord.new(0i32, 0i32, 64i32, 0i32)
+    let _ = w.put(TcNode.new(pos, tc_hash("seared_table"), .CastingTable, 2u8, 0i64, false, false))
+    let raw = encode_world_save(w, Vec.new<(u32, Vec<u8>)>())
+    assert !raw.is_empty() && decode_world_save(raw.view_of()).is_some()
+    let size = raw.len() - 4u64
+    raw[size] = 1u8
+    raw[size + 1u64] = 1u8
+    assert decode_world_save(raw.view_of()).is_none()
+}
+
+test "Large vessels expose a furnace slot above the signed short range through the remote screen" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    let pos = BlockCoord.new(0i32, 8i32, 64i32, 8i32)
+    let slot = 37640u64
+    let frame = Vec.new<u8>()
+    let result = TcStack.new(full_hash("minecraft:iron_ingot"), 0u32, 64u16, 3i32)
+    provide { marrow.SimHost(sim) } {
+        let box = TcLiveState.new_boxed()
+        let server = std.Box.view_of_mut<TcLiveState>(mut box)
+        let n = TcNode.new(pos, tc_hash("seared_furnace_controller"), .Furnace, 2u8, 0i64, false, false)
+        let _ = resize_melting_slots(mut n, vessel_slots(.Furnace, 12544u32))
+        assert n.items.len() == slot + 1u64
+        n.in_structure = true
+        n.shape.dirty = false
+        n.items[slot] = result
+        batch_changed(mut n, slot, TcStack.empty())
+        n.melt_prog[slot] = COOKED
+        n.melt_need[slot] = 600i32
+        let ci = server[0u64].world.put(move n)
+        open_node_screen(mut server[0u64], 1u32, pos)
+        frame = workshop_frame(server[0u64], ci, 3u32)
+        assert !frame.is_empty() && frame.len() < 160000u64
+        let sid = server[0u64].screen.session_id
+        let packet = encode_c2s(.Click { session_id: sid, zone: ZONE_NODE, slot: slot.to_u16(), action: CLICK_LEFT, arg: 0u8 })
+        let .Some(click) = decode_c2s(packet.view_of()) else { assert false; return }
+        handle_c2s(mut server[0u64], 1u32, click)
+        assert server[0u64].screen.carried == result
+        assert server[0u64].world.nodes[ci].items[slot].is_empty()
+        assert next_input_slot(server[0u64].world.nodes[ci], 0u64) == slot + 1u64
+    }
+    let client = marrow.sim_new()
+    defer marrow.sim_close(move client)
+    provide { marrow.SimHost(client) } {
+        let box = TcLiveState.new_boxed()
+        let remote = std.Box.view_of_mut<TcLiveState>(mut box)
+        remote[0u64].link.ticket = 3u32
+        assert apply_workshop_frame(mut remote[0u64], frame.view_of())
+        assert remote[0u64].link.view.nodes[0u64].items[slot] == result
+        assert remote[0u64].link.view.nodes[0u64].melt_prog[slot] == COOKED
+        assert remote[0u64].link.view.nodes[0u64].melt_need[slot] == 600i32
+    }
+}
