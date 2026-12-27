@@ -1,0 +1,101 @@
+namespace tinkersconstruct
+
+// IDs and item tags use one expansion path for both cast and cut materials.
+// The item and material are resolved after parsing a selector's unit price.
+priv struct MaterialForm {
+    id: str
+    price: MatItemRecipe
+}
+
+priv fn material_selector(node: std.json.DocNode, key: str) -> Result<MaterialForm, str> {
+    let price = MatItemRecipe {
+        item_hash: 0u64, mat_idx: IDX_NONE_U16, value: 1i32, needed: 1i32, leftover_hash: 0u64, leftover_count: 0i32,
+    }
+    if node.as_str() is .Some(id) { return .Ok(MaterialForm { id: move id, price }) }
+    if key != "inputs" || !node.is_object() { return .Err("expected item ID or #item_tag in ${key}") }
+    let seen = Set.new<str>()
+    let fields = node.fields()
+    loop {
+        let .Some(field) = fields.next(node) else { break }
+        let name = field.key_str()
+        if !seen.insert(name.clone()) { return .Err("duplicate material input field ${name}") }
+        if name == "item" { continue }
+        if name == "value" || name == "needed" {
+            let n = field.value.as_u64() ?? 0u64
+            if n == 0u64 || n > 64u64 { return .Err("material input ${name} must be within 1..64".clone()) }
+            if name == "value" { price.value = n.to_i32() } else { price.needed = n.to_i32() }
+        } else if name == "change" {
+            let id = field.value.as_str() ?? "".clone()
+            if !content.is_strict_resource_id(id) || id == "minecraft:air" { return .Err("expected a change item ID".clone()) }
+            price.leftover_hash = full_hash(id)
+            price.leftover_count = 1i32
+        } else { return .Err("unknown material input field ${name}") }
+    }
+    if price.leftover_hash != 0u64 && price.value < 2i32 {
+        return .Err("change needs a multi-unit material input".clone())
+    }
+    let id = rule_string(node, "item")
+    .Ok(MaterialForm { id: move id, price })
+}
+
+priv fn append_material_form(mut out: Vec<MaterialForm>, mut seen: Map<u64, u64>, id: str,
+    price: MatItemRecipe, key: str) -> Option<str> {
+    let item = full_hash(id)
+    if seen.lookup(item) is .Some(index) {
+        if out[index].price != price { return .Some("conflicting ${key} prices for ${id}") }
+        return .None
+    }
+    if out.len() >= 512u64 { return .Some("${key} expands to more than 512 items") }
+    seen.insert(item, out.len())
+    out.push(MaterialForm { id: id.clone(), price })
+    .None
+}
+
+// Direct material inputs can replace a price for the same material. Do
+// not claim another material's stock or manufacture a new molten form.
+priv fn bind_material_inputs(mut cat: TcCatalog, items: Map<u64, str>, mi: u16, forms: Vec<MaterialForm>, source: str) -> Option<str> {
+    if cat.find_mat_melting(mi).is_some() { return .Some("use ingots for materials with a molten form") }
+    for form in forms {
+        let h = full_hash(form.id)
+        let _ = cat.bindings.excluded.remove(h)
+        let row = form.price
+        if !valid_recipe_stock(cat, items, h) || cat.cast_items.contains(h) || h == tc_hash("pattern")
+            || cat.find_melting(h).is_some() || row.needed > cat.max_stack_of(h).to_i32() {
+            return .Some("invalid direct material input ${form.id}")
+        }
+        row.item_hash = h
+        row.mat_idx = mi
+        if cat.mat_item_by_hash.lookup(h) is .Some(i) {
+            if cat.mat_items[i.to_u64()].mat_idx != mi { return .Some("another material owns input ${form.id}") }
+            row.variant = cat.mat_items[i.to_u64()].variant
+            cat.mat_items[i.to_u64()] = row
+        } else { publish_input(mut cat, row) }
+        cat.bindings.origins.insert(h, source.clone())
+        cat.item_id_by_hash.insert(h, form.id.clone())
+    }
+    .None
+}
+
+// Check the final price, including higher priority edits and exclusions.
+// A spare unit must never turn into another multi-unit block.
+priv fn validate_material_inputs(cat: TcCatalog) -> Option<str> {
+    let i = 0u64
+    while i < cat.mat_items.len() {
+        let index = i
+        i += 1u64
+        let row = cat.mat_items[index]
+        if cat.mat_item_by_hash.lookup(row.item_hash) != .Some(index.to_u32()) { continue }
+        if cat.tool_by_hash.contains(row.item_hash) {
+            return .Some("equipment ${cat.item_id_of(row.item_hash)} cannot be a material input")
+        }
+        if row.leftover_hash == 0u64 || !cat.bindings.origins.contains(row.item_hash) { continue }
+        if cat.mat_item_by_hash.lookup(row.leftover_hash) is .Some(unit) {
+            let change = cat.mat_items[unit.to_u64()]
+            if change.mat_idx == row.mat_idx && change.value == 1i32 && change.needed == 1i32
+                && row.value - 1i32 <= cat.max_stack_of(row.leftover_hash).to_i32() { continue }
+        }
+        let source = cat.bindings.origins.get_cloned(row.item_hash) ?? cat.material_key(row.mat_idx)
+        return .Some("${source} change for ${cat.item_id_of(row.item_hash)} must return one unit of the same material")
+    }
+    .None
+}

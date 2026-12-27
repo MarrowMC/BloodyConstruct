@@ -46,19 +46,27 @@ priv fn set_metal_temperature(mut cat: TcCatalog, mi: u16, fluid: u64, temp: i32
 // catalog load. Duplicate selectors are errors, overlapping members are not.
 priv fn material_forms(
     cat: TcCatalog, items: Map<u64, str>, root: std.json.DocNode, key: str,
-    mut out: Vec<str>, mut missing: Option<str>,
+    mut out: Vec<MaterialForm>, mut missing: Option<str>,
 ) -> Option<str> needs { marrow.Data } {
     let .Some(list) = root.get(key) else { return .None }
     if !list.is_array() || list.len() == 0u64 || list.len() > 64u64 { return .Some("expected 1..64 ${key} entries") }
     let iter = list.elems()
     let selectors = Set.new<u64>()
-    let seen = Set.new<u64>()
+    let seen = Map.new<u64, u64>()
     let members = [0u64; 512]
     loop {
         let .Some(node) = iter.next(list) else { break }
-        let .Some(id) = node.as_str() else { return .Some("expected item ID or #item_tag in ${key}") }
+        let form = match material_selector(node, key) {
+            .Ok(f) => move f,
+            .Err(e) => return .Some(e.clone()),
+        }
+        let id = form.id.clone()
         let selector = full_hash(id)
         if !selectors.insert(selector) { return .Some("duplicate ${key} entry ${id}") }
+        if form.price.leftover_hash != 0u64 && !items.contains(form.price.leftover_hash)
+            && !cat.item_max_stack.contains(form.price.leftover_hash) && missing.is_none() {
+            missing = .Some(rule_string(node, "change"))
+        }
         if id.starts_with("#") {
             let tag: str = id[1u64..id.len()]
             if !content.is_strict_resource_id(tag) { return .Some("invalid ${key} item tag ${id}") }
@@ -69,25 +77,23 @@ priv fn material_forms(
             for h in members[0u64..n.to_u64()] {
                 if !items.contains(h) && !cat.item_max_stack.contains(h) { continue }
                 matched = true
-                if !seen.insert(h) { continue }
                 let item = items.get_cloned(h) ?? cat.item_id_of(h)
                 if !content.is_strict_resource_id(item) { return .Some("invalid item ${item} in ${key} tag ${id}") }
-                out.push(move item)
+                if append_material_form(mut out, mut seen, item, form.price, key) is .Some(err) { return .Some(err) }
             }
-            if !matched && key == "ingots" && missing.is_none() { missing = .Some(id.clone()) }
+            if !matched && key != "exclude" && missing.is_none() { missing = .Some(id.clone()) }
         } else {
             if !content.is_strict_resource_id(id) { return .Some("invalid ${key} item ID ${id}") }
-            if key == "ingots" && !items.contains(selector) && !cat.item_max_stack.contains(selector) && missing.is_none() {
+            if key != "exclude" && !items.contains(selector) && !cat.item_max_stack.contains(selector) && missing.is_none() {
                 missing = .Some(id.clone())
             }
-            if seen.insert(selector) { out.push(move id) }
+            if append_material_form(mut out, mut seen, id, form.price, key) is .Some(err) { return .Some(err) }
         }
-        if out.len() > members.len() { return .Some("${key} expands to more than 512 items") }
     }
     .None
 }
 
-priv fn resolve_thermal_profile(mut cat: TcCatalog, r: MaterialRule, mi: u16, ingots: Vec<str>) -> Option<str> needs { marrow.Data } {
+priv fn resolve_thermal_profile(mut cat: TcCatalog, r: MaterialRule, mi: u16, ingots: Vec<MaterialForm>) -> Option<str> needs { marrow.Data } {
     let root = r.doc.root()
     let old = cat.find_mat_melting(mi)
     let id = rule_string(root, "fluid")
@@ -113,12 +119,12 @@ priv fn resolve_thermal_profile(mut cat: TcCatalog, r: MaterialRule, mi: u16, in
     } else if ingots.is_empty() { return .Some("missing metal ingots") }
     let i = 0u64
     while i < ingots.len() {
-        let h = full_hash(ingots[i])
+        let h = full_hash(ingots[i].id)
         if !bind_metal(mut cat, mi, fluid, temp.to_i32(), h, r.source) {
-            return .Some("ingot or fluid conflicts with a recipe for ${ingots[i]}")
+            return .Some("ingot or fluid conflicts with a recipe for ${ingots[i].id}")
         }
         let _ = cat.bindings.excluded.remove(h)
-        cat.item_id_by_hash.insert(h, ingots[i].clone())
+        cat.item_id_by_hash.insert(h, ingots[i].id.clone())
         i += 1u64
     }
     .None
@@ -135,17 +141,24 @@ priv fn apply_material_rule(
         let .Some(flag) = node.as_bool() else { return .Some("expected boolean optional") }
         optional = flag
     }
-    let ingots = Vec.new<str>()
-    let excluded = Vec.new<str>()
+    let direct = root.get("inputs").is_some()
+    let thermal = root.get("ingots").is_some() || root.get("temperature").is_some() || root.get("fluid").is_some()
+    if thermal && (direct || cat.bindings.sources.contains("${id}#inputs")) {
+        return .Some("use either direct material inputs or a thermal profile")
+    }
+    let forms = Vec.new<MaterialForm>()
+    let excluded = Vec.new<MaterialForm>()
     let missing: Option<str> = .None
-    if material_forms(cat, items, root, "ingots", mut ingots, mut missing) is .Some(err) { return .Some(err) }
+    let key = if direct { "inputs" } else { "ingots" }
+    if material_forms(cat, items, root, key, mut forms, mut missing) is .Some(err) { return .Some(err) }
     if material_forms(cat, items, root, "exclude", mut excluded, mut missing) is .Some(err) { return .Some(err) }
     if missing is .Some(form) {
         let tag = form.starts_with("#")
-        let why = if tag { "ingot tag ${form} has no registered items" } else { "${form} is absent" }
+        let kind = if direct { "material input" } else { "ingot" }
+        let why = if tag { "${kind} tag ${form} has no registered items" } else { "${form} is absent" }
         if !optional {
             if tag { return .Some("required ${why}") }
-            return .Some("missing required ingot ${form}")
+            return .Some("missing required ${kind} ${form}")
         }
         cat.bindings.warnings.push("${r.source} skipped because ${why}")
         return .None
@@ -164,11 +177,12 @@ priv fn apply_material_rule(
         if id.starts_with("tconstruct:") || full_hash(id) == 0u64 { return .Some("unknown embedded material ${id}") }
         let template = rule_string(root, "template")
         let .Some(base) = cat.material_index(template) else { return .Some("unknown template ${template} for ${id}") }
-        if ingots.is_empty() || !root.get("fluid").is_some() { return .Some("new metals need ingots and a fluid") }
+        if !direct && (forms.is_empty() || !root.get("fluid").is_some()) { return .Some("new metals need ingots and a fluid") }
         if cat.materials.len() >= IDX_NONE_U16.to_u64() { return .Some("material capacity exceeded") }
         let name = rule_string(root, "name")
-        if name.is_empty() { return .Some("new metals need a name") }
+        if name.is_empty() { return .Some("new materials need a name") }
         let spec = material_from_template(cat.materials[base.to_u64()], id, name)
+        if direct { spec.flags |= 5u32 }
         mi = cat.materials.len().to_u16()
         cat.materials.push(move spec)
         cat.mat_by_hash.insert(full_hash(id), mi)
@@ -176,14 +190,16 @@ priv fn apply_material_rule(
         return .Some("duplicate definition for ${id}, omit template to patch")
     }
     if apply_material_fields(mut cat, mi, mut writers, r) is .Some(err) { return .Some(err) }
-    if !ingots.is_empty() || root.get("temperature").is_some() || root.get("fluid").is_some() {
-        if resolve_thermal_profile(mut cat, r, mi, ingots) is .Some(err) { return .Some(err) }
+    if direct {
+        if bind_material_inputs(mut cat, items, mi, forms, r.source) is .Some(err) { return .Some(err) }
+    } else if thermal {
+        if resolve_thermal_profile(mut cat, r, mi, forms) is .Some(err) { return .Some(err) }
     }
     let i = 0u64
     while i < excluded.len() {
-        let h = full_hash(excluded[i])
+        let h = full_hash(excluded[i].id)
         if cat.mat_item_by_hash.lookup(h) is .Some(idx) {
-            if cat.mat_items[idx.to_u64()].mat_idx != mi { return .Some("cannot exclude another material's ingot ${excluded[i]}") }
+            if cat.mat_items[idx.to_u64()].mat_idx != mi { return .Some("cannot exclude another material's input ${excluded[i].id}") }
             let _ = cat.mat_item_by_hash.remove(h)
             let _ = cat.melting_by_item.remove(h)
             let _ = cat.bindings.origins.remove(h)
