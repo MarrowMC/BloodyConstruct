@@ -82,12 +82,14 @@ test "Direct casts preserve every fixed table and basin tuple" {
             let key = CastKey { mold, fluid: full_hash(fields[2u64]) }
             let entry = if basin { cat.cast_basin.lookup(key) } else { cat.cast_table.lookup(key) }
             let .Some(job) = entry else { assert false; return }
-            assert job.kind == 1u8 && job.fluid_hash == key.fluid
+            let part = fields.len() > 9u64 && !fields[9u64].is_empty()
+            assert job.kind == (if part { 2u8 } else { 1u8 }) && job.fluid_hash == key.fluid
+            assert job.result_key == (if part { std.hash.xxh64(fields[9u64], 0u64) } else { 0u64 })
             assert job.consume_cast == (fields[1u64] == "1") && job.switch_slots == (fields[7u64] == "1")
             assert job.target_mb == parse_i32_or(fields[3u64], -1i32).to_i64()
             assert job.result_hash == full_hash(fields[4u64]) && job.result_count == parse_i32_or(fields[5u64], -1i32)
             assert job.cool_total == parse_i32_or(fields[6u64], -1i32)
-            assert job.base_key == (if fields.len() == 9u64 { std.hash.xxh64(fields[8u64], 0u64) } else { 0u64 })
+            assert job.base_key == (if fields.len() > 8u64 && !fields[8u64].is_empty() { std.hash.xxh64(fields[8u64], 0u64) } else { 0u64 })
         }
     }
 }
@@ -423,5 +425,72 @@ test "Direct casts refuse unregistered and incompatible template claims in both 
         for item in [ambiguous, missing, mold] {
             assert !cat.cast_table.contains(CastKey { mold: item, fluid: tc_hash("molten_diamond") })
         }
+    }
+}
+
+test "Direct casts reserve the Ancient kit material through cooling and reuse it for a repair" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    provide { marrow.SimHost(sim) } {
+        let cat = TcCatalog.build()
+        let .Some(ancient) = cat.material_index("ancient") else { assert false; return }
+        let .Some(ti) = cat.tool_by_hash.lookup(tc_hash("pickaxe")) else { assert false; return }
+        let .Some(pi) = cat.part_by_hash.lookup(tc_hash("repair_kit")) else { assert false; return }
+        let pos = BlockCoord.new(0i32, 8i32, 64i32, 7i32)
+        let fluid = tc_hash("molten_debris")
+        for mold in ["repair_kit_cast", "repair_kit_sand_cast", "repair_kit_red_sand_cast"] {
+            let stock = TcStack.new(tc_hash(mold), 0u32, 64u16, 1i32)
+            let w = TcWorld.new()
+            let n = w.put(TcNode.new(pos, tc_hash("seared_table"), .CastingTable, 2u8, 0i64, false, false))
+            w.nodes[n].items[0u64] = stock
+            assert fill_from_source(mut w, cat, pos, fluid, 179i64, false, 2u8) == 179i64
+            let offer = w.nodes[n].cast
+            assert offer.result_key == full_hash("ancient") && offer.cool_total == 101i32
+            let reusable = mold == "repair_kit_cast"
+            if reusable {
+                // The earlier table saved only the item and the price.
+                w.nodes[n].cast.kind = 1u8
+                w.nodes[n].cast.result_key = 0u64
+                w.nodes[n].cast.quality = 0u8
+            }
+            let save = encode_world_save(w, Vec.new<(u32, Vec<u8>)>())
+            let .Some(saved) = decode_world_save(save.view_of()) else { assert false; return }
+            assert restore_inventory(cat, mut saved)
+            // A cooler source can lower the grade. It cannot upgrade an old plain pour.
+            let finish = if mold == "repair_kit_sand_cast" { 1u8 } else { 2u8 }
+            assert fill_from_source(mut saved.world, cat, pos, fluid, 90i64, false, finish) == 1i64
+            saved.world.nodes[n].cast.cool_ticks = 100i32
+            let tick = tick_smeltery_world(mut saved.world, cat, TcConfig.defaults(), 101u64)
+            complete_casts(mut saved.world, cat, mut tick)
+            let kit = saved.world.nodes[n].items[1u64]
+            assert kit.item_hash == tc_hash("repair_kit") && kit.count == 1i32
+            assert saved.world.nodes[n].items[0u64] == (if reusable { stock } else { TcStack.empty() })
+            let part = read_part_material(cat, pi, kit.meta_id)
+            assert part.material == ancient && part.quality == (if reusable { 0u8 } else { finish })
+            let td = ToolData.default_for(cat, ti)
+            td.damage = 250i32
+            assert kit_repair(cat, ti, td, 500i32, kit, part.material, 200i32) == 0i32
+            td.mats[cat.tools[ti.to_u64()].primary_part.to_u64()] = ancient
+            assert kit_repair(cat, ti, td, 500i32, kit, part.material, 200i32) > 0i32
+        }
+    }
+}
+
+test "Direct casts consume a pattern and one brick of either stone for Seared Reinforcement" {
+    let cat = TcCatalog.build()
+    let model = TcStack.new(tc_hash("pattern"), 0u32, 64u16, 1i32)
+    let pos = BlockCoord.new(0i32, 8i32, 64i32, 7i32)
+    for liquid in ["seared_stone", "scorched_stone"] {
+        let fluid = tc_hash(liquid)
+        let w = TcWorld.new()
+        let n = w.put(TcNode.new(pos, tc_hash("seared_table"), .CastingTable, 2u8, 0i64, false, false))
+        w.nodes[n].items[0u64] = model
+        assert world_fluid_fill(mut w, cat, pos, fluid, 500i64, false) == 250i64
+        assert w.nodes[n].cast.cool_total == 89i32 && w.nodes[n].items[0u64] == model
+        w.nodes[n].cast.cool_ticks = 88i32
+        let _ = tick_smeltery_world(mut w, cat, TcConfig.defaults(), 89u64)
+        let out = w.nodes[n].items[1u64]
+        assert out.item_hash == tc_hash("seared_reinforcement") && out.count == 1i32
+        assert w.nodes[n].items[0u64].is_empty() && w.nodes[n].tank.total_mb() == 0i64
     }
 }
