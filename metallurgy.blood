@@ -35,6 +35,8 @@ pub struct MetallurgyPolicy {
     pub ore_bonus_percent: i64
     pub windows: Vec<AlloyWindow>
     pub authored: Map<u64, u32>
+    pub first_alloy: Map<u64, u64>
+    pub next_alloy: Vec<u64>
 }
 
 pub fn MetallurgyPolicy.defaults() -> MetallurgyPolicy {
@@ -44,6 +46,7 @@ pub fn MetallurgyPolicy.defaults() -> MetallurgyPolicy {
         cheaper_netherite_alloy: true, force_integration_materials: false, cast_metals: Map.new<u64, CastMetal>(),
         ingotless: Vec.new<AlloyRecipe>(), allow_ingotless: false,
         windows: Vec.new<AlloyWindow>(), authored: Map.new<u64, u32>(),
+        first_alloy: Map.new<u64, u64>(), next_alloy: Vec.new<u64>(),
     }
 }
 
@@ -148,20 +151,109 @@ pub fn react(tank: MultiTank, r: AlloyRecipe) -> Option<MultiTank> {
     .Some(after)
 }
 
+// Each formula belongs to one list, keyed by its first ingredient. Lists
+// follow catalog order. Disabling the optional suffix only shortens the
+// active range, so the same index works when the pack enables it again.
+priv fn index_alloys(mut cat: TcCatalog) {
+    let first = Map.new<u64, u64>()
+    let links = Vec.with_capacity<u64>(cat.alloys.len())
+    let i = 0u64
+    while i < cat.alloys.len() { links.push(cat.alloys.len()); i += 1u64 }
+    while i > 0u64 {
+        i -= 1u64
+        let key = cat.alloys[i].inputs[0u64].fluid_hash
+        links[i] = first.lookup(key) ?? cat.alloys.len()
+        first.insert(key, i)
+    }
+    cat.metallurgy.first_alloy = move first
+    cat.metallurgy.next_alloy = move links
+}
+
+// At most two keys per layer, the actual fluid and its tagged family.
+// Two providers of a metal must never schedule the same formula twice.
+priv struct AlloyCursor {
+    families: [u64; 32]
+    heads: [u64; 64]
+    count: u64
+}
+
+@budget(max_heap_allocs: 0)
+priv fn alloy_cursor(cat: TcCatalog, layers: [FluidStack]) -> AlloyCursor {
+    let scan = AlloyCursor { families: alloy_families(cat, layers), heads: [0u64; 64], count: 0u64 }
+    let i = 0u64
+    while i < layers.len() {
+        for key in [layers[i].fluid_hash, scan.families[i]] {
+            if key == 0u64 { continue }
+            let .Some(row) = cat.metallurgy.first_alloy.lookup(key) else { continue }
+            let j = 0u64
+            while j < scan.count && scan.heads[j] != row { j += 1u64 }
+            if j == scan.count && row < cat.alloys.len() {
+                scan.heads[j] = row
+                scan.count += 1u64
+            }
+        }
+        i += 1u64
+    }
+    scan
+}
+
+@budget(max_heap_allocs: 0)
+priv fn next_formula(cat: TcCatalog, mut scan: AlloyCursor) -> Option<u64> {
+    if scan.count == 0u64 { return .None }
+    let winner = 0u64
+    let i = 1u64
+    while i < scan.count {
+        if scan.heads[i] < scan.heads[winner] { winner = i }
+        i += 1u64
+    }
+    let row = scan.heads[winner]
+    let next = cat.metallurgy.next_alloy[row]
+    if next < cat.alloys.len() { scan.heads[winner] = next }
+    else {
+        scan.count -= 1u64
+        scan.heads[winner] = scan.heads[scan.count]
+    }
+    .Some(row)
+}
+
+// A pass can spend each measured input only once. Its products occupy
+// real tank space immediately but become ingredients on the next pass.
+priv struct AlloyPass {
+    scan: AlloyCursor
+    remaining: [FluidStack; 32]
+    count: u64
+    after: MultiTank
+}
+
+@budget(max_heap_allocs: 0)
+priv fn alloy_pass(cat: TcCatalog, tank: MultiTank) -> AlloyPass {
+    let count = if tank.count >= 2u8 && tank.count <= MAX_TANK_FLUIDS { tank.count.to_u64() } else { 0u64 }
+    AlloyPass { scan: alloy_cursor(cat, tank.layers[0u64..count]), remaining: tank.layers, count, after: tank }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn advance_alloy(cat: TcCatalog, temp: i32, mut pass: AlloyPass) -> Option<(u64, AlloyRecipe)> {
+    loop {
+        let .Some(index) = next_formula(cat, mut pass.scan) else { return .None }
+        let r = cat.alloys[index]
+        if r.temp_c > temp { continue }
+        let .Some((batch, sources)) = select_alloy(r, pass.remaining[0u64..pass.count], pass.scan.families) else { continue }
+        let .Some(after) = react(pass.after, batch) else { continue }
+        let j = 0u64
+        while j < batch.input_count.to_u64() {
+            if !alloy_catalyst(batch, j) { pass.remaining[sources[j]].amount -= batch.inputs[j].amount }
+            j += 1u64
+        }
+        pass.after = after
+        return .Some((index, batch))
+    }
+}
+
 @budget(max_heap_allocs: 0)
 pub fn next_reaction(cat: TcCatalog, tank: MultiTank, temp: i32) -> Option<AlloyRecipe> {
-    if tank.count < 2u8 || tank.count > MAX_TANK_FLUIDS { return .None }
-    let families = alloy_families(cat, tank.layers[0u64..tank.count.to_u64()])
-    let i = 0u64
-    while i < cat.alloys.len() {
-        let recipe = cat.alloys[i]
-        i += 1u64
-        if recipe.temp_c > temp || recipe.input_count > tank.count { continue }
-        if select_alloy(recipe, tank.layers[0u64..tank.count.to_u64()], families) is .Some((batch, _)) && react(tank, batch) is .Some(_) {
-            return .Some(batch)
-        }
-    }
-    .None
+    let pass = alloy_pass(cat, tank)
+    let (_, recipe) = advance_alloy(cat, temp, mut pass)?
+    .Some(recipe)
 }
 
 /// A controller uses its entire measured batch. Do not round the percentages

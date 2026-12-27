@@ -173,3 +173,129 @@ test "Wall fuel remote workshop quotes one payable tank and refuses a stale expe
         assert s[0u64].world.nodes[ni].tank.bottom() == FluidStack.new(tc_hash("molten_bronze"), 180i64)
     }
 }
+
+priv fn running_smeltery() -> TcNode {
+    let at = BlockCoord.new(0i32, 8i32, 64i32, 8i32)
+    let n = TcNode.new(at, tc_hash("smeltery_controller"), .Smeltery, 2u8, 4000i64, false, false)
+    n.in_structure = true
+    n.shape.dirty = false
+    n.fuel_temp = 1000i32
+    n.fuel_ticks = 10i32
+    n
+}
+
+test "Alloy pass processes independent recipes once each and retains every catalyst and provider identity" {
+    let cat = TcCatalog.build()
+    let copper = tc_hash("molten_copper")
+    let alternate = full_hash("arc:liquid_copper")
+    cat.cast_fluids.insert(alternate, copper)
+    let tin = tc_hash("molten_tin")
+    let water = full_hash("minecraft:water")
+    let lava = full_hash("minecraft:lava")
+    let .Some(bronze) = visible_alloy(cat, "bronze") else { assert false; return }
+    let .Some(obsidian) = visible_alloy(cat, "obsidian") else { assert false; return }
+    let n = running_smeltery()
+    for pair in [(water, 250i64), (lava, 200i64), (alternate, 540i64), (copper, 270i64), (tin, 270i64)] {
+        assert n.tank.fill(pair.0, pair.1, false) == pair.1
+    }
+    let volume = n.tank.total_mb()
+    let w = TcWorld.new()
+    let ni = w.put(move n)
+    assert inspect_reaction(w, cat, ni, obsidian) == .Ready
+    assert inspect_reaction(w, cat, ni, bronze) == .Ready
+    let cfg = TcConfig.defaults()
+    pulse_heat(mut w, cat, cfg, ni, 2u64)
+    let first = w.nodes[ni].tank
+    assert first.total_mb() == volume && first.amount_of(water) == 250i64 && first.amount_of(lava) == 100i64
+    assert first.amount_of(bronze.out_fluid) == 360i64 && first.amount_of(obsidian.out_fluid) == 100i64
+    assert first.amount_of(alternate) == 270i64 && first.amount_of(copper) == 270i64 && first.amount_of(tin) == 180i64
+    pulse_heat(mut w, cat, cfg, ni, 3u64)
+    assert w.nodes[ni].fuel_ticks == 9i32
+    pulse_heat(mut w, cat, cfg, ni, 6u64)
+    assert w.nodes[ni].tank.total_mb() == volume
+    assert w.nodes[ni].tank.amount_of(alternate) == 0i64 && w.nodes[ni].tank.amount_of(copper) == 270i64
+    assert w.nodes[ni].tank.amount_of(bronze.out_fluid) == 720i64 && w.nodes[ni].tank.amount_of(obsidian.out_fluid) == 200i64
+}
+
+test "Alloy pass honors catalog order when recipes compete and reports the actual blocker" {
+    let cat = TcCatalog.build()
+    let .Some(brass) = visible_alloy(cat, "brass") else { assert false; return }
+    let .Some(bronze) = visible_alloy(cat, "bronze") else { assert false; return }
+    let copper = tc_hash("molten_copper")
+    let tin = tc_hash("molten_tin")
+    let zinc = tc_hash("molten_zinc")
+    let n = running_smeltery()
+    // Tin is below zinc. The recipe order still gives the first 90 mB to brass.
+    for pair in [(tin, 90i64), (zinc, 90i64), (copper, 270i64)] {
+        assert n.tank.fill(pair.0, pair.1, false) == pair.1
+    }
+    let w = TcWorld.new()
+    let ni = w.put(move n)
+    assert inspect_reaction(w, cat, ni, brass) == .Ready
+    assert inspect_reaction(w, cat, ni, bronze) == ReactionCheck.Other { liquid: brass.out_fluid }
+    pulse_heat(mut w, cat, TcConfig.defaults(), ni, 2u64)
+    let after = w.nodes[ni].tank
+    assert after.total_mb() == 450i64 && after.amount_of(brass.out_fluid) == 180i64
+    assert after.amount_of(copper) == 180i64 && after.amount_of(tin) == 90i64
+    assert after.amount_of(bronze.out_fluid) == 0i64 && after.amount_of(zinc) == 0i64
+}
+
+test "Alloy pass delays new products and rejects a partial chain on a preexisting layer" {
+    let cat = TcCatalog.build()
+    cat.alloys.clear()
+    let a = alloy_batch("steel", 90i64, 800i32, alloy_ingredient("iron", 60i64), alloy_ingredient("nickel", 30i64), FluidStack.empty())
+    let b = alloy_batch("electrum", 120i64, 800i32, alloy_ingredient("tin", 30i64), alloy_ingredient("steel", 90i64), FluidStack.empty())
+    cat.alloys.push(a)
+    cat.alloys.push(b)
+    index_alloys(mut cat)
+    for stock in [0i64, 30i64] {
+        let n = running_smeltery()
+        for input in [b.inputs[0u64], a.inputs[0u64], a.inputs[1u64]] {
+            assert n.tank.fill(input.fluid_hash, input.amount, false) == input.amount
+        }
+        if stock > 0i64 { assert n.tank.fill(a.out_fluid, stock, false) == stock }
+        let w = TcWorld.new()
+        let ni = w.put(move n)
+        pulse_heat(mut w, cat, TcConfig.defaults(), ni, 2u64)
+        assert w.nodes[ni].tank.amount_of(a.out_fluid) == stock + 90i64
+        assert w.nodes[ni].tank.amount_of(b.out_fluid) == 0i64
+        pulse_heat(mut w, cat, TcConfig.defaults(), ni, 6u64)
+        assert w.nodes[ni].tank.amount_of(a.out_fluid) == stock
+        assert w.nodes[ni].tank.amount_of(b.out_fluid) == 120i64
+        let pass = alloy_pass(cat, w.nodes[ni].tank)
+        assert next_formula(cat, mut pass.scan).is_none()
+    }
+}
+
+test "Alloy pass skips a blocked output without spending its inputs and leaves the Alloyer single batch" {
+    let cat = TcCatalog.build()
+    let .Some(bronze) = visible_alloy(cat, "bronze") else { assert false; return }
+    let .Some(obsidian) = visible_alloy(cat, "obsidian") else { assert false; return }
+    let cfg = TcConfig.defaults()
+    let n = running_smeltery()
+    let w = TcWorld.new()
+    let at = n.pos.offset(4i32, 0i32, 0i32)
+    let mixer = w.put(TcNode.new(at, tc_hash("scorched_alloyer"), .Alloyer, 2u8, CAP_ALLOYER, true, false))
+    w.nodes[mixer].fuel_temp = 1000i32
+    n.tank.max_layers = 4u8
+    let feeds = [alloy_ingredient("copper", 540i64), alloy_ingredient("tin", 180i64),
+        FluidStack.new(full_hash("minecraft:water"), 250i64), FluidStack.new(full_hash("minecraft:lava"), 100i64)]
+    let i = 0u64
+    while i < feeds.len() {
+        let input = feeds[i]
+        let _ = alloy_feed(mut w, at, i.to_u8() + 1u8, input)
+        assert n.tank.fill(input.fluid_hash, input.amount, false) == input.amount
+        i += 1u64
+    }
+    let ni = w.put(move n)
+    assert inspect_reaction(w, cat, ni, bronze) == .Full
+    assert inspect_reaction(w, cat, ni, obsidian) == .Ready
+    pulse_heat(mut w, cat, cfg, ni, 2u64)
+    assert w.nodes[ni].tank.amount_of(bronze.out_fluid) == 0i64
+    assert w.nodes[ni].tank.amount_of(obsidian.out_fluid) == 100i64
+    for input in feeds[0u64..3u64] { assert w.nodes[ni].tank.amount_of(input.fluid_hash) == input.amount }
+    mix_alloy(mut w, cat, mixer)
+    assert w.nodes[mixer].tank.bottom() == FluidStack.new(bronze.out_fluid, 360i64)
+    let .Some(lava) = w.find(at.step(4u8)) else { assert false; return }
+    assert w.nodes[lava].tank.bottom() == feeds[3u64]
+}
