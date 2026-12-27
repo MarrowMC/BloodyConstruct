@@ -403,7 +403,7 @@ priv fn inventory_turn(now: u64, pid: u32) -> bool {
 }
 
 priv fn tick_inventory(mut st: TcLiveState, player: u64) needs { marrow.WorldRead, marrow.WorldWrite } {
-    update_inventory(mut st, player, true, 0u64, [MOSS_MISS; 41])
+    update_inventory(mut st, player, true, 0u64, empty_repair_rolls())
 }
 
 // Between regular visits a single mask wakes at the earliest deadline.
@@ -435,14 +435,15 @@ priv fn tick_passive_equipment(mut st: TcLiveState) needs { marrow.WorldRead, ma
         if st.players[player].pack is .Some(pack) { tick_piggyback(mut st, player, pack) }
         if st.players[player].reload is .Some(reload) { tick_reload(mut st, player, reload) }
         let slots = st.players[player].moss_slots
+        let ecological = st.players[player].ecological_slots
         let worn = st.players[player].worn_slots
         let air = st.players[player].oxygen.is_some()
         let queue = st.players[player].deadline
         let due = if now >= queue.next { queue.slots } else { 0u64 }
-        if (heat || slots != 0u64 || worn != 0u64 || air || due != 0u64) && !inventory_turn(now, st.players[player].pid) {
-            let rolls = [MOSS_MISS; 41]
+        if (heat || (slots | ecological | worn | due) != 0u64 || air) && !inventory_turn(now, st.players[player].pid) {
+            let rolls = empty_repair_rolls()
             let limit = st.players[player].moss_limit
-            let mask = worn | due | moss_candidates(slots, limit, mut rolls, mut st.world.rng)
+            let mask = worn | due | repair_candidates(slots, limit, ecological, mut rolls, mut st.world.rng)
             if heat {
                 let i = 0u64
                 while i < 6u64 {
@@ -459,7 +460,7 @@ priv fn tick_passive_equipment(mut st: TcLiveState) needs { marrow.WorldRead, ma
 
 // Between visits only active slots and the indexed helmet need a read. A different item or
 // patch waits for the next regular visit, including its advancement check.
-priv fn update_inventory(mut st: TcLiveState, player: u64, full: bool, mask: u64, rolls: [u16; 41]) needs { marrow.WorldRead, marrow.WorldWrite } {
+priv fn update_inventory(mut st: TcLiveState, player: u64, full: bool, mask: u64, rolls: RepairRolls) needs { marrow.WorldRead, marrow.WorldWrite } {
     if st.save_blocked || player >= st.players.len() { return }
     let air = st.players[player].oxygen
     st.players[player].oxygen = .None
@@ -470,6 +471,7 @@ priv fn update_inventory(mut st: TcLiveState, player: u64, full: bool, mask: u64
         st.players[player].burn_slots = [0u64; 6]
         st.players[player].moss_slots = 0u64
         st.players[player].moss_limit = 0u16
+        st.players[player].ecological_slots = 0u64
         st.players[player].worn_slots = 0u64
     }
     let pid = st.players[player].pid
@@ -514,7 +516,7 @@ priv fn update_inventory(mut st: TcLiveState, player: u64, full: bool, mask: u64
                 index_moss(mut st.players[player], bit, rank, true)
             }
             if !idle { continue }
-            let roll = if full { moss_roll(mut st.world.rng) } else { rolls[index.to_u64()] }
+            let roll = if full { moss_roll(mut st.world.rng) } else { rolls.moss[index.to_u64()] }
             if !moss_grows(pid, rank, true, roll) { continue }
             let count = bundle.shots + 1i32
             let meta = set_bundle_count(st.cat, bundle, count)
@@ -530,10 +532,10 @@ priv fn update_inventory(mut st: TcLiveState, player: u64, full: bool, mask: u64
         if full && (revision == previous || equipment_criteria(st.cat, pid, stack, ti, td)) {
             st.players[player].seen[index.to_u64()] = revision
         }
-        let ranks = [0u8; 7]
+        let ranks = [0u8; 8]
         modifier_ranks(st.cat, ti, td,
             [st.cat.m_overgrowth, st.cat.m_overburn, st.cat.m_overworked, st.cat.m_moss, st.cat.m_parasitic,
-                st.cat.m_amphibious, st.cat.m_autoforge], mut ranks)
+                st.cat.m_amphibious, st.cat.m_autoforge, st.cat.m_ecological], mut ranks)
         let armor = st.cat.tools[ti.to_u64()].armor_slot
         if index == 39u16 {
             if ranks[5u64] == 0u8 || !active_armor_piece(st.cat, ti, td, index) {
@@ -550,6 +552,8 @@ priv fn update_inventory(mut st: TcLiveState, player: u64, full: bool, mask: u64
         let mending = st.cat.tools[ti.to_u64()].repairs.mending
         let eligible = !mending && moss > 0u8 && td.damage > 0i32 && (armor == 0u8 || index == 40u16 - armor.to_u16())
         if full && eligible { index_moss(mut st.players[player], bit, moss, false) }
+        let ecological = ranks[7u64] > 0u8 && armor != 0u8 && !td.broken && td.damage > 0i32
+        if full && ecological { st.players[player].ecological_slots |= bit }
         let parasitic = ranks[4u64] > 0u8 && td.damage > 0i32 && active_armor_piece(st.cat, ti, td, index)
         if full && parasitic { st.players[player].worn_slots |= bit }
         let burn = if td.broken { 0u8 } else { std.num.min(6u8, ranks[1u64]) }
@@ -564,8 +568,11 @@ priv fn update_inventory(mut st: TcLiveState, player: u64, full: bool, mask: u64
         if mending && scheduled && moss > 0u8 && td.damage > 0i32 && !td.broken && (armor != 0u8 || index <= 8u16) {
             changed = mend_equipment(st.cat, ti, mut td, pid, moss, bit, mut st.players[player].deadline, st.server_tick)
         } else if eligible && (armor != 0u8 || idle) {
-            let roll = if full { moss_roll(mut rng) } else { rolls[index.to_u64()] }
+            let roll = if full { moss_roll(mut rng) } else { rolls.moss[index.to_u64()] }
             if moss_grows(pid, moss, false, roll) { changed = repair_tool(st.cat, ti, mut td, 1i32) > 0i32 }
+        }
+        if ecological && (if full { ecological_roll(mut rng) } else { (rolls.ecological & bit) != 0u64 }) {
+            changed = repair_tool(st.cat, ti, mut td, 1i32) > 0i32 || changed
         }
         if scheduled && ranks[6u64] > 0u8 && td.damage > 0i32 && active_armor_piece(st.cat, ti, td, index) {
             let phase = st.server_tick % 20u64
@@ -624,6 +631,7 @@ priv fn update_inventory(mut st: TcLiveState, player: u64, full: bool, mask: u64
             st.world.rng = rng
             if td.damage == 0i32 {
                 st.players[player].moss_slots &= ~bit
+                st.players[player].ecological_slots &= ~bit
                 st.players[player].worn_slots &= ~bit
             }
             if st.players[player].seen[index.to_u64()] == revision {
