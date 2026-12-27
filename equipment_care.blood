@@ -403,7 +403,49 @@ priv fn inventory_turn(now: u64, pid: u32) -> bool {
 }
 
 priv fn tick_inventory(mut st: TcLiveState, player: u64) needs { marrow.WorldRead, marrow.WorldWrite } {
-    update_inventory(mut st, player, true, 0u64, empty_repair_rolls())
+    update_inventory(mut st, player, true, 0u64, empty_equipment_rolls())
+}
+
+@derive(Copy)
+priv struct EquipmentRolls {
+    moss: [u16; 41]
+    ecological: u64
+    tasty: [f32; 4]
+}
+
+@budget(max_heap_allocs: 0)
+priv fn empty_equipment_rolls() -> EquipmentRolls {
+    EquipmentRolls { moss: [MOSS_MISS; 41], ecological: 0u64, tasty: [1.0f32; 4] }
+}
+
+// Only a possible success needs a slot read. Keep the actual rolls so
+// each piece uses its own sky exposure, rank and current hunger.
+@budget(max_heap_allocs: 0)
+priv fn equipment_candidates(moss: u64, limit: u16, ecological: u64, tasty: u64, mut rolls: EquipmentRolls, mut rng: u64) -> u64 {
+    let due = 0u64
+    let remaining = moss | ecological | tasty
+    while remaining != 0u64 {
+        let index = std.u64.trailing_zeros(remaining)
+        if index >= rolls.moss.len() { break }
+        let bit = 1u64 << index.to_u32()
+        remaining &= remaining - 1u64
+        if (moss & bit) != 0u64 {
+            let roll = moss_roll(mut rng)
+            if roll < limit {
+                due |= bit
+                rolls.moss[index] = roll
+            }
+        }
+        if (ecological & bit) != 0u64 && ecological_roll(mut rng) { rolls.ecological |= bit }
+        if (tasty & bit) != 0u64 && index >= 36u64 && index <= 39u64 {
+            let roll = rng_fraction(mut rng)
+            if roll < ARMORY_BITE_MAX {
+                due |= bit
+                rolls.tasty[index - 36u64] = roll
+            }
+        }
+    }
+    due | rolls.ecological
 }
 
 // Between regular visits a single mask wakes at the earliest deadline.
@@ -436,14 +478,15 @@ priv fn tick_passive_equipment(mut st: TcLiveState) needs { marrow.WorldRead, ma
         if st.players[player].reload is .Some(reload) { tick_reload(mut st, player, reload) }
         let slots = st.players[player].moss_slots
         let ecological = st.players[player].ecological_slots
+        let tasty = st.players[player].tasty_slots
         let worn = st.players[player].worn_slots
         let air = st.players[player].oxygen.is_some()
         let queue = st.players[player].deadline
         let due = if now >= queue.next { queue.slots } else { 0u64 }
-        if (heat || (slots | ecological | worn | due) != 0u64 || air) && !inventory_turn(now, st.players[player].pid) {
-            let rolls = empty_repair_rolls()
+        if (heat || (slots | ecological | tasty | worn | due) != 0u64 || air) && !inventory_turn(now, st.players[player].pid) {
+            let rolls = empty_equipment_rolls()
             let limit = st.players[player].moss_limit
-            let mask = worn | due | repair_candidates(slots, limit, ecological, mut rolls, mut st.world.rng)
+            let mask = worn | due | equipment_candidates(slots, limit, ecological, tasty, mut rolls, mut st.world.rng)
             if heat {
                 let i = 0u64
                 while i < 6u64 {
@@ -460,7 +503,7 @@ priv fn tick_passive_equipment(mut st: TcLiveState) needs { marrow.WorldRead, ma
 
 // Between visits only active slots and the indexed helmet need a read. A different item or
 // patch waits for the next regular visit, including its advancement check.
-priv fn update_inventory(mut st: TcLiveState, player: u64, full: bool, mask: u64, rolls: RepairRolls) needs { marrow.WorldRead, marrow.WorldWrite } {
+priv fn update_inventory(mut st: TcLiveState, player: u64, full: bool, mask: u64, rolls: EquipmentRolls) needs { marrow.WorldRead, marrow.WorldWrite } {
     if st.save_blocked || player >= st.players.len() { return }
     let air = st.players[player].oxygen
     st.players[player].oxygen = .None
@@ -472,6 +515,7 @@ priv fn update_inventory(mut st: TcLiveState, player: u64, full: bool, mask: u64
         st.players[player].moss_slots = 0u64
         st.players[player].moss_limit = 0u16
         st.players[player].ecological_slots = 0u64
+        st.players[player].tasty_slots = 0u64
         st.players[player].worn_slots = 0u64
     }
     let pid = st.players[player].pid
@@ -532,10 +576,10 @@ priv fn update_inventory(mut st: TcLiveState, player: u64, full: bool, mask: u64
         if full && (revision == previous || equipment_criteria(st.cat, pid, stack, ti, td)) {
             st.players[player].seen[index.to_u64()] = revision
         }
-        let ranks = [0u8; 8]
+        let ranks = [0u8; 9]
         modifier_ranks(st.cat, ti, td,
             [st.cat.m_overgrowth, st.cat.m_overburn, st.cat.m_overworked, st.cat.m_moss, st.cat.m_parasitic,
-                st.cat.m_amphibious, st.cat.m_autoforge, st.cat.m_ecological], mut ranks)
+                st.cat.m_amphibious, st.cat.m_autoforge, st.cat.m_ecological, st.cat.m_tasty_legacy], mut ranks)
         let armor = st.cat.tools[ti.to_u64()].armor_slot
         if index == 39u16 {
             if ranks[5u64] == 0u8 || !active_armor_piece(st.cat, ti, td, index) {
@@ -556,6 +600,8 @@ priv fn update_inventory(mut st: TcLiveState, player: u64, full: bool, mask: u64
         if full && ecological { st.players[player].ecological_slots |= bit }
         let parasitic = ranks[4u64] > 0u8 && td.damage > 0i32 && active_armor_piece(st.cat, ti, td, index)
         if full && parasitic { st.players[player].worn_slots |= bit }
+        let tasty = ranks[8u64] > 0u8 && active_armor_piece(st.cat, ti, td, index)
+        if full && tasty { st.players[player].tasty_slots |= bit }
         let burn = if td.broken { 0u8 } else { std.num.min(6u8, ranks[1u64]) }
         if burn > 0u8 {
             if full { st.players[player].burn_slots[burn.to_u64() - 1u64] |= bit }
@@ -595,14 +641,26 @@ priv fn update_inventory(mut st: TcLiveState, player: u64, full: bool, mask: u64
             changed = repair_tool(st.cat, ti, mut td, 1i32) > 0i32 || changed
         }
         let gift: Option<BarkGift> = .None
+        let upkeep = IDX_NONE_U16
         if scheduled && (index == 38u16 || index == 39u16) && v.game_mode != marrow.GAME_MODE_CREATIVE
             && accessory_upkeep(st.cat, ti, td, index) is .Some(accessory) {
             let next = st.server_tick + (100u64 - age % 100u64)
             schedule_equipment(mut st.players[player].deadline, bit, next)
-            if pulse {
-                let cost = modifier_wear(st.cat, accessory, 1i32)
-                changed = reserve_action_wear(mut st, pid, index, ti, mut td, cost, mut gift, mut rng) || changed
+            if pulse { upkeep = accessory }
+        }
+        let bite = false
+        if tasty && v.food < 20u32 {
+            let roll = if full { rng_fraction(mut rng) } else { rolls.tasty[index.to_u64() - 36u64] }
+            if roll < armor_bite_chance(v) {
+                let left = compute_tool_stats(st.cat, ti, td).max_dur - td.damage
+                bite = left >= ARMORY_BITE_COST + (if upkeep == IDX_NONE_U16 { 0i32 } else { 1i32 })
             }
+        }
+        if bite || upkeep != IDX_NONE_U16 {
+            let payment = empty_armor_payment()
+            if upkeep != IDX_NONE_U16 { add_armor_wear(mut payment, modifier_wear(st.cat, upkeep, 1i32)) }
+            if bite { add_armor_wear(mut payment, modifier_wear(st.cat, st.cat.m_tasty_legacy, ARMORY_BITE_COST)) }
+            changed = pay_armor_wear(mut st, pid, index, ti, mut td, payment, mut gift, mut rng) || changed
         }
         changed = regrow_coating(st.cat, ti, mut td, pid, growth, burn, ranks[2u64], mut rng) || changed
         let edited = if changed { intern_tool_meta(st.cat, ti, td) } else { stack.meta_id }
@@ -611,9 +669,8 @@ priv fn update_inventory(mut st: TcLiveState, player: u64, full: bool, mask: u64
             continue
         }
         let (meta, grant) = if dose != 0i32 { oxygen_transfer(edited, dose) } else { (edited, 0i32) }
-        if !changed && meta == stack.meta_id {
-            if charge { let _ = marrow.WorldWrite.player_add_exhaustion(pid, 0.08f32) }
-            st.world.rng = rng
+        if meta == stack.meta_id && gift.is_none() {
+            if armor_food(pid, mut v, bite, charge) { st.world.rng = rng }
             continue
         }
         if commit_tool_edit(mut st, pid, index, stack, meta) {
@@ -622,13 +679,14 @@ priv fn update_inventory(mut st: TcLiveState, player: u64, full: bool, mask: u64
                 restore_bark(mut st, pid, gift)
                 continue
             }
-            if charge && !marrow.WorldWrite.player_add_exhaustion(pid, 0.08f32) {
+            if !armor_food(pid, mut v, bite, charge) {
                 if grant > 0i32 { let _ = marrow.WorldWrite.entity_set_air_supply(marrow.player_entity(pid), v.air) }
                 let _ = try_write_slot(mut st, pid, index, stack)
                 restore_bark(mut st, pid, gift)
                 continue
             }
             st.world.rng = rng
+            if td.broken { st.players[player].tasty_slots &= ~bit }
             if td.damage == 0i32 {
                 st.players[player].moss_slots &= ~bit
                 st.players[player].ecological_slots &= ~bit
