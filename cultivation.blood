@@ -8,13 +8,21 @@ priv struct FieldEdit {
     seed: u64
 }
 
-priv fn field_edit(st: TcLiveState, p: BlockCoord, pid: u32, action: FieldAction) -> Option<FieldEdit> needs { marrow.WorldRead } {
+// A two-cell action has one price and one rollback boundary. The lower
+// position owns the action even when the player clicked the upper half.
+@derive(Copy)
+priv struct FieldChange {
+    cell: FieldEdit
+    above: Option<FieldEdit>
+}
+
+priv fn field_edit(st: TcLiveState, p: BlockCoord, pid: u32, action: FieldAction) -> Option<FieldChange> needs { marrow.WorldRead } {
     field_under(st, p, pid, action, 0u32)
 }
 
 // Hand actions require air. A walking tool may also clear a verified
 // replaceable plant in the cell immediately above its soil.
-priv fn field_under(st: TcLiveState, p: BlockCoord, pid: u32, action: FieldAction, cover: u32) -> Option<FieldEdit> needs { marrow.WorldRead } {
+priv fn field_under(st: TcLiveState, p: BlockCoord, pid: u32, action: FieldAction, cover: u32) -> Option<FieldChange> needs { marrow.WorldRead } {
     if !mining_loaded(p) || st.world.find(p).is_some() { return .None }
     let state = marrow.WorldRead.get_block(p.dim, p.x, p.y, p.z)
     if state == 0u32 || state == marrow.BLOCK_UNLOADED { return .None }
@@ -36,25 +44,35 @@ priv fn field_under(st: TcLiveState, p: BlockCoord, pid: u32, action: FieldActio
         }
     } else {
         if (action == .Till || action == .Path) && marrow.WorldRead.get_block(p.dim, p.x, p.y + 1i32, p.z) != cover { return .None }
-        after = field_target(action, state_name_of(state))?
+        let name = state_name_of(state)
+        if (action == .Scrape || action == .Unwax) && state_block_id(name).ends_with("_door") {
+            return scrape_door(st, p, pid, action, name, state)
+        }
+        after = field_target(action, name)?
         if after == 0u32 || after == state || after == marrow.BLOCK_UNLOADED { return .None }
     }
     if !marrow.WorldRead.player_may_interact(pid, p.dim, p.x, p.y, p.z) { return .None }
-    let required = marrow.BLOCK_CHECK_LOADED | marrow.BLOCK_CHECK_IN_BOUNDS | marrow.BLOCK_CHECK_CAN_SURVIVE
-    if (marrow.WorldRead.block_can_survive(p.dim, p.x, p.y, p.z, after) & required) != required { return .None }
+    if !supported_placement(p, after) { return .None }
     // Dousing only flips lit on the same campfire. Its cooking inventory stays in place.
     if action != .Douse && mining_storage(p, pid) { return .None }
-    .Some(FieldEdit { pos: p, before: state, after, seed })
+    let cell = FieldEdit { pos: p, before: state, after, seed }
+    let above: Option<FieldEdit> = .None
+    if cover != 0u32 { above = .Some(FieldEdit { pos: p.step(1u8), before: cover, after: 0u32, seed: 0u64 }) }
+    .Some(FieldChange { cell, above })
 }
 
 priv fn set_field(edit: FieldEdit, reverse: bool) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    write_field(edit, reverse, marrow.SET_BLOCK_UPDATE_NEIGHBORS)
+}
+
+priv fn write_field(edit: FieldEdit, reverse: bool, updates: u32) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
     let p = edit.pos
     let to = if reverse { edit.before } else { edit.after }
     // The block mirror can still show the original state immediately after a
     // synchronous server write. Never overwrite an unrelated third state.
     let live = marrow.WorldRead.get_block(p.dim, p.x, p.y, p.z)
     if live != edit.before && !(reverse && live == edit.after) { return false }
-    marrow.WorldWrite.set_block_flags(p.dim, p.x, p.y, p.z, to, marrow.SET_BLOCK_UPDATE_CLIENTS | marrow.SET_BLOCK_UPDATE_NEIGHBORS)
+    marrow.WorldWrite.set_block_flags(p.dim, p.x, p.y, p.z, to, marrow.SET_BLOCK_UPDATE_CLIENTS | updates)
 }
 
 /// Reserve the planted item from a single roll of the original block loot.
@@ -65,8 +83,6 @@ priv fn field_loot(edit: FieldEdit, pid: u32, slot: u16) -> bool needs { marrow.
     )
 }
 
-/// Each position commits independently. Only the first successful edit earns XP.
-/// The loot request must be last because an accepted roll cannot be recalled.
 @budget(max_heap_allocs: 0)
 priv fn field_wear(cat: TcCatalog, action: FieldAction) -> WearCost {
     let mi = match action {
@@ -82,13 +98,17 @@ priv fn apply_field_edit(
     mut st: TcLiveState, edit: FieldEdit, pid: u32, slot: u16, ti: u16,
     mut held: TcStack, mut td: ToolData, wear: WearCost, first: bool, creative: bool
 ) -> bool needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite } {
-    apply_field_change(mut st, edit, pid, slot, ti, mut held, mut td, wear, first, creative, 0u32)
+    let change = FieldChange { cell: edit, above: .None }
+    apply_field_change(mut st, change, pid, slot, ti, mut held, mut td, wear, first, creative)
 }
 
+/// Each change commits independently. Only the first success earns XP.
+/// Loot comes last because an accepted roll cannot be recalled.
 priv fn apply_field_change(
-    mut st: TcLiveState, edit: FieldEdit, pid: u32, slot: u16, ti: u16,
-    mut held: TcStack, mut td: ToolData, wear: WearCost, first: bool, creative: bool, cover: u32
+    mut st: TcLiveState, change: FieldChange, pid: u32, slot: u16, ti: u16,
+    mut held: TcStack, mut td: ToolData, wear: WearCost, first: bool, creative: bool
 ) -> bool needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite } {
+    let edit = change.cell
     let p = edit.pos
     let rng = st.world.rng
     let mid = held.meta_id
@@ -110,26 +130,31 @@ priv fn apply_field_change(
         }
         if edit.seed != 0u64 { xp = smelt_tool(st.cat, ti, td, pid, mut mid, 1.0f32, mut rng) }
     }
-    // Clear the upper cell before changing the support. Neighbor updates
-    // cannot then harvest the same plant a second time.
-    let top = FieldEdit { pos: p.step(1u8), before: cover, after: 0u32, seed: 0u64 }
-    if cover != 0u32 && !set_field(top, false) { return false }
+    // Clear a plant before changing its support to prevent double drops.
+    // A door must keep both shapes while its halves have different metals.
+    let updates = marrow.SET_BLOCK_UPDATE_NEIGHBORS
+    let cover = 0u32
+    if change.above is .Some(top) {
+        if top.after == 0u32 { cover = top.before }
+        else { updates = marrow.SET_BLOCK_KNOWN_SHAPE }
+        if !write_field(top, false, updates) { return false }
+    }
     defer {
-        if cover != 0u32 && !accepted && !set_field(top, true) {
-            marrow.Core.log(marrow.LogLevel.Error, "Could not restore ground cover above ${p.x},${p.y},${p.z}")
+        if !accepted && change.above is .Some(top) && !write_field(top, true, updates) {
+            marrow.Core.log(marrow.LogLevel.Error, "Could not restore block above ${p.x},${p.y},${p.z}")
         }
     }
-    if !set_field(edit, false) { return false }
+    if !write_field(edit, false, updates) { return false }
     let changed = mid != held.meta_id
     let paid = !changed || commit_tool_edit(mut st, pid, slot, held, mid)
     let delivered = if !paid || creative { paid }
         else if cover != 0u32 {
-            marrow.WorldWrite.drop_block_loot(p.dim, p.x, top.pos.y, p.z, cover, pid, marrow.TOOL_SLOT_NONE,
+            marrow.WorldWrite.drop_block_loot(p.dim, p.x, p.y + 1i32, p.z, cover, pid, marrow.TOOL_SLOT_NONE,
                 0u64, 0u32, marrow.DROP_LOOT_CHECK_MAY_INTERACT)
         } else { edit.seed == 0u64 || field_loot(edit, pid, slot) }
     if !delivered {
-        if !set_field(edit, true) {
-            marrow.Core.log(marrow.LogLevel.Error, "Could not restore crop or soil at ${p.x},${p.y},${p.z}")
+        if !write_field(edit, true, updates) {
+            marrow.Core.log(marrow.LogLevel.Error, "Could not restore block at ${p.x},${p.y},${p.z}")
         }
         if paid && changed && !try_write_slot(mut st, pid, slot, held) {
             marrow.Core.log(marrow.LogLevel.Error, "Could not restore cultivation tool for player ${pid}")
@@ -142,7 +167,7 @@ priv fn apply_field_change(
     award_smelt(pid, xp)
     st.world.rng = rng
     invalidate_vessels(mut st.world, p)
-    if cover != 0u32 { invalidate_vessels(mut st.world, top.pos) }
+    if change.above is .Some(top) { invalidate_vessels(mut st.world, top.pos) }
     if td.broken { play_snd(p, "minecraft:entity.item.break", 0.9f32, 0.9f32) }
     true
 }
@@ -215,7 +240,7 @@ priv fn try_cultivate(
     let held = stack
     let td = ToolData.clone_of(data)
     let wear = field_wear(st.cat, action)
-    if !apply_field_edit(mut st, center, pid, slot, ti, mut held, mut td, wear, true, creative) { return false }
+    if !apply_field_change(mut st, center, pid, slot, ti, mut held, mut td, wear, true, creative) { return false }
     if !creative { practice_use(mut st, pid) }
     field_effect(pos, action)
     if td.broken || sneaking { return true }
@@ -228,8 +253,8 @@ priv fn try_cultivate(
         while i < AREA_LIMIT && !td.broken {
             p = p.step(1u8)
             let .Some(edit) = field_edit(st, p, pid, action) else { break }
-            if state_block_hash(edit.before) != full_hash(trunk) { break }
-            if !apply_field_edit(mut st, edit, pid, slot, ti, mut held, mut td, wear, false, creative) { break }
+            if state_block_hash(edit.cell.before) != full_hash(trunk) { break }
+            if !apply_field_change(mut st, edit, pid, slot, ti, mut held, mut td, wear, false, creative) { break }
             i += 1u64
         }
         return true
@@ -242,7 +267,9 @@ priv fn try_cultivate(
     while !td.broken {
         let .Some(p) = next_field_cell(pos, face, rows, mut cursor) else { break }
         if field_edit(st, p, pid, action) is .Some(edit) {
-            if !apply_field_edit(mut st, edit, pid, slot, ti, mut held, mut td, wear, false, creative) { break }
+            if edit.above.is_some() && (edit.cell.pos == center.cell.pos
+                || (p != edit.cell.pos && lower_in_sweep(pos, face, rows, edit.cell.pos))) { continue }
+            if !apply_field_change(mut st, edit, pid, slot, ti, mut held, mut td, wear, false, creative) { break }
         }
     }
     true
