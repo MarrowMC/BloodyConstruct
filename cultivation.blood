@@ -13,6 +13,7 @@ priv enum FieldDelivery {
     None
     Harvest { seed: u64 }
     Pick { face: u8 }
+    CutStem
     Prime { hi: u64, lo: u64 }
 }
 
@@ -52,23 +53,60 @@ priv enum FieldTarget {
 
 priv const HARVEST_PLANT: u32 = 1u32
 priv const HARVEST_PICK: u32 = 2u32
+priv const HARVEST_STEM: u32 = 4u32
 
 priv fn load_harvest_plants(mut cat: TcCatalog) -> Option<str> needs { marrow.Data } {
     let flags = Map.new<u64, u32>()
     if bind_tag_flags(mut flags, marrow.TAG_KIND_BLOCK, "tconstruct:harvestable", HARVEST_PLANT) is .Some(err) { return .Some(err) }
     if bind_tag_flags(mut flags, marrow.TAG_KIND_BLOCK, "tconstruct:harvestable/interact", HARVEST_PICK) is .Some(err) { return .Some(err) }
+    if bind_tag_flags(mut flags, marrow.TAG_KIND_BLOCK, "tconstruct:harvestable/stackable", HARVEST_STEM) is .Some(err) { return .Some(err) }
     cat.harvest_plants = move flags
     .None
 }
 
 // Only call empty-hand use on a known pickable plant. A block tag alone
 // cannot authorize arbitrary menus or block actions.
-priv fn berry_ready(name: str) -> Option<bool> {
-    match state_block_id(name) {
+priv fn berry_ready(id: str, name: str) -> Option<bool> {
+    match id {
         "minecraft:sweet_berry_bush" => .Some(name.ends_with("[age=2]") || name.ends_with("[age=3]")),
         "minecraft:cave_vines" | "minecraft:cave_vines_plant" => .Some(name.contains("berries=true")),
         _ => .None,
     }
+}
+
+// Removing one stem schedules survival checks for the rest of the column.
+// Verify the retained support and the complete release before touching it.
+priv fn stem_target(st: TcLiveState, p: BlockCoord, pid: u32, state: u32, plant: u64, kelp: bool)
+    -> Option<FieldTarget> needs { marrow.WorldRead } {
+    let cells = [0u32; 32]
+    let size = cells.len().to_u32()
+    if marrow.WorldRead.get_blocks(p.dim, p.x, p.y - 1i32, p.z, 1u32, size, 1u32, mut cells) != size
+        || cells[1u64] != state || cells[0u64] == marrow.BLOCK_UNLOADED { return .None }
+    let below = state_block_hash(cells[0u64])
+    if cells[0u64] != 0u32 && below == 0u64 { return .None }
+    let cut = if below == plant { 1u64 } else { 2u64 }
+    let i = cut - 1u64
+    while i < cells.len() {
+        let sid = cells[i]
+        if sid == marrow.BLOCK_UNLOADED { return .None }
+        if sid == 0u32 { break }
+        let block = if sid == state { plant } else { state_block_hash(sid) }
+        if block == 0u64 { return .None }
+        // A kelp tip can detach but is never an eligible body block.
+        if block != plant && (!kelp || block != full_hash("minecraft:kelp")) { break }
+        let at = p.offset(0i32, i.to_i32() - 1i32, 0i32)
+        if st.world.find(at).is_some() || !marrow.WorldRead.player_may_interact(pid, at.dim, at.x, at.y, at.z)
+            || mining_storage(at, pid) { return .None }
+        if block != plant { break }
+        i += 1u64
+    }
+    if i == cells.len() { return .None }
+    if i <= cut { return .Some(.Growing) }
+    let at = p.offset(0i32, cut.to_i32() - 1i32, 0i32)
+    let after = if kelp { marrow.WorldRead.block_state_id("minecraft:water[level=0]")? } else { 0u32 }
+    if kelp && (after == 0u32 || after == marrow.BLOCK_UNLOADED) { return .None }
+    let cell = FieldEdit { pos: at, before: cells[cut], after }
+    .Some(.Ready { change: FieldChange { cell, above: .None, delivery: .CutStem } })
 }
 
 priv fn field_target_at(st: TcLiveState, p: BlockCoord, pid: u32, action: FieldAction, cover: u32, face: u8)
@@ -80,9 +118,16 @@ priv fn field_target_at(st: TcLiveState, p: BlockCoord, pid: u32, action: FieldA
     let seed = 0u64
     if action == .Harvest {
         let name = state_name_of(state)
-        if berry_ready(name) is .Some(ripe) {
+        let id = state_block_id(name)
+        if id == "minecraft:sugar_cane" || id == "minecraft:kelp_plant" {
+            let plant = full_hash(id)
+            let required = HARVEST_PLANT | HARVEST_STEM
+            if ((st.cat.harvest_plants.lookup(plant) ?? 0u32) & required) != required { return .None }
+            return stem_target(st, p, pid, state, plant, id == "minecraft:kelp_plant")
+        }
+        if berry_ready(id, name) is .Some(ripe) {
             let required = HARVEST_PLANT | HARVEST_PICK
-            let flags = st.cat.harvest_plants.lookup(full_hash(state_block_id(name))) ?? 0u32
+            let flags = st.cat.harvest_plants.lookup(full_hash(id)) ?? 0u32
             if (flags & required) != required || !marrow.WorldRead.player_may_interact(pid, p.dim, p.x, p.y, p.z)
                 || mining_storage(p, pid) { return .None }
             if !ripe { return .Some(.Growing) }
@@ -194,8 +239,17 @@ priv fn apply_field_change(
             mid = intern_tool_meta(st.cat, ti, td)
             if mid == 0u32 || mid == META_INVALID { return false }
         }
-        if change.delivery is .Harvest { .. } || change.delivery is .Pick { .. } {
+        if change.delivery is .Harvest { .. } || change.delivery is .Pick { .. } || change.delivery is .CutStem {
             xp = smelt_tool(st.cat, ti, td, pid, mut mid, 1.0f32, mut rng)
+        }
+    }
+    // A neighbor update can schedule other blocks to break. Refuse the
+    // debit before sending that update, and restore the old tool if needed.
+    let changed = mid != held.meta_id
+    if changed && !commit_tool_edit(mut st, pid, slot, held, mid) { return false }
+    defer {
+        if !accepted && changed && !try_write_slot(mut st, pid, slot, held) {
+            marrow.Core.log(marrow.LogLevel.Error, "Could not restore cultivation tool for player ${pid}")
         }
     }
     // Clear a plant before changing its support to prevent double drops.
@@ -217,12 +271,13 @@ priv fn apply_field_change(
         if marrow.WorldRead.get_block(p.dim, p.x, p.y, p.z) != edit.before
             || !marrow.WorldRead.player_may_interact(pid, p.dim, p.x, p.y, p.z) { return false }
     } else if !write_field(edit, false, updates) { return false }
-    let changed = mid != held.meta_id
-    let paid = !changed || commit_tool_edit(mut st, pid, slot, held, mid)
-    let delivered = if !paid { false }
-        else if change.delivery is .Prime { hi, lo } { prime_tnt(p, pid, hi, lo, mut rng) }
+    let delivered = if change.delivery is .Prime { hi, lo } { prime_tnt(p, pid, hi, lo, mut rng) }
         else if change.delivery is .Pick { face } { marrow.WorldWrite.player_use_block(pid, p.dim, p.x, p.y, p.z, face) }
         else if creative { true }
+        else if change.delivery is .CutStem {
+            marrow.WorldWrite.drop_block_loot(p.dim, p.x, p.y, p.z, edit.before, pid, marrow.TOOL_SLOT_NONE,
+                0u64, 0u32, marrow.DROP_LOOT_CHECK_MAY_INTERACT)
+        }
         else if cover != 0u32 {
             marrow.WorldWrite.drop_block_loot(p.dim, p.x, p.y + 1i32, p.z, cover, pid, marrow.TOOL_SLOT_NONE,
                 0u64, 0u32, marrow.DROP_LOOT_CHECK_MAY_INTERACT)
@@ -231,9 +286,6 @@ priv fn apply_field_change(
     if !delivered {
         if !pick && !write_field(edit, true, updates) {
             marrow.Core.log(marrow.LogLevel.Error, "Could not restore block at ${p.x},${p.y},${p.z}")
-        }
-        if paid && changed && !try_write_slot(mut st, pid, slot, held) {
-            marrow.Core.log(marrow.LogLevel.Error, "Could not restore cultivation tool for player ${pid}")
         }
         return false
     }
@@ -275,10 +327,11 @@ priv fn can_work_field(st: TcLiveState, p: BlockCoord, pid: u32, ti: u16, action
     if sneak || st.cat.tools[ti.to_u64()].aoe_kind != 1u8 { return false }
     let rows = mining_face(1u8, 0u8, 0i32)
     let cursor = 1i32
-    while true {
-        let .Some(other) = next_field_cell(p, 1u8, rows, mut cursor) else { return false }
+    loop {
+        let .Some(other) = next_field_cell(p, 1u8, rows, mut cursor) else { break }
         if field_edit(st, other, pid, action).is_some() { return true }
     }
+    false
 }
 
 // BlockInteract precedes vanilla use. Only claim known surfaces and leave
@@ -318,7 +371,8 @@ priv fn try_cultivate(
     if st.save_blocked || (slot > 8u16 && slot != 38u16) || stack.count != 1i32
         || (ev.item_hash != 0u64 && ev.item_hash != stack.item_hash) || !current_hand(st, ev.player_id, slot, stack) { return false }
     if ev.face > 5u8 { return false }
-    let .Some(action) = field_action(st.cat, ti, data, state_block_id(name), buttons) else { return false }
+    let id = state_block_id(name)
+    let .Some(action) = field_action(st.cat, ti, data, id, buttons) else { return false }
     if ev.face == 0u8 && (action == .Till || action == .Path) { return false }
     let pid = ev.player_id
     let .Some(v) = marrow.WorldRead.player_vitals(pid) else { return false }
@@ -329,7 +383,7 @@ priv fn try_cultivate(
     if sneaking && action != .Harvest { return false }
     // A native pick sends a deferred interaction carrying ItemStack.EMPTY.
     // Never let that callback start a second sweep with the real held tool.
-    if action == .Harvest && berry_ready(name).is_some() && (sneaking || ev.item_hash != stack.item_hash) { return false }
+    if action == .Harvest && berry_ready(id, name).is_some() && (sneaking || ev.item_hash != stack.item_hash) { return false }
     let .Some(target) = field_target_at(st, pos, pid, action, 0u32, ev.face) else { return false }
     let kind = st.cat.tools[ti.to_u64()].aoe_kind
     if target is .Growing && (sneaking || kind != 1u8) { return false }
@@ -356,14 +410,14 @@ priv fn try_cultivate(
     }
     if action == .Strip && kind == TREE_AREA {
         // Follow a contiguous trunk of this species. A denied cut ends the column.
-        let trunk = state_block_id(name)
+        let trunk = full_hash(id)
         let p = pos
         let i = 0u64
         let limit = st.cat.tools[ti.to_u64()].tree_limit.to_u64()
         while i < limit && !td.broken {
             p = p.step(1u8)
             let .Some(edit) = field_edit(st, p, pid, action) else { break }
-            if state_block_hash(edit.cell.before) != full_hash(trunk) { break }
+            if state_block_hash(edit.cell.before) != trunk { break }
             if !apply_field_change(mut st, edit, pid, slot, ti, mut held, mut td, wear, false, creative) { break }
             i += 1u64
         }
