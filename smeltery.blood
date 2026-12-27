@@ -792,13 +792,16 @@ priv fn material_form(cat: TcCatalog, item: u64) -> Option<(u16, i32)> {
 // All material pours cool according to the paid volume and the active
 // fluid recipe. Keep both values on the job when accepting the first drop.
 @budget(max_heap_allocs: 0)
-priv fn material_pour(cat: TcCatalog, mf: MatFluidRecipe, units: i32, kind: u8, consume: bool, result: u64, base: u16) -> CastJob {
+priv fn material_pour(cat: TcCatalog, mf: MatFluidRecipe, units: i32, kind: u8, consume: bool, result: u64, base: u16, variant: u16 = 0u16) -> CastJob {
     if units <= 0i32 || mf.amount <= 0i64 || mf.amount > 100_000_000i64 / units.to_i64() { return CastJob.empty() }
     let amount = mf.amount * units.to_i64()
+    let result_key = part_key(cat, mf.output_mat, mf.output_variant)
+    let base_key = part_key(cat, base, variant)
+    if result_key == 0u64 || (base != IDX_NONE_U16 && base_key == 0u64) { return CastJob.empty() }
     CastJob {
         kind, consume_cast: consume, switch_slots: false,
         fluid_hash: mf.fluid_hash, target_mb: amount, result_hash: result, result_count: 1i32,
-        result_key: material_id_key(cat, mf.output_mat), base_key: material_id_key(cat, base),
+        result_key, base_key,
         quality: 0u8, cool_ticks: 0i32, cool_total: part_heating_time(mf.temp_c, amount),
     }
 }
@@ -812,8 +815,9 @@ pub fn match_casting_job(
     cast: TcStack,
     cast_part_mat: u16,
     fluid_hash: u64,
+    variant: u16 = 0u16,
 ) -> CastJob {
-    match_pour(cat, is_basin, is_scorched, cast, cast_part_mat, fluid_hash, .None)
+    match_pour(cat, is_basin, is_scorched, cast, cast_part_mat, fluid_hash, .Part { variant })
 }
 
 @budget(max_heap_allocs: 0)
@@ -881,6 +885,7 @@ priv fn installed_pour(cat: TcCatalog, is_basin: bool, is_scorched: bool, cast: 
         return job
     }
 
+    let stock = if contents is .Part { variant } { variant } else { 0u16 }
     // 3. Material-part casting (gold/sand/red_sand cast + molten material -> tool part)
     let i = 0u64
     if cat.find_mat_fluid(fluid_hash, IDX_NONE_U16) is .Some(mf) {
@@ -915,7 +920,7 @@ priv fn installed_pour(cat: TcCatalog, is_basin: bool, is_scorched: bool, cast: 
                     base = core
                     consume = true
                 }
-                return material_pour(cat, mf, tc.item_cost, 4u8, consume, tc.result_hash, base)
+                return material_pour(cat, mf, tc.item_cost, 4u8, consume, tc.result_hash, base, stock)
             }
             i += 1u64
         }
@@ -923,7 +928,7 @@ priv fn installed_pour(cat: TcCatalog, is_basin: bool, is_scorched: bool, cast: 
 
     // 5. Composite casting (e.g. wood part + molten obsidian -> nahuatl, wood + slime -> slimewood)
     if cast_part_mat != IDX_NONE_U16 {
-        if cat.find_mat_fluid(fluid_hash, cast_part_mat) is .Some(mf) {
+        if cat.find_mat_fluid(fluid_hash, cast_part_mat) is .Some(mf) && transforms_material(mf, cast_part_mat, stock) {
             i = 0u64
             while i < cat.comp_cast.len() {
                 let cc: CompCastRecipe = cat.comp_cast[i]
@@ -932,7 +937,7 @@ priv fn installed_pour(cat: TcCatalog, is_basin: bool, is_scorched: bool, cast: 
                     if cast.count != 1i32 || cast.meta_id == 0u32 || cast.meta_id == META_INVALID
                         || !cat.accepts_part(cast_part_mat, pi) || !cat.accepts_part(mf.output_mat, pi) { return CastJob.empty() }
                     let cost = if ch == tc_hash("fake_storage_block") { units } else { cc.item_cost }
-                    return material_pour(cat, mf, cost, 3u8, true, ch, cast_part_mat)
+                    return material_pour(cat, mf, cost, 3u8, true, ch, cast_part_mat, stock)
                 }
                 i += 1u64
             }
@@ -1240,8 +1245,8 @@ pub fn tick_smeltery_world(mut w: TcWorld, cat: TcCatalog, cfg: TcConfig, tick: 
                 if nt >= job.cool_total {
                     // A missing provider suspends completion with all fluid and
                     // inputs intact. Resolve only when cooling is complete.
-                    let result_mat: u16 = cat.mat_by_hash.lookup(job.result_key) ?? IDX_NONE_U16
-                    let base_mat: u16 = cat.mat_by_hash.lookup(job.base_key) ?? IDX_NONE_U16
+                    let result_mat = resolve_part_material(cat, job.result_key, job.quality).material
+                    let base_mat = resolve_part_material(cat, job.base_key, 0u8).material
                     if (job.kind != TIP_CAST && job.result_key != 0u64 && result_mat == IDX_NONE_U16)
                         || (job.base_key != 0u64 && base_mat == IDX_NONE_U16)
                         || w.nodes[ni].items.len() < 2u64 || !w.nodes[ni].items[1u64].is_empty() {
@@ -1335,16 +1340,18 @@ priv fn cast_metadata(n: TcNode, cat: TcCatalog) -> u32 needs { marrow.WorldRead
     if n.pending_cast_meta == 1u8 {
         let .Some((pi, _)) = material_form(cat, n.cast.result_hash) else { return 0u32 }
         if !cat.accepts_part(n.pending_cast_mat, pi) { return 0u32 }
+        let result = resolve_part_material(cat, n.cast.result_key, n.pending_cast_quality)
+        if result.material != n.pending_cast_mat { return 0u32 }
         if n.cast.kind == 3u8 {
             let input = n.items[0u64]
             if input.item_hash != n.cast.result_hash || input.count != 1i32 || !n.cast.consume_cast
-                || material_id_key(cat, read_part_meta(cat, pi, input.meta_id)) != n.cast.base_key { return 0u32 }
+                || loose_key(cat, input.meta_id, false).0 != n.cast.base_key { return 0u32 }
         }
         if n.cast.result_hash == tc_hash("fake_storage_block") {
             if n.kind != .CastingBasin || n.cast.result_count != 1i32 { return 0u32 }
-            return intern_material_block(cat, n.pending_cast_mat, n.pending_cast_quality)
+            return intern_material_block(cat, result.material, result.quality, result.variant)
         }
-        return intern_part_meta_quality(cat, pi, n.pending_cast_mat, n.pending_cast_quality)
+        return intern_part_meta_quality(cat, pi, result.material, result.quality, result.variant)
     }
     if n.pending_cast_meta == 2u8 {
         if n.cast.result_hash == tc_hash("bolt_core") { return cast_bolt_core(n, cat) }
