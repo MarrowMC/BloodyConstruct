@@ -1,0 +1,176 @@
+namespace tinkersconstruct
+
+// SimHost records launches and mirrors entity data separately. Bind the
+// recorded projectile to a live entity just as the server does on spawn.
+priv fn ball_hit(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, path: str, target: ai.EntityId)
+    -> marrow.ProjectileEvent needs { marrow.WorldWrite } {
+    let pos = marrow.Vec3d { x: 8.5, y: 65.0, z: 7.5 }
+    let live = marrow.sim_add_entity(sim, "tconstruct:${path}", 0i32, pos, 0.25f32, 0.25f32, 1.0f32)
+    let item = TcStack.new(tc_hash(path), 0u32, 16u16, 1i32)
+    let spec = ball_spec(1u32, item, 0i32, pos, 0.0f32, 0.0f32)
+    let hit = shot_hit(spec, target, pos)
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut host: marrow.SimState| {
+        let i = host.entity_combat.projectiles.len() - 1u64
+        host.entity_combat.projectiles[i].entity_id = live.bits
+    })
+    hit.projectile = live
+    hit.damage = 0.0f32
+    if target.bits == 0u64 {
+        hit.kind = marrow.PROJ_EV_HIT_BLOCK
+        hit.face = 1u8
+        hit.bx = 8i32
+        hit.by = 64i32
+        hit.bz = 7i32
+        hit.block_state_id = 600u32
+    }
+    hit
+}
+
+test "Throwballs register for hit callbacks and launch from the offhand only after payment" {
+    let raw = build_content_defs()
+    let .Ok(view) = content.ContentPackView.open(raw.view_of()) else { assert false; return }
+    for id in ["glow_ball", "efln_ball", "flint_shuriken", "quartz_shuriken"] {
+        let .Some(idx) = content.find_index(raw.view_of(), content.TBL_ENTITY, tc_hash(id)) else { assert false; return }
+        let .Some(base) = view.entity_base(raw.view_of(), idx) else { assert false; return }
+        if id.ends_with("_ball") {
+            assert base.kind == content.ENT_BASE_FUSED_THROWN && base.hit_damage == 0.0f32
+            assert base.default_item_hash == tc_hash(id) && base.gravity == 0.03f32
+            assert ((base.flags & content.ENT_BASE_FLAG_FULL_BRIGHT) != 0u8) == (id == "glow_ball")
+        } else {
+            assert base.kind == content.ENT_BASE_THROWN_ITEM
+        }
+    }
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        on_init()
+        defer reset_live_state()
+        let stack = TcStack.new(tc_hash("glow_ball"), 0u32, 16u16, 2i32)
+        assert marrow.WorldWrite.set_player_slot(1u32, HK_OFFHAND_SLOT, stack_to_sh(stack))
+        let ev = marrow.event_context_empty()
+        ev.player_id = 1u32
+        ev.item_hash = stack.item_hash
+        ev.hand = marrow.HAND_OFF
+        marrow.sim_set_event_context(sim, ev)
+        marrow.sim_set_faults(sim, marrow.SimFaultConfig.fail_next(marrow.SIM_FAULT_SET_PLAYER_SLOT, 1u16))
+        on_item_action()
+        assert marrow.WorldRead.player_slot_get(1u32, HK_OFFHAND_SLOT).amount == 2i64
+        on_item_action()
+        assert marrow.WorldRead.player_slot_get(1u32, HK_OFFHAND_SLOT).amount == 1i64
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut host: marrow.SimState| {
+            assert host.spawn.projectiles.is_empty() && host.entity_combat.projectiles.len() == 1u64
+            let spec = host.entity_combat.projectiles[0u64].spec
+            assert spec.item_hash == stack.item_hash && spec.entity_type_hash == stack.item_hash
+            assert spec.vel.z == 1.5f64 && spec.inaccuracy == 1.0f32
+        })
+    }
+}
+
+test "Throwballs place Glow on the hit face and at entity feet once without dealing direct damage" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    glow_fixture(sim)
+    let mob = burst_mob(sim, 10.5, 64.0, 7.5)
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        on_init()
+        on_world_load()
+        defer reset_live_state()
+        marrow.WorldWrite.set_block(0i32, 8i32, 64i32, 7i32, 600u32)
+        marrow.WorldWrite.set_block(0i32, 10i32, 63i32, 7i32, 600u32)
+        let hit = ball_hit(sim, "glow_ball", ai.ENTITY_NULL)
+        on_projectile_event(hit)
+        assert marrow.WorldRead.get_block(0i32, 8i32, 65i32, 7i32) == 2220u32
+        marrow.WorldWrite.set_block(0i32, 8i32, 65i32, 7i32, 0u32)
+        on_projectile_event(hit)
+        assert marrow.WorldRead.get_block(0i32, 8i32, 65i32, 7i32) == 0u32
+        let body = ball_hit(sim, "glow_ball", mob)
+        body.pos.x = 10.5f64
+        on_projectile_event(body)
+        assert marrow.WorldRead.get_block(0i32, 10i32, 64i32, 7i32) == 2220u32
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut host: marrow.SimState| {
+            assert host.entity_combat.projectiles[0u64].discarded && host.entity_combat.projectiles[1u64].discarded
+            assert host.automation.damage_ex_calls.is_empty()
+        })
+    }
+}
+
+test "Throwballs consume denied, stale and ownerless impacts without lighting or breaking a protected cell" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    glow_fixture(sim)
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        on_init()
+        on_world_load()
+        defer reset_live_state()
+        marrow.WorldWrite.set_block(0i32, 8i32, 64i32, 7i32, 600u32)
+        for path in ["glow_ball", "efln_ball"] {
+            let ownerless = ball_hit(sim, path, ai.ENTITY_NULL)
+            ownerless.owner = ai.ENTITY_NULL
+            on_projectile_event(ownerless)
+            let stale = ball_hit(sim, path, ai.ENTITY_NULL)
+            stale.block_state_id = 611u32
+            on_projectile_event(stale)
+            marrow.sim_set_player_may_interact(sim, 1u32, 0i32, 8i32, 65i32, 7i32, false)
+            on_projectile_event(ball_hit(sim, path, ai.ENTITY_NULL))
+            marrow.sim_set_player_may_interact(sim, 1u32, 0i32, 8i32, 65i32, 7i32, true)
+        }
+        assert marrow.WorldRead.get_block(0i32, 8i32, 64i32, 7i32) == 600u32
+        assert marrow.WorldRead.get_block(0i32, 8i32, 65i32, 7i32) == 0u32
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut host: marrow.SimState| {
+            assert host.entity_combat.game_events.is_empty() && host.block_ops.loot_drops.is_empty()
+            for shot in host.entity_combat.projectiles.view_of() { assert shot.discarded }
+        })
+    }
+}
+
+test "Throwballs break the EFLN sphere by resistance, drop once and keep unknown, claimed and stored cells intact" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    glow_fixture(sim)
+    marrow.sim_push_data_resource(sim, marrow.DATA_DOMAIN_SERVER, "arc:bloodyconstruct/materials/iron.json",
+        "{\"id\":\"tconstruct:iron\",\"blast_resistance\":{\"arc:timber\":0.5,\"arc:sealed\":0}}")
+    let empty: [f32; 0] = []
+    marrow.sim_register_block_state(sim, 2234u32, "minecraft:tnt", true, 0u32, 0.0f32, empty)
+    marrow.sim_set_player_may_interact(sim, 1u32, 0i32, 9i32, 65i32, 7i32, false)
+    let mob = burst_mob(sim, 8.5, 65.0, 9.5)
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        on_init()
+        on_world_load()
+        defer reset_live_state()
+        let cells = [
+            (8i32, 64i32, 7i32, 600u32, true), (10i32, 65i32, 9i32, 600u32, true),
+            (11i32, 65i32, 7i32, 600u32, false), (8i32, 68i32, 7i32, 611u32, true),
+            (8i32, 69i32, 7i32, 611u32, false), (7i32, 65i32, 7i32, 2234u32, false),
+            (9i32, 65i32, 7i32, 600u32, false), (8i32, 65i32, 6i32, 602u32, false),
+            (8i32, 65i32, 5i32, 604u32, true), (8i32, 65i32, 4i32, 610u32, false),
+            (8i32, 66i32, 7i32, 601u32, false), (7i32, 64i32, 7i32, 2228u32, false),
+        ]
+        for (x, y, z, state, _) in cells { marrow.WorldWrite.set_block(0i32, x, y, z, state) }
+        let hit = ball_hit(sim, "efln_ball", ai.ENTITY_NULL)
+        on_projectile_event(hit)
+        for (x, y, z, state, removed) in cells {
+            let expected = if removed { 0u32 } else { state }
+            assert marrow.WorldRead.get_block(0i32, x, y, z) == expected
+        }
+        marrow.WorldWrite.set_block(0i32, 8i32, 64i32, 7i32, 600u32)
+        on_projectile_event(hit)
+        assert marrow.WorldRead.get_block(0i32, 8i32, 64i32, 7i32) == 600u32
+        let .Some(after) = marrow.WorldRead.entity_get(mob) else { assert false; return }
+        assert after.vel.z > 0.0f64
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut host: marrow.SimState| {
+            assert host.entity_combat.game_events.len() == 1u64 && host.entity_combat.explosions.is_empty()
+            assert host.entity_combat.game_events[0u64].event_hash == full_hash("minecraft:explode")
+            assert host.automation.damage_ex_calls.len() == 1u64 && host.automation.damage_ex_calls[0u64].amount == 6.0f32
+            assert host.block_ops.loot_drops.len() == 4u64
+            for drop in host.block_ops.loot_drops.view_of() {
+                assert drop.player_id == 1u32 && drop.tool_slot == marrow.TOOL_SLOT_NONE
+                assert drop.flags == (marrow.DROP_LOOT_CHECK_MAY_INTERACT | marrow.DROP_LOOT_SPAWN_AFTER_BREAK)
+            }
+        })
+    }
+}

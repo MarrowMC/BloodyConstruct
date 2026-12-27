@@ -1,0 +1,101 @@
+namespace tinkersconstruct
+
+@budget(max_heap_allocs: 0)
+priv fn impact_ball(item: u64) -> bool {
+    item == tc_hash("glow_ball") || item == tc_hash("efln_ball")
+}
+
+priv fn ball_spec(pid: u32, held: TcStack, dim: i32, feet: marrow.Vec3d, yaw: f32, pitch: f32) -> marrow.ProjectileSpawnSpec {
+    let aim = sling_aim(yaw, pitch)
+    let spec = marrow.projectile_spawn_spec_default()
+    spec.dim = dim
+    spec.entity_type_hash = held.item_hash
+    spec.item_hash = held.item_hash
+    spec.meta_id = held.meta_id
+    spec.owner_eid = marrow.player_entity(pid).bits
+    spec.pickup_mode = marrow.PROJ_PICKUP_DISALLOWED
+    spec.pos = marrow.Vec3d { x: feet.x, y: feet.y + 1.5f64, z: feet.z }
+    spec.vel = marrow.Vec3d { x: aim.x * 1.5f64, y: aim.y * 1.5f64, z: aim.z * 1.5f64 }
+    spec.inaccuracy = 1.0f32
+    spec
+}
+
+// Mark the contact before any block or damage callback can re-enter.
+// A refused or ownerless hit still consumes its flight. A timeout does nothing.
+priv fn spend_ball(ev: marrow.ProjectileEvent) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    if ev.projectile.bits == 0u64 { return false }
+    let fresh = shot_state(ev.projectile) == .Some(0u32)
+    let marked = fresh && write_shot_state(ev.projectile, SMASH_SPENT)
+    discard_projectile(ev) && marked
+}
+
+priv fn ball_contact(mut st: TcLiveState, ev: marrow.ProjectileEvent)
+    needs { marrow.WorldRead, marrow.WorldWrite } {
+    if st.save_blocked || ev.item_hash != ev.entity_type_hash { return }
+    let .Some(pid) = marrow.entity_player_id(ev.owner) else { return }
+    if ev.entity_type_hash == tc_hash("glow_ball") {
+        let _ = illuminate_hit(mut st, pid, ev)
+        return
+    }
+    if spill_actor(pid, ev.dim).is_none() { return }
+    if ev.kind == marrow.PROJ_EV_HIT_BLOCK {
+        let .Some((hit, to)) = current_spill_face(ev) else { return }
+        if ev.block_state_id == 0u32 || !marrow.WorldRead.player_may_interact(pid, hit.dim, hit.x, hit.y, hit.z)
+            || !marrow.WorldRead.player_may_interact(pid, to.dim, to.x, to.y, to.z) { return }
+    } else {
+        let .Some(target) = marrow.WorldRead.entity_get(ev.target) else { return }
+        if target.dim != ev.dim || !marrow.entity_nav_pos_valid(target.pos)
+            || !marrow.WorldRead.player_may_interact(pid, ev.dim, floor_f64_i32(target.pos.x),
+                floor_f64_i32(target.pos.y), floor_f64_i32(target.pos.z)) { return }
+    }
+    let .Some(origin) = blast_center(pid, ev.dim, ev.pos) else { return }
+    let blast = BlastImpact { reach: 8.0f64, damage: 8.0f64, impulse: 1.0f64 }
+    let _ = marrow.WorldWrite.emit_game_event(ev.dim, ev.pos, full_hash("minecraft:explode"), ev.owner)
+    let _ = blast_entities(blast, pid, ev.dim, ev.pos, true)
+    break_efln_sphere(mut st, pid, origin)
+    blast_feedback(blast, ev.dim, ev.pos)
+}
+
+// Unknown resistance and blocks requiring a special explosion callback
+// are protected. A remote blast must never activate an unowned TNT chain.
+priv fn efln_cost(cat: TcCatalog, state: u32) -> f32 needs { marrow.WorldRead } {
+    let .Some((hash, _)) = dry_block(state) else { return 4.0f32 }
+    if hash == full_hash("minecraft:tnt") { return 4.0f32 }
+    let .Some(profile) = cat.bindings.blasting.lookup(hash) else { return 4.0f32 }
+    (profile.resistance + 0.3f32) * 0.3f32
+}
+
+// A radius-four EFLN has zero strength on the boundary. The seven inner
+// cells per axis fit in one read. Cache costs by state, never by position.
+priv fn break_efln_sphere(mut st: TcLiveState, pid: u32, center: BlockCoord)
+    needs { marrow.WorldRead, marrow.WorldWrite } {
+    let cells = [0u32; 343]
+    if marrow.WorldRead.get_blocks(center.dim, center.x - 3i32, center.y - 3i32, center.z - 3i32,
+        7u32, 7u32, 7u32, mut cells) != 343u32 { return }
+    let states = [0u32; 16]
+    let costs = [4.0f32; 16]
+    let squared = [9u8, 4u8, 1u8, 0u8, 1u8, 4u8, 9u8]
+    let i = 0u64
+    while i < cells.len() {
+        let index = i
+        i += 1u64
+        let state = cells[index]
+        if state == 0u32 || state == marrow.BLOCK_UNLOADED { continue }
+        let x = index % 7u64
+        let z = index / 7u64 % 7u64
+        let y = index / 49u64
+        let distance = squared[x] + squared[y] + squared[z]
+        if distance >= 16u8 { continue }
+        let slot = state.to_u64() & 15u64
+        if states[slot] != state {
+            states[slot] = state
+            costs[slot] = efln_cost(st.cat, state)
+        }
+        if 4.0f32 - distance.to_f32() * 0.25f32 <= costs[slot] { continue }
+        let p = BlockCoord.new(center.dim, center.x + x.to_i32() - 3i32,
+            center.y + y.to_i32() - 3i32, center.z + z.to_i32() - 3i32)
+        if !marrow.WorldRead.player_may_interact(pid, p.dim, p.x, p.y, p.z)
+            || st.world.find(p).is_some() || mining_storage(p, pid) { continue }
+        let _ = break_without_tool(mut st, pid, p, state, false)
+    }
+}
