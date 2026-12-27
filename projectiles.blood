@@ -173,8 +173,7 @@ priv fn plain_shuriken(item: u64) -> bool {
     item == tc_hash("flint_shuriken") || item == tc_hash("quartz_shuriken")
 }
 
-// Match the families that expose the native charged interaction. A
-// derivative keeps its provider ID and inherits its template's action.
+// Only these families can buy Throwing. Javelins already have the trait.
 @budget(max_heap_allocs: 0)
 priv fn throwing_family(family: str) -> bool {
     match family {
@@ -185,16 +184,29 @@ priv fn throwing_family(family: str) -> bool {
     }
 }
 
+@budget(max_heap_allocs: 0)
+priv fn charged_family(family: str) -> bool {
+    family == "javelin" || throwing_family(family)
+}
+
 priv fn has_throwing(cat: TcCatalog, ti: u16, td: ToolData) -> bool {
     !td.broken && !td.unreadable && !tool_has_missing_ids(td)
         && tool_mod_level(cat, ti, td, find_mod_or_none(cat.mod_by_hash, "throwing")) != 0u8
 }
 
+priv const MIN_THROW_TICKS: u32 = 11u32
+
 @budget(max_heap_allocs: 0)
 priv fn throw_ticks(cat: TcCatalog, ti: u16, stats: ToolStats) -> u32 {
-    let attack = if (cat.tools[ti.to_u64()].flags & 16u32) != 0u32 { stats.aspd_x100 } else { 100i32 }
+    let attack = if (cat.tools[ti.to_u64()].groups & MELEE_WEAPON_GROUP) != 0u64 { stats.aspd_x100 } else { 100i32 }
     let speed = std.num.max(1i32, stats.draw_x100).to_u64() * std.num.max(1i32, attack).to_u64()
-    ((200000u64 + speed - 1u64) / speed).to_u32()
+    std.num.max(MIN_THROW_TICKS, ((200000u64 + speed - 1u64) / speed).to_u32())
+}
+
+priv fn throw_forecast(cat: TcCatalog, ti: u16, stats: ToolStats) -> str {
+    let ticks = throw_ticks(cat, ti, stats)
+    let speed = fmt_x100(std.num.min(1600i32, stats.vel_x100 * 2i32))
+    "Full throw ${ticks}t   ${speed} b/t"
 }
 
 priv fn begin_tool_use(mut st: TcLiveState, ev: marrow.EventContext, ti: u16, slot: u16, held: TcStack)
@@ -213,7 +225,7 @@ priv fn begin_tool_use(mut st: TcLiveState, ev: marrow.EventContext, ti: u16, sl
 priv fn instant_throw(cat: TcCatalog, item: u64) -> bool {
     if plain_shuriken(item) || impact_ball(item) { return true }
     let .Some(ti) = cat.tool_by_hash.lookup(item) else { return false }
-    cat.tools[ti.to_u64()].thrown.is_some() || cat.tools[ti.to_u64()].behavior == "javelin"
+    cat.tools[ti.to_u64()].thrown.is_some() || (cat.tools[ti.to_u64()].behavior == "javelin" && !cat.tools[ti.to_u64()].charge_throw)
 }
 
 // A thrown tool has its own release hook. Ordinary ammunition only has a
@@ -252,9 +264,9 @@ priv fn thrown_spec(cat: TcCatalog, pid: u32, item: TcStack, creative: bool, ela
     let family = cat.tools[ti.to_u64()].behavior
     let javelin = family == "javelin"
     let knife = family == "throwing_knife"
-    let charged = throwing_family(family)
+    let charged = cat.tools[ti.to_u64()].charge_throw
     if charged {
-        if elapsed <= 10u32 { return .None }
+        if elapsed < MIN_THROW_TICKS { return .None }
     } else if !javelin && !knife && cat.tools[ti.to_u64()].thrown.is_none() { return .None }
     if knife && elapsed * 5u32 < KNIFE_WINDUP * 3u32 { return .None }
     let td = read_tool_meta(cat, ti, item.meta_id)
@@ -265,8 +277,8 @@ priv fn thrown_spec(cat: TcCatalog, pid: u32, item: TcStack, creative: bool, ela
     let yr: f64 = yaw.to_f64() * 0.0174532925f64
     let pr: f64 = pitch.to_f64() * 0.0174532925f64
     let cp: f64 = std.f64.cos(pr)
-    // Only shuriken and throwing axes use the thrown-ammunition stats.
-    // In particular, a javelin's limb velocity applies when fired by a bow.
+    // An instant-use provider keeps its original release speed. A charged
+    // tool uses the actual draw and the velocity supplied by its parts.
     let spd = if charged {
         let ticks = throw_ticks(cat, ti, ts)
         let time = std.num.min(elapsed, ticks).to_f64() / ticks.to_f64()
@@ -285,14 +297,15 @@ priv fn thrown_spec(cat: TcCatalog, pid: u32, item: TcStack, creative: bool, ela
     spec.weapon_meta_id = item.meta_id
     spec.pickup_mode = if creative { marrow.PROJ_PICKUP_CREATIVE_ONLY } else { marrow.PROJ_PICKUP_ALLOWED }
     spec.flags = 0u8
-    if cat.tools[ti.to_u64()].thrown is .Some(profile) { spec.water_inertia = profile.inertia }
+    if charged { spec.water_inertia = 0.6f32 }
+    else if cat.tools[ti.to_u64()].thrown is .Some(profile) { spec.water_inertia = profile.inertia }
     let effects = flight_modifiers(cat, ti, td, mut spec)
     thrown_properties(cat, ti, td, ts, mut spec)
     if knife {
         let progress = std.num.min(elapsed, KNIFE_WINDUP).to_f32() / KNIFE_WINDUP.to_f32()
         spec.inaccuracy = 10.0f32 - 9.0f32 * progress
         if elapsed * 2u32 >= KNIFE_WINDUP * 3u32 { spec.flags |= marrow.PROJ_SPAWN_CRIT }
-    } else if !javelin { spec.inaccuracy = shot_spread(ts) }
+    } else if charged || !javelin { spec.inaccuracy = shot_spread(ts) }
     effects.momentum = ts.momentum > 0u8 && spec.entity_type_hash == tc_hash("thrown_tool")
     effects.crystalbound = ts.crystalbound
     effects.spiny = ts.spiny
@@ -311,7 +324,7 @@ priv fn throw_from(mut st: TcLiveState, pid: u32, slot: u16, before: TcStack, af
     let shard = plain_shuriken(item.item_hash)
     let ball = impact_ball(item.item_hash)
     let tool = st.cat.tool_by_hash.lookup(item.item_hash)
-    if !shard && !ball && tool.is_none() { return false }
+    if item.meta_id == META_INVALID || (!shard && !ball && tool.is_none()) { return false }
     let cooldown = if shard || item.item_hash != before.item_hash { 4i32 } else { 0i32 }
     if tool is .Some(ti) && st.cat.tools[ti.to_u64()].thrown is .Some(profile) { cooldown = profile.cooldown.to_i32() }
     if cooldown > 0i32 && marrow.WorldRead.player_item_cooldown(pid, item.item_hash) > 0.0f32 { return false }
@@ -341,8 +354,12 @@ priv fn throw_from(mut st: TcLiveState, pid: u32, slot: u16, before: TcStack, af
     st.world.rng = rng
     if !creative { spiny_recoil(pid, effects.spiny) }
     accept_launch(mut st, pid, effects.decay, effects.momentum)
-    let sound = if ball { "tconstruct:throw.throwball" } else { "tconstruct:throw.shuriken" }
-    let volume = if ball || shard || spec.entity_type_hash == tc_hash("thrown_shuriken") { 0.5f32 } else { 0.8f32 }
+    let charged = if tool is .Some(ti) { st.cat.tools[ti.to_u64()].charge_throw } else { false }
+    let sound = if ball { "tconstruct:throw.throwball" }
+        else if charged { "minecraft:item.trident.throw" }
+        else { "tconstruct:throw.shuriken" }
+    let volume = if charged { 1.0f32 }
+        else if ball || shard || spec.entity_type_hash == tc_hash("thrown_shuriken") { 0.5f32 } else { 0.8f32 }
     play_snd(BlockCoord.new(dim, pp.x.to_i32(), pp.y.to_i32(), pp.z.to_i32()), sound, volume, 1.0f32)
     true
 }
