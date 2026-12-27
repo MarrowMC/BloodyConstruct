@@ -90,6 +90,7 @@ pub struct TcLiveState {
     pub visitors: Vec<TcScreen>
     /// A remote client never installs a screen projection in the saved world.
     pub link: WorkshopLink
+    display_server: DisplayServer
     /// Client-local Echo preview and the current player's project book.
     pub guide: GuideDesk
     /// Monotonic screen session token.
@@ -184,6 +185,7 @@ pub fn TcLiveState.new_boxed() -> std.Box<TcLiveState> {
         render: TcRenderCache.new(),
         wg: TcWgCache.empty(),
         screen: TcScreen.closed(), visitors: Vec.new<TcScreen>(), link: WorkshopLink.new(),
+        display_server: empty_display_server(),
         guide: GuideDesk.new(),
         next_sid: 1u32,
         server_tick: 0u64,
@@ -696,6 +698,7 @@ priv fn track_player(mut st: TcLiveState, pid: u32) {
 }
 
 priv fn untrack_player(mut st: TcLiveState, pid: u32) {
+    forget_machine_view(mut st.display_server, pid)
     let j = 0u64
     while j < st.players.len() {
         if st.players[j].pid == pid {
@@ -1869,6 +1872,7 @@ pub fn on_server_tick() needs { marrow.Net, marrow.Core, marrow.WorldRead, marro
 
     if now % 10u64 == 0u64 { prune_slot_writes(mut sl[0u64], 0u32) }
 
+    sync_machine_views(mut sl[0u64], ev.any_dirty)
     if !sl[0u64].save_blocked && sl[0u64].world.revision != sl[0u64].saved_rev {
         marrow.Save.mark_dirty()
     }
@@ -1880,6 +1884,11 @@ pub fn on_client_tick() needs { marrow.Core, marrow.Input, marrow.Ui, marrow.Sav
     defer marrow.state_release<std.Box<TcLiveState>>(move lease)
     let sl: [TcLiveState] = std.Box.view_of_mut<TcLiveState>(mut lease.value)
     sl[0u64].client_tick += 1u64
+    if !sl[0u64].has_server {
+        let tick = sl[0u64].client_tick
+        let channel = sl[0u64].net_ch
+        service_machine_view(mut sl[0u64].render.remote, tick, channel)
+    }
     if sl[0u64].guide.owner.is_empty() && (sl[0u64].screen.kind == .Book || sl[0u64].client_tick % 20u64 == 0u64) {
         if marrow.WorldRead.player_uuid(marrow.LOCAL_PLAYER_ID) is .Some((hi, lo)) && (hi != 0u64 || lo != 0u64) {
             sl[0u64].guide.owner = "profile/${hi}/${lo}"
@@ -2915,6 +2924,8 @@ pub fn on_world_load() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite,
     sl[0u64].screen = TcScreen.closed()
     sl[0u64].visitors.clear()
     sl[0u64].link = WorkshopLink.new()
+    sl[0u64].display_server = empty_display_server()
+    sl[0u64].render.remote = empty_display_client()
     sl[0u64].has_server = false
     sl[0u64].local_pid = 0u32
     sl[0u64].dash_ready.clear()
@@ -3120,7 +3131,9 @@ pub fn on_net_c2s() needs { marrow.Core, marrow.Net, marrow.WorldRead, marrow.Wo
     while n < 64u32 {
         let .Some((sender, len)) = marrow.Net.recv(sl[0u64].net_ch, mut buf) else { break }
         if len.to_u64() <= TC_NET_MAX_BYTES {
-            if decode_c2s(buf[0u64..len.to_u64()]) is .Some(pkt) {
+            if len > 0u32 && buf[0u64] == C2S_MACHINE_VIEW {
+                request_machine_view(mut sl[0u64], sender, buf[0u64..len.to_u64()])
+            } else if decode_c2s(buf[0u64..len.to_u64()]) is .Some(pkt) {
                 handle_c2s(mut sl[0u64], sender, pkt)
             }
         }
@@ -3140,6 +3153,13 @@ pub fn on_net_s2c() needs { marrow.Core, marrow.Net, marrow.Ui, marrow.WorldRead
         let .Some(meta) = marrow.Net.peek(ch, mut buf) else { break }
         let len = meta.payload_len
         n += 1u32
+        if len > 0u32 && buf[0u64] == S2C_MACHINE_VIEW && len.to_u64() <= MACHINE_VIEW_MAX && !sl[0u64].has_server {
+            let frame = [0u8; 1626]
+            if marrow.Net.recv_seq(ch, meta.seq, mut frame) is .Some(_) {
+                let _ = accept_machine_page(mut sl[0u64].render.remote, frame[0u64..len.to_u64()])
+            }
+            continue
+        }
         if len > 64u32 {
             if len.to_u64() <= wire.PACKET_MAX_PAYLOAD_BYTES && buf[0u64] == S2C_WORKSHOP && !sl[0u64].has_server
                 && sl[0u64].link.ticket != 0u32 && marrow.Ui.gui_screen_id() == TC_SCREEN_NODE.to_u32() {

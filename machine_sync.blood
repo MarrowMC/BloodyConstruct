@@ -1,0 +1,463 @@
+namespace tinkersconstruct
+
+// Native tracking determines recipients. A client reports its loaded
+// columns only to bootstrap a new view of an already loaded server chunk.
+priv const C2S_MACHINE_VIEW: u8 = 23u8
+priv const S2C_MACHINE_VIEW: u8 = 6u8
+priv const MACHINE_VIEW_VERSION: u8 = 1u8
+priv const MACHINE_VIEW_HEAD: u64 = 26u64
+priv const MACHINE_VIEW_ROW: u64 = 25u64
+priv const MACHINE_VIEW_SLOTS: u64 = 64u64
+priv const MACHINE_VIEW_MAX: u64 = MACHINE_VIEW_HEAD + MACHINE_VIEW_ROW * MACHINE_VIEW_SLOTS
+
+// Coordinates use the native dimension and signed chunk X/Z. The Y word
+// selects a page within that column. A column key always has Y zero.
+@budget(max_heap_allocs: 0)
+priv fn display_column(dim: i32, x: i32, z: i32) -> BlockCoord {
+    BlockCoord.new(dim, x, 0i32, z)
+}
+
+@derive(Copy, Eq)
+priv struct DisplayArea {
+    center: BlockCoord
+    rows: [u16; 9]
+    generation: u32
+}
+
+@budget(max_heap_allocs: 0)
+priv fn view_contains(area: DisplayArea, col: BlockCoord) -> bool {
+    if area.center.dim != col.dim { return false }
+    let x = col.x.to_i64() - area.center.x.to_i64() + 4i64
+    let z = col.z.to_i64() - area.center.z.to_i64() + 4i64
+    x >= 0i64 && x < 9i64 && z >= 0i64 && z < 9i64
+        && (area.rows[z.to_u64()] & (1u16 << x.to_u16())) != 0u16
+}
+
+priv fn write_view_area(area: DisplayArea) -> [u8; 40] {
+    let out = [0u8; 40]
+    out[0u64] = C2S_MACHINE_VIEW
+    out[1u64] = MACHINE_VIEW_VERSION
+    wire.put_i32_le(mut out, 2u64, area.center.dim)
+    wire.put_i32_le(mut out, 6u64, area.center.x)
+    wire.put_i32_le(mut out, 14u64, area.center.z)
+    wire.put_u32_le(mut out, 18u64, area.generation)
+    let i = 0u64
+    while i < 9u64 {
+        wire.put_u16_le(mut out, 22u64 + 2u64 * i, area.rows[i])
+        i += 1u64
+    }
+    out
+}
+
+priv fn read_view_area(raw: [u8]) -> Option<DisplayArea> {
+    if raw.len() != 40u64 || raw[0u64] != C2S_MACHINE_VIEW || raw[1u64] != MACHINE_VIEW_VERSION { return .None }
+    let center = get_coord(raw, 2u64)
+    if center.y != 0i32 || center.x < -1875000i32 || center.x >= 1875000i32
+        || center.z < -1875000i32 || center.z >= 1875000i32 { return .None }
+    let rows = [0u16; 9]
+    let i = 0u64
+    while i < 9u64 {
+        rows[i] = wire.get_u16_le(raw, 22u64 + 2u64 * i)
+        if rows[i] > 511u16 { return .None }
+        i += 1u64
+    }
+    .Some(DisplayArea { center, rows, generation: wire.get_u32_le(raw, 18u64) })
+}
+
+@budget(max_heap_allocs: 0)
+priv fn visible_machine(kind: NodeKind) -> bool {
+    match kind {
+        .Drain | .Duct | .Faucet | .Channel | .CastingTable | .CastingBasin | .Melter | .Alloyer
+        | .Tank | .ProxyTank | .CastingTank => true,
+        _ => false,
+    }
+}
+
+@derive(Copy, Eq)
+priv struct MachineWindow {
+    pos: BlockCoord
+    block: u64
+    kind: NodeKind
+    view: VisibleFluid
+}
+
+@budget(max_heap_allocs: 0)
+priv fn valid_window(kind: NodeKind, v: VisibleFluid) -> bool {
+    if v.fluid == 0u64 || v.facing > 5u8 || v.level > 32768u16 { return false }
+    match kind {
+        .Drain | .Duct => v.level == 0u16 && v.detail == 0u8,
+        .Faucet => v.level == 0u16 && (v.detail == 5u8 || v.detail == 62u8 || v.detail == 72u8 || v.detail == 85u8),
+        .Channel => v.facing == 0u8 && v.level == 0u16 && v.detail <= 1u8,
+        .CastingTable | .CastingBasin => v.facing == 0u8 && v.level > 0u16 && v.detail >= 85u8 && v.detail <= 245u8,
+        .Tank | .ProxyTank => v.facing == 0u8 && v.level > 0u16 && v.detail <= 1u8,
+        .Melter | .Alloyer | .CastingTank => v.facing == 0u8 && v.level > 0u16 && v.detail == 0u8,
+        _ => false,
+    }
+}
+
+priv fn read_window(key: BlockCoord, raw: [u8], at: u64) -> Option<MachineWindow> {
+    let block = wire.get_u64_le(raw, at + 5u64)
+    let .Some((kind, _, _, _)) = classify_node_block(block) else { return .None }
+    let view = VisibleFluid { fluid: wire.get_u64_le(raw, at + 13u64), level: wire.get_u16_le(raw, at + 21u64),
+        detail: raw[at + 23u64], facing: raw[at + 24u64] }
+    if !valid_window(kind, view) { return .None }
+    let x = key.x * 16i32 + (raw[at] & 15u8).to_i32()
+    let z = key.z * 16i32 + (raw[at] >> 4u8).to_i32()
+    let pos = BlockCoord.new(key.dim, x, wire.get_i32_le(raw, at + 1u64), z)
+    .Some(MachineWindow { pos, block, kind, view })
+}
+
+// One changed page replaces its prior image, including removals. A hash is
+// only an unchanged-frame optimization and is never used for authorization.
+priv struct MachinePage {
+    key: BlockCoord
+    nodes: [u32; 64]
+    used: u64
+    digest: u64
+    occupied: bool
+    fresh: bool
+}
+
+priv fn empty_machine_page(key: BlockCoord) -> MachinePage {
+    MachinePage { key, nodes: [0u32; 64], used: 0u64, digest: 0u64, occupied: false, fresh: true }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn write_machine_page(w: TcWorld, page: MachinePage, seq: u64, mut out: [u8]) -> u64 {
+    out[0u64] = S2C_MACHINE_VIEW
+    out[1u64] = MACHINE_VIEW_VERSION
+    wire.put_u64_le(mut out, 2u64, seq)
+    wire.put_i32_le(mut out, 10u64, page.key.dim)
+    wire.put_i32_le(mut out, 14u64, page.key.x)
+    wire.put_i32_le(mut out, 18u64, page.key.y)
+    wire.put_i32_le(mut out, 22u64, page.key.z)
+    let at = MACHINE_VIEW_HEAD
+    let i = 0u64
+    while i < page.used {
+        let ni = page.nodes[i].to_u64()
+        i += 1u64
+        let .Some(v) = machine_fluid(w, ni) else { continue }
+        let p = w.nodes[ni].pos
+        out[at] = ((p.x & 15i32) | ((p.z & 15i32) << 4i32)).to_u8()
+        wire.put_i32_le(mut out, at + 1u64, p.y)
+        wire.put_u64_le(mut out, at + 5u64, w.nodes[ni].block_hash)
+        wire.put_u64_le(mut out, at + 13u64, v.fluid)
+        wire.put_u16_le(mut out, at + 21u64, v.level)
+        out[at + 23u64] = v.detail
+        out[at + 24u64] = v.facing
+        at += MACHINE_VIEW_ROW
+    }
+    at
+}
+
+priv struct DisplayServer {
+    peers: Map<u32, DisplayArea>
+    queued: Map<u32, DisplayArea>
+    pages: Vec<MachinePage>
+    layout: u64
+    revision: u64
+    sequence: u64
+    cursor: u64
+    retry: bool
+}
+
+priv fn empty_display_server() -> DisplayServer {
+    DisplayServer { peers: Map.new<u32, DisplayArea>(), queued: Map.new<u32, DisplayArea>(),
+        pages: Vec.new<MachinePage>(), layout: 0u64, revision: 0u64, sequence: 0u64, cursor: 0u64, retry: false }
+}
+
+priv fn display_center(dim: i32, p: marrow.Vec3d) -> BlockCoord {
+    display_column(dim, std.f64.floor(p.x).to_i32() >> 4i32, std.f64.floor(p.z).to_i32() >> 4i32)
+}
+
+priv fn request_machine_view(mut st: TcLiveState, pid: u32, raw: [u8]) needs { marrow.WorldRead } {
+    if pid == 0u32 || online_index(st, pid).is_none() || !check_rate(mut st, pid, false) { return }
+    let .Some(area) = read_view_area(raw) else { return }
+    let .Some((p, _, _)) = marrow.WorldRead.player_pose(pid) else { return }
+    let here = display_center(marrow.WorldRead.player_dim(pid), p)
+    if area.center.dim != here.dim || area.center.x < here.x - 1i32 || area.center.x > here.x + 1i32
+        || area.center.z < here.z - 1i32 || area.center.z > here.z + 1i32 { return }
+    if st.display_server.peers.lookup(pid) == .Some(area) {
+        let _ = st.display_server.queued.remove(pid)
+    } else { st.display_server.queued.insert(pid, area) }
+}
+
+priv fn forget_machine_view(mut d: DisplayServer, pid: u32) {
+    let _ = d.queued.remove(pid)
+    if d.peers.remove(pid).is_some() { d.layout = 0u64 }
+    if d.peers.is_empty() { d.pages.clear() }
+}
+
+priv fn visit_area(area: DisplayArea, previous: Option<DisplayArea>, mut added: Set<BlockCoord>) needs { marrow.WorldRead } {
+    let z = 0u64
+    while z < 9u64 {
+        let x = 0u16
+        while x < 9u16 && area.rows[z] >> x != 0u16 {
+            if (area.rows[z] & (1u16 << x)) != 0u16 {
+                let col = area.center.offset(x.to_i32() - 4i32, 0i32, z.to_i32() - 4i32)
+                let known = if previous is .Some(old) {
+                    old.generation == area.generation && view_contains(old, col)
+                } else { false }
+                if !known && !added.contains(col) && marrow.WorldRead.is_loaded(col.dim, col.x, col.z) {
+                    let _ = added.insert(col)
+                }
+            }
+            x += 1u16
+        }
+        z += 1u64
+    }
+}
+
+// Stable page ordinals bound a single transfer even in a dense factory.
+// Rebuild only on a changed subscription or a change in node indices.
+priv fn index_machine_views(mut d: DisplayServer, w: TcWorld) needs { marrow.WorldRead } {
+    let fresh = Set.new<BlockCoord>()
+    for pid in d.queued.keys_view() {
+        let .Some(area) = d.queued.lookup(pid) else { continue }
+        visit_area(area, d.peers.lookup(pid), mut fresh)
+        d.peers.insert(pid, area)
+    }
+    d.queued.clear()
+    let tracked = Set.new<BlockCoord>()
+    for pid in d.peers.keys_view() {
+        if d.peers.lookup(pid) is .Some(area) { visit_area(area, .None, mut tracked) }
+    }
+    let index = Map.new<BlockCoord, u64>()
+    let i = 0u64
+    while i < d.pages.len() {
+        let key = d.pages[i].key
+        let col = display_column(key.dim, key.x, key.z)
+        if !tracked.contains(col) || (d.pages[i].used == 0u64 && !d.pages[i].occupied) {
+            let last = try { d.pages.pop()? } catch { NotFound { .. } => return }
+            if i < d.pages.len() { d.pages[i] = move last }
+            continue
+        }
+        d.pages[i].used = 0u64
+        if fresh.contains(col) { d.pages[i].fresh = true }
+        index.insert(key, i)
+        i += 1u64
+    }
+    let counts = Map.new<BlockCoord, u32>()
+    i = 0u64
+    while i < w.nodes.len() {
+        let ni = i
+        i += 1u64
+        if !visible_machine(w.nodes[ni].kind) { continue }
+        let p = w.nodes[ni].pos
+        let col = display_column(p.dim, p.x >> 4i32, p.z >> 4i32)
+        if !tracked.contains(col) { continue }
+        let count = counts.lookup(col) ?? 0u32
+        counts.insert(col, count + 1u32)
+        let key = col.offset(0i32, (count / 64u32).to_i32(), 0i32)
+        let pi = index.lookup(key) ?? d.pages.len()
+        if pi == d.pages.len() {
+            index.insert(key, pi)
+            d.pages.push(empty_machine_page(key))
+        }
+        let slot = d.pages[pi].used
+        d.pages[pi].nodes[slot] = ni.to_u32()
+        d.pages[pi].used += 1u64
+    }
+    d.layout = w.layout_revision
+    d.cursor = 0u64
+    d.retry = true
+}
+
+// Marrow resolves the actual trackers at delivery. A false enqueue leaves
+// both digest and sequence untouched. Resume at that page next tick.
+priv fn publish_machine_views(mut d: DisplayServer, w: TcWorld, now: u64, channel: u64, changed: bool)
+    needs { marrow.Net, marrow.WorldRead } {
+    if d.peers.is_empty() && d.queued.is_empty() { return }
+    if (!d.queued.is_empty() && now % 4u64 == 0u64) || (!d.peers.is_empty() && d.layout != w.layout_revision) {
+        index_machine_views(mut d, w)
+    }
+    if !d.retry && d.revision == w.revision && !changed { return }
+    d.revision = w.revision
+    d.retry = false
+    let out = [0u8; 1626]
+    let sent = 0u32
+    let left = d.pages.len()
+    while left > 0u64 {
+        let i = d.cursor
+        let key = d.pages[i].key
+        if marrow.WorldRead.is_loaded(key.dim, key.x, key.z) {
+            let len = write_machine_page(w, d.pages[i], d.sequence + 1u64, mut out)
+            let digest = std.hash.xxh64(out[MACHINE_VIEW_HEAD..len], 0u64)
+            let occupied = len > MACHINE_VIEW_HEAD
+            let update = if occupied { d.pages[i].fresh || !d.pages[i].occupied || d.pages[i].digest != digest }
+                else { d.pages[i].occupied }
+            if update {
+                if sent >= 8u32 || !marrow.Net.send_tracking(key.dim, key.x, key.z, channel, out[0u64..len]) {
+                    d.retry = true
+                    return
+                }
+                d.sequence += 1u64
+                sent += 1u32
+            }
+            d.pages[i].fresh = false
+            d.pages[i].occupied = occupied
+            d.pages[i].digest = digest
+        }
+        d.cursor = (i + 1u64) % d.pages.len()
+        left -= 1u64
+    }
+}
+
+priv struct RemotePage {
+    key: BlockCoord
+    rows: Vec<MachineWindow>
+    visible: u64
+}
+
+priv struct DisplayClient {
+    epoch: u64
+    chunk_seq: u64
+    sequence: u64
+    area: Option<DisplayArea>
+    reported: Option<DisplayArea>
+    next: u64
+    pages: Vec<RemotePage>
+}
+
+priv fn empty_display_client() -> DisplayClient {
+    DisplayClient { epoch: 0u64, chunk_seq: 0u64, sequence: 0u64, area: .None,
+        reported: .None, next: 0u64, pages: Vec.new<RemotePage>() }
+}
+
+priv fn remove_remote_page(mut d: DisplayClient, i: u64) {
+    let tail = try { d.pages.pop()? } catch { NotFound { .. } => return }
+    if i < d.pages.len() { d.pages[i] = move tail }
+}
+
+// A placement packet can arrive on either side of the vanilla block
+// update. Recheck the affected column on native block events only.
+priv fn check_window_blocks(mut page: RemotePage) needs { marrow.WorldRead } {
+    page.visible = 0u64
+    let i = 0u64
+    while i < page.rows.len() {
+        let p = page.rows[i].pos
+        if state_block_hash(marrow.WorldRead.get_block(p.dim, p.x, p.y, p.z)) == page.rows[i].block {
+            page.visible |= 1u64 << i
+        }
+        i += 1u64
+    }
+}
+
+priv fn accept_machine_page(mut d: DisplayClient, raw: [u8]) -> bool needs { marrow.WorldRead } {
+    if raw.len() < MACHINE_VIEW_HEAD || raw.len() > MACHINE_VIEW_MAX || (raw.len() - MACHINE_VIEW_HEAD) % MACHINE_VIEW_ROW != 0u64
+        || raw[0u64] != S2C_MACHINE_VIEW || raw[1u64] != MACHINE_VIEW_VERSION { return false }
+    let .Some(area) = d.area else { return false }
+    let seq = wire.get_u64_le(raw, 2u64)
+    let key = get_coord(raw, 10u64)
+    if seq <= d.sequence || key.y < 0i32 || key.y >= 1024i32 || !view_contains(area, key)
+        || !marrow.WorldRead.is_loaded(key.dim, key.x, key.z) { return false }
+    let page = RemotePage { key, rows: Vec.new<MachineWindow>(), visible: 0u64 }
+    let at = MACHINE_VIEW_HEAD
+    while at < raw.len() {
+        let .Some(row) = read_window(key, raw, at) else { return false }
+        for old in page.rows.view_of() { if old.pos == row.pos { return false } }
+        page.rows.push(row)
+        at += MACHINE_VIEW_ROW
+    }
+    check_window_blocks(mut page)
+    let i = 0u64
+    while i < d.pages.len() && d.pages[i].key != key { i += 1u64 }
+    if page.rows.is_empty() {
+        if i < d.pages.len() { remove_remote_page(mut d, i) }
+    } else if i < d.pages.len() {
+        d.pages[i] = move page
+    } else {
+        // At most 65,536 machine positions plus one partial page per column.
+        if d.pages.len() >= 1105u64 { return false }
+        d.pages.push(move page)
+    }
+    d.sequence = seq
+    true
+}
+
+priv fn loaded_area(center: BlockCoord, generation: u32) -> DisplayArea needs { marrow.WorldRead } {
+    let rows = [0u16; 9]
+    let z = 0u64
+    while z < 9u64 {
+        let x = 0u16
+        while x < 9u16 {
+            if marrow.WorldRead.is_loaded(center.dim, center.x + x.to_i32() - 4i32, center.z + z.to_i32() - 4i32) {
+                rows[z] |= 1u16 << x
+            }
+            x += 1u16
+        }
+        z += 1u64
+    }
+    DisplayArea { center, rows, generation }
+}
+
+priv fn update_machine_area(mut d: DisplayClient, center: BlockCoord) needs { marrow.WorldRead } {
+    let mutating = true
+    let generation = 0u32
+    if d.area is .Some(area) {
+        mutating = area.center != center
+        generation = area.generation
+    }
+    let events = [marrow.chunk_event_empty(); 64]
+    let left = marrow.CHUNK_EVENT_RING_CAP
+    let missed = false
+    let reload = false
+    while left > 0u32 {
+        let count = marrow.WorldRead.chunk_events(d.chunk_seq, mut events)
+        let i = 0u64
+        while i < count.to_u64() {
+            let ev = events[i]
+            i += 1u64
+            if ev.seq != d.chunk_seq + 1u64 { missed = true }
+            d.chunk_seq = ev.seq
+            if ev.dim != center.dim || ev.cx < center.x - 4i32 || ev.cx > center.x + 4i32
+                || ev.cz < center.z - 4i32 || ev.cz > center.z + 4i32 { continue }
+            if (ev.kind_mask & (marrow.CHUNK_EVENT_LOAD | marrow.CHUNK_EVENT_UNLOAD)) != 0u16 { mutating = true }
+            if (ev.kind_mask & (marrow.CHUNK_EVENT_UNLOAD | marrow.CHUNK_EVENT_BLOCKS)) == 0u16 { continue }
+            let j = d.pages.len()
+            while j > 0u64 {
+                j -= 1u64
+                let key = d.pages[j].key
+                if key.dim != ev.dim || key.x != ev.cx || key.z != ev.cz { continue }
+                if (ev.kind_mask & marrow.CHUNK_EVENT_UNLOAD) != 0u16 {
+                    remove_remote_page(mut d, j)
+                    if marrow.WorldRead.is_loaded(key.dim, key.x, key.z) { reload = true }
+                } else { check_window_blocks(mut d.pages[j]) }
+            }
+        }
+        if count < 64u32 { break }
+        left -= count
+    }
+    if missed { d.pages.clear() }
+    if !mutating && !missed { return }
+    if reload || missed { generation = if generation == 0xFFFF_FFFFu32 { 0u32 } else { generation + 1u32 } }
+    let area = loaded_area(center, generation)
+    let j = d.pages.len()
+    while j > 0u64 {
+        j -= 1u64
+        if !view_contains(area, d.pages[j].key) { remove_remote_page(mut d, j) }
+    }
+    d.area = .Some(area)
+}
+
+priv fn service_machine_view(mut d: DisplayClient, now: u64, channel: u64) needs { marrow.WorldRead, marrow.Net } {
+    let epoch = marrow.WorldRead.world_identity().world_epoch
+    if d.epoch != epoch {
+        d = empty_display_client()
+        d.epoch = epoch
+    }
+    let .Some((p, _, _)) = marrow.WorldRead.player_pose(marrow.LOCAL_PLAYER_ID) else { return }
+    let center = display_center(marrow.WorldRead.player_dim(marrow.LOCAL_PLAYER_ID), p)
+    update_machine_area(mut d, center)
+    if d.reported == d.area || now < d.next { return }
+    let .Some(area) = d.area else { return }
+    if d.reported.is_none() && area.rows == [0u16; 9] { return }
+    let raw = write_view_area(area)
+    if marrow.Net.send_server(channel, raw) { d.reported = .Some(area) }
+    d.next = now + 4u64
+}
+
+priv fn sync_machine_views(mut st: TcLiveState, changed: bool) needs { marrow.WorldRead, marrow.Net } {
+    if st.save_blocked { return }
+    publish_machine_views(mut st.display_server, st.world, st.server_tick, st.net_ch, changed)
+}
