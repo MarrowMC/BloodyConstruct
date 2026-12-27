@@ -1,0 +1,57 @@
+namespace tinkersconstruct
+
+// A click and a scheduled redstone pulse have the same effect. A powered
+// faucet with a blocked outlet stays enabled until stopped or unpowered.
+@budget(max_heap_allocs: 0)
+priv fn activate_faucet(mut w: TcWorld, ni: u64) {
+    w.nodes[ni].pouring = !w.nodes[ni].pouring
+    w.nodes[ni].pour_fluid = 0u64
+    w.nodes[ni].faucet_wait = 0u8
+    w.revision += 1u64
+}
+
+@budget(max_heap_allocs: 0)
+priv fn faucet_result(mut w: TcWorld, ni: u64, fluid: u64) {
+    let enabled = fluid != 0u64 || w.nodes[ni].last_powered
+    if w.nodes[ni].pouring != enabled || w.nodes[ni].pour_fluid != fluid {
+        w.nodes[ni].pouring = enabled
+        w.nodes[ni].pour_fluid = fluid
+        w.revision += 1u64
+    }
+    if enabled && fluid == 0u64 { w.nodes[ni].faucet_wait = 4u8 }
+}
+
+// The host runs this gate before either the local or PortBus transfer. A
+// paused faucet does not advance its redstone delay or inspect any fluid.
+priv fn prepare_faucet(mut w: TcWorld, ni: u64) needs { marrow.WorldRead } {
+    if w.nodes[ni].faucet_wait > 0u8 {
+        w.nodes[ni].faucet_wait -= 1u8
+        if w.nodes[ni].faucet_wait > 0u8 { return }
+    }
+    let pos = w.nodes[ni].pos
+    let src = pos.step(dir_opposite(w.nodes[ni].facing))
+    if !mining_loaded(pos) || (((src.x >> 4i32) != (pos.x >> 4i32) || (src.z >> 4i32) != (pos.z >> 4i32)) && !mining_loaded(src)) {
+        w.nodes[ni].faucet_wait = 20u8
+        return
+    }
+    if pulse_ready(mut w, ni) { activate_faucet(mut w, ni) }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn tick_faucet(mut w: TcWorld, cat: TcCatalog, ni: u64) {
+    if !w.nodes[ni].pouring || w.nodes[ni].faucet_wait > 0u8 { return }
+    let pos = w.nodes[ni].pos
+    let src = pos.step(dir_opposite(w.nodes[ni].facing))
+    let dst = pos.step(0u8)
+    // The host handles a missing local endpoint through PortBus.
+    let .Some(ti) = w.find(dst) else { return }
+    if w.find(src).is_none() { return }
+    let avail = world_fluid_drain(mut w, src, 0u64, FAUCET_MB_PER_TICK, true)
+    let grade = pour_quality(w, src)
+    let put = fill_from_source(mut w, cat, dst, avail.fluid_hash, avail.amount, false, grade)
+    if put > 0i64 {
+        let _ = world_fluid_drain(mut w, src, avail.fluid_hash, put, false)
+        defer_channel_input(mut w, ni, ti, put)
+    }
+    faucet_result(mut w, ni, if put > 0i64 { avail.fluid_hash } else { 0u64 })
+}

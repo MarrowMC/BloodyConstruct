@@ -1,0 +1,162 @@
+namespace tinkersconstruct
+
+test "Faucet controls save a two tick pulse, wait for loaded chunks and retry a blocked local outlet" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    marrow.sim_set_chunk_loaded(sim, 0i32, 0i32, 0i32, true)
+    let cat = TcCatalog.build()
+    let at = BlockCoord.new(0i32, 5i32, 64i32, 15i32)
+    let iron = tc_hash("molten_iron")
+    let setup = TcWorld.new()
+    let fi = setup.put(TcNode.new(at, tc_hash("seared_faucet"), .Faucet, 2u8, 0i64, false, false))
+    let src = setup.put(TcNode.new(at.step(3u8), tc_hash("seared_fuel_tank"), .Tank, 2u8, CAP_FUEL_TANK, false, true))
+    let dst = setup.put(TcNode.new(at.step(0u8), tc_hash("seared_fuel_tank"), .Tank, 2u8, 10i64, false, true))
+    assert setup.nodes[src].tank.fill(iron, 80i64, false) == 80i64
+    provide { marrow.SimHost(sim) } {
+        marrow.WorldWrite.redstone_set(at.dim, at.x, at.y, at.z, 15u8)
+        tank_power(mut setup, fi)
+        assert setup.nodes[fi].pulse_ticks == 2u8
+        prepare_faucet(mut setup, fi)
+        assert setup.nodes[fi].pulse_ticks == 2u8 && setup.nodes[fi].faucet_wait > 0u8
+        marrow.sim_set_chunk_loaded(sim, 0i32, 0i32, 1i32, true)
+        let i = 0u64
+        while i < 20u64 { prepare_faucet(mut setup, fi); i += 1u64 }
+        assert setup.nodes[fi].pulse_ticks == 1u8 && !setup.nodes[fi].pouring
+        let saved = encode_world_save(setup, Vec.new<(u32, Vec<u8>)>())
+        let .Some(decoded) = decode_world_save(saved.view_of()) else { assert false; return }
+        let w = decoded.world
+        tank_power(mut w, fi)
+        assert w.nodes[fi].pulse_ticks == 1u8
+        prepare_faucet(mut w, fi)
+        tick_faucet(mut w, cat, fi)
+        assert w.nodes[fi].pouring && w.nodes[dst].tank.amount_of(iron) == 10i64
+        prepare_faucet(mut w, fi)
+        tick_faucet(mut w, cat, fi)
+        assert w.nodes[fi].pouring && w.nodes[fi].pour_fluid == 0u64
+        assert w.nodes[src].tank.total_mb() == 70i64
+        assert w.nodes[dst].tank.drain(iron, 10i64, false).amount == 10i64
+        let paused = w.revision
+        i = 0u64
+        while i < 3u64 {
+            prepare_faucet(mut w, fi)
+            tick_faucet(mut w, cat, fi)
+            i += 1u64
+        }
+        assert w.revision == paused && w.nodes[dst].tank.total_mb() == 0i64
+        prepare_faucet(mut w, fi)
+        tick_faucet(mut w, cat, fi)
+        assert w.nodes[dst].tank.amount_of(iron) == 10i64 && w.nodes[src].tank.total_mb() == 60i64
+        prepare_faucet(mut w, fi)
+        tick_faucet(mut w, cat, fi)
+        marrow.WorldWrite.redstone_set(at.dim, at.x, at.y, at.z, 0u8)
+        tank_power(mut w, fi)
+        assert !w.nodes[fi].pouring && !w.nodes[fi].last_powered
+    }
+}
+
+test "Faucet controls retain a powered external request and honor a manual stop under a held signal" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    marrow.sim_set_chunk_loaded(sim, 0i32, 0i32, 0i32, true)
+    let cat = TcCatalog.build()
+    let at = BlockCoord.new(0i32, 4i32, 65i32, 4i32)
+    let key = marrow.port_endpoint_key(0i32, at.x, 64i32, at.z, 1u8, marrow.PORT_DOMAIN_FLUID)
+    let w = TcWorld.new()
+    let water = full_hash("minecraft:water")
+    let fi = w.put(TcNode.new(at, tc_hash("scorched_faucet"), .Faucet, 2u8, 0i64, true, false))
+    let si = w.put(TcNode.new(at.step(3u8), tc_hash("seared_fuel_tank"), .Tank, 2u8, CAP_FUEL_TANK, false, true))
+    assert w.nodes[si].tank.fill(water, 100i64, false) == 100i64
+    provide { marrow.SimHost(sim) } {
+        marrow.WorldWrite.redstone_set(at.dim, at.x, at.y, at.z, 15u8)
+        tank_power(mut w, fi)
+        prepare_faucet(mut w, fi)
+        prepare_faucet(mut w, fi)
+        tick_faucets_portbus(mut w, cat)
+        assert w.nodes[fi].pouring && w.nodes[si].tank.total_mb() == 100i64
+        assert marrow.sim_port_register_full(sim, key, 2u16, marrow.PORT_ACCESS_INSERT, water, 0u32, 0i64, 8i64, 0u32)
+        let i = 0u64
+        while i < 4u64 { prepare_faucet(mut w, fi); tick_faucets_portbus(mut w, cat); i += 1u64 }
+        let .Some(port) = marrow.sim_port_get(sim, key) else { assert false; return }
+        assert port.amount == 8i64 && w.nodes[si].tank.total_mb() == 92i64
+        activate_faucet(mut w, fi)
+        tank_power(mut w, fi)
+        assert !w.nodes[fi].pouring && w.nodes[fi].pulse_ticks == 0u8
+    }
+}
+
+test "Faucet controls switch the lower channel outlet on signal changes without changing side outputs" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let p = BlockCoord.new(0i32, 4i32, 65i32, 4i32)
+    let w = TcWorld.new()
+    let ci = w.put(channel_at(p))
+    w.nodes[ci].ch_sides[0u64] = CHANNEL_OUT
+    provide { marrow.SimHost(sim) } {
+        marrow.WorldWrite.redstone_set(p.dim, p.x, p.y, p.z, 15u8)
+        tank_power(mut w, ci)
+        assert !w.nodes[ci].ch_down
+        let _ = w.put(TcNode.new(p.step(0u8), tc_hash("seared_fuel_tank"), .Tank, 2u8, CAP_FUEL_TANK, false, true))
+        marrow.WorldWrite.redstone_set(p.dim, p.x, p.y, p.z, 0u8)
+        tank_power(mut w, ci)
+        marrow.WorldWrite.redstone_set(p.dim, p.x, p.y, p.z, 15u8)
+        tank_power(mut w, ci)
+        assert w.nodes[ci].ch_down && w.nodes[ci].ch_sides[0u64] == CHANNEL_OUT
+        let raw = encode_world_save(w, Vec.new<(u32, Vec<u8>)>())
+        let .Some(restored) = decode_world_save(raw.view_of()) else { assert false; return }
+        marrow.WorldWrite.redstone_set(p.dim, p.x, p.y, p.z, 0u8)
+        tank_power(mut restored.world, ci)
+        assert !restored.world.nodes[ci].ch_down && restored.world.nodes[ci].ch_sides[0u64] == CHANNEL_OUT
+    }
+}
+
+test "Faucet controls carry a vessel grade through two local channels, reload and an entire pick head" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    provide { marrow.SimHost(sim) } {
+        let cat = TcCatalog.build()
+        let cfg = TcConfig.defaults()
+        let w = TcWorld.new()
+        let p = BlockCoord.new(0i32, 4i32, 66i32, 4i32)
+        let iron = tc_hash("molten_iron")
+        let vessel = TcNode.new(p.step(3u8), tc_hash("smeltery_controller"), .Smeltery, 2u8, 4000i64, false, false)
+        vessel.in_structure = true
+        vessel.shape.dirty = false
+        vessel.shape.quality = 2u8
+        assert vessel.tank.fill(iron, 180i64, false) == 180i64
+        let vi = w.put(move vessel)
+        let _ = fixture_faucet(mut w, p)
+        let inlet = p.step(0u8)
+        let outlet = inlet.step(5u8)
+        let ci = w.put(channel_at(inlet))
+        let co = w.put(channel_at(outlet))
+        pair_channel(mut w, ci, 5u8, CHANNEL_OUT)
+        w.nodes[co].ch_down = true
+        let table = TcNode.new(outlet.step(0u8), tc_hash("seared_table"), .CastingTable, 2u8, 0i64, false, false)
+        table.items[0u64] = TcStack.new(tc_hash("pick_head_cast"), 0u32, 1u16, 1i32)
+        let ti = w.put(move table)
+        let _ = tick_smeltery_world(mut w, cat, cfg, 1u64)
+        assert w.nodes[ci].tank.total_mb() == 10i64 && w.nodes[ci].pour_grade == 2u8
+        let raw = encode_world_save(w, Vec.new<(u32, Vec<u8>)>())
+        let .Some(restored) = decode_world_save(raw.view_of()) else { assert false; return }
+        assert restored.world.nodes[ci].pour_grade == 2u8
+        assert fill_from_source(mut restored.world, cat, inlet, iron, 10i64, true, 0u8) == 10i64
+        assert restored.world.nodes[ci].pour_grade == 2u8
+        // The live host rebuilds the enclosure and its lining grade on load.
+        restored.world.nodes[vi].shape.quality = 2u8
+        restored.world.nodes[vi].shape.dirty = false
+        let tick = 2u64
+        while tick <= 400u64 && restored.world.nodes[ti].items[1u64].is_empty() {
+            let events = tick_smeltery_world(mut restored.world, cat, cfg, tick)
+            if events.has_pending_meta { complete_casts(mut restored.world, cat, mut events) }
+            tick += 1u64
+        }
+        let part = restored.world.nodes[ti].items[1u64]
+        let .Some(pi) = cat.part_by_hash.lookup(part.item_hash) else { assert false; return }
+        let (_, grade) = part_details(cat, pi, part.meta_id)
+        assert part.item_hash == tc_hash("pick_head") && grade == 2u8
+        assert restored.world.nodes[ci].pour_grade == 0u8 && restored.world.nodes[co].pour_grade == 0u8
+        assert fill_from_source(mut restored.world, cat, inlet, iron, 10i64, false, 2u8) == 10i64
+        assert world_fluid_fill(mut restored.world, cat, inlet, iron, 1i64, false) == 1i64
+        assert restored.world.nodes[ci].pour_grade == 0u8
+    }
+}
