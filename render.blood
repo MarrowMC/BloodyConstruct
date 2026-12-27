@@ -333,21 +333,6 @@ priv fn push_port_windows(mut batch: TcVfxBatch, cam: marrow.CameraPose, f: Flui
     }
 }
 
-priv fn render_vessel_port(mut rc: TcRenderCache, cat: TcCatalog, cam: marrow.CameraPose, tick: u64, w: TcWorld, ni: u64)
-    needs { marrow.Assets, marrow.Data, marrow.Gpu } {
-    let .Some(owner) = port_controller(w, ni) else { return }
-    if w.nodes[owner].shape.dirty { return }
-    let fluid = if w.nodes[ni].kind == .Duct { w.nodes[ni].filter_fluid } else { w.nodes[owner].tank.bottom().fluid_hash }
-    if fluid == 0u64 { return }
-    let f = fluid_frame(mut rc, cat, tick, fluid)
-    let back = dir_opposite(w.nodes[ni].facing)
-    if f.slot is .Some(si) {
-        push_port_windows(mut rc.fluid_batches[si], cam, f, w.nodes[ni].pos, back)
-    } else {
-        push_port_windows(mut rc.white_batch, cam, f, w.nodes[ni].pos, back)
-    }
-}
-
 priv fn push_world_item(mut out: Vec<marrow.WorldItemInstance>, st: TcStack, x: f64, y: f64, z: f64, scale: f32, flat: bool, fullbright: bool) {
     // Flat = rotated -90 deg around X axis: quat = [-sin(pi/4), 0, 0, cos(pi/4)]
     let q: [f32; 4] = if flat { [-0.70710678f32, 0.0f32, 0.0f32, 0.70710678f32] } else { [0.0f32, 0.0f32, 0.0f32, 1.0f32] }
@@ -374,39 +359,41 @@ priv fn push_item_pose(
 }
 
 // The model has four five-pixel pillars and a six-pixel central opening.
-priv fn render_proxy_tank(
-    mut rc: TcRenderCache, cat: TcCatalog, cam: marrow.CameraPose, tick: u64, n: TcNode, items: bool,
-) needs { marrow.Assets, marrow.Data, marrow.Gpu } {
-    if !valid_proxy(n) || n.items[0u64].is_empty() { return }
+priv fn render_proxy_item(mut out: Vec<marrow.WorldItemInstance>, cat: TcCatalog, n: TcNode) -> bool {
+    if !valid_proxy(n) || n.items[0u64].is_empty() || out.len() >= RND_MAX_ITEMS { return false }
     let x = n.pos.x.to_f64()
     let y = n.pos.y.to_f64()
     let z = n.pos.z.to_f64()
     let mounted = n.items[0u64]
-    let visible = items && rc.items.len() < RND_MAX_ITEMS
-    let shell = visible && cat.container_fills.contains(mounted.item_hash)
+    let shell = cat.container_fills.contains(mounted.item_hash)
     let scale = 0.375f32
     let center_y = y + 9.5f64 / 16.0f64
-    if visible {
-        // The item front points south. Legacy non-horizontal placements face north.
-        let half = 0.70710678f32
-        let facing: [f32; 4] = match n.facing {
-            3u8 => [0.0f32, 0.0f32, 0.0f32, 1.0f32],
-            4u8 => [0.0f32, -half, 0.0f32, half],
-            5u8 => [0.0f32, half, 0.0f32, half],
-            _ => [0.0f32, 1.0f32, 0.0f32, 0.0f32],
-        }
-        // Containers remember the fluid at installation. Render their shell
-        // and the live volume separately. Tools retain their material layers.
-        let display = mounted
-        if shell { display.meta_id = 0u32 }
-        push_item_pose(mut rc.items, display, [x + 0.5f64, center_y, z + 0.5f64], scale, marrow.ITEM_DISPLAY_NONE, facing, false)
+    // The item front points south. Legacy non-horizontal placements face north.
+    let half = 0.70710678f32
+    let facing: [f32; 4] = match n.facing {
+        3u8 => [0.0f32, 0.0f32, 0.0f32, 1.0f32],
+        4u8 => [0.0f32, -half, 0.0f32, half],
+        5u8 => [0.0f32, half, 0.0f32, half],
+        _ => [0.0f32, 1.0f32, 0.0f32, 0.0f32],
     }
-    let fluid = n.tank.bottom()
-    if fluid.is_empty() { return }
+    // Containers remember the fluid at installation. Render their shell
+    // and the live volume separately. Tools retain their material layers.
+    let display = mounted
+    if shell { display.meta_id = 0u32 }
+    push_item_pose(mut out, display, [x + 0.5f64, center_y, z + 0.5f64], scale, marrow.ITEM_DISPLAY_NONE, facing, false)
+    shell && mounted.item_hash != tc_hash("copper_can")
+}
+
+priv fn render_proxy_fluid(
+    mut rc: TcRenderCache, cat: TcCatalog, cam: marrow.CameraPose, tick: u64, pos: BlockCoord,
+    fluid: u64, fill: f64, shell: bool, lantern: bool,
+) needs { marrow.Assets, marrow.Data, marrow.Gpu } {
+    let x = pos.x.to_f64()
+    let y = pos.y.to_f64()
+    let z = pos.z.to_f64()
     // The side windows run from pixel 4 to 15. Keep the fluid behind both
     // faces of the cutout shell, whose inner skin sits 0.1 pixels in.
-    let fill = std.num.min(fluid.amount, n.tank.capacity).to_f64() / n.tank.capacity.to_f64()
-    let gas = if cat.fluid_by_hash.lookup(fluid.fluid_hash) is .Some(fi) {
+    let gas = if cat.fluid_by_hash.lookup(fluid) is .Some(fi) {
         cat.fluids[fi.to_u64()].density < 0i32 || (cat.fluids[fi.to_u64()].flags & 2u32) != 0u32
     } else { false }
     let height = fill * (11.0f64 / 16.0f64)
@@ -417,25 +404,88 @@ priv fn render_proxy_tank(
     let starts = [inset, 11.0f64 / 16.0f64 + inset]
     for dx in starts {
         for dz in starts {
-            emit_fluid_box(mut rc, cat, cam, tick, fluid.fluid_hash,
+            emit_fluid_box(mut rc, cat, cam, tick, fluid,
                 x + dx, floor, z + dz, x + dx + width, top, z + dz + width,
                 240u8, true, gas, true)
         }
     }
-    if shell && mounted.item_hash != tc_hash("copper_can") {
+    if shell {
         // Use the same local bounds and minimum fill as the fluid_tank item
         // models. The lantern has a smaller reservoir below its handle.
-        let lantern = n.tank.capacity == CAP_LANTERN
-        let pixel = scale.to_f64() / 16.0f64
+        let center_y = y + 9.5f64 / 16.0f64
+        let pixel = 0.375f64 / 16.0f64
         let radius = (if lantern { 2.95f64 } else { 7.92f64 }) * pixel
         let low = center_y - (if lantern { 7.0f64 } else { 7.92f64 }) * pixel
         let span = (if lantern { 5.0f64 } else { 15.84f64 }) * pixel
         let level = std.num.max(0.5f64 * pixel, span * fill)
         let bottom = if gas { low + span - level } else { low }
-        emit_fluid_box(mut rc, cat, cam, tick, fluid.fluid_hash,
+        emit_fluid_box(mut rc, cat, cam, tick, fluid,
             x + 0.5f64 - radius, bottom, z + 0.5f64 - radius,
             x + 0.5f64 + radius, bottom + level, z + 0.5f64 + radius,
             240u8, true, true, true)
+    }
+}
+
+priv fn render_machine_fluid(
+    mut rc: TcRenderCache, cat: TcCatalog, cam: marrow.CameraPose, tick: u64,
+    pos: BlockCoord, kind: NodeKind, view: VisibleFluid, shell: bool,
+) needs { marrow.Assets, marrow.Data, marrow.Gpu } {
+    let bx = pos.x.to_f64()
+    let by = pos.y.to_f64()
+    let bz = pos.z.to_f64()
+    let fluid = view.fluid
+    let fill = view.level.to_f64() / 32768.0f64
+    if kind == .Drain || kind == .Duct {
+        let f = fluid_frame(mut rc, cat, tick, fluid)
+        let back = dir_opposite(view.facing)
+        if f.slot is .Some(si) {
+            push_port_windows(mut rc.fluid_batches[si], cam, f, pos, back)
+        } else {
+            push_port_windows(mut rc.white_batch, cam, f, pos, back)
+        }
+    } else if kind == .ProxyTank {
+        render_proxy_fluid(mut rc, cat, cam, tick, pos, fluid, fill, shell, view.detail == 1u8)
+    } else if kind == .Tank || kind == .CastingTank {
+        let frac = std.num.max(0.04f64, fill)
+        if view.detail == 1u8 {
+            emit_fluid_box(mut rc, cat, cam, tick, fluid, bx + 0.34f64, by + 0.08f64, bz + 0.34f64, bx + 0.66f64, by + 0.08f64 + frac * 0.38f64, bz + 0.66f64, 240u8, true, true, true)
+        } else {
+            emit_fluid_box(mut rc, cat, cam, tick, fluid, bx + 0.02f64, by + 0.02f64, bz + 0.02f64, bx + 0.98f64, by + 0.02f64 + frac * 0.94f64, bz + 0.98f64, 240u8, true, true, true)
+        }
+    } else if kind == .Melter || kind == .Alloyer {
+        let frac = std.num.max(0.06f64, fill)
+        emit_fluid_box(mut rc, cat, cam, tick, fluid, bx + 0.14f64, by + 0.14f64, bz + 0.14f64, bx + 0.86f64, by + 0.14f64 + frac * 0.72f64, bz + 0.86f64, 245u8, true, true, true)
+    } else if kind == .Faucet {
+        let fac = view.facing
+        // The horizontal spout and the stream meet above the receiver.
+        let (sx0, sz0, sx1, sz1): (f64, f64, f64, f64) = match fac {
+            2u8 => (0.375f64, 0.50f64, 0.625f64, 1.00f64), // facing north, attached south
+            3u8 => (0.375f64, 0.00f64, 0.625f64, 0.50f64), // facing south, attached north
+            4u8 => (0.50f64, 0.375f64, 1.00f64, 0.625f64), // facing west, attached east
+            5u8 => (0.00f64, 0.375f64, 0.50f64, 0.625f64), // facing east, attached west
+            _   => (0.375f64, 0.375f64, 0.625f64, 0.625f64),
+        }
+        emit_fluid_box(mut rc, cat, cam, tick, fluid, bx + sx0, by + 0.375f64, bz + sz0, bx + sx1, by + 0.56f64, bz + sz1, 250u8, true, true, true)
+        let drop_y = by - view.detail.to_f64() / 100.0f64
+        let (vx0, vz0, vx1, vz1): (f64, f64, f64, f64) = match fac {
+            2u8 => (0.40f64, 0.44f64, 0.60f64, 0.64f64),
+            3u8 => (0.40f64, 0.36f64, 0.60f64, 0.56f64),
+            4u8 => (0.44f64, 0.40f64, 0.64f64, 0.60f64),
+            5u8 => (0.36f64, 0.40f64, 0.56f64, 0.60f64),
+            _   => (0.40f64, 0.40f64, 0.60f64, 0.60f64),
+        }
+        emit_fluid_box(mut rc, cat, cam, tick, fluid, bx + vx0, drop_y, bz + vz0, bx + vx1, by + 0.56f64, bz + vz1, 250u8, true, true, true)
+    } else if kind == .Channel {
+        emit_fluid_box(mut rc, cat, cam, tick, fluid, bx + 0.25f64, by + 0.32f64, bz + 0.25f64, bx + 0.75f64, by + 0.48f64, bz + 0.75f64, 240u8, true, true, true)
+        if view.detail == 1u8 {
+            emit_fluid_box(mut rc, cat, cam, tick, fluid, bx + 0.40f64, by - 0.10f64, bz + 0.40f64, bx + 0.60f64, by + 0.32f64, bz + 0.60f64, 240u8, false, true, true)
+        }
+    } else if kind == .CastingTable {
+        let frac = std.num.max(0.15f64, fill)
+        emit_fluid_box(mut rc, cat, cam, tick, fluid, bx + 0.07f64, by + 0.938f64, bz + 0.07f64, bx + 0.93f64, by + 0.938f64 + frac * 0.058f64, bz + 0.93f64, view.detail, true, false, true)
+    } else if kind == .CastingBasin {
+        let frac = std.num.max(0.08f64, fill)
+        emit_fluid_box(mut rc, cat, cam, tick, fluid, bx + 0.13f64, by + 0.255f64, bz + 0.13f64, bx + 0.87f64, by + 0.255f64 + frac * 0.70f64, bz + 0.87f64, view.detail, true, false, true)
     }
 }
 
@@ -583,125 +633,33 @@ pub fn render_tc_world(
             let dz: f64 = bz + 0.5f64 - cam.z
             if dx*dx + dy*dy + dz*dz <= RND_MAX_DIST_SQ {
                 let k: NodeKind = w.nodes[ni].kind
+                let shell = k == .ProxyTank && cfg.render_world_items && render_proxy_item(mut rc.items, cat, w.nodes[ni])
+                if machine_fluid(w, ni) is .Some(view) {
+                    render_machine_fluid(mut rc, cat, cam, tick, pos, k, view, shell)
+                }
                 if vessel_controller(k) {
                     if w.nodes[ni].in_structure {
                         render_vessel(mut rc, cat, cam, tick, w.nodes[ni], cfg.render_world_items)
                     }
-                } else if k == .Drain || k == .Duct {
-                    render_vessel_port(mut rc, cat, cam, tick, w, ni)
-                } else if k == .ProxyTank {
-                    render_proxy_tank(mut rc, cat, cam, tick, w.nodes[ni], cfg.render_world_items)
-                } else if k == .Tank || k == .CastingTank {
-                    if k == .CastingTank && cfg.render_world_items && w.nodes[ni].items.len() == 2u64 {
-                        let slot = if w.nodes[ni].items[1u64].is_empty() { 0u64 } else { 1u64 }
-                        push_world_item(mut rc.items, w.nodes[ni].items[slot], bx + 0.5f64, by + 1.02f64, bz + 0.5f64, 0.56f32, true, false)
+                } else if k == .CastingTank && cfg.render_world_items && w.nodes[ni].items.len() == 2u64 {
+                    let slot = if w.nodes[ni].items[1u64].is_empty() { 0u64 } else { 1u64 }
+                    push_world_item(mut rc.items, w.nodes[ni].items[slot], bx + 0.5f64, by + 1.02f64, bz + 0.5f64, 0.56f32, true, false)
+                } else if k == .Melter && cfg.render_world_items {
+                    let s: u64 = 0u64
+                    while s < w.nodes[ni].items.len() && s < 3u64 {
+                        let it: TcStack = w.nodes[ni].items[s]
+                        if !it.is_empty() {
+                            let ox: f64 = 0.28f64 + s.to_f64() * 0.22f64
+                            push_world_item(mut rc.items, it, bx + ox, by + 0.55f64, bz + 0.5f64, 0.35f32, false, w.nodes[ni].active)
+                        }
+                        s += 1u64
                     }
-                    let bot: FluidStack = w.nodes[ni].tank.bottom()
-                    let cap: i64 = w.nodes[ni].tank.capacity
-                    if !bot.is_empty() && cap > 0i64 {
-                        let frac: f64 = std.num.clamp(bot.amount.to_f64() / cap.to_f64(), 0.04f64, 1.0f64)
-                        let is_lan: bool = cap == CAP_LANTERN
-                        if is_lan {
-                            emit_fluid_box(mut rc, cat, cam, tick, bot.fluid_hash, bx + 0.34f64, by + 0.08f64, bz + 0.34f64, bx + 0.66f64, by + 0.08f64 + frac * 0.38f64, bz + 0.66f64, 240u8, true, true, true)
-                        } else {
-                            emit_fluid_box(mut rc, cat, cam, tick, bot.fluid_hash, bx + 0.02f64, by + 0.02f64, bz + 0.02f64, bx + 0.98f64, by + 0.02f64 + frac * 0.94f64, bz + 0.98f64, 240u8, true, true, true)
-                        }
-                    }
-                } else if k == .Melter || k == .Alloyer {
-                    let bot: FluidStack = w.nodes[ni].tank.bottom()
-                    let cap: i64 = w.nodes[ni].tank.capacity
-                    if !bot.is_empty() && cap > 0i64 {
-                        let frac: f64 = std.num.clamp(bot.amount.to_f64() / cap.to_f64(), 0.06f64, 1.0f64)
-                        emit_fluid_box(mut rc, cat, cam, tick, bot.fluid_hash, bx + 0.14f64, by + 0.14f64, bz + 0.14f64, bx + 0.86f64, by + 0.14f64 + frac * 0.72f64, bz + 0.86f64, 245u8, true, true, true)
-                    }
-                    if k == .Melter && cfg.render_world_items {
-                        let s: u64 = 0u64
-                        while s < w.nodes[ni].items.len() && s < 3u64 {
-                            let it: TcStack = w.nodes[ni].items[s]
-                            if !it.is_empty() {
-                                let ox: f64 = 0.28f64 + s.to_f64() * 0.22f64
-                                push_world_item(mut rc.items, it, bx + ox, by + 0.55f64, bz + 0.5f64, 0.35f32, false, w.nodes[ni].active)
-                            }
-                            s += 1u64
-                        }
-                    }
-                } else if k == .Faucet {
-                    if faucet_running(w.nodes[ni]) && w.nodes[ni].pour_fluid != 0u64 {
-                        let fh: u64 = w.nodes[ni].pour_fluid
-                        let fac: u8 = w.nodes[ni].facing
-                        // Horizontal spout ribbon from back wall to center + vertical pouring stream down into block below!
-                        let (sx0, sz0, sx1, sz1): (f64, f64, f64, f64) = match fac {
-                            2u8 => (0.375f64, 0.50f64, 0.625f64, 1.00f64), // facing north, attached south
-                            3u8 => (0.375f64, 0.00f64, 0.625f64, 0.50f64), // facing south, attached north
-                            4u8 => (0.50f64, 0.375f64, 1.00f64, 0.625f64), // facing west, attached east
-                            5u8 => (0.00f64, 0.375f64, 0.50f64, 0.625f64), // facing east, attached west
-                            _   => (0.375f64, 0.375f64, 0.625f64, 0.625f64),
-                        }
-                        emit_fluid_box(mut rc, cat, cam, tick, fh, bx + sx0, by + 0.375f64, bz + sz0, bx + sx1, by + 0.56f64, bz + sz1, 250u8, true, true, true)
-                        // Determine stream bottom Y from block below (table=by-0.06, basin=by-0.75, tank=by-0.95)
-                        let below: BlockCoord = pos.offset(0i32, -1i32, 0i32)
-                        let drop_y: f64 = match w.find(below) {
-                            .Some(bi2) => match w.nodes[bi2].kind {
-                                .CastingTable => by - 0.05f64,
-                                .CastingBasin => by - 0.72f64,
-                                .Channel => by - 0.62f64,
-                                _ => by - 0.85f64,
-                            },
-                            .None => by - 0.05f64,
-                        }
-                        let (vx0, vz0, vx1, vz1): (f64, f64, f64, f64) = match fac {
-                            2u8 => (0.40f64, 0.44f64, 0.60f64, 0.64f64),
-                            3u8 => (0.40f64, 0.36f64, 0.60f64, 0.56f64),
-                            4u8 => (0.44f64, 0.40f64, 0.64f64, 0.60f64),
-                            5u8 => (0.36f64, 0.40f64, 0.56f64, 0.60f64),
-                            _   => (0.40f64, 0.40f64, 0.60f64, 0.60f64),
-                        }
-                        emit_fluid_box(mut rc, cat, cam, tick, fh, bx + vx0, drop_y, bz + vz0, bx + vx1, by + 0.56f64, bz + vz1, 250u8, true, true, true)
-                    }
-                } else if k == .Channel {
-                    let bot: FluidStack = w.nodes[ni].tank.bottom()
-                    if !bot.is_empty() {
-                        emit_fluid_box(mut rc, cat, cam, tick, bot.fluid_hash, bx + 0.25f64, by + 0.32f64, bz + 0.25f64, bx + 0.75f64, by + 0.48f64, bz + 0.75f64, 240u8, true, true, true)
-                        if w.nodes[ni].ch_down {
-                            emit_fluid_box(mut rc, cat, cam, tick, bot.fluid_hash, bx + 0.40f64, by - 0.10f64, bz + 0.40f64, bx + 0.60f64, by + 0.32f64, bz + 0.60f64, 240u8, false, true, true)
-                        }
-                    }
-                } else if k == .CastingTable {
-                    if cfg.render_world_items && w.nodes[ni].items.len() >= 2u64 {
-                        if !w.nodes[ni].items[0u64].is_empty() {
-                            push_world_item(mut rc.items, w.nodes[ni].items[0u64], bx + 0.5f64, by + 0.955f64, bz + 0.5f64, 0.82f32, true, false)
-                        }
-                        if !w.nodes[ni].items[1u64].is_empty() {
-                            push_world_item(mut rc.items, w.nodes[ni].items[1u64], bx + 0.5f64, by + 0.985f64, bz + 0.5f64, 0.78f32, true, false)
-                        }
-                    }
-                    let bot: FluidStack = w.nodes[ni].tank.bottom()
-                    let cj: CastJob = w.nodes[ni].cast
-                    if !bot.is_empty() && cj.target_mb > 0i64 {
-                        let frac: f64 = std.num.clamp(bot.amount.to_f64() / cj.target_mb.to_f64(), 0.15f64, 1.0f64)
-                        let fade: u8 = if cj.cool_total > 0i32 && cj.cool_ticks > 0i32 {
-                            let rem: i32 = std.num.max(60i32, 245i32 - (cj.cool_ticks * 160i32) / cj.cool_total)
-                            rem.to_u8()
-                        } else { 245u8 }
-                        emit_fluid_box(mut rc, cat, cam, tick, bot.fluid_hash, bx + 0.07f64, by + 0.938f64, bz + 0.07f64, bx + 0.93f64, by + 0.938f64 + frac * 0.058f64, bz + 0.93f64, fade, true, false, true)
-                    }
-                } else if k == .CastingBasin {
-                    if cfg.render_world_items && w.nodes[ni].items.len() >= 2u64 {
-                        if !w.nodes[ni].items[0u64].is_empty() {
-                            push_world_item(mut rc.items, w.nodes[ni].items[0u64], bx + 0.5f64, by + 0.62f64, bz + 0.5f64, 0.74f32, false, false)
-                        }
-                        if !w.nodes[ni].items[1u64].is_empty() {
-                            push_world_item(mut rc.items, w.nodes[ni].items[1u64], bx + 0.5f64, by + 0.62f64, bz + 0.5f64, 0.74f32, false, false)
-                        }
-                    }
-                    let bot: FluidStack = w.nodes[ni].tank.bottom()
-                    let cj: CastJob = w.nodes[ni].cast
-                    if !bot.is_empty() && cj.target_mb > 0i64 {
-                        let frac: f64 = std.num.clamp(bot.amount.to_f64() / cj.target_mb.to_f64(), 0.08f64, 1.0f64)
-                        let fade: u8 = if cj.cool_total > 0i32 && cj.cool_ticks > 0i32 {
-                            std.num.max(60i32, 245i32 - (cj.cool_ticks * 160i32) / cj.cool_total).to_u8()
-                        } else { 245u8 }
-                        emit_fluid_box(mut rc, cat, cam, tick, bot.fluid_hash, bx + 0.13f64, by + 0.255f64, bz + 0.13f64, bx + 0.87f64, by + 0.255f64 + frac * 0.70f64, bz + 0.87f64, fade, true, false, true)
+                } else if (k == .CastingTable || k == .CastingBasin) && cfg.render_world_items && w.nodes[ni].items.len() >= 2u64 {
+                    let table = k == .CastingTable
+                    for slot in [0u64, 1u64] {
+                        let y = if !table { 0.62f64 } else if slot == 0u64 { 0.955f64 } else { 0.985f64 }
+                        let scale = if !table { 0.74f32 } else if slot == 0u64 { 0.82f32 } else { 0.78f32 }
+                        push_world_item(mut rc.items, w.nodes[ni].items[slot], bx + 0.5f64, by + y, bz + 0.5f64, scale, table, false)
                     }
                 } else if (k == .DryingRack || k == .Skillet) && cfg.render_world_items {
                     push_kitchen_items(mut rc.items, w.nodes[ni], bx, by, bz)
