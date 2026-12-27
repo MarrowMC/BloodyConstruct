@@ -1,0 +1,166 @@
+namespace tinkersconstruct
+
+test "Autoforge opposes Frosty Soles on installation and material changes without disabling modern Frost Walker" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    marrow.sim_push_data_resource(sim, marrow.DATA_DOMAIN_SERVER, "atelier:bloodyconstruct/materials/cobalt.json",
+        "{\"id\":\"tconstruct:cobalt\",\"armor_traits\":{\"tconstruct:autoforge\":1}}")
+    provide { marrow.SimHost(sim) } {
+        let .Ok(cat) = load_material_catalog() else { assert false; return }
+        let .Some(ti) = cat.tool_by_hash.lookup(tc_hash("plate_boots")) else { assert false; return }
+        let .Some(iron) = cat.material_index("iron") else { assert false; return }
+        let td = ToolData.default_for(cat, ti)
+        td.mats[1u64] = td.mats[0u64]
+        assert tool_mod_level(cat, ti, td, cat.m_autoforge) == 2u8
+        let rules = TcConfig.defaults().progression
+        assert crystal_cost(cat, rules, ti, td, cat.m_frosty_soles).is_none()
+        assert crystal_cost(cat, rules, ti, td, cat.m_frost_walker).is_some()
+        let iron_boot = ToolData.clone_of(td)
+        iron_boot.mats[0u64] = iron
+        iron_boot.mats[1u64] = iron
+        assert crystal_cost(cat, rules, ti, iron_boot, cat.m_frosty_soles).is_some()
+        assert tool_add_mod(mut iron_boot, cat.m_frosty_soles, 1u8)
+        assert tool_add_mod(mut td, cat.m_frosty_soles, 1u8)
+        td.disabled_mask = 1u32
+        assert equipment_edit_error(cat, ti, iron_boot, td).is_some()
+        assert equipment_edit_error(cat, ti, td, iron_boot).is_none()
+    }
+}
+
+test "Autoforge samples present heat only once per second for active worn gear and preserves the prior item on refusal" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    light_fixture(sim)
+    provide { marrow.SimHost(sim) } {
+        let state = TcLiveState.new_boxed()
+        let sl = std.Box.view_of_mut<TcLiveState>(mut state)
+        sl[0u64].save_blocked = false
+        track_player(mut sl[0u64], 1u32)
+        let .Some(ti) = sl[0u64].cat.tool_by_hash.lookup(tc_hash("plate_helmet")) else { assert false; return }
+        let td = ToolData.default_for(sl[0u64].cat, ti)
+        assert tool_add_mod(mut td, sl[0u64].cat.m_autoforge, 2u8)
+        td.damage = 10i32
+        td.mark = MakerMark.flat(44u64)
+        armor_trait_slot(sl[0u64].cat, ti, td, 39u16)
+        armor_trait_slot(sl[0u64].cat, ti, td, 0u16)
+        let original = marrow.WorldRead.player_slot_get(1u32, 39u16)
+        let .Some(v) = marrow.WorldRead.player_vitals(1u32) else { assert false; return }
+        v.flags |= marrow.PLAYER_FLAG_IN_LAVA
+        marrow.sim_set_player_vitals(sim, 1u32, .Some(v))
+        sl[0u64].server_tick = 16u64
+        tick_inventory(mut sl[0u64], 0u64)
+        assert sl[0u64].players[0u64].deadline.next == 20u64
+        assert sl[0u64].players[0u64].deadline.slots == (1u64 << 39u32)
+        v.flags &= ~marrow.PLAYER_FLAG_IN_LAVA
+        marrow.sim_set_player_vitals(sim, 1u32, .Some(v))
+        sl[0u64].server_tick = 20u64
+        tick_passive_equipment(mut sl[0u64])
+        assert marrow.WorldRead.player_slot_get(1u32, 39u16) == original
+        let eid = marrow.player_entity(1u32)
+        let .Some(e) = marrow.WorldRead.entity_get(eid) else { assert false; return }
+        marrow.sim_set_entity_flags(sim, eid, e.flags | marrow.ENTITY_FLAG_ON_FIRE)
+        v.flags |= marrow.PLAYER_FLAG_IN_LAVA
+        marrow.sim_set_player_vitals(sim, 1u32, .Some(v))
+        sl[0u64].server_tick = 40u64
+        marrow.sim_set_faults(sim, marrow.SimFaultConfig.fail_next(marrow.SIM_FAULT_SET_PLAYER_SLOT, 1u16))
+        tick_passive_equipment(mut sl[0u64])
+        tick_passive_equipment(mut sl[0u64])
+        assert marrow.WorldRead.player_slot_get(1u32, 39u16) == original
+        sl[0u64].server_tick = 60u64
+        tick_passive_equipment(mut sl[0u64])
+        let heated = read_tool_meta(sl[0u64].cat, ti, marrow.WorldRead.player_slot_get(1u32, 39u16).aux_val.to_u32())
+        assert heated.damage == 7i32 && heated.mark == td.mark && heated.repairs == 0u16
+        v.flags &= ~marrow.PLAYER_FLAG_IN_LAVA
+        marrow.sim_set_player_vitals(sim, 1u32, .Some(v))
+        sl[0u64].server_tick = 80u64
+        tick_passive_equipment(mut sl[0u64])
+        marrow.sim_set_entity_flags(sim, eid, e.flags)
+        marrow.WorldWrite.set_block(0i32, 8i32, 64i32, 5i32, 761u32)
+        sl[0u64].server_tick = 100u64
+        tick_passive_equipment(mut sl[0u64])
+        let hot = read_tool_meta(sl[0u64].cat, ti, marrow.WorldRead.player_slot_get(1u32, 39u16).aux_val.to_u32())
+        assert hot.damage == 5i32 && marrow.WorldRead.player_slot_get(1u32, 0u16) == original
+        armor_trait_slot(sl[0u64].cat, ti, td, 39u16)
+        sl[0u64].server_tick = 120u64
+        tick_passive_equipment(mut sl[0u64])
+        assert marrow.WorldRead.player_slot_get(1u32, 39u16) == original
+    }
+}
+
+test "Autoforge avoids fire wear without canceling health damage or training a second time" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    let kiln = full_hash("field:kiln")
+    marrow.sim_add_tag(sim, damage_tag_key(full_hash("minecraft:is_fire")), resource.key_from_bits(kiln))
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        on_init()
+        defer reset_live_state()
+        let cat = TcCatalog.build()
+        let .Some(ti) = cat.tool_by_hash.lookup(tc_hash("plate_helmet")) else { assert false; return }
+        let td = ToolData.default_for(cat, ti)
+        assert tool_add_mod(mut td, cat.m_autoforge, 2u8)
+        armor_trait_slot(cat, ti, td, 39u16)
+        let hit = armor_hit()
+        let ci = marrow.combat_event_info_empty()
+        ci.damage_in = hit.damage
+        ci.target_id = hit.victim.bits
+        ci.weapon_hash = kiln
+        assert incoming_hit(sim, ci) == hit.damage && !marrow.sim_event_cancelled(sim)
+        hit.damage_type_hash = kiln
+        on_living_damaged(hit)
+        let first = read_tool_meta(cat, ti, marrow.WorldRead.player_slot_get(1u32, 39u16).aux_val.to_u32())
+        assert first.damage == 0i32 && first.xp == 1u32
+        hit.damage_type_hash = full_hash("minecraft:lava")
+        hit.flags = marrow.COMBAT_FLAG_IS_FIRE
+        on_living_damaged(hit)
+        let saved = read_tool_meta(cat, ti, marrow.WorldRead.player_slot_get(1u32, 39u16).aux_val.to_u32())
+        assert saved.damage == 0i32 && saved.xp == 2u32
+        on_living_damaged(armor_hit())
+        let worn = read_tool_meta(cat, ti, marrow.WorldRead.player_slot_get(1u32, 39u16).aux_val.to_u32())
+        assert worn.damage == 2i32 && worn.xp == 3u32
+    }
+}
+
+test "Baconlicious rolls once per committed worn piece after actual health loss" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        on_init()
+        defer reset_live_state()
+        let cat = TcCatalog.build()
+        let .Some(ti) = cat.tool_by_hash.lookup(tc_hash("plate_helmet")) else { assert false; return }
+        let td = ToolData.default_for(cat, ti)
+        assert tool_add_mod(mut td, cat.m_baconlicious, 2u8)
+        armor_trait_slot(cat, ti, td, 39u16)
+        armor_trait_slot(cat, ti, td, 0u16)
+        let hit = armor_hit()
+        hit.damage = 0.0f32
+        seed_contact(320u64, 0u64)
+        on_living_damaged(hit)
+        hit.damage = 8.0f32
+        marrow.sim_set_faults(sim, marrow.SimFaultConfig.fail_next(marrow.SIM_FAULT_SET_PLAYER_SLOT, 1u16))
+        on_living_damaged(hit)
+        assert marrow.sim_dropped_items_ex(sim).is_empty()
+        // Seed 320 starts with two successes at 2.5%. A second copy of
+        // the same trait on one piece must never spend the second roll.
+        seed_contact(320u64, 5u64)
+        on_living_damaged(hit)
+        let one = marrow.sim_dropped_items_ex(sim)
+        assert one.len() == 1u64 && one[0u64].stack.amount == 1i64 && one[0u64].stack.key.bits == tc_hash("bacon")
+        let .Some(bi) = cat.tool_by_hash.lookup(tc_hash("plate_boots")) else { assert false; return }
+        let foot = ToolData.default_for(cat, bi)
+        assert tool_add_mod(mut foot, cat.m_baconlicious, 1u8)
+        armor_trait_slot(cat, bi, foot, 36u16)
+        seed_contact(320u64, 5u64)
+        on_living_damaged(hit)
+        let two = marrow.sim_dropped_items_ex(sim)
+        assert two.len() == 2u64 && two[1u64].stack.amount == 2i64
+        seed_contact(0u64, 5u64)
+        on_living_damaged(hit)
+        assert marrow.sim_dropped_items_ex(sim).len() == 2u64
+    }
+}
