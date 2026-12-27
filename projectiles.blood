@@ -267,13 +267,37 @@ priv fn thrown_hit(mut st: TcLiveState, ev: marrow.ProjectileEvent, receipt: Thr
     damage
 }
 
+// An empty tank or a full hunger bar must not turn a failed use into a
+// thrown weapon. Check the bound action, independent of its current supply.
+priv fn quick_dagger(cat: TcCatalog, ti: u16, td: ToolData) -> bool {
+    let tool = cat.tools[ti.to_u64()]
+    if tool.behavior != "dagger" || !tool.charge_throw || tool.dash.direction != 0i32
+        || td.broken || td.unreadable || tool_has_missing_ids(td) { return false }
+    let cursor = trait_cursor()
+    while true {
+        let .Some(me) = next_trait(cat, ti, td, mut cursor) else { break }
+        if me.level == 0u8 || me.mod_idx.to_u64() >= cat.modifiers.len() { continue }
+        match cat.modifiers[me.mod_idx.to_u64()].id {
+            "parrying" | "throwing" | "spitting" | "slurping" | "bucketing" | "splashing"
+                | "tasty" | "savory" | "scrumptious" => return false,
+            "offhanded" => { if me.level >= 2u8 { return false } },
+            _ => {},
+        }
+    }
+    true
+}
+
 priv fn begin_tool_use(mut st: TcLiveState, ev: marrow.EventContext, ti: u16, slot: u16, held: TcStack)
-    -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    -> bool needs { marrow.WorldRead, marrow.WorldWrite, marrow.Data } {
     if st.save_blocked || ev.hand > 1u8 || (ev.hand == 0u8 && slot > 8u16) || held.count != 1i32
         || held.item_hash != ev.item_hash || held.meta_id != ev.meta_id || held.meta_id == META_INVALID
         || !current_hand(st, ev.player_id, slot, held) { return false }
     let td = read_tool_meta(st.cat, ti, held.meta_id)
-    if sling_ready(ev.player_id, held.item_hash).is_none() { return false }
+    let .Some(v) = sling_ready(ev.player_id, held.item_hash) else { return false }
+    if ev.hand == 0u8 && quick_dagger(st.cat, ti, td) {
+        if (v.flags & marrow.PLAYER_FLAG_USING_ITEM) != 0u32 { return false }
+        return throw_from(mut st, ev.player_id, slot, held, TcStack.empty(), held, v.game_mode == marrow.GAME_MODE_CREATIVE, 0u32, true)
+    }
     if spit_supply(st.cat, ti, td).is_some() { return start_draw(mut st, ev, .Spit) }
     if has_throwing(st.cat, ti, td) { return start_draw(mut st, ev, .Throw) }
     if has_guard(st.cat, ti, td) { return false }
@@ -317,29 +341,35 @@ priv fn accept_launch(mut st: TcLiveState, pid: u32, decay: u8, momentum: bool) 
 }
 
 priv fn thrown_spec(cat: TcCatalog, pid: u32, item: TcStack, creative: bool, elapsed: u32, dim: i32,
-    pp: marrow.Vec3d, yaw: f32, pitch: f32) -> Option<(marrow.ProjectileSpawnSpec, LaunchEffects)> needs { marrow.WorldRead, marrow.WorldWrite } {
+    pp: marrow.Vec3d, yaw: f32, pitch: f32, quick: bool = false) -> Option<(marrow.ProjectileSpawnSpec, LaunchEffects)> needs { marrow.WorldRead, marrow.WorldWrite } {
     let ih = item.item_hash
     let .Some(ti) = cat.tool_by_hash.lookup(ih) else { return .None }
     let family = cat.tools[ti.to_u64()].behavior
     let javelin = family == "javelin"
     let knife = family == "throwing_knife"
     let charged = cat.tools[ti.to_u64()].charge_throw
-    if charged {
+    if quick {
+        if !charged || family != "dagger" || elapsed != 0u32 { return .None }
+    } else if charged {
         if elapsed < MIN_THROW_TICKS { return .None }
     } else if !javelin && !knife && cat.tools[ti.to_u64()].thrown.is_none() { return .None }
     if knife && elapsed * 5u32 < KNIFE_WINDUP * 3u32 { return .None }
     let td = read_tool_meta(cat, ti, item.meta_id)
     if td.broken || td.unreadable || tool_has_missing_ids(td) { return .None }
-    if charged && !has_throwing(cat, ti, td) { return .None }
+    if charged && !quick && !has_throwing(cat, ti, td) { return .None }
     let ts = if charged { draw_stats(cat, ti, td, pid) } else { compute_tool_stats(cat, ti, td) }
     if !charged && !javelin && !knife { prepare_projectile(mut ts, pid) }
     let yr: f64 = yaw.to_f64() * 0.0174532925f64
-    let pr: f64 = pitch.to_f64() * 0.0174532925f64
+    let angle = if quick { std.num.max(-90.0f32, pitch - 20.0f32) } else { pitch }
+    let pr: f64 = angle.to_f64() * 0.0174532925f64
     let cp: f64 = std.f64.cos(pr)
     // An instant-use provider keeps its original release speed. A charged
     // tool uses the actual draw and the velocity supplied by its parts.
     let power = 0.0f64
-    let spd = if charged {
+    let spd = if quick {
+        power = 1.0f64
+        1.5f64
+    } else if charged {
         let ticks = throw_ticks(cat, ti, ts)
         let time = std.num.min(elapsed, ticks).to_f64() / ticks.to_f64()
         power = time * (time + 2.0f64) / 3.0f64
@@ -350,6 +380,11 @@ priv fn thrown_spec(cat: TcCatalog, pid: u32, item: TcStack, creative: bool, ela
     spec.entity_type_hash = if charged || javelin || knife { tc_hash("thrown_tool") } else { tc_hash("thrown_shuriken") }
     spec.owner_eid = marrow.player_entity(pid).bits
     spec.pos = marrow.Vec3d { x: pp.x, y: pp.y + 1.5f64, z: pp.z }
+    if quick {
+        spec.pos.x -= std.f64.cos(yr) * 0.16f64
+        spec.pos.y = pp.y + (marrow.WorldRead.player_eye_height(pid) ?? 1.62f32).to_f64() - 0.1f64
+        spec.pos.z -= std.f64.sin(yr) * 0.16f64
+    }
     spec.vel = marrow.Vec3d { x: -std.f64.sin(yr) * cp * spd, y: -std.f64.sin(pr) * spd, z: std.f64.cos(yr) * cp * spd }
     spec.item_hash = ih
     spec.meta_id = item.meta_id
@@ -362,7 +397,8 @@ priv fn thrown_spec(cat: TcCatalog, pid: u32, item: TcStack, creative: bool, ela
     thrown_properties(cat, ti, td, ts, charged, mut spec)
     let effects = flight_modifiers(cat, ti, td, mut spec)
     if charged {
-        spec.inaccuracy = 3.0f32 * (100.0f32 / ts.acc_x100.to_f32() - 1.0f32)
+        if quick { spec.base_damage = std.num.max(0i32, ts.atk_x100).to_f32() / 100.0f32 }
+        else { spec.inaccuracy = 3.0f32 * (100.0f32 / ts.acc_x100.to_f32() - 1.0f32) }
         if !record_throw(mut spec, pid, power, effects.enderporting) { return .None }
     } else if knife {
         let progress = std.num.min(elapsed, KNIFE_WINDUP).to_f32() / KNIFE_WINDUP.to_f32()
@@ -383,7 +419,7 @@ priv fn try_throw_tool(mut st: TcLiveState, pid: u32, sel: u16, held: TcStack, c
 // Pay from the hand or the equipped carrier. If restoring the original
 // carrier fails, refund just the projectile, never a second chestplate.
 priv fn throw_from(mut st: TcLiveState, pid: u32, slot: u16, before: TcStack, after: TcStack,
-    item: TcStack, creative: bool, elapsed: u32) -> bool needs { marrow.WorldRead, marrow.WorldWrite, marrow.Data } {
+    item: TcStack, creative: bool, elapsed: u32, quick: bool = false) -> bool needs { marrow.WorldRead, marrow.WorldWrite, marrow.Data } {
     let shard = plain_shuriken(item.item_hash)
     let ball = impact_ball(item.item_hash)
     let tool = st.cat.tool_by_hash.lookup(item.item_hash)
@@ -396,7 +432,7 @@ priv fn throw_from(mut st: TcLiveState, pid: u32, slot: u16, before: TcStack, af
     let dim = marrow.WorldRead.player_dim(pid)
     let plan: Option<(marrow.ProjectileSpawnSpec, LaunchEffects)> =
         if ball || shard { .Some((ball_spec(pid, item, dim, pp, yaw, pitch), plain_launch())) }
-        else { thrown_spec(st.cat, pid, item, creative, elapsed, dim, pp, yaw, pitch) }
+        else { thrown_spec(st.cat, pid, item, creative, elapsed, dim, pp, yaw, pitch, quick) }
     let .Some((spec, effects)) = plan else { return false }
     if shard {
         spec.entity_type_hash = tc_hash("thrown_shuriken")
