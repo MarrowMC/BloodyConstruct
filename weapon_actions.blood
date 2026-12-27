@@ -253,7 +253,7 @@ pub struct WeaponDash {
 
 pub fn WeaponDash.for_family(id: str) -> WeaponDash {
     if id == "longsword" { return WeaponDash { direction: 1i32, speed_milli: 925u16, ticks: 30u16 } }
-    if id == "rapier" { return WeaponDash { direction: -1i32, speed_milli: 950u16, ticks: 20u16 } }
+    if id == "rapier" { return WeaponDash { direction: -1i32, speed_milli: 500u16, ticks: 20u16 } }
     WeaponDash { direction: 0i32, speed_milli: 0u16, ticks: 0u16 }
 }
 
@@ -267,7 +267,7 @@ pub fn WeaponDash.set(mut dash: WeaponDash, field: str, n: u64) -> bool {
 pub fn WeaponDash.hint(dash: WeaponDash, requirement: str) -> str {
     if dash.speed_milli == 0u16 || !requirement.is_empty() { return requirement.clone() }
     if dash.direction > 0i32 { return "Hold use for at least 6 ticks on ground, release to leap. Recover in ${dash.ticks} ticks." }
-    "Use on ground to retreat. Recover in ${dash.ticks} ticks."
+    "Use on ground to hop back. Aim level for full reach. Recover in ${dash.ticks} ticks."
 }
 
 priv const LONGSWORD_USE_TICKS: u32 = 200u32
@@ -354,31 +354,23 @@ priv fn can_launch(vit: marrow.PlayerVitals, yaw: f32) -> bool {
         && (vit.flags & (blocked | marrow.PLAYER_FLAG_ON_GROUND)) == marrow.PLAYER_FLAG_ON_GROUND
 }
 
-/// Only the rapier moves immediately and ignores pitch.
-@budget(max_heap_allocs: 0)
-priv fn retreat_vector(dash: WeaponDash, vit: marrow.PlayerVitals, yaw: f32) -> Option<(f32, f32)> {
-    if dash.direction >= 0i32 || dash.speed_milli == 0u16 || !can_launch(vit, yaw) { return .None }
-    let rad = yaw.to_f64() * 0.017453292519943295f64
-    let scale = dash.speed_milli.to_f64() / 1000.0f64
-    .Some(((std.f64.sin(rad) * scale).to_f32(), (-std.f64.cos(rad) * scale).to_f32()))
-}
-
 priv fn dash_ready(st: TcLiveState, pid: u32, item: u64, dash: WeaponDash) -> bool needs { marrow.WorldRead } {
     dash.speed_milli != 0u16 && (st.dash_ready.lookup(pid) ?? 0u64) <= st.server_tick
         && marrow.WorldRead.player_item_cooldown(pid, item) == 0.0f32
 }
 
-/// A denied move must not leave a cooldown. Only successful movement starts
-/// the recovery shared by all equipped blades and both hands.
-priv fn move_blade(mut st: TcLiveState, pid: u32, item: u64, dash: WeaponDash, x: f32, y: f32, z: f32) -> bool needs { marrow.WorldWrite } {
-    if !marrow.WorldWrite.player_set_item_cooldown(pid, item, dash.ticks.to_i32()) { return false }
-    let moved = if dash.direction > 0i32 { marrow.player_set_velocity(pid, x, y, z) }
-        else { marrow.player_add_impulse(pid, x, y, z) }
-    if !moved {
+// Both blades replace horizontal motion and add to vertical motion.
+// Only a successful move spends exhaustion or starts shared recovery.
+priv fn move_blade(mut st: TcLiveState, pid: u32, item: u64, dash: WeaponDash, vy: f64, x: f32, rise: f32, z: f32)
+    -> bool needs { marrow.WorldWrite } {
+    let y = vy.to_f32() + rise
+    if !std.f32.is_finite(y) || !marrow.WorldWrite.player_set_item_cooldown(pid, item, dash.ticks.to_i32()) { return false }
+    if !marrow.player_set_velocity(pid, x, y, z) {
         let _ = marrow.WorldWrite.player_set_item_cooldown(pid, item, 0i32)
         return false
     }
     st.dash_ready.insert(pid, st.server_tick + dash.ticks.to_u64())
+    let _ = marrow.WorldWrite.player_add_exhaustion(pid, if dash.direction > 0i32 { 0.2f32 } else { 0.1f32 })
     true
 }
 
@@ -388,8 +380,8 @@ priv fn try_weapon_dash(mut st: TcLiveState, pid: u32, held: TcStack, hand: u8) 
     let dash = st.cat.tools[ti.to_u64()].dash
     if !dash_ready(st, pid, held.item_hash, dash) { return false }
     let .Some(vit) = marrow.WorldRead.player_vitals(pid) else { return false }
-    let .Some((_, yaw, _)) = marrow.WorldRead.player_pose(pid) else { return false }
-    if !can_launch(vit, yaw) { return false }
+    let .Some((_, yaw, pitch)) = marrow.WorldRead.player_pose(pid) else { return false }
+    if !can_launch(vit, yaw) || !std.f32.is_finite(pitch) { return false }
     let td = read_tool_meta(st.cat, ti, held.meta_id)
     if td.broken || td.unreadable || tool_has_missing_ids(td) { return false }
     if dash.direction > 0i32 {
@@ -397,8 +389,9 @@ priv fn try_weapon_dash(mut st: TcLiveState, pid: u32, held: TcStack, hand: u8) 
         let _ = st.weapon_use.remove(pid)
         return true
     }
-    let .Some((x, z)) = retreat_vector(dash, vit, yaw) else { return false }
-    move_blade(mut st, pid, held.item_hash, dash, x, 0.0f32, z)
+    let aim = sling_aim(yaw, pitch)
+    let speed = -dash.speed_milli.to_f64() / 1000.0f64
+    move_blade(mut st, pid, held.item_hash, dash, vit.vy, (aim.x * speed).to_f32(), 0.32f32, (aim.z * speed).to_f32())
 }
 
 priv fn longsword_release(mut st: TcLiveState, pid: u32, active: WeaponUse, dash: WeaponDash) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
@@ -407,11 +400,7 @@ priv fn longsword_release(mut st: TcLiveState, pid: u32, active: WeaponUse, dash
     let .Some((_, yaw, pitch)) = marrow.WorldRead.player_pose(pid) else { return false }
     let cap = dash.speed_milli.to_f64() / 1000.0f64
     let .Some((x, y, z)) = charged_leap(active.elapsed, vit, yaw, pitch, 0.05f64, cap) else { return false }
-    // Both classic swords replace horizontal motion and add to vertical motion.
-    let rise = vit.vy.to_f32() + y
-    if !std.f32.is_finite(rise) || !move_blade(mut st, pid, active.item, dash, x, rise, z) { return false }
-    let _ = marrow.WorldWrite.player_add_exhaustion(pid, 0.2f32)
-    true
+    move_blade(mut st, pid, active.item, dash, vit.vy, x, y, z)
 }
 
 // Temperature follows every confirmed melee hit. Charged effects and
