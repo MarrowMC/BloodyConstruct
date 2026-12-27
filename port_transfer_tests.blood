@@ -345,3 +345,114 @@ test "PortBus partial withdrawals preserve a chest stack across two host evictio
         }
     }
 }
+
+priv fn call_machine_port(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, req: marrow.PortIoRequest) -> i64
+    needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Save } {
+    marrow.sim_set_port_io_request(sim, .Some(req))
+    on_port_io()
+    let .Some(reply) = marrow.sim_take_port_io_reply(sim) else { assert false; return -1i64 }
+    reply.amount_or_total
+}
+
+test "Machine ports close on the first broken wall event and reopen only after a clean survey" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    register_survey_blocks(sim)
+    table_block(sim, 907u32, "tconstruct:seared_chute")
+    table_block(sim, 908u32, "tconstruct:seared_duct")
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        on_init()
+        on_world_load()
+        defer reset_live_state()
+        vessel_fixture()
+        marrow.WorldWrite.set_block(0i32, 4i32, 64i32, 5i32, 907u32)
+        marrow.WorldWrite.set_block(0i32, 4i32, 64i32, 6i32, 908u32)
+        let .Some(start) = hk_claim() else { assert false; return }
+        let live = std.Box.view_of_mut<TcLiveState>(mut start.value)
+        let ctrl = BlockCoord.new(0i32, 5i32, 64i32, 4i32)
+        let _ = live[0u64].world.put(TcNode.new(ctrl, tc_hash("smeltery_controller"), .Smeltery, 2u8, 0i64, false, false))
+        assert refresh_multiblocks(mut live[0u64]) == 1u64
+        marrow.state_release<std.Box<TcLiveState>>(move start)
+
+        let drain = marrow.port_io_request_empty()
+        drain.x = 7i32
+        drain.y = 64i32
+        drain.z = 4i32
+        drain.domain = marrow.PORT_DOMAIN_FLUID
+        drain.op = marrow.PORT_IO_OP_INSERT
+        drain.resource_hash = full_hash("minecraft:water")
+        drain.amount = 250i64
+        assert call_machine_port(sim, drain) == 250i64
+        let chute = drain
+        chute.x = 4i32
+        chute.z = 5i32
+        chute.domain = marrow.PORT_DOMAIN_ITEM
+        chute.slot_start = marrow.PORT_IO_SLOT_ANY
+        chute.resource_hash = full_hash("minecraft:iron_ingot")
+        chute.amount = 1i64
+        assert call_machine_port(sim, chute) == 1i64
+        let filter = chute
+        filter.z = 6i32
+        filter.resource_hash = full_hash("minecraft:water_bucket")
+        assert call_machine_port(sim, filter) == 1i64
+        let duct = drain
+        duct.x = 4i32
+        duct.z = 6i32
+        duct.op = marrow.PORT_IO_OP_EXTRACT
+        duct.simulate = true
+        assert call_machine_port(sim, duct) == 250i64
+
+        // Neither the endpoints nor their master were replaced. Only a
+        // different wall cell changed, after the previous server tick.
+        marrow.WorldWrite.set_block(0i32, 8i32, 64i32, 5i32, 0u32)
+        drain.op = marrow.PORT_IO_OP_EXTRACT
+        chute.op = marrow.PORT_IO_OP_EXTRACT
+        assert call_machine_port(sim, drain) == 0i64
+        assert call_machine_port(sim, chute) == 0i64
+        assert call_machine_port(sim, duct) == 0i64
+        duct.op = marrow.PORT_IO_OP_QUERY
+        assert call_machine_port(sim, duct) == 0i64
+        filter.op = marrow.PORT_IO_OP_EXTRACT
+        assert call_machine_port(sim, filter) == 1i64
+
+        marrow.WorldWrite.set_block(0i32, 8i32, 64i32, 5i32, 900u32)
+        assert call_machine_port(sim, drain) == 0i64
+        let .Some(repair) = hk_claim() else { assert false; return }
+        let fixed = std.Box.view_of_mut<TcLiveState>(mut repair.value)
+        assert refresh_multiblocks(mut fixed[0u64]) == 1u64
+        marrow.state_release<std.Box<TcLiveState>>(move repair)
+        assert call_machine_port(sim, drain) == 250i64
+        assert call_machine_port(sim, chute) == 1i64
+        assert call_machine_port(sim, drain) == 0i64
+        assert call_machine_port(sim, chute) == 0i64
+    }
+}
+
+test "Machine ports refuse an unloaded controller and a stale master while the endpoint stays loaded" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    register_survey_blocks(sim)
+    provide { marrow.SimHost(sim) } {
+        let ctrl = BlockCoord.new(0i32, 16i32, 64i32, 4i32)
+        let at = ctrl.step(4u8)
+        marrow.WorldWrite.set_block(at.dim, at.x, at.y, at.z, 903u32)
+        let w = TcWorld.new()
+        let ci = w.put(TcNode.new(ctrl, tc_hash("smeltery_controller"), .Smeltery, 2u8, 1000i64, false, false))
+        let di = w.put(TcNode.new(at, tc_hash("seared_drain"), .Drain, 2u8, 0i64, false, false))
+        w.nodes[ci].in_structure = true
+        w.nodes[di].in_structure = true
+        w.nodes[di].master = ctrl
+        w.nodes[di].has_master = true
+        for sid in [901u32, 906u32, 901u32] {
+            marrow.sim_set_chunk_loaded(sim, 0i32, 1i32, 0i32, true)
+            marrow.WorldWrite.set_block(ctrl.dim, ctrl.x, ctrl.y, ctrl.z, sid)
+            watch_vessels(mut w)
+            w.nodes[ci].shape.dirty = false
+            assert live_workshop_block(w.nodes[di])
+            assert vessel_port_ready(mut w, di, marrow.PORT_DOMAIN_FLUID) == (sid == 901u32)
+        }
+        marrow.sim_set_chunk_loaded(sim, 0i32, 1i32, 0i32, false)
+        assert !vessel_port_ready(mut w, di, marrow.PORT_DOMAIN_FLUID)
+    }
+}
