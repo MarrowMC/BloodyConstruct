@@ -425,6 +425,8 @@ pub struct TcNode {
     pub active: bool
     /// True when blockstate or comparator needs syncing to the host world.
     pub state_dirty: bool
+    /// Transient host lifecycle. A suspended device still owns all paid work.
+    pub unloaded: bool
     /// Item inventory slots.
     pub items: Vec<TcStack>
     /// Occupied slots of a large heating inventory, derived from items.
@@ -545,7 +547,7 @@ pub fn TcNode.new(pos: BlockCoord, block_hash: u64, kind: NodeKind, facing: u8, 
     let zero: BlockCoord = BlockCoord.new(pos.dim, 0i32, 0i32, 0i32)
     TcNode {
         pos, block_hash, kind, facing, is_scorched, is_fuel_tank,
-        in_structure: false, active: false, state_dirty: true,
+        in_structure: false, active: false, state_dirty: true, unloaded: false,
         items, occupied: Vec.new<u64>(), melt_prog: mp, melt_need: mn, melt_inputs: Vec.new<MeltInput>(),
         tank: MultiTank.new(if kind == .Faucet { MB_INGOT } else { cap }, max_layers),
         heater_charge: .None, fuel_ticks: 0i32, fuel_total: 0i32, fuel_temp: 0i32, fuel_rate: 0i32, fuel_fluid: 0u64,
@@ -640,6 +642,8 @@ pub struct TcWorld {
     pub index: Map<BlockCoord, u32>
     /// Transient index rebuilt through put() on load. Positions survive swap removal.
     pub controllers: Vec<BlockCoord>
+    /// Current host membership. World saves contain positions, never leases.
+    pub columns: MachineColumns
     /// Rebuilt from loaded block states. Contains no fluid or saved slots.
     pub gauges: MountedGauges
     pub block_seq: u64
@@ -669,7 +673,7 @@ pub fn TcWorld.new() -> TcWorld {
         projected: false,
         nodes: Vec.new<TcNode>(),
         index: Map.new<BlockCoord, u32>(),
-        gauges: empty_gauges(),
+        columns: empty_machine_columns(), gauges: empty_gauges(),
         controllers: Vec.new<BlockCoord>(), block_seq: 0u64, chunk_seq: 0u64, scan_cursor: 0u64, recheck: false, prepared_revision: 0u64,
         revision: 1u64, finish_revision: 1u64, layout_revision: 1u64,
         book_given: Set.new<u64>(),
@@ -710,10 +714,8 @@ pub fn TcWorld.put(mut w: TcWorld, move node: TcNode) -> u64 {
     if w.find(pos) is .Some(i) {
         if !w.nodes[i].retex_id.is_empty() || !node.retex_id.is_empty() { w.finish_revision += 1u64 }
         let old: NodeKind = w.nodes[i].kind
-        if w.gauges.ready {
-            if gauge_source(old) { unindex_gauge_source(mut w.gauges, pos) }
-            if gauge_source(node.kind) { index_gauge_source(mut w.gauges, pos) }
-        }
+        unindex_device(mut w.columns, mut w.gauges, pos, old)
+        index_device(mut w.columns, mut w.gauges, pos, node.kind)
         if vessel_controller(old) { forget_controller(mut w, pos) }
         if controller { w.controllers.push(pos); w.recheck = true }
         w.nodes[i] = move node
@@ -722,7 +724,7 @@ pub fn TcWorld.put(mut w: TcWorld, move node: TcNode) -> u64 {
     }
     if controller { w.controllers.push(pos); w.recheck = true }
     if !node.retex_id.is_empty() { w.finish_revision += 1u64 }
-    if w.gauges.ready && gauge_source(node.kind) { index_gauge_source(mut w.gauges, pos) }
+    index_device(mut w.columns, mut w.gauges, pos, node.kind)
     let idx: u64 = w.nodes.len()
     w.nodes.push(move node)
     let _ = w.index.insert(pos, idx.to_u32())
@@ -736,7 +738,8 @@ pub fn TcWorld.remove(mut w: TcWorld, pos: BlockCoord) -> Option<TcNode> {
     w.layout_revision += 1u64
     if !w.nodes[idx].retex_id.is_empty() { w.finish_revision += 1u64 }
     if vessel_controller(w.nodes[idx].kind) { forget_controller(mut w, pos) }
-    if w.gauges.ready && gauge_source(w.nodes[idx].kind) { unindex_gauge_source(mut w.gauges, pos) }
+    let kind = w.nodes[idx].kind
+    unindex_device(mut w.columns, mut w.gauges, pos, kind)
     disconnect_channels(mut w, pos)
     let _ = w.index.remove(pos)
     let last: u64 = w.nodes.len() - 1u64
@@ -1051,6 +1054,7 @@ pub fn prepare_melting_inputs(mut w: TcWorld, cat: TcCatalog) -> u64 needs { mar
     let reads: u64 = 0u64
     let i: u64 = 0u64
     while i < w.nodes.len() {
+        if w.nodes[i].unloaded { i += 1u64; continue }
         let kind: NodeKind = w.nodes[i].kind
         if kind == .Heater && !w.nodes[i].items.is_empty() {
             prepare_heater(mut w, cat, i)
@@ -1114,10 +1118,10 @@ priv fn melt_recipe(n: TcNode, cat: TcCatalog, slot: u64) -> Option<MeltingRecip
 // inventory and a Tinker Tank has no heating inventory.
 @budget(max_heap_allocs: 0)
 priv fn port_controller(w: TcWorld, index: u64) -> Option<u64> {
-    if !w.nodes[index].in_structure || !w.nodes[index].has_master { return .None }
+    if w.nodes[index].unloaded || !w.nodes[index].in_structure || !w.nodes[index].has_master { return .None }
     let owner = w.find(w.nodes[index].master)?
     let kind = w.nodes[owner].kind
-    if !w.nodes[owner].in_structure || !vessel_controller(kind) { return .None }
+    if w.nodes[owner].unloaded || !w.nodes[owner].in_structure || !vessel_controller(kind) { return .None }
     match w.nodes[index].kind {
         .Drain | .Duct => if kind != .Furnace { .Some(owner) } else { .None },
         .Chute => if kind != .TinkerTank { .Some(owner) } else { .None },
@@ -1128,6 +1132,7 @@ priv fn port_controller(w: TcWorld, index: u64) -> Option<u64> {
 // A port, faucet and hand interaction must all observe the same tank.
 @budget(max_heap_allocs: 0)
 priv fn tank_owner(w: TcWorld, index: u64) -> Option<u64> {
+    if w.nodes[index].unloaded { return .None }
     match w.nodes[index].kind {
         .Drain | .Duct => port_controller(w, index),
         .Smeltery | .Foundry | .TinkerTank => if w.nodes[index].in_structure { .Some(index) } else { .None },
@@ -1259,6 +1264,7 @@ pub fn tick_smeltery_world(mut w: TcWorld, cat: TcCatalog, cfg: TcConfig, tick: 
     let n: u64 = w.nodes.len()
     let ni: u64 = 0u64
     while ni < n {
+        if w.nodes[ni].unloaded { ni += 1u64; continue }
         let k: NodeKind = w.nodes[ni].kind
         if k == .Heater && w.nodes[ni].active {
             let above = w.nodes[ni].pos.step(1u8)
@@ -1429,7 +1435,7 @@ pub fn complete_casts(mut w: TcWorld, cat: TcCatalog, mut ev: TickEvents) needs 
     if !ev.has_pending_meta { return }
     let i: u64 = 0u64
     while i < w.nodes.len() {
-        if w.nodes[i].pending_cast_meta != 0u8 {
+        if !w.nodes[i].unloaded && w.nodes[i].pending_cast_meta != 0u8 {
             if finish_cast_metadata(mut w.nodes[i], cat, w.components) is .Some(mid) && admit_component(mut w, mid) {
                 // Old pours can predate the consumed-base flag.
                 if cat.tool_by_hash.lookup(w.nodes[i].cast.result_hash) is .Some(ti)
