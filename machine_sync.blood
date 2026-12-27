@@ -80,10 +80,13 @@ priv fn visible_machine(kind: NodeKind) -> bool {
 }
 
 @derive(Copy, Eq)
+priv enum WindowKind { Machine(NodeKind), Gauge }
+
+@derive(Copy, Eq)
 priv struct MachineWindow {
     pos: BlockCoord
     block: u64
-    kind: NodeKind
+    kind: WindowKind
     view: VisibleFluid
 }
 
@@ -104,10 +107,16 @@ priv fn valid_window(kind: NodeKind, v: VisibleFluid) -> bool {
 
 priv fn read_window(key: BlockCoord, raw: [u8], at: u64) -> Option<MachineWindow> {
     let block = wire.get_u64_le(raw, at + 5u64)
-    let .Some((kind, _, _, _)) = classify_node_block(block) else { return .None }
     let view = VisibleFluid { fluid: wire.get_u64_le(raw, at + 13u64), level: wire.get_u16_le(raw, at + 21u64),
         detail: raw[at + 23u64], facing: raw[at + 24u64] }
-    if !valid_window(kind, view) { return .None }
+    let kind: WindowKind = .Gauge
+    if block == tc_hash("obsidian_gauge") {
+        if view.fluid == 0u64 || view.facing > 5u8 || view.level != 0u16 || view.detail != 0u8 { return .None }
+    } else {
+        let .Some((machine, _, _, _)) = classify_node_block(block) else { return .None }
+        if !valid_window(machine, view) { return .None }
+        kind = .Machine(machine)
+    }
     let x = key.x * 16i32 + (raw[at] & 15u8).to_i32()
     let z = key.z * 16i32 + (raw[at] >> 4u8).to_i32()
     let pos = BlockCoord.new(key.dim, x, wire.get_i32_le(raw, at + 1u64), z)
@@ -129,6 +138,21 @@ priv fn empty_machine_page(key: BlockCoord) -> MachinePage {
     MachinePage { key, nodes: [0u32; 64], used: 0u64, digest: 0u64, occupied: false, fresh: true }
 }
 
+// A layout is immutable until the next placement, removal or attachment
+// change. Gauge indices follow real machines without creating saved nodes.
+@budget(max_heap_allocs: 0)
+priv fn display_window(w: TcWorld, idx: u64) -> Option<MachineWindow> {
+    if idx < w.nodes.len() {
+        let view = machine_fluid(w, idx)?
+        return .Some(MachineWindow { pos: w.nodes[idx].pos, block: w.nodes[idx].block_hash, kind: .Machine(w.nodes[idx].kind), view })
+    }
+    let i = idx - w.nodes.len()
+    if i >= w.gauges.active.len() { return .None }
+    let pos = w.gauges.active.keys_view()[i]
+    let view = gauge_fluid(w, pos)?
+    .Some(MachineWindow { pos, block: tc_hash("obsidian_gauge"), kind: .Gauge, view })
+}
+
 @budget(max_heap_allocs: 0)
 priv fn write_machine_page(w: TcWorld, page: MachinePage, seq: u64, mut out: [u8]) -> u64 {
     if out.len() < MACHINE_VIEW_MAX || page.used > MACHINE_VIEW_SLOTS { return 0u64 }
@@ -148,11 +172,12 @@ priv fn write_machine_page(w: TcWorld, page: MachinePage, seq: u64, mut out: [u8
     while i < page.used {
         let ni = page.nodes[i].to_u64()
         i += 1u64
-        let .Some(v) = machine_fluid(w, ni) else { continue }
-        let p = w.nodes[ni].pos
+        let .Some(row) = display_window(w, ni) else { continue }
+        let p = row.pos
+        let v = row.view
         out[at] = ((p.x & 15i32) | ((p.z & 15i32) << 4i32)).to_u8()
         wire.put_i32_le(mut out, at + 1u64, p.y)
-        wire.put_u64_le(mut out, at + 5u64, w.nodes[ni].block_hash)
+        wire.put_u64_le(mut out, at + 5u64, row.block)
         wire.put_u64_le(mut out, at + 13u64, v.fluid)
         wire.put_u16_le(mut out, at + 21u64, v.level)
         out[at + 23u64] = v.detail
@@ -235,6 +260,7 @@ priv fn add_machine_page(mut pages: Vec<MachinePage>, mut index: Map<BlockCoord,
     mut counts: Map<BlockCoord, u32>, col: BlockCoord, ni: u32, chamber: bool) {
     let family = if chamber { col.offset(0i32, -1i32, 0i32) } else { col }
     let count = counts.lookup(family) ?? 0u32
+    if count >= 65536u32 { return }
     counts.insert(family, count + 1u32)
     let ordinal = if chamber { -1i32 - count.to_i32() } else { (count / 64u32).to_i32() }
     let key = col.offset(0i32, ordinal, 0i32)
@@ -287,6 +313,11 @@ priv fn index_machine_views(mut d: DisplayServer, w: TcWorld) needs { marrow.Wor
         let col = display_column(p.dim, p.x >> 4i32, p.z >> 4i32)
         if !tracked.contains(col) { continue }
         add_machine_page(mut d.pages, mut index, mut counts, col, ni.to_u32(), false)
+    }
+    for at in w.gauges.active.keys_view() {
+        let col = gauge_column(at)
+        if tracked.contains(col) { add_machine_page(mut d.pages, mut index, mut counts, col, i.to_u32(), false) }
+        i += 1u64
     }
     for center in w.controllers.view_of() {
         let .Some(ni) = w.find(center) else { continue }
@@ -357,6 +388,7 @@ priv struct RemotePage {
     key: BlockCoord
     rows: Vec<MachineWindow>
     visible: u64
+    attached: bool
     chamber: Option<ChamberImage>
 }
 
@@ -398,7 +430,15 @@ priv fn check_window_blocks(mut page: RemotePage) needs { marrow.WorldRead } {
     let i = 0u64
     while i < page.rows.len() {
         let p = page.rows[i].pos
-        if state_block_hash(marrow.WorldRead.get_block(p.dim, p.x, p.y, p.z)) == page.rows[i].block {
+        let state = marrow.WorldRead.get_block(p.dim, p.x, p.y, p.z)
+        if state_block_hash(state) == page.rows[i].block {
+            if page.rows[i].kind == .Gauge {
+                let face = page.rows[i].view.facing
+                if state_facing_of(state_name_of(state), mesh.FACE_NONE) != face || !mining_loaded(p.step(dir_opposite(face))) {
+                    i += 1u64
+                    continue
+                }
+            }
             page.visible |= 1u64 << i
         }
         i += 1u64
@@ -413,7 +453,7 @@ priv fn accept_machine_page(mut d: DisplayClient, raw: [u8]) -> bool needs { mar
     let key = get_coord(raw, 10u64)
     if seq <= d.sequence || key.y < -65536i32 || key.y >= 1024i32 || !view_contains(area, key)
         || !marrow.WorldRead.is_loaded(key.dim, key.x, key.z) { return false }
-    let page = RemotePage { key, rows: Vec.new<MachineWindow>(), visible: 0u64, chamber: .None }
+    let page = RemotePage { key, rows: Vec.new<MachineWindow>(), visible: 0u64, attached: false, chamber: .None }
     let at = MACHINE_VIEW_HEAD
     if key.y < 0i32 && raw.len() > at {
         let .Some(room) = read_chamber_image(key, raw) else { return false }
@@ -424,6 +464,7 @@ priv fn accept_machine_page(mut d: DisplayClient, raw: [u8]) -> bool needs { mar
     }
     while at < raw.len() {
         let .Some(row) = read_window(key, raw, at) else { return false }
+        if row.kind == .Gauge { page.attached = true }
         for old in page.rows.view_of() { if old.pos == row.pos { return false } }
         page.rows.push(row)
         at += MACHINE_VIEW_ROW
@@ -529,7 +570,7 @@ priv fn update_machine_area(mut d: DisplayClient, center: BlockCoord) needs { ma
         let .Some((z, bit)) = display_bit(center, key) else { remove_remote_page(mut d, j); continue }
         if (area.rows[z] & bit) == 0u16 { remove_remote_page(mut d, j) }
         else if (unload[z] & bit) != 0u16 { remove_remote_page(mut d, j); reload = true }
-        else if (changed[z] & bit) != 0u16 { check_window_blocks(mut d.pages[j]) }
+        else if (changed[z] & bit) != 0u16 || (refresh && d.pages[j].attached) { check_window_blocks(mut d.pages[j]) }
     }
     if reload { area.generation = if generation == 0xFFFF_FFFFu32 { 0u32 } else { generation + 1u32 } }
     d.area = .Some(area)
