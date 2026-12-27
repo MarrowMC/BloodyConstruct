@@ -16,28 +16,58 @@ priv fn ender_room(pid: u32, cell: BlockCoord, span: i32) -> bool needs { marrow
     true
 }
 
-priv fn ender_landing(pid: u32, dim: i32, pos: marrow.Vec3d, diameter: i32, span: i32, mut rng: u64)
+@derive(Copy)
+priv enum EnderSearch {
+    Nearby { diameter: i32, span: i32 }
+    Escape
+}
+
+// Armory searches down from a random height. The surface heightmap
+// alone would always reject caves beneath a roof.
+priv fn escape_floor(pid: u32, cell: BlockCoord, world: marrow.WorldInfo) -> Option<i32> needs { marrow.WorldRead } {
+    let depth = cell.y.to_i64() - world.min_y.to_i64()
+    if depth <= 0i64 || depth + 1i64 >= world.height.to_i64() { return .None }
+    let origin = marrow.Vec3d { x: cell.x.to_f64() + 0.5, y: cell.y.to_f64() - 0.001, z: cell.z.to_f64() + 0.5 }
+    let down = marrow.Vec3d { x: 0.0, y: -1.0, z: 0.0 }
+    let floor = marrow.WorldRead.raycast(cell.dim, origin, down, depth.to_f32())?
+    if floor.y < world.min_y || floor.y >= cell.y
+        || !marrow.WorldRead.player_may_interact(pid, cell.dim, cell.x, floor.y, cell.z) { return .None }
+    let block = state_block_hash(floor.block_id)
+    if block == 0u64 || block == full_hash("minecraft:magma_block") || block == tc_hash("soft_obsidian") { return .None }
+    .Some(floor.y + 1i32)
+}
+
+priv fn ender_landing(pid: u32, dim: i32, pos: marrow.Vec3d, search: EnderSearch, mut rng: u64)
     -> Option<marrow.Vec3d> needs { marrow.WorldRead } {
+    let (diameter, span, attempts, drop) = if search is .Nearby { diameter, span } {
+        (diameter, span, 16u8, 8i32)
+    } else { (64i32, 1i32, 64u8, 32i32) }
     if !marrow.entity_nav_pos_valid(pos) || diameter < 1i32 || span < 1i32 || span > 2i32 { return .None }
     let border = marrow.WorldRead.world_border(dim)?
+    let descent: Option<marrow.WorldInfo> = if search is .Escape { .Some(marrow.WorldRead.world_info(dim)?) } else { .None }
     let ox = floor_f64_i32(pos.x)
     let oy = floor_f64_i32(pos.y)
     let oz = floor_f64_i32(pos.z)
     let tries = 0u8
-    while tries < 16u8 {
+    while tries < attempts {
         tries += 1u8
         let x = ox + (rng_next(mut rng) % diameter.to_u64()).to_i32() - diameter / 2i32
         let z = oz + (rng_next(mut rng) % diameter.to_u64()).to_i32() - diameter / 2i32
-        let y = oy + (rng_next(mut rng) % diameter.to_u64()).to_i32() - 8i32
+        let y = oy + (rng_next(mut rng) % diameter.to_u64()).to_i32() - drop
         let cell = BlockCoord.new(dim, x, y, z)
         if !mining_loaded(cell) || x.to_f64() < border.min_x || (x + span).to_f64() > border.max_x
             || z.to_f64() < border.min_z || (z + span).to_f64() > border.max_z { continue }
-        let floor = marrow.WorldRead.heightmap_y(dim, marrow.HEIGHTMAP_MOTION_BLOCKING, x, z) ?? y
-        if floor > y || floor < oy - 8i32 || (x == ox && z == oz && floor == oy) { continue }
-        cell.y = floor
+        if descent is .Some(world) {
+            let .Some(floor) = escape_floor(pid, cell, world) else { continue }
+            cell.y = floor
+        } else {
+            cell.y = marrow.WorldRead.heightmap_y(dim, marrow.HEIGHTMAP_MOTION_BLOCKING, x, z) ?? y
+            if cell.y > y || cell.y < oy - drop { continue }
+        }
+        if x == ox && z == oz && cell.y == oy { continue }
         if !ender_room(pid, cell, span) { continue }
         let half = span.to_f64() * 0.5
-        return .Some(marrow.Vec3d { x: x.to_f64() + half, y: floor.to_f64(), z: z.to_f64() + half })
+        return .Some(marrow.Vec3d { x: x.to_f64() + half, y: cell.y.to_f64(), z: z.to_f64() + half })
     }
     .None
 }
@@ -78,7 +108,7 @@ priv fn enderclearance(pid: u32, target: ai.EntityId, level: u16, mut rng: u64)
 
 priv fn move_ender_mob(pid: u32, target: ai.EntityId, e: marrow.EntityInfo, diameter: i32, span: i32, mut rng: u64)
     needs { marrow.WorldRead, marrow.WorldWrite } {
-    let .Some(to) = ender_landing(pid, e.dim, e.pos, diameter, span, mut rng) else { return }
+    let .Some(to) = ender_landing(pid, e.dim, e.pos, .Nearby { diameter, span }, mut rng) else { return }
     if marrow.WorldWrite.entity_teleport(target, e.dim, to, e.yaw, e.pitch, 0u32).bits != 0u64 {
         ender_sounds(e.dim, e.pos, to)
     }
@@ -103,6 +133,27 @@ priv fn ender_locked(st: TcLiveState, pid: u32) -> bool needs { marrow.WorldRead
     false
 }
 
+// A confirmed wound still costs health. Enderport grants no dodge or
+// immunity and never relocates a dead player or an occupied vehicle.
+priv fn escape_hazard(mut st: TcLiveState, pid: u32, hit: marrow.LivingDamagedEvent, pieces: u8)
+    needs { marrow.WorldRead, marrow.WorldWrite } {
+    let cause = hit.damage_type_hash
+    if cause != full_hash("minecraft:lava") && cause != full_hash("minecraft:drown") && cause != full_hash("minecraft:in_wall") { return }
+    if !std.f32.is_finite(hit.health_before) || hit.damage >= hit.health_before || hit.post_mitigation <= 0.0f32 { return }
+    let .Some(vitals) = marrow.WorldRead.player_vitals(pid) else { return }
+    if vitals.vehicle.bits != 0u64 || (vitals.flags & marrow.PLAYER_FLAG_DEAD) != 0u32
+        || marrow.WorldRead.player_dim(pid) != hit.dim || ender_locked(st, pid)
+        || rng_fraction(mut st.world.rng) >= 0.25f32 * pieces.to_f32() { return }
+    move_hurt_player(mut st, pid, hit.dim, .Escape)
+}
+
+priv fn move_hurt_player(mut st: TcLiveState, pid: u32, dim: i32, search: EnderSearch)
+    needs { marrow.WorldRead, marrow.WorldWrite } {
+    let .Some((from, yaw, pitch)) = marrow.WorldRead.player_pose(pid) else { return }
+    let .Some(to) = ender_landing(pid, dim, from, search, mut st.world.rng) else { return }
+    if marrow.WorldWrite.player_teleport(pid, dim, to, yaw, pitch) { ender_sounds(dim, from, to) }
+}
+
 @budget(max_heap_allocs: 0)
 priv fn dodge_chance(ci: marrow.CombatEventInfo, raised: bool, level: u8) -> f32 {
     if ci.attacker_id == ci.target_id || (ci.flags & marrow.COMBAT_FLAG_IS_FALL) != 0u32 { return 0.0f32 }
@@ -123,7 +174,7 @@ priv fn dodge_hit(mut st: TcLiveState, ci: marrow.CombatEventInfo, damage: f32, 
     if chance <= 0.0f32 || ender_locked(st, pid) || rng_fraction(mut st.world.rng) >= chance { return false }
     let .Some((pos, yaw, pitch)) = marrow.WorldRead.player_pose(pid) else { return false }
     let dim = marrow.WorldRead.player_dim(pid)
-    let .Some(to) = ender_landing(pid, dim, pos, 16i32, 1i32, mut st.world.rng) else { return false }
+    let .Some(to) = ender_landing(pid, dim, pos, .Nearby { diameter: 16i32, span: 1i32 }, mut st.world.rng) else { return false }
     let rng = st.world.rng
     let wear = std.num.min(damage, 2147483520.0f32).to_i32()
     let gift: Option<BarkGift> = .None
