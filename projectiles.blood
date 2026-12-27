@@ -27,6 +27,9 @@ priv fn collect_kill_trait(cat: TcCatalog, entry: ModEntry, mut traits: KillTrai
     true
 }
 
+@derive(Copy, Eq)
+pub enum InsatiableHit { Inactive, Melee, Ranged }
+
 /// Marrow calls hit, damage, death and post-hurt synchronously. Keep the
 /// attacking item and its eligible traits until health loss confirms the hit.
 @derive(Copy)
@@ -37,11 +40,19 @@ pub struct WeaponImpact {
     pub owner: u64
     pub target: u64
     pub kills: KillTraits
-    pub insatiable: bool
+    pub insatiable: InsatiableHit
     pub deferred_use: bool
     pub damage_type: u64
     pub held: TcStack
     pub slot: u16
+}
+
+priv fn remember_projectile(mut st: TcLiveState, ev: marrow.ProjectileEvent, kills: KillTraits, insatiable: InsatiableHit) {
+    st.impact = .Some(WeaponImpact {
+        tick: st.server_tick, dim: ev.dim, direct: ev.projectile.bits,
+        owner: ev.owner.bits, target: ev.target.bits, kills, insatiable,
+        deferred_use: false, damage_type: 0u64, held: TcStack.new(ev.weapon_hash, ev.weapon_meta_id, 1u16, 1i32), slot: 0u16,
+    })
 }
 
 priv fn projectile_impact(mut st: TcLiveState, ev: marrow.ProjectileEvent, kills: KillTraits,
@@ -53,11 +64,7 @@ priv fn projectile_impact(mut st: TcLiveState, ev: marrow.ProjectileEvent, kills
     if (kills == empty_kill_traits() && rank == 0u16 && !draw) || ev.projectile.bits == 0u64 || ev.owner.bits == 0u64
         || ev.owner.bits == ev.projectile.bits || ev.owner.bits == ev.target.bits { return 0.0f32 }
     let .Some(pid) = marrow.entity_player_id(ev.owner) else { return 0.0f32 }
-    st.impact = .Some(WeaponImpact {
-        tick: st.server_tick, dim: ev.dim, direct: ev.projectile.bits,
-        owner: ev.owner.bits, target: ev.target.bits, kills, insatiable: rank > 0u16,
-        deferred_use: false, damage_type: 0u64, held: TcStack.new(ev.weapon_hash, ev.weapon_meta_id, 1u16, 1i32), slot: 0u16,
-    })
+    remember_projectile(mut st, ev, kills, if rank > 0u16 { .Ranged } else { .Inactive })
     if rank == 0u16 { return 0.0f32 }
     let level = insatiable_rank(st, pid, true).to_f32()
     if st.cfg.reborn_insatiable { level / 3.0f32 } else { level * rank.to_f32() / 4.0f32 }
@@ -90,7 +97,7 @@ priv fn confirm_weapon_damage(ev: marrow.LivingDamagedEvent) needs { marrow.Core
         return
     }
     if (ev.flags & marrow.COMBAT_FLAG_DIRECT) != 0u32 { return }
-    if pending.insatiable { let _ = gain_insatiable(mut sl[0u64], pid, true) }
+    if pending.insatiable != .Inactive { let _ = gain_insatiable(mut sl[0u64], pid, pending.insatiable == .Ranged) }
     if !pending.held.is_empty() { award_draw(mut sl[0u64], pid, pending, ev.damage) }
     if pending.kills == empty_kill_traits() || ev.damage != ev.health_before { return }
     let confirmed = pending
@@ -209,6 +216,53 @@ priv fn throw_forecast(cat: TcCatalog, ti: u16, stats: ToolStats) -> str {
     "Full throw ${ticks}t   ${speed} b/t"
 }
 
+// Thrown weapons use the tool's own attack value, without the player's
+// bare-hand point. Aim changes distance but never changes this base.
+@budget(max_heap_allocs: 0)
+priv fn thrown_attack(stats: ToolStats) -> f32 {
+    std.num.max(0i32, stats.atk_x100).to_f32() * stats.vel_x100.to_f32() / 10000.0f32
+}
+
+priv fn thrown_attack_line(stats: ToolStats) -> str {
+    let base = (thrown_attack(stats) * 100.0f32 + 0.5f32).to_i32()
+    "Throw damage ${fmt_x100(base)}"
+}
+
+// Charge scales the entire melee strike after traits. The event supplies
+// the launch attack, so flight time and current hand contents are irrelevant.
+priv fn thrown_hit(mut st: TcLiveState, ev: marrow.ProjectileEvent, receipt: ThrowReceipt)
+    -> f32 needs { marrow.WorldRead, marrow.WorldWrite, marrow.Data } {
+    st.impact = .None
+    if ev.projectile.bits == 0u64 || ev.owner.bits == ev.projectile.bits || ev.owner.bits == ev.target.bits
+        || !std.f32.is_finite(ev.damage) || ev.damage < 0.0f32 { return 0.0f32 }
+    let .Some(pid) = marrow.entity_player_id(ev.owner) else { return 0.0f32 }
+    if receipt.owner != pid || marrow.WorldRead.player_dim(pid) != ev.dim { return 0.0f32 }
+    let .Some(actor) = marrow.WorldRead.player_vitals(pid) else { return 0.0f32 }
+    if actor.health <= 0.0f32 || (actor.flags & marrow.PLAYER_FLAG_DEAD) != 0u32
+        || actor.game_mode == marrow.GAME_MODE_SPECTATOR { return 0.0f32 }
+    let .Some(ti) = st.cat.tool_by_hash.lookup(ev.item_hash) else { return 0.0f32 }
+    if (st.cat.tools[ti.to_u64()].groups & MELEE_GROUP) == 0u64 { return 0.0f32 }
+    let td = read_tool_meta(st.cat, ti, ev.item_meta_id)
+    if td.broken || td.unreadable || tool_has_missing_ids(td) { return 0.0f32 }
+    let fx = melee_traits(st.cat, ti, td)
+    if fx.blunted {
+        blunted_sound(pid)
+        return 0.0f32
+    }
+    let power = receipt.power.to_f32() / THROW_POWER.to_f32()
+    let rng = st.world.rng
+    let base = melee_strike(st, ti, fx, pid, actor, ev.target, ev.damage, mut rng)
+    let damage = base * (0.2f32 + 0.8f32 * power * power)
+    if fx.enderclearance { enderclearance(pid, ev.target, 1u16, mut rng) }
+    apply_hit_effects(ev.target, fx.effects, .None, mut rng)
+    st.world.rng = rng
+    let gain = fx.insatiable > 0u8 && (st.cfg.reborn_insatiable || power > 0.9f32)
+    if damage > 0.0f32 && (gain || fx.kills != empty_kill_traits()) {
+        remember_projectile(mut st, ev, fx.kills, if gain { .Melee } else { .Inactive })
+    }
+    damage
+}
+
 priv fn begin_tool_use(mut st: TcLiveState, ev: marrow.EventContext, ti: u16, slot: u16, held: TcStack)
     -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
     if st.save_blocked || ev.hand > 1u8 || (ev.hand == 0u8 && slot > 8u16) || held.count != 1i32
@@ -258,7 +312,7 @@ priv fn accept_launch(mut st: TcLiveState, pid: u32, decay: u8, momentum: bool) 
 }
 
 priv fn thrown_spec(cat: TcCatalog, pid: u32, item: TcStack, creative: bool, elapsed: u32, dim: i32,
-    pp: marrow.Vec3d, yaw: f32, pitch: f32) -> Option<(marrow.ProjectileSpawnSpec, LaunchEffects)> needs { marrow.WorldRead } {
+    pp: marrow.Vec3d, yaw: f32, pitch: f32) -> Option<(marrow.ProjectileSpawnSpec, LaunchEffects)> needs { marrow.WorldRead, marrow.WorldWrite } {
     let ih = item.item_hash
     let .Some(ti) = cat.tool_by_hash.lookup(ih) else { return .None }
     let family = cat.tools[ti.to_u64()].behavior
@@ -279,10 +333,11 @@ priv fn thrown_spec(cat: TcCatalog, pid: u32, item: TcStack, creative: bool, ela
     let cp: f64 = std.f64.cos(pr)
     // An instant-use provider keeps its original release speed. A charged
     // tool uses the actual draw and the velocity supplied by its parts.
+    let power = 0.0f64
     let spd = if charged {
         let ticks = throw_ticks(cat, ti, ts)
         let time = std.num.min(elapsed, ticks).to_f64() / ticks.to_f64()
-        let power = time * (time + 2.0f64) / 3.0f64
+        power = time * (time + 2.0f64) / 3.0f64
         std.num.min(16.0f64, power * ts.vel_x100.to_f64() / 50.0f64)
     } else if javelin || knife { 2.2f64 } else { ts.vel_x100.to_f64() / 100.0f64 }
     let spec: marrow.ProjectileSpawnSpec = marrow.projectile_spawn_spec_default()
@@ -300,12 +355,15 @@ priv fn thrown_spec(cat: TcCatalog, pid: u32, item: TcStack, creative: bool, ela
     if charged { spec.water_inertia = 0.6f32 }
     else if cat.tools[ti.to_u64()].thrown is .Some(profile) { spec.water_inertia = profile.inertia }
     let effects = flight_modifiers(cat, ti, td, mut spec)
-    thrown_properties(cat, ti, td, ts, mut spec)
-    if knife {
+    thrown_properties(cat, ti, td, ts, charged, mut spec)
+    if charged {
+        spec.inaccuracy = 3.0f32 * (100.0f32 / ts.acc_x100.to_f32() - 1.0f32)
+        if !record_throw(mut spec, pid, power, effects.enderporting) { return .None }
+    } else if knife {
         let progress = std.num.min(elapsed, KNIFE_WINDUP).to_f32() / KNIFE_WINDUP.to_f32()
         spec.inaccuracy = 10.0f32 - 9.0f32 * progress
         if elapsed * 2u32 >= KNIFE_WINDUP * 3u32 { spec.flags |= marrow.PROJ_SPAWN_CRIT }
-    } else if charged || !javelin { spec.inaccuracy = shot_spread(ts) }
+    } else if !javelin { spec.inaccuracy = shot_spread(ts) }
     effects.momentum = ts.momentum > 0u8 && spec.entity_type_hash == tc_hash("thrown_tool")
     effects.crystalbound = ts.crystalbound
     effects.spiny = ts.spiny
@@ -341,7 +399,8 @@ priv fn throw_from(mut st: TcLiveState, pid: u32, slot: u16, before: TcStack, af
         spec.base_damage = if item.item_hash == tc_hash("flint_shuriken") { 3.0f32 } else { 5.0f32 }
         spec.damage_type_hash = full_hash("minecraft:thrown")
     }
-    if effects.enderporting && !record_draw(mut spec, item.meta_id, pid, 0u32, true) { return false }
+    let charged = if tool is .Some(ti) { st.cat.tools[ti.to_u64()].charge_throw } else { false }
+    if !charged && effects.enderporting && !record_draw(mut spec, item.meta_id, pid, 0u32, true) { return false }
     if !reserve_stack_change(mut st, pid, slot, before, after, creative) { return false }
     let rng = st.world.rng
     restrict_shot(mut spec, effects.crystalbound, mut rng)
@@ -354,7 +413,6 @@ priv fn throw_from(mut st: TcLiveState, pid: u32, slot: u16, before: TcStack, af
     st.world.rng = rng
     if !creative { spiny_recoil(pid, effects.spiny) }
     accept_launch(mut st, pid, effects.decay, effects.momentum)
-    let charged = if tool is .Some(ti) { st.cat.tools[ti.to_u64()].charge_throw } else { false }
     let sound = if ball { "tconstruct:throw.throwball" }
         else if charged { "minecraft:item.trident.throw" }
         else { "tconstruct:throw.shuriken" }
@@ -364,15 +422,20 @@ priv fn throw_from(mut st: TcLiveState, pid: u32, slot: u16, before: TcStack, af
     true
 }
 
-priv fn thrown_properties(cat: TcCatalog, ti: u16, td: ToolData, ts: ToolStats, mut spec: marrow.ProjectileSpawnSpec) {
-    if cat.tools[ti.to_u64()].thrown.is_some() {
+priv fn thrown_properties(cat: TcCatalog, ti: u16, td: ToolData, ts: ToolStats, charged: bool, mut spec: marrow.ProjectileSpawnSpec) {
+    if charged {
+        spec.base_damage = thrown_attack(ts)
+        spec.damage_type_hash = full_hash("minecraft:trident")
+    } else if cat.tools[ti.to_u64()].thrown.is_some() {
         spec.base_damage = throw_power(ts).to_f32() / 100.0f32
         spec.damage_type_hash = full_hash("minecraft:thrown")
     } else { spec.base_damage = std.num.max(1.0f32, (ts.atk_x100 + 100i32 + ts.shooter.released).to_f32() * 0.01f32) }
     let ret_l: u8 = tool_mod_level(cat, ti, td, cat.m_returning)
     if ret_l > 0u8 { spec.loyalty_level = std.num.min(3u8, ret_l) }
     let f_l: u8 = tool_mod_level(cat, ti, td, cat.m_fiery)
-    if f_l > 0u8 { spec.fire_secs = (f_l.to_u16()) * 5u16 }
+    if f_l > 0u8 && (!charged || tool_mod_level(cat, ti, td, find_mod_or_none(cat.mod_by_hash, "blunted")) == 0u8) {
+        spec.fire_secs = f_l.to_u16() * 5u16
+    }
 }
 
 @derive(Copy, Eq)

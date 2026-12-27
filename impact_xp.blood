@@ -1,12 +1,24 @@
 namespace tinkersconstruct
 
-// Only the projectile's weapon snapshot carries this record. Its four
-// owner bytes, draw ticks and flags never reach the pickup item. Only
-// the primary shot can move its owner. Only the final shot can earn XP.
+// Only the projectile's weapon snapshot carries this record. All forms
+// begin with the owner. Tick counts and charge never reach the pickup.
 priv const DRAW_FAST: u8 = 1u8
 priv const DRAW_PORT: u8 = 2u8
 priv const DRAW_HIGH: u8 = 4u8
 priv const DRAW_XP: str = "tconstruct:draw_xp"
+
+// The high bit distinguishes a hand throw from every existing bow and
+// Enderport record. Full charge has an exact representation.
+priv const DRAW_THROW: u16 = 0x8000u16
+priv const THROW_PORT: u16 = 0x4000u16
+priv const THROW_POWER: u16 = 0x3FFFu16
+
+@derive(Copy)
+priv struct ThrowReceipt {
+    owner: u32
+    power: u16
+    port: bool
+}
 
 // Tool Leveling rounds each confirmed contact. Only a Battlesign
 // redirect has a one-point minimum, even when the shot deals no damage.
@@ -38,13 +50,37 @@ priv fn settle_contact(mut st: TcLiveState, pid: u32, slot: u16, held: TcStack, 
 }
 
 priv fn draw_snapshot(meta: u32, data: [u8; 6]) -> u32 needs { marrow.WorldWrite } {
-    if meta == 0u32 || meta == META_INVALID { return 0u32 }
+    if meta == META_INVALID { return 0u32 }
     let patch = component.ComponentPatch.new()
     patch.set_key(DRAW_XP, data)
     let raw = component.encode_patch(patch)
     if raw.is_empty() { return 0u32 }
     let mid = marrow.WorldWrite.component_merge(meta, raw.view_of())
     if mid == meta || mid == META_INVALID { 0u32 } else { mid }
+}
+
+priv fn record_throw(mut spec: marrow.ProjectileSpawnSpec, pid: u32, charge: f64, port: bool)
+    -> bool needs { marrow.WorldWrite } {
+    if pid == 0u32 || !std.f64.is_finite(charge) || charge <= 0.0f64 || charge > 1.0f64 { return false }
+    let data = [0u8; 6]
+    let power = std.num.max(1u16, (charge * THROW_POWER.to_f64() + 0.5f64).to_u16())
+    let flags = if port { DRAW_THROW | THROW_PORT } else { DRAW_THROW }
+    wire.put_u32_le(mut data, 0u64, pid)
+    wire.put_u16_le(mut data, 4u64, flags | power)
+    let mid = draw_snapshot(spec.meta_id, data)
+    if mid == 0u32 { return false }
+    spec.weapon_meta_id = mid
+    true
+}
+
+priv fn throw_receipt(ev: marrow.ProjectileEvent) -> Option<ThrowReceipt> needs { marrow.WorldRead } {
+    if ev.entity_type_hash != tc_hash("thrown_tool") || ev.item_hash != ev.weapon_hash
+        || ev.weapon_meta_id == ev.item_meta_id || ev.weapon_meta_id == 0u32 { return .None }
+    let data = [0u8; 6]
+    if marrow.WorldRead.component_read(ev.weapon_meta_id, component.component_key_hash(DRAW_XP), mut data) != 6i64 { return .None }
+    let bits = wire.get_u16_le(data, 4u64)
+    if (bits & DRAW_THROW) == 0u16 || (bits & THROW_POWER) == 0u16 { return .None }
+    .Some(ThrowReceipt { owner: wire.get_u32_le(data, 0u64), power: bits & THROW_POWER, port: (bits & THROW_PORT) != 0u16 })
 }
 
 @budget(max_heap_allocs: 0)
@@ -55,7 +91,7 @@ priv fn fast_projectile(v: marrow.Vec3d) -> bool {
 
 priv fn record_draw(mut spec: marrow.ProjectileSpawnSpec, after: u32, pid: u32, ticks: u32, port: bool)
     -> bool needs { marrow.WorldWrite } {
-    if (ticks == 0u32 && !port) || ticks > MAX_DRAW_BASE.to_u32() * 10u32 { return false }
+    if after == 0u32 || (ticks == 0u32 && !port) || ticks > MAX_DRAW_BASE.to_u32() * 10u32 { return false }
     let data = [0u8; 6]
     wire.put_u32_le(mut data, 0u64, pid)
     data[4u64] = (ticks & 255u32).to_u8()
@@ -141,7 +177,7 @@ priv fn award_draw(mut st: TcLiveState, pid: u32, hit: WeaponImpact, damage: f32
 priv fn finish_melee_hit(mut st: TcLiveState, pid: u32, hit: WeaponImpact,
     ev: marrow.LivingDamagedEvent) needs { marrow.WorldRead, marrow.WorldWrite } {
     let damage = ev.damage
-    let level = if hit.insatiable { gain_insatiable(mut st, pid, false) } else { 0u8 }
+    let level = if hit.insatiable == .Melee { gain_insatiable(mut st, pid, false) } else { 0u8 }
     if !hit.deferred_use && hit.slot != 38u16 { return }
     if !current_hand(st, pid, hit.slot, hit.held) || sh_to_stack(st.cat, marrow.WorldRead.player_slot_get(pid, hit.slot)) != hit.held {
         return
