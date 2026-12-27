@@ -418,10 +418,11 @@ priv fn tick_passive_equipment(mut st: TcLiveState) needs { marrow.WorldRead, ma
         if st.players[player].pack is .Some(pack) { tick_piggyback(mut st, player, pack) }
         if st.players[player].reload is .Some(reload) { tick_reload(mut st, player, reload) }
         let slots = st.players[player].moss_slots
-        if (heat || slots != 0u64) && !inventory_turn(now, st.players[player].pid) {
+        let worn = st.players[player].worn_slots
+        if (heat || slots != 0u64 || worn != 0u64) && !inventory_turn(now, st.players[player].pid) {
             let rolls = [MOSS_MISS; 41]
             let limit = st.players[player].moss_limit
-            let mask = moss_candidates(slots, limit, mut rolls, mut st.world.rng)
+            let mask = worn | moss_candidates(slots, limit, mut rolls, mut st.world.rng)
             if heat {
                 let i = 0u64
                 while i < 6u64 {
@@ -436,7 +437,7 @@ priv fn tick_passive_equipment(mut st: TcLiveState) needs { marrow.WorldRead, ma
     }
 }
 
-// A nonzero mask selects only due Moss and Overburn slots. A different item or
+// A nonzero mask selects only active slots between visits. A different item or
 // patch waits for the next regular visit, including its advancement check.
 priv fn update_inventory(mut st: TcLiveState, player: u64, mask: u64, rolls: [u16; 41]) needs { marrow.WorldRead, marrow.WorldWrite } {
     if st.save_blocked || player >= st.players.len() { return }
@@ -445,6 +446,7 @@ priv fn update_inventory(mut st: TcLiveState, player: u64, mask: u64, rolls: [u1
         st.players[player].burn_slots = [0u64; 6]
         st.players[player].moss_slots = 0u64
         st.players[player].moss_limit = 0u16
+        st.players[player].worn_slots = 0u64
     }
     let pid = st.players[player].pid
     let .Some(v) = marrow.WorldRead.player_vitals(pid) else { return }
@@ -452,7 +454,7 @@ priv fn update_inventory(mut st: TcLiveState, player: u64, mask: u64, rolls: [u1
     let using = (v.flags & marrow.PLAYER_FLAG_USING_ITEM) != 0u32
     let idle = !using && (v.flags & marrow.PLAYER_FLAG_SWINGING) == 0u32 && v.game_mode != marrow.GAME_MODE_CREATIVE
     let selected = if using { marrow.WorldRead.player_selected_slot(pid.to_u64()) } else { 0u32 }
-    let slot = 0u16
+    let slot = if !full && (mask & ((1u64 << 36u32) - 1u64)) == 0u64 { 36u16 } else { 0u16 }
     while slot <= HK_OFFHAND_SLOT {
         let index = slot
         slot += 1u16
@@ -495,12 +497,15 @@ priv fn update_inventory(mut st: TcLiveState, player: u64, mask: u64, rolls: [u1
         if full && (revision == previous || equipment_criteria(st.cat, pid, stack, ti, td)) {
             st.players[player].seen[index.to_u64()] = revision
         }
-        let ranks = [0u8; 4]
-        modifier_ranks(st.cat, ti, td, [st.cat.m_overgrowth, st.cat.m_overburn, st.cat.m_overworked, st.cat.m_moss], mut ranks)
+        let ranks = [0u8; 5]
+        modifier_ranks(st.cat, ti, td,
+            [st.cat.m_overgrowth, st.cat.m_overburn, st.cat.m_overworked, st.cat.m_moss, st.cat.m_parasitic], mut ranks)
         let armor = st.cat.tools[ti.to_u64()].armor_slot
         let moss = ranks[3u64]
         let eligible = moss > 0u8 && td.damage > 0i32 && (armor == 0u8 || index == 40u16 - armor.to_u16())
         if full && eligible { index_moss(mut st.players[player], bit, moss, false) }
+        let parasitic = ranks[4u64] > 0u8 && td.damage > 0i32 && active_armor_piece(st.cat, ti, td, index)
+        if full && parasitic { st.players[player].worn_slots |= bit }
         let burn = if td.broken { 0u8 } else { std.num.min(6u8, ranks[1u64]) }
         if burn > 0u8 {
             if full { st.players[player].burn_slots[burn.to_u64() - 1u64] |= bit }
@@ -514,14 +519,31 @@ priv fn update_inventory(mut st: TcLiveState, player: u64, mask: u64, rolls: [u1
             let roll = if full { moss_roll(mut rng) } else { rolls[index.to_u64()] }
             if moss_grows(pid, moss, false, roll) { changed = repair_tool(st.cat, ti, mut td, 1i32) > 0i32 }
         }
+        // Each piece draws hunger every tick while damaged. Charge a healing
+        // tick only once the same equipment revision has accepted the repair.
+        let charge = parasitic && v.food > 1u32 && td.damage > 0i32
+        if charge {
+            let joined = st.players[player].joined_tick
+            if st.server_tick > joined && (st.server_tick - joined) % 100u64 == 0u64 {
+                changed = repair_tool(st.cat, ti, mut td, 1i32) > 0i32 || changed
+            }
+        }
         if !regrow_coating(st.cat, ti, mut td, pid, growth, burn, ranks[2u64], mut rng) && !changed {
+            if charge { let _ = marrow.WorldWrite.player_add_exhaustion(pid, 0.08f32) }
             st.world.rng = rng
             continue
         }
         let meta = intern_tool_meta(st.cat, ti, td)
         if commit_tool_edit(mut st, pid, index, stack, meta) {
+            if charge && !marrow.WorldWrite.player_add_exhaustion(pid, 0.08f32) {
+                let _ = try_write_slot(mut st, pid, index, stack)
+                continue
+            }
             st.world.rng = rng
-            if td.damage == 0i32 { st.players[player].moss_slots &= ~bit }
+            if td.damage == 0i32 {
+                st.players[player].moss_slots &= ~bit
+                st.players[player].worn_slots &= ~bit
+            }
             if st.players[player].seen[index.to_u64()] == revision {
                 st.players[player].seen[index.to_u64()] = base | meta.to_u64()
             }
