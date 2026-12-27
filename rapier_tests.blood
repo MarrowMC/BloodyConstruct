@@ -1,0 +1,131 @@
+namespace tinkersconstruct
+
+test "Rapier bypass splits only direct strikes and composes with Padded and Pierce in one hit" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let ev = offhand_zombie(sim)
+    marrow.sim_set_entity_attr_base(sim, ev.target_id, full_hash("minecraft:armor"), 20.0f64)
+    marrow.sim_set_entity_attr_base(sim, ev.target_id, full_hash("minecraft:armor_toughness"), 8.0f64)
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        on_init()
+        on_world_load()
+        defer reset_live_state()
+        let cat = TcCatalog.build()
+        let .Some(ti) = cat.tool_by_hash.lookup(tc_hash("rapier")) else { assert false; return }
+        let td = ToolData.default_for(cat, ti)
+        // The stock bone handle contributes Pierce I. Isolate the family split.
+        let .Some(wood) = cat.mat_by_hash.lookup(std.hash.xxh64("wood", 0u64)) else { assert false; return }
+        td.mats[1u64] = wood
+        assert melee_traits(cat, ti, td).effects.pierce == 0u16
+        assert tool_add_mod(mut td, cat.m_padded, 1u8)
+        assert padded_scale(cat, ti, td) == 500i32
+        armor_trait_slot(cat, ti, td, 0u16)
+        let ci = marrow.combat_event_info_empty()
+        ci.attacker_id = marrow.player_entity(1u32).bits
+        ci.weapon_hash = tc_hash("rapier")
+        ci.target_id = ev.target_id.bits
+        ci.damage_in = 10.0f32
+        // The simulator records the last split requested across callbacks.
+        assert marrow.WorldWrite.set_armor_pierce_out(0.0f32)
+        for flag in [marrow.COMBAT_FLAG_IS_FALL, marrow.COMBAT_FLAG_PROJECTILE, marrow.COMBAT_FLAG_BYPASSES_ARMOR] {
+            ci.flags = marrow.COMBAT_FLAG_DIRECT | flag
+            assert incoming_hit(sim, ci) == 10.0f32
+        }
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut host: marrow.SimState| {
+            assert host.entity_combat.armor_pierce_out == 0.0f32
+        })
+        ci.flags = marrow.COMBAT_FLAG_DIRECT
+        assert incoming_hit(sim, ci) == 10.0f32
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut host: marrow.SimState| {
+            assert host.entity_combat.armor_pierce_out == 0.5f32
+            host.entity_combat.armor_pierce_out = 0.0f32
+        })
+        assert tool_add_mod(mut td, cat.m_pierce, 2u8)
+        assert melee_traits(cat, ti, td).effects.pierce == 2u16
+        armor_trait_slot(cat, ti, td, 0u16)
+        let hit = incoming_hit(sim, ci)
+        // At 20 armor and 8 toughness the host leaves x*(0.2+x/100).
+        // Pierce II leaves 18 armor on the ordinary half. 5 + 5*(1-16.75/25).
+        let result = hit * (0.2f32 + hit / 100.0f32)
+        assert result > 6.649f32 && result < 6.651f32
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut host: marrow.SimState| {
+            assert host.entity_combat.armor_pierce_out == 0.0f32
+            assert host.automation.damage_ex_calls.len() == 0u64
+        })
+    }
+}
+
+test "Rapier bypass keeps ordinary protection and Warded on both halves" {
+    let hit = armor_damage_input(10.0f32, 20u32, 8.0f64, 2.5f32, 1u16, 0u8, 0u8, 0.0f32, 0.0f64, 50u8)
+    let result = hit * (0.2f32 + hit / 100.0f32)
+    // Five bypass, 1.25 after armor, then ten percent and one point off.
+    assert result > 4.624f32 && result < 4.626f32
+    let full = armor_damage_input(10.0f32, 20u32, 8.0f64, 2.5f32, 1u16, 0u8, 0u8, 0.0f32, 0.0f64, 100u8)
+    assert full == 20.0f32
+    assert armor_damage_input(10.0f32, 20u32, 8.0f64, 0.0f32, 0u16, 0u8, 0u8, 0.0f32) == 10.0f32
+}
+
+test "Rapier bypass prepares one offhand request without changing the main hand or the native split" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let ev = offhand_zombie(sim)
+    marrow.sim_set_entity_attr_base(sim, ev.target_id, full_hash("minecraft:armor"), 20.0f64)
+    marrow.sim_set_entity_attr_base(sim, ev.target_id, full_hash("minecraft:armor_toughness"), 8.0f64)
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        on_init()
+        on_world_load()
+        defer reset_live_state()
+        let cat = TcCatalog.build()
+        let _ = mining_equip(cat, "sword", 0i32)
+        let main = marrow.WorldRead.player_slot_get(1u32, 0u16)
+        let .Some(ti) = cat.tool_by_hash.lookup(tc_hash("rapier")) else { assert false; return }
+        let td = ToolData.default_for(cat, ti)
+        assert tool_add_mod(mut td, find_mod_or_none(cat.mod_by_hash, "dual_wielding"), 1u8)
+        armor_trait_slot(cat, ti, td, HK_OFFHAND_SLOT)
+        let held = marrow.WorldRead.player_slot_get(1u32, HK_OFFHAND_SLOT)
+        ev.item_hash = held.key.bits
+        ev.item_meta_id = held.aux_val.to_u32()
+        ev.item_count = 1i32
+        assert marrow.WorldWrite.set_armor_pierce_out(0.0f32)
+        assert try_offhand_use(sim, ev)
+        assert marrow.WorldRead.player_slot_get(1u32, 0u16) == main
+        let half = 0.5f32 * (1.0f32 + compute_tool_stats(cat, ti, td).atk_x100.to_f32() / 100.0f32)
+        // Keep this blade's stock bone handle. Its ordinary share faces 19 armor.
+        assert melee_traits(cat, ti, td).effects.pierce == 1u16
+        let expected = half + half * (0.24f32 + half / 100.0f32)
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut host: marrow.SimState| {
+            assert host.entity_combat.armor_pierce_out == 0.0f32
+            assert host.automation.damage_ex_calls.len() == 1u64
+            let hit = host.automation.damage_ex_calls[0u64].amount
+            let result = hit * (0.2f32 + hit / 100.0f32)
+            assert result > expected - 0.001f32 && result < expected + 0.001f32
+        })
+    }
+}
+
+test "Rapier bypass follows equipment rules in assembly, tooltips and derived blades" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    marrow.sim_push_data_resource(sim, marrow.DATA_DOMAIN_SERVER, "field:bloodyconstruct/equipment/rapier.json",
+        "{\"id\":\"tconstruct:rapier\",\"bypass_percent\":100}")
+    provide { marrow.SimHost(sim) } {
+        let .Ok(cat) = load_material_catalog() else { assert false; return }
+        let .Some(ti) = cat.tool_by_hash.lookup(tc_hash("rapier")) else { assert false; return }
+        let derived = tool_from_template(cat.tools[ti.to_u64()], "field:foil", "Foil")
+        assert derived.bypass_percent == 100u8 && derived.behavior == "rapier"
+        let td = ToolData.default_for(cat, ti)
+        let .Ok(quote) = quote_guide(cat, TcConfig.defaults(), ti, td.mats, false) else { assert false; return }
+        assert quote.plan.note.contains("hop back") && quote.plan.note.contains("100% of direct damage bypasses armor")
+        let shown = false
+        for line in build_tool_tooltip(cat, ti, td, true, false, Progression.defaults()) {
+            if line.0 == armor_bypass_line(100u8) { shown = true }
+        }
+        assert shown
+        marrow.sim_push_data_resource(sim, marrow.DATA_DOMAIN_SERVER, "field:bloodyconstruct/equipment/invalid.json",
+            "{\"id\":\"tconstruct:rapier\",\"bypass_percent\":101}")
+        let .Err(reason) = load_material_catalog() else { assert false; return }
+        assert reason.contains("bypass_percent")
+    }
+}
