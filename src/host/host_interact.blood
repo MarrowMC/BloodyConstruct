@@ -1,0 +1,490 @@
+namespace tinkersconstruct
+
+// Return excess items from the top down. A chamber resize or an already
+// detached sign can reserve a saved retry when a drop is refused.
+// Keep the original component handle in the save until ownership transfers.
+priv fn return_block_items(mut st: TcLiveState, ni: u64, keep: u64, allow_retry: bool) -> bool
+    needs { marrow.WorldRead, marrow.WorldWrite } {
+    let pos = st.world.nodes[ni].pos
+    let i = st.world.nodes[ni].items.len()
+    while i > keep {
+        i -= 1u64
+        let .Some(item) = stored_item(st.cat, st.world.components, st.world.nodes[ni], i) else { return false }
+        if item.is_empty() { continue }
+        if !try_drop_at(pos, item) {
+            if !allow_retry || !room_for_saved_drop(st) { return false }
+            let stored = st.world.nodes[ni].items[i]
+            queue_pending_drop(mut st.world, pos, stored)
+        }
+        st.world.nodes[ni].items[i] = TcStack.empty()
+        index_slot(mut st.world.nodes[ni], i)
+        st.world.nodes[ni].state_dirty = true
+        if i < st.world.nodes[ni].melt_prog.len() { st.world.nodes[ni].melt_prog[i] = 0i32 }
+        if i < st.world.nodes[ni].melt_need.len() { st.world.nodes[ni].melt_need[i] = 0i32 }
+        if i < st.world.nodes[ni].melt_inputs.len() { st.world.nodes[ni].melt_inputs[i] = .Empty }
+        st.world.revision += 1u64
+    }
+    true
+}
+
+/// Preserve stored fluids and workshop finishes when placing a stateful block.
+pub fn on_block_place() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Save } {
+    let ev: marrow.EventContext = marrow.Core.event_context()
+    let pos: BlockCoord = BlockCoord.new(ev.dim, ev.x, ev.y, ev.z)
+    let .Some(lease) = hk_claim() else { return }
+    defer marrow.state_release<std.Box<TcLiveState>>(move lease)
+    let sl: [TcLiveState] = std.Box.view_of_mut<TcLiveState>(mut lease.value)
+    let si: u64 = 0u64
+    while si < sl[0u64].suppress_pos.len() {
+        if sl[0u64].suppress_pos[si] == pos { return }
+        si += 1u64
+    }
+    invalidate_vessels(mut sl[0u64].world, pos)
+    let .Some((bh, sid, nm)) = block_target(ev, pos) else { return }
+    if smeltery_ladder(bh) {
+        if ev.player_id != 0u32 && ev.item_hash == bh && !update_ladder(pos, bh, sid, nm, ev.player_id, true) {
+            marrow.Core.cancel_event()
+        }
+        return
+    }
+    if bh == tc_hash("punji") {
+        if ev.player_id != 0u32 && ev.item_hash == bh && !place_punji(ev, pos, sid, nm) { marrow.Core.cancel_event() }
+        return
+    }
+    if slime_transport(bh) {
+        if ev.player_id != 0u32 && ev.item_hash == bh && !orient_transport(ev, pos, sid) { marrow.Core.cancel_event() }
+        return
+    }
+    if stone_fixture(bh) {
+        if ev.player_id != 0u32 && ev.item_hash == bh && !place_stone_fixture(ev, pos, sid, nm) { marrow.Core.cancel_event() }
+        return
+    }
+    if bh == tc_hash("glow") {
+        if ev.player_id != 0u32 && ev.item_hash == bh && !place_glow(ev, pos, sid) { marrow.Core.cancel_event() }
+        return
+    }
+    if owned_platform(sl[0u64].cat, bh) {
+        if ev.player_id != 0u32 && ev.item_hash == bh {
+            update_platform(sl[0u64].cat, bh, sid, nm, ev.player_id, pos, 255u8)
+        }
+        return
+    }
+    if is_slime_vine(bh) {
+        if ev.player_id != 0u32 && ev.item_hash == bh && vine_faces(nm) == 0u8 {
+            let .Some(attached) = vine_placement(sl[0u64].cat, pos, bh, ev.face) else { marrow.Core.cancel_event(); return }
+            if !grow_slime_block(ev.player_id, pos, sid, attached) { marrow.Core.cancel_event() }
+        }
+        return
+    }
+    if bh == tc_hash("ender_slime_sapling") {
+        if ev.player_id != 0u32 && ev.item_hash == bh && nm.contains("hanging=false") && nm.contains("age=0") {
+            plant_enderbark(ev.player_id, pos, sid)
+        }
+        return
+    }
+    let .Some((kind, cap, sc, ft)) = classify_node_block(bh) else { return }
+    let existing = sl[0u64].world.find(pos)
+    // Rotating an existing block can emit a placement without a removal.
+    if existing is .Some(i) && sl[0u64].world.nodes[i].block_hash == bh {
+        if kind == .MaterialBlock { marrow.Core.cancel_event(); return }
+        let old = sl[0u64].world.nodes[i].facing
+        let facing = state_facing_of(nm, old)
+        if facing != old {
+            sl[0u64].world.nodes[i].facing = facing
+            sl[0u64].world.nodes[i].state_dirty = true
+            sl[0u64].world.revision += 1u64
+            marrow.Save.mark_dirty()
+        }
+        return
+    }
+    let fac: u8 = state_facing_of(nm, if ev.face <= 5u8 { ev.face } else { 2u8 })
+    if carries_liquid(kind) && (ev.flags & HK_ITEM_META) != 0u32 && ev.meta_id == META_INVALID {
+        marrow.Core.cancel_event()
+        return
+    }
+    let nd: TcNode = TcNode.new(pos, bh, kind, fac, cap, sc, ft)
+    let mid: u32 = if (ev.flags & HK_ITEM_META) != 0u32 && ev.meta_id != META_INVALID { ev.meta_id } else { 0u32 }
+    let skin: str = "".clone()
+    if kind == .MaterialBlock {
+        if (ev.flags & HK_ITEM_META) == 0u32 { return }
+        let (material, _) = read_loose_id(sl[0u64].cat, mid, false)
+        if existing.is_some() || material == IDX_NONE_U16
+            || !admit_component(mut sl[0u64].world, mid) {
+            marrow.Core.cancel_event()
+            return
+        }
+        nd.items[0u64] = TcStack.new(bh, mid, sl[0u64].cat.max_stack_of(bh), 1i32)
+        skin = alloy_skin(material_id_key(sl[0u64].cat, material))
+    } else if mid != 0u32 {
+        if carries_liquid(kind) && !restore_stored_liquid(sl[0u64].cat, mut nd, mid) {
+            marrow.Core.cancel_event()
+            return
+        }
+        if textured_workshop_block(bh) { place_table_finish(mut nd, sl[0u64].cat, mid) }
+    }
+    if !can_store_node(sl[0u64].world, nd) {
+        marrow.Core.cancel_event()
+        msg_player(ev.player_id, "Workshop storage is full. Remove items before placing this block.", true)
+        return
+    }
+    if !skin.is_empty() { set_block_quiet(mut sl[0u64], pos, "tconstruct:fake_storage_block[alloy=${skin}]") }
+    if existing is .Some(old_i) {
+        // Return the tray before the tank. Once a filled item drops, no
+        // later refusal may leave its liquid claim on the old block.
+        if !return_block_items(mut sl[0u64], old_i, 0u64, false)
+            || (carries_liquid(sl[0u64].world.nodes[old_i].kind) && sl[0u64].world.nodes[old_i].tank.count != 0u8
+                && !drop_workshop_block(sl[0u64].cat, sl[0u64].world.nodes[old_i])) {
+            marrow.Save.mark_dirty()
+            marrow.Core.cancel_event()
+            return
+        }
+        close_workshops(mut sl[0u64], .Some(pos))
+        portbus_unregister_pos(mut sl[0u64].ports, pos)
+        marrow.WorldWrite.comparator_set(pos.dim, pos.x, pos.y, pos.z, 0u8)
+    }
+    if kind == .Channel {
+        if ev.player_id == 0u32 { read_channel_faces(mut nd, nm) }
+        nd.last_powered = marrow.WorldRead.redstone_get(pos.dim, pos.x, pos.y, pos.z) > 0u8
+    }
+    let ni = sl[0u64].world.put(move nd)
+    publish_workshop_ports(mut sl[0u64], ni)
+    if kind == .Channel && ev.player_id != 0u32 { channel_placement(mut sl[0u64], ni, ev) }
+    if vessel_controller(kind) {
+        scan_multiblock(mut sl[0u64], pos)
+    }
+    marrow.Save.mark_dirty()
+}
+
+/// Return workshop contents before removing a block, then apply mining effects.
+pub fn on_block_break() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Save, marrow.Data } {
+    let ev: marrow.EventContext = marrow.Core.event_context()
+    let pos: BlockCoord = BlockCoord.new(ev.dim, ev.x, ev.y, ev.z)
+    let creative: bool = (ev.flags & HK_CREATIVE) != 0u32
+    let .Some(lease) = hk_claim() else { return }
+    defer marrow.state_release<std.Box<TcLiveState>>(move lease)
+    let sl: [TcLiveState] = std.Box.view_of_mut<TcLiveState>(mut lease.value)
+
+    invalidate_vessels(mut sl[0u64].world, pos)
+    if sl[0u64].world.find(pos) is .Some(bni) {
+        let bk = sl[0u64].world.nodes[bni].kind
+        let carried = carries_liquid(bk) && sl[0u64].world.nodes[bni].tank.count > 0u8
+        let mining = ev.player_id != 0u32 && (ev.flags & marrow.EV_FLAG_COMMITTED) == 0u32
+        if carried && mining && !creative && !marrow.event_can_harvest(ev) {
+            msg_player(ev.player_id, "Use a suitable tool or drain the liquid first.", true)
+            marrow.Core.cancel_event()
+            return
+        }
+        // A material block is its own loot. It has no separate contents.
+        let detached = bk == .BattleSign && !mining
+        if bk != .MaterialBlock && !return_block_items(mut sl[0u64], bni, 0u64, detached) {
+            marrow.Save.mark_dirty()
+            marrow.Core.cancel_event()
+            return
+        }
+        if bk == .Skillet || bk == .BattleSign { marrow.Core.suppress_vanilla_drops() }
+        if mining && (carried || bk == .MaterialBlock || !sl[0u64].world.nodes[bni].retex_id.is_empty()) {
+            if !creative && marrow.event_can_harvest(ev) && !drop_workshop_block(sl[0u64].cat, sl[0u64].world.nodes[bni]) {
+                marrow.Save.mark_dirty()
+                marrow.Core.cancel_event()
+                return
+            }
+            marrow.Core.suppress_vanilla_drops()
+        }
+        close_workshops(mut sl[0u64], .Some(pos))
+        let _ = sl[0u64].world.remove(pos)
+        portbus_unregister_pos(mut sl[0u64].ports, pos)
+        marrow.WorldWrite.comparator_set(pos.dim, pos.x, pos.y, pos.z, 0u8)
+        marrow.Save.mark_dirty()
+    }
+
+    // A single settlement covers the primary break and all accepted cuts.
+    if sl[0u64].in_aoe || ev.player_id == 0u32 { return }
+    let pid: u32 = ev.player_id
+    let sel: u32 = marrow.WorldRead.player_selected_slot(pid.to_u64())
+    if sel > 8u32 { return }
+    let held: TcStack = sh_to_stack(sl[0u64].cat, marrow.WorldRead.player_slot_get(pid, sel.to_u16()))
+    let .Some(ti) = sl[0u64].cat.tool_by_hash.lookup(held.item_hash) else { return }
+    let td: ToolData = read_tool_meta(sl[0u64].cat, ti, held.meta_id)
+    if td.broken || td.unreadable || tool_has_missing_ids(td) { return }
+
+    let strike = harvest_modifiers(mut sl[0u64], ev, pos, sel, ti, td)
+    let dmg_total = strike.wear
+
+    if !creative {
+        magnetize_tool(sl[0u64].cat, ti, td, pid)
+        let rng: u64 = sl[0u64].world.rng
+        practice_use(mut sl[0u64], pid)
+        let price = sl[0u64].cfg.progression.for_item(sl[0u64].cat, ti, td)
+        let earned = earn_use(mut td, price, strike.points)
+        let mined = credit_pick(sl[0u64].cat, ti, mut td, ev, sel)
+        let tension = if marrow.event_can_harvest(ev) { mining_tension(sl[0u64].cat, ti, td, dmg_total) } else { 0u8 }
+        let lucky = progress_luck(sl[0u64].cat, ti, mut td, sl[0u64].cfg.progression, 1u8, mut rng)
+        let gift = reserve_bark(mut sl[0u64], pid, sel.to_u16(), ti, mut td, dmg_total, mut rng)
+        let (ch, _) = wear_mining_strike(sl[0u64].cat, ti, mut td, dmg_total, ev, mut rng)
+        sl[0u64].world.rng = rng
+        let cook = sl[0u64].cat.tools[ti.to_u64()].eff_mask != 0u8 && enabled_rank(td, sl[0u64].cat.m_smelting) > 0i32
+        if ch || earned || mined || lucky || cook || tension != 0u8 || gift.is_some() {
+            let nmid: u32 = intern_tool_meta(sl[0u64].cat, ti, td)
+            if tension != 0u8 && nmid != 0u32 && nmid != META_INVALID { nmid = set_tension(nmid, tension) }
+            if nmid != 0u32 && nmid != META_INVALID {
+                let xp: Option<u32> = if cook { smelt_tool(sl[0u64].cat, ti, td, pid, mut nmid, dmg_total.to_f32(), mut rng) } else { .None }
+                if commit_tool_edit(mut sl[0u64], pid, sel.to_u16(), held, nmid) {
+                    sl[0u64].world.rng = rng
+                    award_smelt(pid, xp)
+                    if td.broken {
+                        play_snd(pos, "minecraft:entity.item.break", 0.9f32, 0.9f32)
+                        msg_player(pid, "Your tool broke! Repair it in a Tinker Station.", true)
+                    }
+                    return
+                }
+            }
+            restore_bark(mut sl[0u64], pid, gift)
+        }
+    }
+}
+
+priv fn use_block_tool(mut st: TcLiveState, ev: marrow.EventContext, p: BlockCoord, slot: u16,
+    held: TcStack, block: u64, state: u32, name: str)
+    -> bool needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Save } {
+    if held.is_empty() { return false }
+    let .Some(ti) = st.cat.tool_by_hash.lookup(held.item_hash) else { return false }
+    let off = ev.hand == marrow.HAND_OFF
+    if off && !gather_block(block) { return false }
+    let td = read_tool_meta(st.cat, ti, held.meta_id)
+    if !td.broken && !td.unreadable && !tool_has_missing_ids(td) && !defer_use(st, ev.player_id, ev.hand, ti, td) {
+        let buttons = ~attack_bindings(st.cat, ti, td)
+        if !off && (((buttons & USE_BUCKET) != 0u16 && pour_tool_tank(mut st, ev, p, slot, held, ti, td))
+            || try_place_tool(mut st, ev, p, slot, held, ti) || try_chisel(mut st, ev, p, slot, held, ti, td, state)) { return true }
+        if try_cultivate(mut st, ev, p, slot, held, ti, td, name, buttons) { return true }
+        if !off && try_light_block(mut st, ev, p, slot, held, ti, td, buttons) { return true }
+    }
+    // Marrow also recognizes the Kama as vanilla shears. Do not allow a
+    // second attempt after a denied, disabled or unpaid harvest.
+    held.item_hash == tc_hash("kama") && gather_block(block)
+}
+
+/// Handles right-click interactions on all Tinkers' blocks (stations, smeltery, tanks, faucets, channels, casting, cakes, gauges, buckets).
+pub fn on_block_interact() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Save, marrow.Net, marrow.Data } {
+    let ev: marrow.EventContext = marrow.Core.event_context()
+    if ev.hand > marrow.HAND_OFF || ev.player_id == 0u32 { return }
+    let pid: u32 = ev.player_id
+    let pos: BlockCoord = BlockCoord.new(ev.dim, ev.x, ev.y, ev.z)
+    let sneak: bool = (ev.flags & HK_SNEAK) != 0u32
+    let creative: bool = (ev.flags & HK_CREATIVE) != 0u32
+    let .Some(lease) = hk_claim() else { return }
+    defer marrow.state_release<std.Box<TcLiveState>>(move lease)
+    let sl: [TcLiveState] = std.Box.view_of_mut<TcLiveState>(mut lease.value)
+    if ev.hand == marrow.HAND_OFF && !sl[0u64].cat.item_id_by_hash.contains(ev.block_hash)
+        && !is_tc_armor_stand_item(ev.item_hash) && !is_tc_item_frame_item(ev.item_hash)
+        && !sl[0u64].cat.tool_by_hash.contains(ev.item_hash) && !gather_block(ev.block_hash) { return }
+    if sl[0u64].local_pid == 0u32 { sl[0u64].local_pid = pid }
+    track_player(mut sl[0u64], pid)
+
+    let sel = if ev.hand == marrow.HAND_OFF { HK_OFFHAND_SLOT } else { marrow.WorldRead.player_selected_slot(pid.to_u64()).to_u16() }
+    let held: TcStack = sh_to_stack(sl[0u64].cat, marrow.WorldRead.player_slot_get(pid, sel))
+    let .Some((bh, sid, nm)) = block_target(ev, pos) else { return }
+    if treat_surface(mut sl[0u64], ev, sel, held, pos, bh, sid, nm) {
+        marrow.Core.cancel_event()
+        return
+    }
+    if ev.hand == marrow.HAND_OFF {
+        if place_decoration(mut sl[0u64], ev, sel, held, pos, sid)
+            || use_block_tool(mut sl[0u64], ev, pos, sel, held, bh, sid, nm) { marrow.Core.cancel_event() }
+        return
+    }
+
+    // 0. Vanilla lectern holding any of the 6 Tinkers' guidebooks (BOK-01, MITX_FLAG_LECTERN_BOOK)
+    if bh == full_hash("minecraft:lectern") {
+        if marrow.WorldRead.lectern_get(pos.dim, pos.x, pos.y, pos.z) is .Some(li) {
+            let bidx: i32 = book_index_of(li.item_hash)
+            if bidx >= 0i32 {
+                if sneak && held.is_empty() {
+                    let _ = marrow.WorldWrite.lectern_set(pos.dim, pos.x, pos.y, pos.z, marrow.LECTERN_OP_TAKE_BOOK, 0u32, pid)
+                } else {
+                    show_handbook(mut sl[0u64], pid, bidx.to_u8(), li.page)
+                }
+                marrow.Core.cancel_event()
+                return
+            }
+        }
+    }
+
+    if cake_slice(bh) is .Some(slice) {
+        if eat_cake(mut sl[0u64], ev, pos, sid, sel, held, slice) { marrow.Core.cancel_event() }
+        return
+    }
+
+    if bh == tc_hash("copper_gauge") || bh == tc_hash("obsidian_gauge") {
+        let fac: u8 = state_facing_of(nm, 2u8)
+        if gauge_sample(sl[0u64].world, pid, pos, fac) is .Some(sample) {
+            if sample.is_empty() { msg_player(pid, "Tank is empty", true) }
+            else { msg_player(pid, "${sl[0u64].cat.fluid_name(sample.fluid_hash)}: ${format_fluid_amount(sample.amount, sl[0u64].cat.fluid_unit(sample.fluid_hash))}", true) }
+        } else { msg_player(pid, "No readable tank on this side", true) }
+        marrow.Core.cancel_event()
+        return
+    }
+
+    if plant_slime_seeds(mut sl[0u64], ev, sel, held, pos, sid, nm) {
+        marrow.Core.cancel_event()
+        return
+    }
+
+    // 4. Stateful Tinkers' block (lazily register if placed via /setblock!)
+    if ensure_node_from_world(mut sl[0u64], pos) is .Some(ni) {
+        if sl[0u64].world.nodes[ni].block_hash != bh { return }
+        let k: NodeKind = sl[0u64].world.nodes[ni].kind
+        if k == .ProxyTank {
+            use_proxy_tank(mut sl[0u64], ni, ev, sel, held)
+            marrow.Core.cancel_event()
+            return
+        }
+        if k == .Skillet || k == .DryingRack {
+            if k == .Skillet { use_skillet(mut sl[0u64], ni, ev, sel, held) }
+            else { use_drying_rack(mut sl[0u64], ni, ev, sel, held) }
+            marrow.Core.cancel_event()
+            return
+        }
+        if sneak && k == .TinkerStation && anvil_item(held.item_hash) {
+            marrow.Core.cancel_event()
+            install_anvil(mut sl[0u64], ni, pid, sel, held, creative, bh)
+            return
+        }
+        if (k == .CastingTank && casting_tray_hit(ev.face))
+            || (k == .Tank && !sl[0u64].world.nodes[ni].items.is_empty() && cannon_stock_hit(sl[0u64].world.nodes[ni].facing, ev.face)) {
+            if sneak && !held.is_empty() { return }
+            use_tank_slot(mut sl[0u64], ni, ev, sel, held)
+            marrow.Core.cancel_event()
+            return
+        }
+        let storage = k == .Tank || k == .CastingTank || k == .Melter || k == .Alloyer
+            || ((k == .TinkerTank || k == .Drain) && vessel_port_ready(mut sl[0u64].world, ni, marrow.PORT_DOMAIN_FLUID))
+        if k == .Drain && !storage {
+            if sneak && !held.is_empty() { return }
+            msg_player(pid, "Check the controller before using this drain.", true)
+            marrow.Core.cancel_event()
+            return
+        }
+        if (storage || (sneak && (k == .CastingTable || k == .CastingBasin)))
+            && try_tool_tank(mut sl[0u64], ev, sel, held, pos) {
+            marrow.Core.cancel_event()
+            return
+        }
+        if sneak && !held.is_empty() { return } // allow sneak-placing faucets/hoppers against tanks/drains!
+
+        // Bucket / copper can fill & drain on any fluid-bearing block
+        if storage {
+            if try_fluid_container_interact(mut sl[0u64], ev, sel, held, ni) {
+                marrow.Core.cancel_event()
+                return
+            }
+            if k == .Tank || k == .CastingTank || k == .Drain {
+                let sim: FluidStack = world_fluid_drain(mut sl[0u64].world, pos, 0u64, TC_I32_MAX, true)
+                if sim.is_empty() { msg_player(pid, "Empty", true) }
+                else { msg_player(pid, "${sl[0u64].cat.fluid_name(sim.fluid_hash)}: ${format_fluid_amount(sim.amount, sl[0u64].cat.fluid_unit(sim.fluid_hash))}", true) }
+                marrow.Core.cancel_event()
+                return
+            }
+        }
+
+        if k == .Faucet {
+            if sneak || !workshop_access(pid, pos) { return }
+            // Also lazily ensure source & destination nodes exist (e.g. if built with /setblock)
+            let fac: u8 = state_facing_of(nm, sl[0u64].world.nodes[ni].facing)
+            sl[0u64].world.nodes[ni].facing = fac
+            let _ = ensure_node_from_world(mut sl[0u64], pos.step(dir_opposite(fac)))
+            let _ = ensure_node_from_world(mut sl[0u64], pos.offset(0i32, -1i32, 0i32))
+            if sl[0u64].world.find(pos) is .Some(fi) {
+                activate_faucet(mut sl[0u64].world, fi)
+                play_snd(pos, "tconstruct:casting_clicks", 0.6f32, 1.0f32)
+            }
+            marrow.Core.cancel_event()
+            return
+        }
+
+        if k == .Channel {
+            if held.item_hash == tc_hash("seared_channel") || held.item_hash == tc_hash("scorched_channel") { return }
+            if held.item_hash == tc_hash("copper_gauge") || held.item_hash == tc_hash("obsidian_gauge") {
+                if ev.face >= 2u8 && ev.face <= 5u8 && workshop_access(pid, pos)
+                    && sl[0u64].world.nodes[ni].ch_sides[(ev.face - 2u8).to_u64()] == CHANNEL_NONE
+                    && channel_neighbor(sl[0u64].world, pos, ev.face).is_none() {
+                    set_channel_side(mut sl[0u64].world, ni, ev.face, CHANNEL_IN)
+                    sync_node_state(mut sl[0u64], ni)
+                    marrow.Save.mark_dirty()
+                }
+                return
+            }
+            use_channel(mut sl[0u64], ni, ev)
+            marrow.Core.cancel_event()
+            return
+        }
+
+        if k == .CastingTable || k == .CastingBasin {
+            use_casting_surface(mut sl[0u64], ni, ev, sel, held)
+            marrow.Core.cancel_event()
+            return
+        }
+
+        // Open GUI for all station/chest/controller/melter/heater/alloyer/duct blocks!
+        if vessel_controller(k) {
+            scan_multiblock(mut sl[0u64], pos)
+        } else if k == .Melter || k == .Alloyer {
+            let _ = ensure_node_from_world(mut sl[0u64], pos.offset(0i32, -1i32, 0i32))
+            if k == .Alloyer {
+                let d: u8 = 1u8
+                while d <= 5u8 { let _ = ensure_node_from_world(mut sl[0u64], pos.step(d)); d += 1u8 }
+            }
+        } else if node_is_station_tab(k) {
+            // Lazily BFS-discover up to 16 connected stations (including /setblock rows) for top tabs
+            let q: Vec<BlockCoord> = Vec.with_capacity<BlockCoord>(16u64)
+            q.push(pos)
+            let qi: u64 = 0u64
+            while qi < q.len() && q.len() < 16u64 {
+                let cur_p: BlockCoord = q[qi]
+                let d: u8 = 2u8
+                while d <= 5u8 {
+                    let np: BlockCoord = cur_p.step(d)
+                    let seen: bool = false
+                    let si: u64 = 0u64
+                    while si < q.len() { if q[si] == np { seen = true; break }; si += 1u64 }
+                    if !seen {
+                        if ensure_node_from_world(mut sl[0u64], np) is .Some(nni) {
+                            if node_is_station_tab(sl[0u64].world.nodes[nni].kind) && q.len() < 16u64 {
+                                q.push(np)
+                            }
+                        }
+                    }
+                    d += 1u8
+                }
+                qi += 1u64
+            }
+        }
+        if k != .Chute {
+            open_node_screen(mut sl[0u64], pid, pos)
+            marrow.Core.cancel_event()
+            return
+        }
+    }
+
+    if place_decoration(mut sl[0u64], ev, sel, held, pos, sid) {
+        marrow.Core.cancel_event()
+        return
+    }
+
+    if !held.is_empty() && placeable_fluid(sl[0u64].cat, held.item_hash) is .Some(fluid) {
+        use_world_bucket(mut sl[0u64], ev, sel, held, pos, fluid)
+        marrow.Core.cancel_event()
+        return
+    }
+
+    if use_block_tool(mut sl[0u64], ev, pos, sel, held, bh, sid, nm) {
+        marrow.Core.cancel_event()
+        return
+    }
+    if held.is_empty() && try_chest_field(mut sl[0u64], ev, pos, sel, bh, nm) {
+        marrow.Core.cancel_event()
+        return
+    }
+    if held.is_empty() && harvest_oreberry(mut sl[0u64], ev, pos, sel, bh, sid) {
+        marrow.Core.cancel_event()
+    }
+}

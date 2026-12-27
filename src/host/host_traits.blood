@@ -1,0 +1,244 @@
+namespace tinkersconstruct
+
+priv fn publish_equipment_traits(mut cache: Map<u32, EquipmentTraits>, pid: u32, next: EquipmentTraits) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let previous = cache.lookup(pid)
+    if previous is .Some(last) && last == next { return }
+    let full = previous.is_none()
+    let old = previous ?? next
+    let eid = marrow.player_entity(pid)
+    if !full && old.entwined != next.entwined { remove_entwined(eid, old.entwined, next.entwined) }
+    let ok = true
+    if full || old.mask != next.mask || old.fortune != next.fortune || old.looting != next.looting {
+        let managed = marrow.TRAIT_NO_AIR_MINE_PENALTY | marrow.TRAIT_NO_WATER_MINE_PENALTY
+            | marrow.TRAIT_PIGLIN_SAFE | marrow.TRAIT_GAZE_DISGUISED | marrow.TRAIT_REPEL_CREEPERS
+            | marrow.TRAIT_WALK_ON_SNOW
+        ok = marrow.WorldWrite.entity_set_traits(eid, next.mask, managed & (~next.mask), next.fortune, next.looting)
+    }
+    if full || old.aimed != next.aimed {
+        // Marrow keeps one position per player and mod. A unit rate clears it.
+        let rate = next.aimed ?? MiningRate { pos: BlockCoord.new(0i32, 0i32, 0i32, 0i32), mult: 1.0f32 }
+        let p = rate.pos
+        if !marrow.WorldWrite.player_set_break_speed_mult(eid, p.dim, p.x, p.y, p.z, rate.mult) { ok = false }
+    }
+    if (full || old.gold_guard != next.gold_guard) && !publish_armor_bonus(eid, full,
+        full_hash("minecraft:max_health"), "tconstruct:gold_guard", next.gold_guard.to_f64(), marrow.ATTR_OP_ADD_VALUE) { ok = false }
+    if (full || old.travel.stride != next.travel.stride) && !publish_armor_bonus(eid, full,
+        full_hash("minecraft:step_height"), "tconstruct:high_stride", next.travel.stride.to_f64(), marrow.ATTR_OP_ADD_VALUE) { ok = false }
+    if (full || old.antigravity != next.antigravity) && !publish_armor_bonus(eid, full,
+        full_hash("minecraft:gravity"), "tconstruct:antigravity", -2.0f64 * next.antigravity.to_f64(),
+        marrow.ATTR_OP_ADD_MULTIPLIED_TOTAL) { ok = false }
+    if (full || old.climate.armor != next.climate.armor) && !publish_armor_bonus(eid, full,
+        full_hash("minecraft:armor"), "tconstruct:absorbent", next.climate.armor.to_f64(), marrow.ATTR_OP_ADD_VALUE) { ok = false }
+    if (full || old.climate.toughness != next.climate.toughness) && !publish_armor_bonus(eid, full,
+        full_hash("minecraft:armor_toughness"), "tconstruct:absorbent_toughness", next.climate.toughness.to_f64(), marrow.ATTR_OP_ADD_VALUE) { ok = false }
+    if (full || old.climate.heat != next.climate.heat) && !publish_armor_bonus(eid, full,
+        full_hash("minecraft:movement_speed"), "tconstruct:superhot", 0.15f64 * next.climate.heat.to_f64(),
+        marrow.ATTR_OP_ADD_MULTIPLIED_TOTAL) { ok = false }
+    let scalars = [
+        (marrow.TRAIT_STAT_BREAK_SPEED_MULT, old.break_speed, next.break_speed),
+        (marrow.TRAIT_STAT_BOUNCY, old.bounce, next.bounce),
+        (marrow.TRAIT_STAT_JUMP_COUNT, old.jumps, next.jumps),
+        (marrow.TRAIT_STAT_XP_DROP_MULT, old.experience.current, next.experience.current),
+        (marrow.TRAIT_STAT_NIGHT_VISION_SCALE, old.night_vision, next.night_vision),
+        (marrow.TRAIT_STAT_MOB_DETECT_RANGE_MULT, cloak_detection(old.travel.vest), cloak_detection(next.travel.vest)),
+        (marrow.TRAIT_STAT_BAD_EFFECT_DURATION_MULT, old.harmful_duration, next.harmful_duration),
+        (marrow.TRAIT_STAT_GOOD_EFFECT_DURATION_MULT, boon_duration(old.boon), boon_duration(next.boon)),
+        (marrow.TRAIT_STAT_SWIM_SPEED_MULT, old.swim_speed, next.swim_speed),
+        (marrow.TRAIT_STAT_USE_ITEM_SPEED_MULT, old.use_speed, next.use_speed),
+        (marrow.TRAIT_STAT_CRITICAL_DAMAGE_MULT, old.critical_damage, next.critical_damage),
+        (marrow.TRAIT_STAT_KNOCKBACK_MULT, old.knockback, next.knockback),
+        (marrow.TRAIT_STAT_PROTECTION_CAP, old.protection_cap, next.protection_cap),
+    ]
+    let i = 0u64
+    while i < scalars.len() {
+        let (stat, before, value) = scalars[i]
+        if full || before != value {
+            if !marrow.WorldWrite.entity_set_trait_scalar(eid, stat, value) { ok = false }
+        }
+        i += 1u64
+    }
+    // A refused write can leave a partial update. Retry every field on the next tick.
+    if ok {
+        cache.insert(pid, next)
+        if old.boon > 0u8 && next.boon == 0u8 { retire_boon(eid, old) }
+    }
+    else { let _ = cache.remove(pid) }
+}
+
+priv fn tick_player_traits(mut st: TcLiveState, now: u64) needs { marrow.WorldRead, marrow.WorldWrite, marrow.Data, marrow.Save } {
+    st.has_magnets = false
+    if st.local_pid != 0u32 { track_player(mut st, st.local_pid) }
+    let pi: u64 = 0u64
+    while pi < st.players.len() {
+        let pid = st.players[pi].pid
+        if inventory_turn(now, pid) {
+            tick_inventory(mut st, pi)
+            visit_island(mut st.players[pi])
+        }
+        pi += 1u64
+        refresh_player_traits(mut st, pid, [false; 4])
+    }
+}
+
+// Slot writes can reach the host after the damage callback. Exclude freshly
+// broken pieces immediately while preserving bonuses from the rest of the set.
+priv fn refresh_player_traits(mut st: TcLiveState, pid: u32, broken: [bool; 4]) needs { marrow.WorldRead, marrow.WorldWrite, marrow.Data } {
+    let .Some(vitals) = marrow.WorldRead.player_vitals(pid) else { return }
+    if vitals.health <= 0.0f32 { return }
+    let dim: i32 = marrow.WorldRead.player_dim(pid)
+    let pp: marrow.Vec3d = marrow.WorldRead.player_pos(pid)
+    let set_m: u32 = 0u32
+    let mult: f32 = 1.0f32
+    let aimed: Option<MiningRate> = .None
+    let effects = slime_effects(pid)
+    let bouncy = effects.bouncy
+    let jumps = effects.jumps
+    let night = false
+    let travel = empty_travel(st.catalog_revision)
+    let wards = WornProtections {
+        offhand: base_offhand_scale(),
+        fortune: 0i16, looting: 0i16, experience: 1.0f32 + effects.experience,
+        use_bonus: 0.0f32,
+        magic: 0u8, turtle: 0u8, aquaspeed: 0u8, wet_armor: 0u8, wet_toughness: 0u8, superhot: 0u8,
+        grace: 1.0f32, melee: 0u8, dragon: 0u8, dragonfall: 0u16,
+        projectile: 0u8, ricochet: 0u16, cap_bonus: 0.0f32, crystalstrike: 0u8, harmful: 1.0f32,
+    }
+    let magnetic = 0u16
+    let entwined = [0u64; 5]
+    let steps = (false, 0.0f32)
+    let skull = SkullBenefits { boon: 0u8, balm: 0.0f32, piglin_safe: false, guard: false, chrysophilite: false }
+    let cached = st.last_traits.lookup(pid)
+    let milk = active_boost(cached, st.server_tick, .StrongBones)
+    let revenge = active_boost(cached, st.server_tick, .Revenge)
+    let keep_milk = false
+    let keep_revenge = false
+    let gold = 0u8
+
+    let as_i: u16 = 36u16
+    while as_i <= 39u16 {
+        let index = (as_i - 36u16).to_u64()
+        if broken[index] {
+            if cached is .Some(previous) { entwined[index] = previous.entwined[index] }
+            as_i += 1u16
+            continue
+        }
+        let arm: TcStack = sh_to_stack(st.cat, marrow.WorldRead.player_slot_get(pid, as_i))
+        if as_i == 36u16 && arm.count == 1i32 && arm.item_hash == tc_hash("earthslime_boots") { bouncy = true }
+        if arm.count == 1i32 && (st.cat.tool_by_hash.lookup(arm.item_hash) is .Some(ati)) {
+            let atd: ToolData = read_tool_meta(st.cat, ati, arm.meta_id)
+            if st.cat.tools[ati.to_u64()].armor_slot.to_u16() == 40u16 - as_i {
+                entwined[index] = entwined_piece(st.cat, ati, atd)
+            }
+            if active_armor_piece(st.cat, ati, atd, as_i) {
+                let worn = WornItem { ti: ati, meta: arm.meta_id }
+                if as_i == 38u16 { travel.vest = worn_vest(st.cat, worn, atd) }
+                if as_i == 37u16 {
+                    let level = tool_mod_level(st.cat, ati, atd, find_mod_or_none(st.cat.mod_by_hash, "feather_wings"))
+                    if level > 0u8 { travel.wings = .Some((worn, level)) }
+                }
+                if as_i == 39u16 {
+                    night = night_vision_active(st.cat, ati, atd)
+                    skull = skull_benefits(st.cat, ati, atd)
+                    if milk is .Some((item, _)) && arm.item_hash == item {
+                        keep_milk = tool_mod_level(st.cat, ati, atd, find_mod_or_none(st.cat.mod_by_hash, "strong_bones")) != 0u8
+                    }
+                    if revenge is .Some((item, _)) && arm.item_hash == item {
+                        keep_revenge = tool_mod_level(st.cat, ati, atd, find_mod_or_none(st.cat.mod_by_hash, "revenge")) != 0u8
+                    }
+                }
+                if as_i == 36u16 {
+                    let actions = boot_actions(st.cat, ati, atd)
+                    steps = (actions.trail, actions.speed)
+                    if (vitals.flags & marrow.PLAYER_FLAG_SNEAKING) == 0u32 { travel.stride = actions.stride }
+                    if actions.walk || actions.lead || actions.soles > 0u8 { travel.boots = .Some((worn, actions)) }
+                    if tool_mod_level(st.cat, ati, atd, st.cat.m_snow_boots) > 0u8 || tool_mod_level(st.cat, ati, atd, st.cat.m_rugged) > 0u8 {
+                        set_m = set_m | marrow.TRAIT_WALK_ON_SNOW
+                    }
+                }
+                magnetic += tool_mod_level(st.cat, ati, atd, st.cat.m_magnetic).to_u16()
+                if as_i == 36u16 && tool_mod_level(st.cat, ati, atd, st.cat.m_bouncy) > 0u8 {
+                    bouncy = true
+                }
+                let dj: u8 = tool_mod_level(st.cat, ati, atd, st.cat.m_double_jump)
+                if dj > 0u8 { jumps += dj.to_f32() }
+                if tool_mod_level(st.cat, ati, atd, st.cat.m_dreambound) > 0u8 { jumps += 1.0f32 }
+                include_armor_protections(mut wards, st.cat, ati, atd)
+                if tool_mod_level(st.cat, ati, atd, st.cat.m_aqua_affinity) > 0u8 { set_m = set_m | marrow.TRAIT_NO_WATER_MINE_PENALTY }
+                if skull.piglin_safe || tool_mod_level(st.cat, ati, atd, st.cat.m_golden) > 0u8 {
+                    set_m = set_m | marrow.TRAIT_PIGLIN_SAFE
+                    gold += 1u8
+                }
+                if tool_mod_level(st.cat, ati, atd, st.cat.m_enderman_disguise) > 0u8 { set_m = set_m | marrow.TRAIT_GAZE_DISGUISED }
+                if tool_mod_level(st.cat, ati, atd, st.cat.m_creeper_disguise) > 0u8 { set_m = set_m | marrow.TRAIT_REPEL_CREEPERS }
+            }
+        } else if arm.count == 1i32 && golden_armor(arm.item_hash, as_i) { gold += 1u8 }
+        as_i += 1u16
+    }
+
+    let off = marrow.WorldRead.player_slot_get(pid, HK_OFFHAND_SLOT)
+    if off.amount == 1i64 && off.aux_val < META_INVALID.to_u64()
+        && st.cat.tool_by_hash.lookup(off.key.bits) is .Some(ti) && held_armor(st.cat.tools[ti.to_u64()]) {
+        include_armor_protections(mut wards, st.cat, ti, read_tool_meta(st.cat, ti, off.aux_val.to_u32()))
+    }
+    let sel: u32 = marrow.WorldRead.player_selected_slot(pid.to_u64())
+    if sel <= 8u32 {
+        let held: TcStack = sh_to_stack(st.cat, marrow.WorldRead.player_slot_get(pid, sel.to_u16()))
+        if !held.is_empty() && (st.cat.tool_by_hash.lookup(held.item_hash) is .Some(ti)) {
+            let td: ToolData = read_tool_meta(st.cat, ti, held.meta_id)
+            if (st.cat.tools[ti.to_u64()].flags & 2u32) == 0u32 { entwined[4u64] = entwined_piece(st.cat, ti, td) }
+            if td.broken || td.unreadable || tool_has_missing_ids(td) {
+                mult = 0.05f32
+            } else {
+                if held.count == 1i32 && held_armor(st.cat.tools[ti.to_u64()]) {
+                    include_armor_protections(mut wards, st.cat, ti, td)
+                }
+                let ts: ToolStats = compute_tool_stats(st.cat, ti, td)
+                let mask = st.cat.tools[ti.to_u64()].eff_mask
+                if (mask & 15u8) != 0u8 {
+                    let skill = if (mask & 8u8) != 0u8 { 1u64 } else { 0u64 }
+                    mult += practice_bonus(st, pid, skill).to_f32() / 100.0f32
+                }
+                if tool_mod_level(st.cat, ti, td, st.cat.m_airborne) > 0u8 {
+                    set_m = set_m | marrow.TRAIT_NO_AIR_MINE_PENALTY
+                }
+                aimed = mining_rate(st, ti, td, ts, Miner {
+                    pid, slot: sel, dim, pos: pp,
+                    underwater: (vitals.flags & marrow.PLAYER_FLAG_UNDER_WATER) != 0u32,
+                    affinity: (set_m & marrow.TRAIT_NO_WATER_MINE_PENALTY) != 0u32,
+                })
+            }
+        }
+    }
+
+    if magnetic > 0u16 { st.has_magnets = true }
+    if !keep_milk && milk is .Some((_, expiry)) { remove_boost(pid, full_hash("minecraft:resistance"), expiry - st.server_tick) }
+    if !keep_revenge && revenge is .Some((_, expiry)) { remove_boost(pid, full_hash("minecraft:strength"), expiry - st.server_tick) }
+    track_steps(mut st, pid, dim, pp, steps)
+    let climate = armor_climate(pid, vitals.flags, wards, cached, st.server_tick)
+    publish_equipment_traits(mut st.last_traits, pid, EquipmentTraits {
+        magnetic: std.num.min(MAGNET_LIMIT.to_u16(), magnetic).to_u8(),
+        entwined,
+        mask: set_m, fortune: wards.fortune, looting: wards.looting, break_speed: mult, aimed,
+        bounce: if bouncy { 0.9f32 } else { 0.0f32 },
+        jumps: std.num.min(16.0f32, jumps), antigravity: effects.antigravity,
+        experience: drop_experience(wards.experience),
+        night_vision: if night { 1.0f32 } else { 0.0f32 },
+        travel,
+        crystalstrike: wards.crystalstrike,
+        harmful_duration: std.num.clamp(wards.harmful * (1.0f32 - 0.05f32 * wards.magic.to_f32() - skull.balm), 0.0f32, 16.0f32),
+        boon: skull.boon,
+        gold_guard: if skull.guard { 4u8 + 4u8 * gold } else { 0u8 },
+        climate,
+        chrysophilite: if skull.chrysophilite { 1u8 + gold } else { 0u8 },
+        milk: if keep_milk { milk } else { .None },
+        revenge: if keep_revenge { revenge } else { .None },
+        swim_speed: std.num.min(16.0f32, wards.grace * (1.0f32 + 0.1f32 * wards.turtle.to_f32() + 0.675f32 * wards.aquaspeed.to_f32())),
+        // Convert the source's additive bonuses at 0.2 use speed and
+        // 1.5 critical damage into Marrow's relative multipliers.
+        use_speed: use_movement(st, pid, vitals.flags, wards),
+        offhand: wards.offhand,
+        critical_damage: std.num.min(16.0f32, 1.0f32 + (wards.dragon.to_f32() + 2.0f32 * wards.dragonfall.to_f32()) / 30.0f32),
+        knockback: incoming_knockback(wards, effects.ricochet),
+        protection_cap: wards.cap_bonus,
+    })
+}
