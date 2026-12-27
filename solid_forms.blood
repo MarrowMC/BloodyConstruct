@@ -3,7 +3,7 @@ namespace tinkersconstruct
 // A reversible form owns one melt price and a matching cast. Other products
 // such as dust have only a melt price, never an invented output mold.
 @derive(Copy, Eq)
-priv enum SolidForm { MeltOnly, Oreberry, Block, Ingot, Nugget, Gear, Plate, Coin, Wire, Rod, Gem, FieryIngot, FieryBlock }
+priv enum SolidForm { MeltOnly, Oreberry, Block, Ingot, Nugget, Gear, Plate, Coin, Wire, Rod, Gem, FieryIngot, FieryBlock, IronwoodIngot, IronwoodBlock }
 
 priv fn solid_price(fluid: u64, temp: i32, amount: i64, factor: f32, form: SolidForm) -> MeltGroup {
     let time = if factor > 0.0f32 { thermal_time(temp, factor) } else { part_heating_time(temp, amount) }
@@ -173,11 +173,23 @@ priv fn bind_tagged_ingots(mut cat: TcCatalog, items: Map<u64, str>, claims: Mel
         let recipe = claims.candidates[index].recipe
         let h = recipe.item_hash
         if cat.bindings.excluded.contains(h) { continue }
-        if claims.candidates[index].form == .FieryIngot {
-            let _ = ingots.insert(recipe.fluid_hash)
+        let form = claims.candidates[index].form
+        if form == .FieryIngot || form == .IronwoodIngot {
+            let .Some(id) = items.get_cloned(h) else { continue }
+            let name = if form == .FieryIngot { "fiery" } else { "ironwood" }
+            let .Some(mi) = cat.material_index(name) else { continue }
+            if cat.bindings.disabled.contains(mi) || cat.mat_item_by_hash.contains(h) { continue }
+            let back = MatMeltingRecipe { mat_idx: mi, fluid_hash: recipe.fluid_hash, amount: recipe.amount, temp_c: recipe.temp_c,
+                bp_fluid: recipe.bp_fluid, bp_amount: recipe.bp_amount }
+            if cat.find_mat_melting(mi) is .Some(old) && old != back { continue }
+            publish_melt(mut cat, recipe, id, claims.candidates[index].source)
+            if cat.find_melting(h) != .Some(recipe) { continue }
+            register_remelt(mut cat, back)
+            register_material_stock(mut cat, mi, h, 1i32, 0u64)
+            if form == .FieryIngot { let _ = ingots.insert(recipe.fluid_hash) }
             continue
         }
-        if claims.candidates[index].form != .Ingot || cat.bindings.origins.contains(h) { continue }
+        if form != .Ingot || cat.bindings.origins.contains(h) { continue }
         let .Some(fi) = cat.fluid_by_hash.lookup(recipe.fluid_hash) else { continue }
         let path = cat.fluids[fi.to_u64()].path.clone()
         let target = if cat.find_mat_fluid(recipe.fluid_hash, IDX_NONE_U16) is .Some(profile) {
@@ -199,6 +211,72 @@ priv fn bind_tagged_ingots(mut cat: TcCatalog, items: Map<u64, str>, claims: Mel
         } else if cat.mat_item_by_hash.contains(h) { continue }
         let _ = ingots.insert(recipe.fluid_hash)
     }
+}
+
+@derive(Copy, Eq, Hash)
+priv struct IngotSource {
+    material: u16
+    provider: u64
+}
+
+priv fn ingot_source(mi: u16, id: str) -> IngotSource {
+    let names = id.split(":")
+    IngotSource { material: mi, provider: std.hash.xxh64(names[0u64], 0u64) }
+}
+
+// The builder returns ingots for unused block units. Both metal layers
+// must be conserved even if the installed recipes use different heats.
+priv fn priced_stock(cat: TcCatalog, mi: u16, melt: MeltingRecipe, units: i64) -> bool {
+    if melt.rate != 0u8 || melt.wear_unit != 0u8 || melt.bp_rate != 0u8 || melt.bp_wear_unit != 0u8
+        || cat.bindings.disabled.contains(mi) || cat.bindings.excluded.contains(melt.item_hash) { return false }
+    let .Some(material) = cat.find_mat_melting(mi) else { return false }
+    melt.fluid_hash == material.fluid_hash && melt.amount == material.amount * units
+        && melt.bp_amount == material.bp_amount * units && (melt.bp_amount == 0i64 || melt.bp_fluid == material.bp_fluid)
+}
+
+priv fn ingot_sources(cat: TcCatalog, items: Map<u64, str>) -> Map<IngotSource, u64> {
+    let sources = Map.new<IngotSource, u64>()
+    let i = 0u64
+    while i < cat.mat_items.len() {
+        let index = i
+        i += 1u64
+        let row = cat.mat_items[index]
+        let h = row.item_hash
+        if row.value != 1i32 || row.needed != 1i32 || row.leftover_hash != 0u64
+            || cat.mat_item_by_hash.lookup(h) != .Some(index.to_u32())
+            || (!items.contains(h) && !cat.item_max_stack.contains(h)) { continue }
+        let .Some(melt) = cat.find_melting(h) else { continue }
+        if !priced_stock(cat, row.mat_idx, melt, 1i64) { continue }
+        let id = items.get_cloned(h) ?? cat.item_id_of(h)
+        if id.is_empty() { continue }
+        let key = ingot_source(row.mat_idx, id)
+        if !sources.contains(key) { sources.insert(key, h) }
+        key.provider = 0u64
+        if !sources.contains(key) { sources.insert(key, h) }
+    }
+    move sources
+}
+
+priv fn bind_block_stock(mut cat: TcCatalog, sources: Map<IngotSource, u64>, form: SolidForm, block: MeltingRecipe, id: str) {
+    if cat.mat_item_by_hash.contains(block.item_hash) { return }
+    let mi = match form {
+        .FieryBlock => cat.material_index("fiery") ?? IDX_NONE_U16,
+        .IronwoodBlock => cat.material_index("ironwood") ?? IDX_NONE_U16,
+        .Block => {
+            if block.amount != 9i64 * MB_INGOT { return }
+            let .Some(pour) = cat.find_mat_fluid(block.fluid_hash, IDX_NONE_U16) else { return }
+            pour.output_mat
+        },
+        _ => return,
+    }
+    if mi == IDX_NONE_U16 || !priced_stock(cat, mi, block, 9i64) { return }
+    let key = ingot_source(mi, id)
+    let change = sources.lookup(key) ?? 0u64
+    if change == 0u64 {
+        key.provider = 0u64
+        change = sources.lookup(key) ?? 0u64
+    }
+    if change != 0u64 { register_material_stock(mut cat, mi, block.item_hash, 9i32, change) }
 }
 
 priv fn solid_mold(form: SolidForm) -> str {
