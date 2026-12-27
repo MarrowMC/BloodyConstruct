@@ -13,6 +13,7 @@ priv enum FieldDelivery {
     None
     Harvest { seed: u64 }
     Pick { face: u8 }
+    Gather { kind: FieldGather }
     CutStem
     Prime { hi: u64, lo: u64 }
 }
@@ -49,17 +50,20 @@ priv fn field_under(st: TcLiveState, p: BlockCoord, pid: u32, action: FieldActio
 priv enum FieldTarget {
     Ready { change: FieldChange }
     Growing
+    NeedsSmoke
 }
 
 priv const HARVEST_PLANT: u32 = 1u32
 priv const HARVEST_PICK: u32 = 2u32
 priv const HARVEST_STEM: u32 = 4u32
+priv const COPPER_GOLEM_BODY: u32 = 8u32
 
 priv fn load_harvest_plants(mut cat: TcCatalog) -> Option<str> needs { marrow.Data } {
     let flags = Map.new<u64, u32>()
     if bind_tag_flags(mut flags, marrow.TAG_KIND_BLOCK, "tconstruct:harvestable", HARVEST_PLANT) is .Some(err) { return .Some(err) }
     if bind_tag_flags(mut flags, marrow.TAG_KIND_BLOCK, "tconstruct:harvestable/interact", HARVEST_PICK) is .Some(err) { return .Some(err) }
     if bind_tag_flags(mut flags, marrow.TAG_KIND_BLOCK, "tconstruct:harvestable/stackable", HARVEST_STEM) is .Some(err) { return .Some(err) }
+    if bind_tag_flags(mut flags, marrow.TAG_KIND_BLOCK, "minecraft:copper", COPPER_GOLEM_BODY) is .Some(err) { return .Some(err) }
     cat.harvest_plants = move flags
     .None
 }
@@ -119,6 +123,9 @@ priv fn field_target_at(st: TcLiveState, p: BlockCoord, pid: u32, action: FieldA
     if action == .Harvest {
         let name = state_name_of(state)
         let id = state_block_id(name)
+        if id == "minecraft:pumpkin" || id == "minecraft:beehive" || id == "minecraft:bee_nest" {
+            return gather_target(st, p, pid, name, id, state, face)
+        }
         if id == "minecraft:sugar_cane" || id == "minecraft:kelp_plant" {
             let plant = full_hash(id)
             let required = HARVEST_PLANT | HARVEST_STEM
@@ -187,6 +194,21 @@ priv fn write_field(edit: FieldEdit, reverse: bool, updates: u32) -> bool needs 
     marrow.WorldWrite.set_block_flags(p.dim, p.x, p.y, p.z, to, marrow.SET_BLOCK_UPDATE_CLIENTS | updates)
 }
 
+// A full buffer could be a truncated quote. Reserve a retry for every
+// stack before changing the block, even when immediate delivery is likely.
+priv fn field_drops_fit(world: TcWorld, drops: [marrow.LootStack], n: u64) -> bool {
+    if n >= drops.len() || world.pending_drops.len() + n > TC_SAVE_MAX_DROPS.to_u64() { return false }
+    for drop in drops[0u64..n] {
+        if drop.item_hash == 0u64 || drop.meta_id == META_INVALID || drop.count == 0u32 || drop.count > 99u32 { return false }
+    }
+    true
+}
+
+priv fn field_stack(cat: TcCatalog, drop: marrow.LootStack) -> TcStack {
+    let size = std.num.max(cat.max_stack_of(drop.item_hash), drop.count.to_u16())
+    TcStack.new(drop.item_hash, drop.meta_id, size, drop.count.to_i32())
+}
+
 /// Reserve the planted item from a single roll of the original block loot.
 priv fn field_loot(edit: FieldEdit, pid: u32, slot: u16, seed: u64) -> bool needs { marrow.WorldWrite } {
     let p = edit.pos
@@ -239,7 +261,8 @@ priv fn apply_field_change(
             mid = intern_tool_meta(st.cat, ti, td)
             if mid == 0u32 || mid == META_INVALID { return false }
         }
-        if change.delivery is .Harvest { .. } || change.delivery is .Pick { .. } || change.delivery is .CutStem {
+        if change.delivery is .Harvest { .. } || change.delivery is .Pick { .. }
+            || change.delivery is .Gather { .. } || change.delivery is .CutStem {
             xp = smelt_tool(st.cat, ti, td, pid, mut mid, 1.0f32, mut rng)
         }
     }
@@ -267,7 +290,9 @@ priv fn apply_field_change(
         }
     }
     let pick = change.delivery is .Pick { .. }
-    if pick {
+    if change.delivery is .Gather { kind } {
+        if !gather_field(mut st, edit, pid, held.item_hash, kind, mut rng) { return false }
+    } else if pick {
         if marrow.WorldRead.get_block(p.dim, p.x, p.y, p.z) != edit.before
             || !marrow.WorldRead.player_may_interact(pid, p.dim, p.x, p.y, p.z) { return false }
     } else if !write_field(edit, false, updates) { return false }
@@ -324,6 +349,7 @@ priv fn can_work_field(st: TcLiveState, p: BlockCoord, pid: u32, ti: u16, action
     -> bool needs { marrow.WorldRead } {
     let .Some(target) = field_target_at(st, p, pid, action, 0u32, face) else { return false }
     if target is .Ready { .. } { return true }
+    if target is .NeedsSmoke { return false }
     if sneak || st.cat.tools[ti.to_u64()].aoe_kind != 1u8 { return false }
     let rows = mining_face(1u8, 0u8, 0i32)
     let cursor = 1i32
@@ -368,7 +394,8 @@ priv fn try_cultivate(
     mut st: TcLiveState, ev: marrow.EventContext, pos: BlockCoord, slot: u16,
     stack: TcStack, ti: u16, data: ToolData, name: str, buttons: u16
 ) -> bool needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite } {
-    if st.save_blocked || (slot > 8u16 && slot != 38u16) || stack.count != 1i32
+    let off = ev.hand == marrow.HAND_OFF
+    if st.save_blocked || off != (slot == HK_OFFHAND_SLOT) || (!off && slot > 8u16 && slot != 38u16) || stack.count != 1i32
         || (ev.item_hash != 0u64 && ev.item_hash != stack.item_hash) || !current_hand(st, ev.player_id, slot, stack) { return false }
     if ev.face > 5u8 { return false }
     let id = state_block_id(name)
@@ -386,6 +413,10 @@ priv fn try_cultivate(
     if action == .Harvest && berry_ready(id, name).is_some() && (sneaking || ev.item_hash != stack.item_hash) { return false }
     let .Some(target) = field_target_at(st, pos, pid, action, 0u32, ev.face) else { return false }
     let kind = st.cat.tools[ti.to_u64()].aoe_kind
+    if target is .NeedsSmoke {
+        msg_player(pid, "Place a lit campfire below the hive to calm the bees.", true)
+        return true
+    }
     if target is .Growing && (sneaking || kind != 1u8) { return false }
     let held = stack
     let td = ToolData.clone_of(data)

@@ -1,0 +1,122 @@
+namespace tinkersconstruct
+
+@derive(Copy)
+priv enum FieldGather {
+    Carve { facing: u8 }
+    Honeycomb
+}
+
+priv fn gather_block(block: u64) -> bool {
+    block == full_hash("minecraft:pumpkin") || block == full_hash("minecraft:beehive") || block == full_hash("minecraft:bee_nest")
+}
+
+priv fn golem_material(p: BlockCoord) -> Option<u64> needs { marrow.WorldRead } {
+    if !mining_loaded(p) { return .None }
+    let state = marrow.WorldRead.get_block(p.dim, p.x, p.y, p.z)
+    if state == 0u32 { return .Some(0u64) }
+    if state == marrow.BLOCK_UNLOADED { return .None }
+    let hash = state_block_hash(state)
+    if hash == 0u64 { return .None }
+    .Some(hash)
+}
+
+// Placing a carved pumpkin lets the server consume a matching snow,
+// iron or copper body. The pattern matcher can rotate the entire body.
+// Never authorize a neighboring claim through the head alone.
+priv fn can_carve(cat: TcCatalog, p: BlockCoord, pid: u32) -> bool needs { marrow.WorldRead } {
+    for axis in 0u8..6u8 {
+        let body = p.step(axis)
+        let .Some(id) = golem_material(body) else { return false }
+        if id == 0u64 { continue }
+        let iron = id == full_hash("minecraft:iron_block")
+        if iron || id == full_hash("minecraft:snow_block") {
+            let foot = body.step(axis)
+            let .Some(base) = golem_material(foot) else { return false }
+            if base != id { continue }
+            if !marrow.WorldRead.player_may_interact(pid, foot.dim, foot.x, foot.y, foot.z) { return false }
+            if iron {
+                for side in 0u8..6u8 {
+                    if side == axis || side == dir_opposite(axis) { continue }
+                    let arm = body.step(side)
+                    let .Some(metal) = golem_material(arm) else { return false }
+                    if metal == id && !marrow.WorldRead.player_may_interact(pid, arm.dim, arm.x, arm.y, arm.z) { return false }
+                }
+            }
+        } else if ((cat.harvest_plants.lookup(id) ?? 0u32) & COPPER_GOLEM_BODY) == 0u32 { continue }
+        if !marrow.WorldRead.player_may_interact(pid, body.dim, body.x, body.y, body.z) { return false }
+    }
+    true
+}
+
+priv fn carving_face(pid: u32, face: u8) -> Option<u8> needs { marrow.WorldRead } {
+    if face >= 6u8 { return .None }
+    if face >= 2u8 { return .Some(face) }
+    let (_, yaw, _) = marrow.WorldRead.player_pose(pid)?
+    if !std.f32.is_finite(yaw) { return .None }
+    let faces = [2u8, 5u8, 3u8, 4u8]
+    .Some(faces[yaw_quarter(yaw).to_u64()])
+}
+
+priv fn gather_target(st: TcLiveState, p: BlockCoord, pid: u32, name: str, id: str, state: u32, face: u8)
+    -> Option<FieldTarget> needs { marrow.WorldRead } {
+    if ((st.cat.harvest_plants.lookup(full_hash(id)) ?? 0u32) & HARVEST_PLANT) == 0u32
+        || !marrow.WorldRead.player_may_interact(pid, p.dim, p.x, p.y, p.z) { return .None }
+    let kind: FieldGather = .Honeycomb
+    let after = 0u32
+    if id == "minecraft:pumpkin" {
+        let facing = carving_face(pid, face)?
+        if mining_storage(p, pid) || !can_carve(st.cat, p, pid) { return .None }
+        kind = .Carve { facing }
+        after = marrow.WorldRead.block_state_id("minecraft:carved_pumpkin[facing=${dir_name(facing)}]")?
+    } else {
+        // Keep the same block entity. The host cannot yet release an
+        // occupied hive's bees with their original data and anger target.
+        let hive = marrow.WorldRead.beehive_info(p.dim, p.x, p.y, p.z)?
+        if hive.honey_level != 5u8 { return .None }
+        let i = try { name.find("honey_level=5")? } catch { NotFound { .. } => return .None }
+        if hive.occupant_count > 0u8 && !hive.is_sedated { return .Some(.NeedsSmoke) }
+        after = marrow.WorldRead.block_state_id("${name[0u64..i]}honey_level=0${name[i + 13u64..name.len()]}")?
+    }
+    if after == state || !supported_placement(p, after) { return .None }
+    let cell = FieldEdit { pos: p, before: state, after }
+    .Some(.Ready { change: FieldChange { cell, above: .None, delivery: .Gather { kind } } })
+}
+
+priv fn cast_seeds(p: BlockCoord, facing: u8, stack: TcStack, mut rng: u64) -> bool needs { marrow.WorldWrite } {
+    let out = p.step(facing)
+    let dx = (out.x - p.x).to_f64()
+    let dz = (out.z - p.z).to_f64()
+    let pos = marrow.Vec3d {
+        x: p.x.to_f64() + 0.5f64 + dx * 0.65f64, y: p.y.to_f64() + 0.1f64,
+        z: p.z.to_f64() + 0.5f64 + dz * 0.65f64,
+    }
+    let vel = marrow.Vec3d {
+        x: dx * 0.05f64 + rng_fraction(mut rng).to_f64() * 0.02f64, y: 0.05f64,
+        z: dz * 0.05f64 + rng_fraction(mut rng).to_f64() * 0.02f64,
+    }
+    marrow.WorldWrite.drop_item_ex(p.dim, pos, vel, stack_to_sh(stack), 10i32)
+}
+
+priv fn gather_field(mut st: TcLiveState, edit: FieldEdit, pid: u32, tool: u64, kind: FieldGather, mut rng: u64)
+    -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    let p = edit.pos
+    let (table, sound) = match kind {
+        .Carve { .. } => ("minecraft:carve/pumpkin", "minecraft:block.pumpkin.carve"),
+        .Honeycomb => ("minecraft:harvest/beehive", "minecraft:block.beehive.shear"),
+    }
+    let origin = marrow.Vec3d { x: p.x.to_f64() + 0.5f64, y: p.y.to_f64() + 0.5f64, z: p.z.to_f64() + 0.5f64 }
+    let drops = [marrow.loot_stack_empty(); 256]
+    let n = marrow.WorldWrite.roll_loot_table(p.dim, full_hash(table), marrow.LOOT_SET_GIFT, origin, marrow.player_entity(pid),
+        0u64, 0u32, 0.0f32, 0u32, mut drops).to_u64()
+    if n == 0u64 || !field_drops_fit(st.world, drops, n) || !set_field(edit, false) { return false }
+    for drop in drops[0u64..n] {
+        let stack = field_stack(st.cat, drop)
+        if kind is .Carve { facing } {
+            if !cast_seeds(p, facing, stack, mut rng) { queue_pending_drop(mut st.world, p, stack) }
+        } else { drop_or_queue(mut st, p, stack) }
+    }
+    play_snd(p, sound, 1.0f32, 1.0f32)
+    let _ = marrow.WorldWrite.emit_game_event(p.dim, origin, full_hash("minecraft:shear"), marrow.player_entity(pid))
+    let _ = marrow.WorldWrite.player_award_stat(pid, marrow.STAT_ITEM_USED, tool, 1i32)
+    true
+}

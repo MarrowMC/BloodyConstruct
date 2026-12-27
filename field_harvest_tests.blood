@@ -1,0 +1,230 @@
+namespace tinkersconstruct
+
+// The simulator keeps roll_loot_table separate from the tables used by loot_edit.
+priv fn harvest_table(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, id: str, entries: [marrow.LootStack]) {
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut host: marrow.SimState| {
+        let table = Vec.with_capacity<marrow.LootStack>(entries.len())
+        for stack in entries { table.push(stack) }
+        let _ = host.world_ops.industry.loot_tables.insert(full_hash(id), move table)
+    })
+}
+
+priv fn harvest_fixture(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>) {
+    mining_fixture(sim)
+    let boxes: [f32; 0] = []
+    let names = ["minecraft:pumpkin", "minecraft:carved_pumpkin[facing=south]", "minecraft:carved_pumpkin[facing=north]",
+        "minecraft:carved_pumpkin[facing=west]", "minecraft:carved_pumpkin[facing=east]", "minecraft:snow_block",
+        "minecraft:bee_nest[facing=east,honey_level=5]", "minecraft:bee_nest[facing=east,honey_level=0]",
+        "minecraft:beehive[facing=south,honey_level=5]", "minecraft:beehive[facing=south,honey_level=0]", "minecraft:iron_block",
+        "field:cast_copper", "minecraft:beehive[facing=south,honey_level=4]"]
+    let i = 0u64
+    while i < names.len() {
+        marrow.sim_register_block_state(sim, 810u32 + i.to_u32(), names[i], true, 0u32, 1.0f32, boxes)
+        i += 1u64
+    }
+    marrow.sim_add_named_tag(sim, marrow.TAG_KIND_BLOCK, "tconstruct:harvestable",
+        [full_hash("minecraft:pumpkin"), full_hash("minecraft:bee_nest"), full_hash("minecraft:beehive")])
+    marrow.sim_add_named_tag(sim, marrow.TAG_KIND_BLOCK, "minecraft:copper", [full_hash("field:cast_copper")])
+    let seeds = marrow.LootStack { item_hash: full_hash("minecraft:pumpkin_seeds"), count: 4u32, meta_id: 0u32 }
+    let comb = marrow.LootStack { item_hash: full_hash("minecraft:honeycomb"), count: 3u32, meta_id: 0u32 }
+    harvest_table(sim, "minecraft:carve/pumpkin", [seeds])
+    harvest_table(sim, "minecraft:harvest/beehive", [comb])
+}
+
+test "Field harvest carves from the clicked side and keeps the native reward after delivery refusal" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    harvest_fixture(sim)
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        on_init()
+        on_world_load()
+        defer reset_live_state()
+        let cat = TcCatalog.build()
+        let ti = mining_equip(cat, "kama", 0i32)
+        let pos = BlockCoord.new(0i32, 8i32, 64i32, 8i32)
+        marrow.WorldWrite.set_block(0i32, 8i32, 64i32, 8i32, 810u32)
+        let .Some(lease) = hk_claim() else { assert false; return }
+        let v = std.Box.view_of<TcLiveState>(lease.value)
+        for (face, target) in [(0u8,812u32), (1u8,812u32), (2u8,812u32), (3u8,811u32), (4u8,813u32), (5u8,814u32)] {
+            let .Some(.Ready { change }) = field_target_at(v[0u64], pos, 1u32, .Harvest, 0u32, face) else { assert false; return }
+            assert change.cell.after == target
+        }
+        marrow.state_release<std.Box<TcLiveState>>(move lease)
+        berry_click(sim, tc_hash("kama"), 810u32)
+        marrow.sim_set_faults(sim, marrow.SimFaultConfig.fail_next(marrow.SIM_FAULT_SET_PLAYER_SLOT, 1u16))
+        on_block_interact()
+        assert marrow.WorldRead.get_block(0i32, 8i32, 64i32, 8i32) == 810u32
+        assert marrow.sim_dropped_items_ex(sim).is_empty()
+        assert marrow.sim_event_cancelled(sim)
+        berry_click(sim, tc_hash("kama"), 810u32)
+        marrow.sim_set_faults(sim, marrow.SimFaultConfig.fail_next(marrow.SIM_FAULT_DROP_ITEM, 1u16))
+        on_block_interact()
+        assert marrow.sim_event_cancelled(sim)
+        assert marrow.WorldRead.get_block(0i32, 8i32, 64i32, 8i32) == 811u32
+        let td = read_tool_meta(cat, ti, marrow.WorldRead.player_slot_get(1u32, 0u16).aux_val.to_u32())
+        assert td.damage == 1i32 && td.xp == 1u32
+        let .Some(view) = hk_claim() else { assert false; return }
+        let st = std.Box.view_of<TcLiveState>(view.value)
+        assert st[0u64].world.pending_drops.len() == 1u64
+        let saved = st[0u64].world.pending_drops[0u64]
+        assert saved.pos == pos && saved.stack.item_hash == full_hash("minecraft:pumpkin_seeds") && saved.stack.count == 4i32
+        marrow.state_release<std.Box<TcLiveState>>(move view)
+    }
+}
+
+test "Field harvest protects potential golem bodies before the host runs placement" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    harvest_fixture(sim)
+    provide { marrow.SimHost(sim) } {
+        let box = TcLiveState.new_boxed()
+        let live = std.Box.view_of_mut<TcLiveState>(mut box)
+        let .Ok(cat) = load_material_catalog() else { assert false; return }
+        live[0u64].cat = move cat
+        let p = BlockCoord.new(0i32, 8i32, 64i32, 8i32)
+        marrow.WorldWrite.set_block(0i32, 8i32, 64i32, 8i32, 810u32)
+        for block in [815u32, 820u32] {
+            for y in [62i32, 63i32] { marrow.WorldWrite.set_block(0i32, 8i32, y, 8i32, block) }
+            let dx = if block == 815u32 { 0i32 } else { 1i32 }
+            let y = 62i32 + dx
+            if dx != 0i32 {
+                marrow.WorldWrite.set_block(0i32, 7i32, 63i32, 8i32, block)
+                marrow.WorldWrite.set_block(0i32, 9i32, 63i32, 8i32, block)
+            }
+            marrow.sim_set_player_may_interact(sim, 1u32, 0i32, 8i32 + dx, y, 8i32, false)
+            assert field_edit(live[0u64], p, 1u32, .Harvest).is_none()
+            marrow.sim_set_player_may_interact(sim, 1u32, 0i32, 8i32 + dx, y, 8i32, true)
+            assert field_edit(live[0u64], p, 1u32, .Harvest).is_some()
+        }
+        for axis in 0u8..6u8 {
+            let q = p.step(axis)
+            marrow.WorldWrite.set_block(q.dim, q.x, q.y, q.z, 821u32)
+            marrow.sim_set_player_may_interact(sim, 1u32, q.dim, q.x, q.y, q.z, false)
+            assert field_edit(live[0u64], p, 1u32, .Harvest).is_none()
+            marrow.sim_set_player_may_interact(sim, 1u32, q.dim, q.x, q.y, q.z, true)
+            assert field_edit(live[0u64], p, 1u32, .Harvest).is_some()
+        }
+    }
+}
+
+test "Field harvest collects full nests and hives only with no bees or confirmed smoke" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    harvest_fixture(sim)
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        on_init()
+        on_world_load()
+        defer reset_live_state()
+        let cat = TcCatalog.build()
+        let ti = mining_equip(cat, "scythe", 0i32)
+        let hive = marrow.BeehiveInfo { occupant_count: 2u8, honey_level: 5u8, is_sedated: false }
+        for x in [7i32, 8i32, 9i32] {
+            marrow.WorldWrite.set_block(0i32, x, 64i32, 8i32, if x == 8i32 { 816u32 } else { 818u32 })
+            hive.occupant_count = if x == 7i32 { 0u8 } else { 2u8 }
+            hive.is_sedated = x == 8i32
+            marrow.sim_set_beehive_info(sim, 0i32, x, 64i32, 8i32, .Some(hive))
+        }
+        berry_click(sim, tc_hash("scythe"), 816u32)
+        on_block_interact()
+        assert marrow.sim_event_cancelled(sim)
+        assert marrow.WorldRead.get_block(0i32, 8i32, 64i32, 8i32) == 817u32
+        assert marrow.WorldRead.get_block(0i32, 7i32, 64i32, 8i32) == 819u32
+        assert marrow.WorldRead.get_block(0i32, 9i32, 64i32, 8i32) == 818u32
+        let td = read_tool_meta(cat, ti, marrow.WorldRead.player_slot_get(1u32, 0u16).aux_val.to_u32())
+        assert td.damage == 2i32 && td.xp == 1u32
+        let drops = marrow.sim_dropped_items_ex(sim)
+        assert drops.len() == 2u64
+        for drop in drops.view_of() { assert drop.stack.key.bits == full_hash("minecraft:honeycomb") && drop.stack.amount == 3i64 }
+    }
+}
+
+test "Field harvest takes one offhand payment for a complete pack roll or leaves the pumpkin intact" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    harvest_fixture(sim)
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        on_init()
+        on_world_load()
+        defer reset_live_state()
+        let cat = TcCatalog.build()
+        let ti = mining_equip(cat, "kama", 0i32)
+        let original = marrow.WorldRead.player_slot_get(1u32, 0u16)
+        assert marrow.WorldWrite.set_player_slot(1u32, HK_OFFHAND_SLOT, original)
+        assert marrow.WorldWrite.set_player_slot(1u32, 0u16, marrow.stack_handle_empty())
+        marrow.WorldWrite.set_block(0i32, 8i32, 64i32, 8i32, 810u32)
+        berry_click(sim, tc_hash("kama"), 810u32)
+        let ev = marrow.Core.event_context()
+        ev.hand = marrow.HAND_OFF
+        ev.block_hash = full_hash("minecraft:pumpkin")
+        marrow.sim_set_event_context(sim, ev)
+        let entry = marrow.LootStack { item_hash: full_hash("field:pepitas"), count: 5u32, meta_id: 27u32 }
+        let second = entry
+        second.meta_id = 56u32
+        let empty: [marrow.LootStack; 0] = []
+        harvest_table(sim, "minecraft:carve/pumpkin", empty)
+        on_block_interact()
+        assert marrow.sim_event_cancelled(sim)
+        assert marrow.WorldRead.player_slot_get(1u32, HK_OFFHAND_SLOT) == original
+        let invalid = entry
+        invalid.meta_id = META_INVALID
+        harvest_table(sim, "minecraft:carve/pumpkin", [entry, invalid])
+        on_block_interact()
+        assert marrow.WorldRead.player_slot_get(1u32, HK_OFFHAND_SLOT) == original
+        harvest_table(sim, "minecraft:carve/pumpkin", [entry, second])
+        marrow.sim_set_player_may_interact(sim, 1u32, 0i32, 8i32, 64i32, 8i32, false)
+        on_block_interact()
+        assert marrow.WorldRead.player_slot_get(1u32, HK_OFFHAND_SLOT) == original
+        assert marrow.WorldRead.get_block(0i32, 8i32, 64i32, 8i32) == 810u32
+        assert marrow.sim_dropped_items_ex(sim).is_empty()
+        marrow.sim_set_player_may_interact(sim, 1u32, 0i32, 8i32, 64i32, 8i32, true)
+        on_block_interact()
+        let drops = marrow.sim_dropped_items_ex(sim)
+        assert drops.len() == 2u64
+        assert drops[0u64].stack.aux_val == 27u64 && drops[1u64].stack.aux_val == 56u64
+        for item in drops.view_of() {
+            assert item.stack.key.bits == entry.item_hash && item.stack.amount == 5i64
+            assert item.pos.z > 9.0f64 && item.vel.z >= 0.05f64 && item.vel.z < 0.07f64
+        }
+        assert marrow.WorldRead.player_slot_get(1u32, 0u16).amount == 0i64
+        let td = read_tool_meta(cat, ti, marrow.WorldRead.player_slot_get(1u32, HK_OFFHAND_SLOT).aux_val.to_u32())
+        assert td.damage == 1i32 && td.xp == 1u32
+    }
+}
+
+test "Field harvest never retries native shears on a denied hive or starts a sweep from an unsafe one" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    harvest_fixture(sim)
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        on_init()
+        on_world_load()
+        defer reset_live_state()
+        let cat = TcCatalog.build()
+        let _ = mining_equip(cat, "kama", 0i32)
+        let original = marrow.WorldRead.player_slot_get(1u32, 0u16)
+        marrow.WorldWrite.set_block(0i32, 7i32, 64i32, 8i32, 810u32)
+        let hive = marrow.BeehiveInfo { occupant_count: 1u8, honey_level: 5u8, is_sedated: false }
+        for state in [818u32, 822u32] {
+            marrow.WorldWrite.set_block(0i32, 8i32, 64i32, 8i32, state)
+            hive.is_sedated = state == 822u32
+            marrow.sim_set_beehive_info(sim, 0i32, 8i32, 64i32, 8i32, .Some(hive))
+            berry_click(sim, tc_hash("kama"), state)
+            on_block_interact()
+            assert marrow.sim_event_cancelled(sim)
+            assert marrow.WorldRead.get_block(0i32, 8i32, 64i32, 8i32) == state
+            assert marrow.WorldRead.player_slot_get(1u32, 0u16) == original
+        }
+        let _ = mining_equip(cat, "scythe", 0i32)
+        marrow.WorldWrite.set_block(0i32, 8i32, 64i32, 8i32, 818u32)
+        hive.is_sedated = false
+        marrow.sim_set_beehive_info(sim, 0i32, 8i32, 64i32, 8i32, .Some(hive))
+        berry_click(sim, tc_hash("scythe"), 818u32)
+        on_block_interact()
+        assert marrow.WorldRead.get_block(0i32, 7i32, 64i32, 8i32) == 810u32
+        assert marrow.sim_dropped_items_ex(sim).is_empty()
+    }
+}
