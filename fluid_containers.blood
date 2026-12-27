@@ -123,16 +123,16 @@ priv fn measure_container(cat: TcCatalog, input: TcStack, stored: FluidStack) ->
     .Some(ContainerMeasure { partial: false, empty: form.empty, capacity: TIP_BOTTLE, current })
 }
 
-priv fn transferred_container(cat: TcCatalog, input: TcStack, measure: ContainerMeasure, fluid: FluidStack) -> Option<TcStack>
+priv fn transferred_container(cat: TcCatalog, input: TcStack, measure: ContainerMeasure, fluid: FluidStack, pour: bool) -> Option<TcStack>
     needs { marrow.WorldRead, marrow.WorldWrite } {
-    let pour = !measure.current.is_empty()
     if fluid.is_empty() || fluid.amount > measure.capacity || !cat.fluid_by_hash.contains(fluid.fluid_hash) { return .None }
     if measure.partial {
-        if pour && (fluid.fluid_hash != measure.current.fluid_hash || fluid.amount > measure.current.amount) { return .None }
-        let next = if pour { FluidStack.new(fluid.fluid_hash, measure.current.amount - fluid.amount) } else { fluid }
-        return repack_container(cat, input.with_count(1i32), next)
+        if !measure.current.is_empty() && fluid.fluid_hash != measure.current.fluid_hash { return .None }
+        let amount = measure.current.amount + (if pour { -fluid.amount } else { fluid.amount })
+        if amount < 0i64 || amount > measure.capacity { return .None }
+        return repack_container(cat, input.with_count(1i32), FluidStack.new(fluid.fluid_hash, amount))
     }
-    if (pour && fluid != measure.current) || (!pour && fluid.amount != measure.capacity) { return .None }
+    if (pour && fluid != measure.current) || (!pour && (!measure.current.is_empty() || fluid.amount != measure.capacity)) { return .None }
     let item = measure.empty
     let mid = input.meta_id
     if measure.capacity == TIP_BOTTLE {
@@ -169,16 +169,23 @@ priv fn transferred_container(cat: TcCatalog, input: TcStack, measure: Container
 priv enum ContainerPlan {
     Pass
     Blocked
-    Transfer { fluid: FluidStack }
+    Transfer { fluid: FluidStack, pour: bool }
 }
 
-priv fn plan_container(mut st: TcLiveState, ni: u64, measure: ContainerMeasure) -> ContainerPlan {
+@derive(Copy, Eq)
+priv enum ContainerDirection {
+    Auto
+    Empty
+    Fill { fluid: u64 }
+}
+
+priv fn plan_container(mut st: TcLiveState, ni: u64, measure: ContainerMeasure, direction: ContainerDirection) -> ContainerPlan {
     let pos = st.world.nodes[ni].pos
     let capacity = measure.capacity
     let current = measure.current
-    let pour = !current.is_empty()
+    let pour = direction == .Empty || (direction == .Auto && !current.is_empty())
     let fluid = if pour {
-        if current.amount > capacity || !st.cat.fluid_by_hash.contains(current.fluid_hash) { return .Blocked }
+        if current.is_empty() || current.amount > capacity || !st.cat.fluid_by_hash.contains(current.fluid_hash) { return .Blocked }
         let accepted = world_fluid_fill(mut st.world, st.cat, pos, current.fluid_hash, current.amount, true)
         if accepted == 0i64 {
             let kind = st.world.nodes[ni].kind
@@ -193,18 +200,19 @@ priv fn plan_container(mut st: TcLiveState, ni: u64, measure: ContainerMeasure) 
         if !measure.partial && accepted != current.amount { return .Blocked }
         FluidStack.new(current.fluid_hash, accepted)
     } else {
+        let want = if direction is .Fill { fluid: requested } { requested } else { 0u64 }
+        if !current.is_empty() && (!measure.partial || current.fluid_hash != want || current.amount >= capacity) { return .Blocked }
         // Leave empty containers available as casts on an empty table.
-        let offered = world_fluid_drain(mut st.world, pos, 0u64, capacity, true)
+        let offered = world_fluid_drain(mut st.world, pos, want, capacity - current.amount, true)
         if offered.is_empty() { return .Pass }
         if (!measure.partial && offered.amount != capacity) || !st.cat.fluid_by_hash.contains(offered.fluid_hash) { return .Blocked }
         offered
     }
-    .Transfer { fluid }
+    .Transfer { fluid, pour }
 }
 
-priv fn commit_container(mut st: TcLiveState, pos: BlockCoord, measure: ContainerMeasure, fluid: FluidStack)
+priv fn commit_container(mut st: TcLiveState, pos: BlockCoord, measure: ContainerMeasure, fluid: FluidStack, pour: bool)
     needs { marrow.WorldWrite, marrow.Save } {
-    let pour = !measure.current.is_empty()
     let bottle = measure.capacity == TIP_BOTTLE
     let can = measure.empty == tc_hash("copper_can")
     // The lease keeps the simulated layer and casting recipe stable while
@@ -232,21 +240,20 @@ priv fn try_fluid_container_interact(
     let pos = st.world.nodes[ni].pos
     let .Some(stored) = container_hand(st, ev, slot, held, pos) else { return true }
     let .Some(measure) = measure_container(st.cat, held, stored) else { return true }
-    let plan = plan_container(mut st, ni, measure)
-    let .Transfer { fluid } = plan else { return plan is .Blocked }
-    let pour = !measure.current.is_empty()
+    let plan = plan_container(mut st, ni, measure, .Auto)
+    let .Transfer { fluid, pour } = plan else { return plan is .Blocked }
     let creative = (ev.flags & HK_CREATIVE) != 0u32
     if !creative || !pour {
-        let .Some(out) = transferred_container(st.cat, held, measure, fluid) else { return true }
+        let .Some(out) = transferred_container(st.cat, held, measure, fluid, pour) else { return true }
         if !exchange_container(mut st, pid, slot, held, out, creative) { return true }
     }
-    commit_container(mut st, pos, measure, fluid)
+    commit_container(mut st, pos, measure, fluid, pour)
     true
 }
 
 // The screen already owns the cursor. A single container exchanges in
 // place. A stack or quick transfer must secure one inventory slot first.
-priv fn transfer_cursor_container(mut st: TcLiveState, pid: u32, ni: u64, shift: bool) -> bool
+priv fn transfer_cursor_container(mut st: TcLiveState, pid: u32, ni: u64, shift: bool, direction: ContainerDirection) -> bool
     needs { marrow.WorldRead, marrow.WorldWrite, marrow.Save } {
     let kind = st.world.nodes[ni].kind
     if kind != .TinkerTank && kind != .Smeltery && kind != .Foundry { return false }
@@ -256,8 +263,8 @@ priv fn transfer_cursor_container(mut st: TcLiveState, pid: u32, ni: u64, shift:
     if !st.world.nodes[ni].in_structure || st.world.nodes[ni].shape.dirty { return false }
     let .Some(stored) = resolved_container_fluid(st.cat, held.meta_id) else { return false }
     let .Some(measure) = measure_container(st.cat, held, stored) else { return false }
-    let .Transfer { fluid } = plan_container(mut st, ni, measure) else { return false }
-    let .Some(out) = transferred_container(st.cat, held, measure, fluid) else { return false }
+    let .Transfer { fluid, pour } = plan_container(mut st, ni, measure, direction) else { return false }
+    let .Some(out) = transferred_container(st.cat, held, measure, fluid, pour) else { return false }
     if shift || held.count > 1i32 {
         if give_to_inventory(mut st, pid, out) != 0i32 { return false }
         st.screen.carried = st.screen.carried.with_count(held.count - 1i32)
@@ -266,7 +273,7 @@ priv fn transfer_cursor_container(mut st: TcLiveState, pid: u32, ni: u64, shift:
         st.screen.carried = out
     }
     let pos = st.world.nodes[ni].pos
-    commit_container(mut st, pos, measure, fluid)
+    commit_container(mut st, pos, measure, fluid, pour)
     true
 }
 
