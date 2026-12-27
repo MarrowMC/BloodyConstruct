@@ -5,7 +5,14 @@ priv struct FieldEdit {
     pos: BlockCoord
     before: u32
     after: u32
-    seed: u64
+}
+
+// These effects cannot be recalled once the host accepts them.
+@derive(Copy)
+priv enum FieldDelivery {
+    None
+    Harvest { seed: u64 }
+    Prime { hi: u64, lo: u64 }
 }
 
 // A two-cell action has one price and one rollback boundary. The lower
@@ -14,6 +21,12 @@ priv struct FieldEdit {
 priv struct FieldChange {
     cell: FieldEdit
     above: Option<FieldEdit>
+    delivery: FieldDelivery
+}
+
+@budget(max_heap_allocs: 0)
+priv fn single_change(cell: FieldEdit) -> FieldChange {
+    FieldChange { cell, above: .None, delivery: .None }
 }
 
 priv fn field_edit(st: TcLiveState, p: BlockCoord, pid: u32, action: FieldAction) -> Option<FieldChange> needs { marrow.WorldRead } {
@@ -55,10 +68,11 @@ priv fn field_under(st: TcLiveState, p: BlockCoord, pid: u32, action: FieldActio
     if !supported_placement(p, after) { return .None }
     // Dousing only flips lit on the same campfire. Its cooking inventory stays in place.
     if action != .Douse && mining_storage(p, pid) { return .None }
-    let cell = FieldEdit { pos: p, before: state, after, seed }
+    let cell = FieldEdit { pos: p, before: state, after }
     let above: Option<FieldEdit> = .None
-    if cover != 0u32 { above = .Some(FieldEdit { pos: p.step(1u8), before: cover, after: 0u32, seed: 0u64 }) }
-    .Some(FieldChange { cell, above })
+    if cover != 0u32 { above = .Some(FieldEdit { pos: p.step(1u8), before: cover, after: 0u32 }) }
+    let delivery: FieldDelivery = if seed == 0u64 { .None } else { .Harvest { seed } }
+    .Some(FieldChange { cell, above, delivery })
 }
 
 priv fn set_field(edit: FieldEdit, reverse: bool) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
@@ -76,10 +90,10 @@ priv fn write_field(edit: FieldEdit, reverse: bool, updates: u32) -> bool needs 
 }
 
 /// Reserve the planted item from a single roll of the original block loot.
-priv fn field_loot(edit: FieldEdit, pid: u32, slot: u16) -> bool needs { marrow.WorldWrite } {
+priv fn field_loot(edit: FieldEdit, pid: u32, slot: u16, seed: u64) -> bool needs { marrow.WorldWrite } {
     let p = edit.pos
     marrow.WorldWrite.drop_block_loot(
-        p.dim, p.x, p.y, p.z, edit.before, pid, slot, edit.seed, 1u32, marrow.DROP_LOOT_CHECK_MAY_INTERACT
+        p.dim, p.x, p.y, p.z, edit.before, pid, slot, seed, 1u32, marrow.DROP_LOOT_CHECK_MAY_INTERACT
     )
 }
 
@@ -98,7 +112,7 @@ priv fn apply_field_edit(
     mut st: TcLiveState, edit: FieldEdit, pid: u32, slot: u16, ti: u16,
     mut held: TcStack, mut td: ToolData, wear: WearCost, first: bool, creative: bool
 ) -> bool needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite } {
-    let change = FieldChange { cell: edit, above: .None }
+    let change = single_change(edit)
     apply_field_change(mut st, change, pid, slot, ti, mut held, mut td, wear, first, creative)
 }
 
@@ -128,7 +142,7 @@ priv fn apply_field_change(
             mid = intern_tool_meta(st.cat, ti, td)
             if mid == 0u32 || mid == META_INVALID { return false }
         }
-        if edit.seed != 0u64 { xp = smelt_tool(st.cat, ti, td, pid, mut mid, 1.0f32, mut rng) }
+        if change.delivery is .Harvest { .. } { xp = smelt_tool(st.cat, ti, td, pid, mut mid, 1.0f32, mut rng) }
     }
     // Clear a plant before changing its support to prevent double drops.
     // A door must keep both shapes while its halves have different metals.
@@ -147,11 +161,14 @@ priv fn apply_field_change(
     if !write_field(edit, false, updates) { return false }
     let changed = mid != held.meta_id
     let paid = !changed || commit_tool_edit(mut st, pid, slot, held, mid)
-    let delivered = if !paid || creative { paid }
+    let delivered = if !paid { false }
+        else if change.delivery is .Prime { hi, lo } { prime_tnt(p, pid, hi, lo, mut rng) }
+        else if creative { true }
         else if cover != 0u32 {
             marrow.WorldWrite.drop_block_loot(p.dim, p.x, p.y + 1i32, p.z, cover, pid, marrow.TOOL_SLOT_NONE,
                 0u64, 0u32, marrow.DROP_LOOT_CHECK_MAY_INTERACT)
-        } else { edit.seed == 0u64 || field_loot(edit, pid, slot) }
+        } else if change.delivery is .Harvest { seed } { field_loot(edit, pid, slot, seed) }
+        else { true }
     if !delivered {
         if !write_field(edit, true, updates) {
             marrow.Core.log(marrow.LogLevel.Error, "Could not restore block at ${p.x},${p.y},${p.z}")

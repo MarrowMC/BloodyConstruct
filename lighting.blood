@@ -43,7 +43,7 @@ priv fn surface_fire(p: BlockCoord) -> Option<u32> needs { marrow.WorldRead } {
     .Some(state)
 }
 
-priv fn lighting_edit(st: TcLiveState, pid: u32, p: BlockCoord, face: u8, fire: bool) -> Option<FieldEdit> needs { marrow.WorldRead } {
+priv fn lighting_edit(st: TcLiveState, pid: u32, p: BlockCoord, face: u8, fire: bool) -> Option<FieldChange> needs { marrow.WorldRead } {
     if !mining_loaded(p) || !marrow.WorldRead.player_may_interact(pid, p.dim, p.x, p.y, p.z) { return .None }
     let state = marrow.WorldRead.get_block(p.dim, p.x, p.y, p.z)
     if state == 0u32 || state == marrow.BLOCK_UNLOADED { return .None }
@@ -51,18 +51,40 @@ priv fn lighting_edit(st: TcLiveState, pid: u32, p: BlockCoord, face: u8, fire: 
         let name = state_name_of(state)
         if lightable_state(name) is .Some(lit) {
             if !supported_placement(p, lit) { return .None }
-            return .Some(FieldEdit { pos: p, before: state, after: lit, seed: 0u64 })
+            return .Some(single_change(FieldEdit { pos: p, before: state, after: lit }))
         }
-        if state_block_id(name) == "minecraft:tnt" { return .None }
+        if state_block_id(name) == "minecraft:tnt" {
+            if marrow.WorldRead.game_rule_bool(p.dim, full_hash("minecraft:tnt_explodes")) != .Some(true)
+                || st.world.find(p).is_some() || mining_storage(p, pid) { return .None }
+            let (hi, lo) = marrow.WorldRead.entity_uuid(marrow.player_entity(pid))?
+            if hi == 0u64 && lo == 0u64 { return .None }
+            let cell = FieldEdit { pos: p, before: state, after: 0u32 }
+            return .Some(FieldChange { cell, above: .None, delivery: .Prime { hi, lo } })
+        }
     }
-    light_destination(st, pid, p.step(face), face, fire)
+    .Some(single_change(light_destination(st, pid, p.step(face), face, fire)?))
+}
+
+// Hand the fuse to the native entity only after the block and equipment
+// writes succeed. The game owns motion, subsequent ticks and attribution.
+priv fn prime_tnt(p: BlockCoord, pid: u32, hi: u64, lo: u64, mut rng: u64) -> bool needs { marrow.WorldWrite } {
+    let owner = entity_owner_uuid(hi, lo)
+    let angle = rng_fraction(mut rng).to_f64() * 6.2831854820251465f64
+    let vx = -std.f64.sin(angle) * 0.02f64
+    let vz = -std.f64.cos(angle) * 0.02f64
+    let tag = "{owner:${owner},fuse:80s,Motion:[${vx}d,0.2d,${vz}d]}"
+    let at = marrow.Vec3d { x: p.x.to_f64() + 0.5f64, y: p.y.to_f64(), z: p.z.to_f64() + 0.5f64 }
+    if marrow.WorldWrite.spawn_entity_nbt(p.dim, at, full_hash("minecraft:tnt"), tag).bits == 0u64 { return false }
+    play_snd(p, "minecraft:entity.tnt.primed", 1.0f32, 1.0f32)
+    let _ = marrow.WorldWrite.emit_game_event(p.dim, at, full_hash("minecraft:prime_fuse"), marrow.player_entity(pid))
+    true
 }
 
 priv fn light_destination(st: TcLiveState, pid: u32, to: BlockCoord, face: u8, fire: bool) -> Option<FieldEdit> needs { marrow.WorldRead } {
     if !mining_loaded(to) || st.world.find(to).is_some() || marrow.WorldRead.get_block(to.dim, to.x, to.y, to.z) != 0u32 { return .None }
     if !marrow.WorldRead.player_may_interact(pid, to.dim, to.x, to.y, to.z) { return .None }
     let after = if fire { surface_fire(to)? } else { glow_target(pid, to, face)? }
-    .Some(FieldEdit { pos: to, before: 0u32, after, seed: 0u64 })
+    .Some(FieldEdit { pos: to, before: 0u32, after })
 }
 
 // Projectiles have already paid for the light at launch. An entity hit
@@ -119,13 +141,13 @@ priv fn try_light_block(
         let cursor = 0i32
         while !td.broken {
             let .Some(p) = next_field_cell(center, ev.face, rows, mut cursor) else { break }
-            let .Some(edit) = lighting_edit(st, pid, p, ev.face, fire) else { continue }
-            if !apply_field_edit(mut st, edit, pid, slot, ti, mut held, mut td, wear, !used, creative) { return used }
+            let .Some(change) = lighting_edit(st, pid, p, ev.face, fire) else { continue }
+            if !apply_field_change(mut st, change, pid, slot, ti, mut held, mut td, wear, !used, creative) { return used }
             if !used {
                 used = true
                 if !creative { practice_use(mut st, pid) }
             }
-            play_snd(edit.pos, sound, 1.0f32, 1.0f32)
+            play_snd(change.cell.pos, sound, 1.0f32, 1.0f32)
         }
         center = center.step(dir_opposite(ev.face))
         depth += 1i32
