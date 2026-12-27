@@ -11,27 +11,30 @@ pub struct WorkshopLink {
     pub ticket: u32
     pub known: u64
     pub next_poll: u64
+    pub requested_first: u16
 }
 
 pub fn WorkshopLink.new() -> WorkshopLink {
-    WorkshopLink { view: TcWorld.new(), ticket: 0u32, known: 0u64, next_poll: 0u64 }
+    WorkshopLink { view: TcWorld.new(), ticket: 0u32, known: 0u64, next_poll: 0u64, requested_first: 0u16 }
 }
 
 // Only the open node and an authorized side chest expose slots. A neighboring
 // tab needs its identity, while a fuel source needs only its tank and burn time.
-priv fn project_node(mut view: TcWorld, node: TcNode, slots: bool, gauge: bool) {
+priv fn project_node(mut view: TcWorld, node: TcNode, slots: bool, gauge: bool, row: u32) {
     let n = TcNode.new(node.pos, node.block_hash, node.kind, node.facing, 0i64, node.is_scorched, node.is_fuel_tank)
     if slots {
         n.items.clear()
-        let i = 0u64
-        while i < node.items.len() {
+        let page = heating_page(node.items.len(), row)
+        let end = if page.total > 0u16 { page_end(page) } else { node.items.len() }
+        let i = page.first.to_u64()
+        while i < end {
             n.items.push(node.items[i])
             i += 1u64
         }
         n.sel_idx = node.sel_idx
         n.melt_prog.clear()
-        i = 0u64
-        while i < node.melt_prog.len() { n.melt_prog.push(node.melt_prog[i]); i += 1u64 }
+        i = page.first.to_u64()
+        while i < end && i < node.melt_prog.len() { n.melt_prog.push(node.melt_prog[i]); i += 1u64 }
         n.in_structure = node.in_structure && !node.shape.dirty
         n.filter_fluid = node.filter_fluid
         n.retex_id = node.retex_id.clone()
@@ -50,7 +53,7 @@ priv fn project_node(mut view: TcWorld, node: TcNode, slots: bool, gauge: bool) 
 
 priv fn workshop_projection(w: TcWorld, cat: TcCatalog, ni: u64, sc: TcScreen) -> TcWorld needs { marrow.WorldRead } {
     let view = TcWorld.new()
-    project_node(mut view, w.nodes[ni], true, true)
+    project_node(mut view, w.nodes[ni], true, true, sc.scroll)
     let k = w.nodes[ni].kind
     if node_is_station_tab(k) {
         let tabs = find_connected_stations(w, sc.pos)
@@ -59,7 +62,7 @@ priv fn workshop_projection(w: TcWorld, cat: TcCatalog, ni: u64, sc: TcScreen) -
             let pos = tabs[t].0
             if workshop_access(sc.player_id, pos) && w.find(pos) is .Some(i) {
                 let side = sc.has_side_chest && pos == sc.side_chest_pos && side_chest_index(w, pos).is_some()
-                project_node(mut view, w.nodes[i], side, false)
+                project_node(mut view, w.nodes[i], side, false, 0u32)
             }
             t += 1u64
         }
@@ -68,7 +71,7 @@ priv fn workshop_projection(w: TcWorld, cat: TcCatalog, ni: u64, sc: TcScreen) -
         let port = 0u8
         while port <= last {
             if port != 1u8 && compact_port(w, ni, port) is .Some(i) {
-                project_node(mut view, w.nodes[i], false, true)
+                project_node(mut view, w.nodes[i], false, true, 0u32)
             }
             port += 1u8
         }
@@ -109,7 +112,9 @@ priv fn workshop_frame(st: TcLiveState, ni: u64, ticket: u32) -> Vec<u8> needs {
     let .Some(metas) = export_components(view, st.world.components, extras, marrow.BULK_MAX_S2C_BYTES.to_u64()) else { return Vec.new<u8>() }
     let body = encode_world_save(view, metas)
     let msg = st.screen.station_msg.len()
-    let need = st.world.nodes[ni].melt_need.len()
+    let page = heating_page(st.world.nodes[ni].items.len(), st.screen.scroll)
+    let need = if page.total == 0u16 { st.world.nodes[ni].melt_need.len() } else { view.nodes[0u64].items.len() }
+    if page.first.to_u64() + need > st.world.nodes[ni].melt_need.len() { return Vec.new<u8>() }
     let rows = st.screen.conversions.view_of()
     if rows.len() > MAX_TOOL_MODS || (rows.len() > 0u64 && view.nodes[0u64].kind != .ModifierWorktable) { return Vec.new<u8>() }
     let extra = if rows.len() == 0u64 { 0u64 } else { 1u64 + rows.len() * CONVERSION_ROW_BYTES }
@@ -117,6 +122,7 @@ priv fn workshop_frame(st: TcLiveState, ni: u64, ticket: u32) -> Vec<u8> needs {
     if !mark.valid() { return Vec.new<u8>() }
     let relief = mark.mixed()
     let size = 87u64 + msg + need * 4u64 + extra + body.len() + (if relief { 8u64 } else { 0u64 })
+        + (if page.total > 0u16 { 4u64 } else { 0u64 })
     if msg > 1024u64 || need > heating_slot_limit(st.world.nodes[ni].kind).to_u64() || body.is_empty() || size > marrow.BULK_MAX_S2C_BYTES.to_u64() { return Vec.new<u8>() }
     let b = std.bytes.Bytes.with_capacity(size)
     b.push_byte(S2C_WORKSHOP)
@@ -129,7 +135,7 @@ priv fn workshop_frame(st: TcLiveState, ni: u64, ticket: u32) -> Vec<u8> needs {
     b.push_byte((if side { 1u8 } else { 0u8 }) | (if st.screen.has_preview_stats { 2u8 } else { 0u8 })
         | (if st.screen.stamp.proposed.is_some() { 4u8 } else { 0u8 })
         | (if relief { 32u8 } else if mark.relief != 0u64 { 8u8 } else { 0u8 })
-        | (if rows.len() > 0u64 { 16u8 } else { 0u8 }))
+        | (if rows.len() > 0u64 { 16u8 } else { 0u8 }) | (if page.total > 0u16 { 64u8 } else { 0u8 }))
     b.push_byte(st.world.nodes[ni].mb_error)
     b.push_byte(st.world.nodes[ni].shape.quality)
     b.push_u32_le(st.world.nodes[ni].shape.volume)
@@ -141,7 +147,11 @@ priv fn workshop_frame(st: TcLiveState, ni: u64, ticket: u32) -> Vec<u8> needs {
     b.push_u16_le(need.to_u16())
     b.push_bytes(st.screen.station_msg)
     let i = 0u64
-    while i < need { put_i32(mut b, st.world.nodes[ni].melt_need[i]); i += 1u64 }
+    while i < need { put_i32(mut b, st.world.nodes[ni].melt_need[page.first.to_u64() + i]); i += 1u64 }
+    if page.total > 0u16 {
+        b.push_u16_le(page.first)
+        b.push_u16_le(page.total)
+    }
     if relief { b.push_u64_le(mark.relief) }
     // Only the server can verify the registry entry and the recipe. Send
     // the visible choices by stable modifier ID, never by catalog ordinal.
@@ -172,8 +182,16 @@ priv fn apply_workshop_frame(mut st: TcLiveState, raw: [u8]) -> bool needs { mar
     let msg = wire.get_u16_le(raw, 83u64).to_u64()
     let needs_len = wire.get_u16_le(raw, 85u64).to_u64()
     let start = 87u64 + msg + 4u64 * needs_len
-    if sid == 0u32 || pid == 0u32 || flags > 63u8 || msg > 1024u64 || start >= raw.len()
-        || needs_len > heating_slot_limit(.Furnace).to_u64() { return false }
+    if sid == 0u32 || pid == 0u32 || flags > 127u8 || msg > 1024u64 || start >= raw.len() || needs_len > 256u64 { return false }
+    let page = HeatingPage { first: 0u16, total: 0u16 }
+    if (flags & 64u8) != 0u8 {
+        if flags != 64u8 || start + 4u64 >= raw.len() { return false }
+        page.first = wire.get_u16_le(raw, start)
+        page.total = wire.get_u16_le(raw, start + 2u64)
+        if page.total <= 256u16 || page.first >= page.total || page.first.to_u64() % HEATING_STRIDE != 0u64
+            || page_end(page) - page.first.to_u64() != needs_len { return false }
+        start += 4u64
+    }
     let bits = wire.get_u64_le(raw, 23u64)
     let proposed: Option<MakerMark> = .None
     if (flags & 32u8) != 0u8 {
@@ -210,6 +228,7 @@ priv fn apply_workshop_frame(mut st: TcLiveState, raw: [u8]) -> bool needs { mar
     let pos = dec.world.nodes[0u64].pos
     let side = get_coord(raw, 31u64)
     let k = dec.world.nodes[0u64].kind
+    if page.total.to_u32() > heating_slot_limit(k) { return false }
     if !choices.is_empty() && k != .ModifierWorktable { return false }
     if (flags & 1u8) != 0u8 && (k != .CraftingStation || side_chest_index(dec.world, side).is_none()) { return false }
     dec.world.nodes[0u64].mb_error = raw[17u64]
@@ -239,6 +258,8 @@ priv fn apply_workshop_frame(mut st: TcLiveState, raw: [u8]) -> bool needs { mar
     st.screen.session_id = sid
     st.screen.pos = pos
     st.screen.quote.id = wire.get_u16_le(raw, 13u64)
+    st.screen.heating = page
+    st.link.requested_first = page.first
     st.screen.conversions = move choices
     st.screen.swap_target = raw[15u64]
     st.screen.carried = carried
@@ -327,9 +348,19 @@ priv fn service_remote_workshop(mut st: TcLiveState) -> bool needs { marrow.Ui, 
         advance_ticket(mut st)
         let _ = marrow.Net.bulk_subscribe(VIEW_CHANNEL, true)
     }
+    let page = heating_page(st.screen.heating.total.to_u64(), st.screen.scroll)
+    if page.first != st.link.requested_first {
+        advance_ticket(mut st)
+        st.link.requested_first = page.first
+        st.link.next_poll = 0u64
+    }
     receive_large_workshop(mut st)
     if st.client_tick >= st.link.next_poll {
-        let query = encode_c2s(.View { ticket: st.link.ticket, known: st.link.known })
+        let query = if st.link.requested_first == 0u16 {
+            encode_c2s(.View { ticket: st.link.ticket, known: st.link.known })
+        } else {
+            encode_c2s(.ViewRows { ticket: st.link.ticket, known: st.link.known, row: st.link.requested_first / 3u16 })
+        }
         if marrow.Net.send_server(st.net_ch, query.view_of()) { st.link.next_poll = st.client_tick + 5u64 }
     }
     true
