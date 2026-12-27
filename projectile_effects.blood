@@ -107,15 +107,25 @@ priv fn bounce_shot(ev: marrow.ProjectileEvent, level: u8) -> bool needs { marro
 }
 
 priv fn channel_lightning(ev: marrow.ProjectileEvent, mut rng: u64) needs { marrow.WorldRead, marrow.WorldWrite } {
-    let block = ev.kind == marrow.PROJ_EV_HIT_BLOCK
-    let x = if block { ev.bx } else { std.f64.floor(ev.pos.x).to_i32() }
-    let y = if block { ev.by } else { std.f64.floor(ev.pos.y).to_i32() }
-    let z = if block { ev.bz } else { std.f64.floor(ev.pos.z).to_i32() }
-    if !marrow.WorldRead.is_loaded(ev.dim, x >> 4i32, z >> 4i32) || !marrow.WorldRead.sees_sky(ev.dim, x, y, z) { return }
+    let .Some(pid) = marrow.entity_player_id(ev.owner) else { return }
+    let .Some(v) = marrow.WorldRead.player_vitals(pid) else { return }
+    if marrow.WorldRead.player_dim(pid) != ev.dim || v.health <= 0.0f32 || v.game_mode == marrow.GAME_MODE_SPECTATOR
+        || (v.flags & marrow.PLAYER_FLAG_DEAD) != 0u32 { return }
+    // The lightning targets the block at the victim's feet. A collision
+    // point can be above a roof or across a protection boundary.
+    let center = if ev.kind == marrow.PROJ_EV_HIT_BLOCK {
+        marrow.Vec3d { x: ev.bx.to_f64(), y: ev.by.to_f64(), z: ev.bz.to_f64() }
+    } else {
+        let .Some(target) = marrow.WorldRead.entity_get(ev.target) else { return }
+        if target.dim != ev.dim || (target.flags & marrow.ENTITY_FLAG_SPECTATOR) != 0u32 { return }
+        target.pos
+    }
+    let .Some(at) = blast_center(pid, ev.dim, center) else { return }
+    if !marrow.WorldRead.sees_sky(ev.dim, at.x, at.y, at.z) { return }
     let .Some(world) = marrow.WorldRead.world_info(ev.dim) else { return }
     let chance = if world.thunder > 0.9f32 { 1.0f32 } else if world.rain > 0.2f32 { 0.65f32 } else { 0.15f32 }
     if chance < 1.0f32 && rng_fraction(mut rng) >= chance { return }
-    let pos = marrow.Vec3d { x: x.to_f64() + 0.5f64, y: y.to_f64(), z: z.to_f64() + 0.5f64 }
+    let pos = marrow.Vec3d { x: at.x.to_f64() + 0.5f64, y: at.y.to_f64(), z: at.z.to_f64() + 0.5f64 }
     let bolt = marrow.WorldWrite.spawn_entity_nbt(ev.dim, pos, full_hash("minecraft:lightning_bolt"), "")
     if bolt.bits != 0u64 {
         marrow.WorldWrite.play_sound(full_hash("minecraft:item.trident.thunder"), 0u64, ev.dim, pos, 5.0f32, 1.0f32, 0u16)
@@ -287,11 +297,12 @@ priv fn projectile_contact(mut st: TcLiveState, ev: marrow.ProjectileEvent) need
         let charged = false
         let lock = effects.strike.enderference > 0u16
         let cut = effects.strike.lacerating > 0u16
-        if (effects.strike.bane > 0.0f32 || lock || cut) && throw_receipt(ev) is .Some(receipt) {
+        if (effects.strike.bane > 0.0f32 || lock || cut || effects.channeling) && throw_receipt(ev) is .Some(receipt) {
             charged = receipt.power.to_f32() / THROW_POWER.to_f32() > 0.9f32
                 && marrow.entity_player_id(ev.owner) == .Some(receipt.owner)
             lock = lock && charged
             cut = cut && charged
+            effects.channeling = effects.channeling && charged
         } else if cut && (ev.flags & marrow.PROJ_EV_FLAG_CRIT) == 0u32 {
             let carrier = ev.entity_type_hash
             cut = carrier != tc_hash("arrow") && carrier != tc_hash("bolt") && carrier != tc_hash("glass_arrow")
@@ -304,7 +315,11 @@ priv fn projectile_contact(mut st: TcLiveState, ev: marrow.ProjectileEvent) need
         }
         if lock { projectile_lock(ev) }
     }
-    if effects.channeling { channel_lightning(ev, mut st.world.rng) }
+    // A melee throw needs a hit. Launcher block impacts can channel after
+    // their final bounce, once the owner and target cell are authorized.
+    if effects.channeling && !st.save_blocked && (!block || throw_receipt(ev).is_none()) {
+        channel_lightning(ev, mut st.world.rng)
+    }
     if effects.tip > 0u8 { release_tip(ev, effects.tip) }
     if effects.glow && marrow.entity_player_id(ev.owner) is .Some(pid) {
         if illuminate_hit(mut st, pid, ev) && block { spend_lit_arrow(st.cat, ev) }
