@@ -10,6 +10,91 @@ priv fn visible_alloy(cat: TcCatalog, name: str) -> Option<AlloyRecipe> {
     .None
 }
 
+test "Alloy providers disable new purchases without stranding a paid part or armor recast" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let piece = full_hash("arc:piece")
+    marrow.sim_set_registry_ids(sim, full_hash("minecraft:item"), ["arc:pewter", "arc:piece"])
+    marrow.sim_add_named_tag(sim, marrow.TAG_KIND_ITEM, "c:ingots/pewter", [full_hash("arc:pewter")])
+    marrow.sim_add_named_tag(sim, marrow.TAG_KIND_ITEM, "c:nuggets/bronze", [piece])
+    provide { marrow.SimHost(sim) } {
+        let .Ok(cat) = load_material_catalog() else { assert false; return }
+        let bronze = tc_hash("molten_bronze")
+        let .Some(mf) = cat.find_mat_fluid(bronze, IDX_NONE_U16) else { assert false; return }
+        let .Some(ti) = cat.tool_by_hash.lookup(tc_hash("plate_helmet")) else { assert false; return }
+        let tool = ToolData.default_for(cat, ti)
+        let armor = TcStack.new(tc_hash("plate_helmet"), intern_tool_meta(cat, ti, tool), 1u16, 1i32)
+        let mold = TcStack.new(tc_hash("pick_head_cast"), 0u32, 64u16, 1i32)
+        let .Some(shape) = builder_shape(cat, tc_hash("pick_head")) else { assert false; return }
+        cat.part_builder[shape.to_u64()].allow_uncraftable = true
+        let pat = TcStack.new(tc_hash("pattern"), 0u32, 64u16, 1i32)
+        let small = TcStack.new(piece, 0u32, 64u16, 18i32)
+        assert eval_part_builder(cat, pat, small, shape).ok
+        let w = TcWorld.new()
+        let at = BlockCoord.new(0i32, 1i32, 64i32, 2i32)
+        for row in [(at, mold, 180i64), (at.step(3u8), armor, 270i64)] {
+            let ni = w.put(TcNode.new(row.0, tc_hash("seared_table"), .CastingTable, 2u8, 0i64, false, false))
+            w.nodes[ni].items[0u64] = row.1
+            prepare_cast_input(mut w.nodes[ni], cat)
+            assert world_fluid_fill(mut w, cat, row.0, bronze, 61i64, false) == 61i64
+            assert w.nodes[ni].cast.target_mb == row.2
+        }
+        assert select_ingotless(mut cat, false)
+        rebind_metallurgy(mut w, cat)
+        assert !active_mat_fluid(cat, mf) && !eval_part_builder(cat, pat, small, shape).ok
+        assert match_casting_job(cat, false, false, mold, IDX_NONE_U16, bronze).kind == 0u8
+        let stock = match_casting_job(cat, false, false, mold, IDX_NONE_U16, tc_hash("molten_pewter"))
+        assert stock.kind == 2u8 && stock.target_mb == 180i64
+        for row in [(0u64, at, 119i64), (1u64, at.step(3u8), 209i64)] {
+            let job = w.nodes[row.0].cast
+            assert world_fluid_fill(mut w, cat, row.1, bronze, 300i64, false) == row.2
+            w.nodes[row.0].cast.cool_ticks = job.cool_total - 1i32
+        }
+        let ev = budget_tick_once(mut w, cat, TcConfig.defaults(), 1u64)
+        complete_casts(mut w, cat, mut ev)
+        let (part, _) = read_loose_id(cat, w.nodes[0u64].items[1u64].meta_id, false)
+        assert part == mf.output_mat && w.nodes[0u64].items[0u64] == mold
+        let fitted = read_tool_meta(cat, ti, w.nodes[1u64].items[1u64].meta_id)
+        assert fitted.mats[0u64] == mf.output_mat && w.nodes[1u64].items[0u64].is_empty()
+        assert w.nodes[0u64].tank.total_mb() == 0i64 && w.nodes[1u64].tank.total_mb() == 0i64
+        w.nodes[1u64].items[1u64] = TcStack.empty()
+        w.nodes[1u64].items[0u64] = armor
+        prepare_cast_input(mut w.nodes[1u64], cat)
+        assert world_fluid_fill(mut w, cat, at.step(3u8), bronze, 300i64, true) == 0i64
+        assert select_ingotless(mut cat, true)
+        assert world_fluid_fill(mut w, cat, at.step(3u8), bronze, 300i64, true) == 270i64
+        assert active_mat_fluid(cat, mf) && eval_part_builder(cat, pat, small, shape).ok
+    }
+}
+
+test "Alloy providers distinguish an installed coating recipe from a usable Plated Slimewood definition" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    marrow.sim_set_registry_ids(sim, full_hash("minecraft:item"), ["arc:brass", "arc:zinc", "arc:plated"])
+    marrow.sim_add_named_tag(sim, marrow.TAG_KIND_ITEM, "c:ingots/brass", [full_hash("arc:brass")])
+    provide { marrow.SimHost(sim) } {
+        let .Ok(base) = load_material_catalog() else { assert false; return }
+        let .Some(mi) = base.material_index("slimewood") else { assert false; return }
+        let .Some(mf) = base.find_mat_fluid(tc_hash("molten_brass"), mi) else { assert false; return }
+        assert !active_mat_fluid(base, mf)
+        marrow.sim_add_named_tag(sim, marrow.TAG_KIND_ITEM, "c:ingots/zinc", [full_hash("arc:zinc")])
+        let .Ok(zinc) = load_material_catalog() else { assert false; return }
+        assert active_mat_fluid(zinc, mf)
+        let _ = select_ingotless(mut zinc, false)
+        assert !active_mat_fluid(zinc, mf) && visible_alloy(zinc, "brass").is_some()
+        marrow.sim_add_named_tag(sim, marrow.TAG_KIND_ITEM, "forge:ingots/plated_slimewood", [full_hash("arc:plated")])
+        let .Ok(plated) = load_material_catalog() else { assert false; return }
+        let _ = select_ingotless(mut plated, false)
+        assert active_mat_fluid(plated, mf)
+        marrow.sim_push_data_resource(sim, marrow.DATA_DOMAIN_SERVER, "arc:bloodyconstruct/metallurgy/policy.json",
+            "{\"type\":\"policy\",\"force_integration_materials\":true}")
+        let .Ok(forced) = load_material_catalog() else { assert false; return }
+        let _ = select_ingotless(mut forced, false)
+        let .Some(bronze) = forced.find_mat_fluid(tc_hash("molten_bronze"), IDX_NONE_U16) else { assert false; return }
+        assert active_mat_fluid(forced, bronze) && visible_alloy(forced, "bronze").is_none()
+    }
+}
+
 test "Alloy providers turn ingotless batches into priced parts without inventing an ingot" {
     let sim = marrow.sim_new()
     defer marrow.sim_close(move sim)
@@ -36,11 +121,9 @@ test "Alloy providers turn ingotless batches into priced parts without inventing
             let job = match_casting_job(cat, false, false, mold, IDX_NONE_U16, metal)
             assert job.kind == 2u8 && job.target_mb == 180i64 && job.result_key == material_id_key(cat, mi)
         }
-        // A world may forbid new ingotless batches. Already paid liquid
-        // still buys a part while the material's source tag is available.
         assert select_ingotless(mut cat, false)
         assert visible_alloy(cat, "bronze").is_none()
-        assert match_casting_job(cat, false, false, mold, IDX_NONE_U16, tc_hash("molten_bronze")).target_mb == 180i64
+        assert match_casting_job(cat, false, false, mold, IDX_NONE_U16, tc_hash("molten_bronze")).kind == 0u8
         marrow.sim_add_named_tag(sim, marrow.TAG_KIND_ITEM, "c:ingots/tin", [])
         let .Ok(clear) = load_material_catalog() else { assert false; return }
         assert clear.find_mat_fluid(tc_hash("molten_bronze"), IDX_NONE_U16).is_none()
