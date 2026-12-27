@@ -1,0 +1,116 @@
+namespace tinkersconstruct
+
+test "Workshop help opens from an unformed controller without moving the cursor or sending a click" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    provide { marrow.SimHost(sim) } {
+        let w = TcWorld.new()
+        let pos = BlockCoord.new(0i32, 5i32, 64i32, 9i32)
+        let ci = w.put(TcNode.new(pos, tc_hash("smeltery_controller"), .Smeltery, 2u8, 0i64, false, false))
+        w.nodes[ci].mb_error = 4u8
+        let sc = TcScreen.closed()
+        sc.kind = .Node
+        sc.pos = pos
+        sc.session_id = 64u32
+        sc.carried = TcStack.new(full_hash("minecraft:bucket"), 0u32, 16u16, 2i32)
+        let desk = GuideDesk.new()
+        let cat = TcCatalog.build()
+        let cfg = TcConfig.defaults()
+        let inv = [TcStack.empty(); 36]
+        let cursor = sc.carried
+        for step in [("tc.echo.help", 10u8), ("tc.echo.build", 9u8), ("tc.echo.here", 10u8), ("tc.bk.done", 0u8)] {
+            marrow.sim_click(sim, step.0)
+            assert render_tc_gui(mut sc, mut desk, w, cat, cfg, inv).is_none()
+            assert sc.book_tab == step.1 && !sc.close_req
+            assert sc.kind == .Node && sc.session_id == 64u32 && sc.carried == cursor
+            assert !w.nodes[ci].in_structure && w.nodes[ci].mb_error == 4u8
+        }
+    }
+}
+
+test "Workshop help reads actual Alloyer sources and the first eligible recipe without draining a drop" {
+    let cat = TcCatalog.build()
+    let .Some(r) = visible_alloy(cat, "obsidian") else { assert false; return }
+    let pos = BlockCoord.new(0i32, 7i32, 64i32, 8i32)
+    let w = TcWorld.new()
+    let ni = w.put(TcNode.new(pos, tc_hash("scorched_alloyer"), .Alloyer, 2u8, 100i64, true, false))
+    w.nodes[ni].in_structure = false
+    assert inspect_reaction(w, cat, ni, r) == .Structure
+    w.nodes[ni].in_structure = true
+    let water = full_hash("minecraft:water")
+    let lava = full_hash("minecraft:lava")
+    let a = alloy_feed(mut w, pos, 1u8, FluidStack.new(water, 249i64))
+    let b = alloy_feed(mut w, pos, 5u8, FluidStack.new(lava, 100i64))
+    let .Missing { amount, .. } = inspect_reaction(w, cat, ni, r) else { assert false; return }
+    assert amount == 1i64
+    let _ = w.nodes[a].tank.fill(water, 1i64, false)
+    assert inspect_reaction(w, cat, ni, r) == .NoHeat
+    w.nodes[ni].fuel_ticks = 16i32
+    w.nodes[ni].fuel_temp = 999i32
+    assert inspect_reaction(w, cat, ni, r) == ReactionCheck.TooCold { temperature: 999i32 }
+    w.nodes[ni].fuel_temp = 1000i32
+    assert inspect_reaction(w, cat, ni, r) == .Ready
+    let second = r
+    second.authored_id = full_hash("arc:other")
+    second.out_fluid = tc_hash("molten_iron")
+    assert inspect_reaction(w, cat, ni, second) == ReactionCheck.Other { liquid: r.out_fluid }
+    let _ = w.nodes[ni].tank.fill(r.out_fluid, 1i64, false)
+    assert inspect_reaction(w, cat, ni, r) == .Full
+    assert w.nodes[a].tank.amount_of(water) == 250i64
+    assert w.nodes[b].tank.amount_of(lava) == 100i64 && w.nodes[ni].fuel_ticks == 16i32
+}
+
+test "Workshop help sees the same temperature and free output space as a remote smeltery" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    register_survey_blocks(sim)
+    provide { marrow.SimHost(sim) } {
+        let state = TcLiveState.new_boxed()
+        let s = std.Box.view_of_mut<TcLiveState>(mut state)
+        let (ni, tank, _) = gauge_fixture(mut s[0u64])
+        let .Some(ti) = s[0u64].world.find(tank) else { assert false; return }
+        let .Some(r) = visible_alloy(s[0u64].cat, "obsidian") else { assert false; return }
+        let lava = full_hash("minecraft:lava")
+        let _ = s[0u64].world.nodes[ti].tank.fill(lava, 1000i64, false)
+        let _ = s[0u64].world.nodes[ni].tank.fill(full_hash("minecraft:water"), 250i64, false)
+        let _ = s[0u64].world.nodes[ni].tank.fill(lava, 100i64, false)
+        let local = inspect_reaction(s[0u64].world, s[0u64].cat, ni, r)
+        assert local == .Ready
+        let frame = workshop_frame(s[0u64], ni, 4u32)
+        let client = TcLiveState.new_boxed()
+        let c = std.Box.view_of_mut<TcLiveState>(mut client)
+        c[0u64].link.ticket = 4u32
+        assert apply_workshop_frame(mut c[0u64], frame.view_of())
+        assert inspect_reaction(c[0u64].link.view, c[0u64].cat, 0u64, r) == local
+        assert s[0u64].world.nodes[ti].tank.amount_of(lava) == 1000i64
+        assert s[0u64].world.nodes[ni].tank.total_mb() == 350i64
+        assert s[0u64].world.nodes[ni].fuel_ticks == 0i32
+    }
+}
+
+test "Workshop help compares the offered materials with a pinned tool and reports a changed price" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    provide { marrow.SimHost(sim) } {
+        let cat = TcCatalog.build()
+        let cfg = TcConfig.defaults()
+        let w = TcWorld.new()
+        let pos = BlockCoord.new(0i32, 4i32, 64i32, 6i32)
+        let ni = w.put(TcNode.new(pos, tc_hash("tinker_station"), .TinkerStation, 2u8, 0i64, false, false))
+        let .Some(pick) = cat.tool_by_hash.lookup(tc_hash("pickaxe")) else { assert false; return }
+        let mats = cat.tools[pick.to_u64()].def_mats
+        let .Ok(quote) = quote_guide(cat, cfg, pick, mats, false) else { assert false; return }
+        let inv = [TcStack.empty(); 36]
+        let stock = check_guide(cat, cfg, quote.plan, inv, w.nodes[ni].items.view_of())
+        let sc = TcScreen.closed()
+        sc.has_preview_stats = true
+        sc.preview_tool_idx = pick
+        sc.preview_td = ToolData.default_for(cat, pick)
+        assert pin_advice(sc, w, ni, cat, cfg, stock).contains("rows supplied")
+        sc.preview_td.mats[0u64] = IDX_NONE_U16
+        assert pin_advice(sc, w, ni, cat, cfg, stock).contains("uses")
+        stock.changed = true
+        assert pin_advice(sc, w, ni, cat, cfg, stock).contains("changed")
+    }
+}
