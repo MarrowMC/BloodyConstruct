@@ -4,6 +4,7 @@ namespace tinkersconstruct
 /// layers of 29, 25, 21 and 1 blocks, including the primary.
 priv const AREA_LIMIT: u64 = 32u64
 priv const VOLUME_LIMIT: u64 = 75u64
+priv const TREE_AREA: u8 = 3u8
 priv const CIRCLE_FACE: u8 = 4u8
 priv const CIRCLE_VOLUME: u8 = 5u8
 
@@ -63,7 +64,7 @@ priv fn mining_extent_line(kind: u8, expanded: u8) -> str {
         }
         return "Harvest up to ${count} blocks across ${depth} layers"
     }
-    if kind == 3u8 { return "Non-log face up to ${count} matching blocks" }
+    if kind == TREE_AREA { return "Non-log face up to ${count} matching blocks" }
     if kind == 2u8 { return "Face up to ${count} blocks, veins up to ${vein_limit(expanded) + 1u64}" }
     "Face up to ${count} blocks"
 }
@@ -75,6 +76,7 @@ priv struct MiningCut {
     hardness: f32
     parent: u8
     gap: u8
+    overhang: bool
     needs_tool: bool
 }
 
@@ -84,6 +86,7 @@ priv struct MiningStrike {
     slot: u32
     kind: u8
     expanded: u8
+    tree_limit: u8
     limit: u64
     creative: bool
     server: bool
@@ -111,7 +114,9 @@ priv fn plan_mining_strike(cat: TcCatalog, ti: u16, td: ToolData, pid: u32, slot
     let .Some(player) = marrow.WorldRead.player_vitals(pid) else { return .None }
     let creative = player.game_mode == marrow.GAME_MODE_CREATIVE
     if (!creative && player.game_mode != marrow.GAME_MODE_SURVIVAL) || (player.flags & marrow.PLAYER_FLAG_SNEAKING) != 0u32 { return .None }
-    let limit = if tool.aoe_kind == CIRCLE_VOLUME { VOLUME_LIMIT } else { AREA_LIMIT }
+    let limit = if tool.aoe_kind == CIRCLE_VOLUME { VOLUME_LIMIT }
+        else if tool.aoe_kind == TREE_AREA { std.num.max(AREA_LIMIT, tool.tree_limit.to_u64()) }
+        else { AREA_LIMIT }
     if !creative {
         let stats = known ?? compute_tool_stats(cat, ti, td)
         if !stats.unbreakable && !stats.wear.tanned {
@@ -123,7 +128,7 @@ priv fn plan_mining_strike(cat: TcCatalog, ti: u16, td: ToolData, pid: u32, slot
             limit = std.num.min(limit, left.to_u64())
         }
     }
-    .Some(MiningStrike { player: pid, slot, kind: tool.aoe_kind, expanded, limit, creative, server })
+    .Some(MiningStrike { player: pid, slot, kind: tool.aoe_kind, expanded, tree_limit: tool.tree_limit, limit, creative, server })
 }
 
 priv fn mining_aim(pid: u32, dim: i32) -> Option<marrow.BlockHit> needs { marrow.WorldRead } {
@@ -199,7 +204,7 @@ priv fn mining_candidate(w: TcWorld, strike: MiningStrike, p: BlockCoord, state:
     if strike.server {
         if !marrow.WorldRead.player_may_interact(strike.player, p.dim, p.x, p.y, p.z) || mining_storage(p, strike.player) { return .None }
     }
-    .Some(MiningCut { pos: p, state, hardness: f.hardness, parent: parent.to_u8(), gap: 0u8, needs_tool: target.needs_tool })
+    .Some(MiningCut { pos: p, state, hardness: f.hardness, parent: parent.to_u8(), gap: 0u8, overhang: false, needs_tool: target.needs_tool })
 }
 
 priv fn mining_tag(hash: u64, family: str) -> bool needs { marrow.Data } {
@@ -224,13 +229,16 @@ priv fn mining_membership(hash: u64, family: str) -> Option<bool> needs { marrow
 }
 
 priv fn tree_crown(top: BlockCoord) -> bool needs { marrow.WorldRead, marrow.Data } {
+    let cells = [0u32; 27]
+    if marrow.WorldRead.get_blocks(top.dim, top.x - 1i32, top.y - 1i32, top.z - 1i32, 3u32, 3u32, 3u32, mut cells) != 27u32 {
+        return false
+    }
     let leaves = 0u8
-    let i = 0i32
-    while i < 27i32 {
-        let p = top.offset(i % 3i32 - 1i32, (i / 3i32) % 3i32 - 1i32, i / 9i32 - 1i32)
-        i += 1i32
-        if p == top || !mining_loaded(p) { continue }
-        let state = marrow.WorldRead.get_block(p.dim, p.x, p.y, p.z)
+    let i = 0u64
+    while i < cells.len() {
+        if i == 13u64 { i += 1u64; continue }
+        let state = cells[i]
+        i += 1u64
         if state == 0u32 || state == marrow.BLOCK_UNLOADED { continue }
         let name = state_name_of(state)
         if name.is_empty() || name.contains("persistent=true") { continue }
@@ -240,6 +248,48 @@ priv fn tree_crown(top: BlockCoord) -> bool needs { marrow.WorldRead, marrow.Dat
         }
     }
     false
+}
+
+// Each log supplies a two-layer neighborhood in one world read. Visit
+// the stem first, then side faces, then rising limbs with air beneath.
+priv fn select_tree(mut area: MiningArea, w: TcWorld, wood: u64) -> bool needs { marrow.WorldRead, marrow.Data } {
+    let extra = area.strike.tree_limit.to_u64()
+    if extra == 0u64 { return false }
+    // A low pack or wear limit still needs enough reach to prove the crown.
+    let survey = std.num.clamp(extra, AREA_LIMIT, VOLUME_LIMIT)
+    let seed = area.cuts[0u64]
+    let top = seed.pos
+    let seen = Set.new<BlockCoord>()
+    let _ = seen.insert(seed.pos)
+    let cells = [0u32; 18]
+    let parent = 0u64
+    while parent < area.count && area.count <= survey {
+        let at = area.cuts[parent].pos
+        if marrow.WorldRead.get_blocks(at.dim, at.x - 1i32, at.y, at.z - 1i32, 3u32, 2u32, 3u32, mut cells) != 18u32
+            || cells[4u64] != area.cuts[parent].state { return false }
+        // X varies fastest, then Z and Y. Indices 4 and 13 are the two centers.
+        for i in [13u64, 1u64, 7u64, 3u64, 5u64, 10u64, 16u64, 12u64, 14u64, 9u64, 11u64, 15u64, 17u64] {
+            if area.count > survey { break }
+            let state = cells[i]
+            if state == 0u32 || state == marrow.BLOCK_UNLOADED { continue }
+            let rising = i >= 9u64 && i != 13u64
+            if rising && cells[i - 9u64] != 0u32 { continue }
+            let p = at.offset((i % 3u64).to_i32() - 1i32, (i / 9u64).to_i32(), ((i / 3u64) % 3u64).to_i32() - 1i32)
+            if !seen.insert(p) || (state != seed.state && state_block_hash(state) != wood) { continue }
+            let dx = p.x - seed.pos.x
+            let dz = p.z - seed.pos.z
+            if std.num.max(dx, -dx) + std.num.max(dz, -dz) > 10i32 || !mining_loaded(p) { continue }
+            let .Some(candidate) = mining_candidate(w, area.strike, p, state, seed.hardness, parent) else { continue }
+            area.cuts[area.count] = candidate
+            area.cuts[area.count].overhang = rising
+            area.count += 1u64
+            if p.y > top.y { top = p }
+        }
+        parent += 1u64
+    }
+    if top.y <= seed.pos.y || !tree_crown(top) { return false }
+    area.count = std.num.min(area.count, 1u64 + std.num.min(extra, area.strike.limit))
+    true
 }
 
 // A column can continue past air or an accepted cut. A refused block closes
@@ -354,30 +404,25 @@ priv fn select_mining_area(w: TcWorld, strike: MiningStrike, pos: BlockCoord, st
     if marrow.WorldRead.get_block(pos.dim, pos.x, pos.y, pos.z) != state { return .None }
     let .Some(seed) = mining_candidate(w, strike, pos, state, -1.0f32, 0u64) else { return .None }
     let area = MiningArea { strike, cuts: [seed; 76], face, count: 1u64, hardest: seed.hardness }
-    let axe = if strike.kind == 3u8 { state_block_hash(state) } else { 0u64 }
+    let axe = if strike.kind == TREE_AREA { state_block_hash(state) } else { 0u64 }
     let tree = if axe != 0u64 { mining_membership(axe, "minecraft:logs")? } else { false }
     let vein = strike.kind == 2u8 && mining_tag(state_block_hash(state), "c:ores")
-    if tree || vein {
-        // Prove the canopy before applying the wear cap. A worn axe can still
-        // cut the next log without being able to reach the crown in one swing.
-        let limit = if tree { AREA_LIMIT } else { std.num.min(strike.limit, vein_limit(strike.expanded)) }
-        let top = pos
+    if tree {
+        if !select_tree(mut area, w, axe) { return .None }
+    } else if vein {
+        let limit = std.num.min(strike.limit, vein_limit(strike.expanded))
         let parent = 0u64
         while parent < area.count && area.count <= limit {
             let at = area.cuts[parent].pos
-            let dir = if tree { 1u8 } else { 0u8 }
+            let dir = 0u8
             while dir < 6u8 && area.count <= limit {
-                let p = at.step(dir)
-                let before = area.count
-                let _ = extend_mining_area(mut area, w, p, parent, true, axe)
-                if area.count > before && p.y > top.y { top = p }
+                let _ = extend_mining_area(mut area, w, at.step(dir), parent, true, 0u64)
                 dir += 1u8
             }
             parent += 1u64
         }
-        if tree && (top.y <= pos.y || !tree_crown(top)) { return .None }
-        area.count = std.num.min(area.count, strike.limit + 1u64)
     } else {
+        if strike.kind == TREE_AREA { area.strike.limit = std.num.min(strike.limit, AREA_LIMIT) }
         select_mining_faces(mut area, w, axe)
     }
     if area.count <= 1u64 { return .None }
@@ -527,6 +572,7 @@ priv fn harvest_area(mut w: TcWorld, area: MiningArea) -> HarvestedArea needs { 
         i += 1u64
         let p = cut.pos
         if !out.done[cut.parent.to_u64()] || !mining_loaded(p) || marrow.WorldRead.get_block(p.dim, p.x, p.y, p.z) != cut.state { continue }
+        if cut.overhang && marrow.WorldRead.get_block(p.dim, p.x, p.y - 1i32, p.z) != 0u32 { continue }
         if cut.gap != 0u8 && !mining_gap_clear(cut, area.face) { continue }
         if mining_candidate(w, strike, p, cut.state, area.cuts[0u64].hardness, cut.parent.to_u64()).is_none() { continue }
         let updates = marrow.SET_BLOCK_UPDATE_CLIENTS | marrow.SET_BLOCK_UPDATE_NEIGHBORS
