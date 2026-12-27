@@ -21,6 +21,7 @@ priv struct BootActions {
 @budget(max_heap_allocs: 0)
 priv fn boot_actions(cat: TcCatalog, ti: u16, td: ToolData) -> BootActions {
     let actions = BootActions { trail: false, speed: 0.0f32, walk: false, lead: false, soles: 0u8, stride: 0u8 }
+    let frost = 0u16
     let cursor = trait_cursor()
     while true {
         let .Some(e) = next_trait(cat, ti, td, mut cursor) else { break }
@@ -28,6 +29,7 @@ priv fn boot_actions(cat: TcCatalog, ti: u16, td: ToolData) -> BootActions {
         else if e.level > 0u8 && e.mod_idx.to_u64() < cat.modifiers.len() {
             let id = cat.modifiers[e.mod_idx.to_u64()].id
             if id == "water_walking" { actions.walk = true }
+            else if e.mod_idx == cat.m_frosty_soles { frost += e.level.to_u16() }
             else if id == "lead_boots" { actions.lead = true }
             else if id == "high_stride" { actions.stride = std.num.min(2u16, actions.stride.to_u16() + e.level.to_u16()).to_u8() }
             else if id == "slimy_soles" { actions.soles = std.num.min(255u16, actions.soles.to_u16() + e.level.to_u16()).to_u8() }
@@ -35,6 +37,7 @@ priv fn boot_actions(cat: TcCatalog, ti: u16, td: ToolData) -> BootActions {
                 || id == "snowdrift" || id == "flamewake" { actions.trail = true }
         }
     }
+    if frost >= 2u16 { actions.trail = true }
     actions
 }
 
@@ -83,11 +86,10 @@ priv fn trail_radius(rank: u8, expanded: u8, base: f64) -> f64 {
     std.num.min(16.0f64, base + rank.to_f64() + expanded.to_f64())
 }
 
-priv fn wear_boots(mut st: TcLiveState, pid: u32, ti: u16, mut boots: TcStack, mut td: ToolData)
+priv fn wear_boots(mut st: TcLiveState, pid: u32, ti: u16, mut boots: TcStack, mut td: ToolData, cost: WearCost)
     -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
     let rng = st.world.rng
     let gift: Option<BarkGift> = .None
-    let cost = modifier_wear(st.cat, st.cat.m_lightspeed, 1i32)
     if reserve_action_wear(mut st, pid, 36u16, ti, mut td, cost, mut gift, mut rng) {
         let mid = intern_tool_meta(st.cat, ti, td)
         if !commit_tool_edit(mut st, pid, 36u16, boots, mid) {
@@ -101,7 +103,7 @@ priv fn wear_boots(mut st: TcLiveState, pid: u32, ti: u16, mut boots: TcStack, m
     true
 }
 
-// Movement arms no timers. Re-read the boots at a block crossing, since a
+// Re-read the boots at a block crossing, since a
 // player may have unequipped or broken them since the last trait refresh.
 priv fn leave_trail(mut st: TcLiveState, pid: u32, mut step: BootStep, at: marrow.Vec3d) needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite } {
     let .Some(v) = marrow.WorldRead.player_vitals(pid) else { return }
@@ -127,7 +129,8 @@ priv fn leave_trail(mut st: TcLiveState, pid: u32, mut step: BootStep, at: marro
             boost = scaled.to_f64() * 0.0009f64 * rank.to_f64()
             // Rank increases speed. Wear depends only on the light.
             if !creative && rng_fraction(mut st.world.rng) < 0.005f32 * scaled.to_f32() {
-                if !wear_boots(mut st, pid, ti, mut boots, mut td) { step_speed(mut step, pid, 0.0f64); return }
+                let cost = modifier_wear(st.cat, st.cat.m_lightspeed, 1i32)
+                if !wear_boots(mut st, pid, ti, mut boots, mut td, cost) { step_speed(mut step, pid, 0.0f64); return }
                 if td.broken { play_snd(center, "minecraft:entity.item.break", 0.9f32, 0.9f32) }
             }
         }
@@ -153,7 +156,9 @@ priv fn place_trail(mut st: TcLiveState, pid: u32, center: BlockCoord, at: marro
     let till = trail_radius(tool_mod_level(st.cat, ti, td, st.cat.m_tilling), expanded, 0.5f64)
     let path = trail_radius(tool_mod_level(st.cat, ti, td, st.cat.m_pathing), expanded, 0.5f64)
     let soil = std.num.max(till, path)
-    let width = floor_f64_i32(std.num.max(soil, std.num.max(snow, std.num.max(fire, glow))))
+    let lava: Option<[u32; 5]> = if tool_mod_level(st.cat, ti, td, st.cat.m_frosty_soles) >= 2u8 { crust_states() } else { .None }
+    let width = std.num.max(if lava.is_some() { 2i32 } else { 0i32 },
+        floor_f64_i32(std.num.max(soil, std.num.max(snow, std.num.max(fire, glow)))))
     if width == 0i32 { return }
     let flakes = if snow > 0.0f64 { marrow.WorldRead.block_state_id("minecraft:snow[layers=1]") ?? 0u32 } else { 0u32 }
     let dy = center.y.to_f64() + 0.5f64 - at.y
@@ -166,12 +171,14 @@ priv fn place_trail(mut st: TcLiveState, pid: u32, center: BlockCoord, at: marro
             x += 1i32
             let dx = p.x.to_f64() + 0.5f64 - at.x
             let d = dx * dx + dy * dy + dz * dz
-            if d >= soil * soil && d >= snow * snow && d >= fire * fire && d >= glow * glow { continue }
+            let crust = lava.is_some() && dx * dx + dz * dz + (dy - 1.0f64) * (dy - 1.0f64) <= 4.0f64
+            if !crust && d >= soil * soil && d >= snow * snow && d >= fire * fire && d >= glow * glow { continue }
             if !mining_loaded(p) || st.world.find(p).is_some() { continue }
             let cover = marrow.WorldRead.get_block(p.dim, p.x, p.y, p.z)
             if cover != 0u32 && d >= soil * soil && d >= glow * glow { continue }
             if !marrow.WorldRead.player_may_interact(pid, p.dim, p.x, p.y, p.z) { continue }
             if cover != 0u32 && !field_cover_replaceable(st, pid, p, cover) { continue }
+            if crust && cover == 0u32 && lava is .Some(states) && crust_lava(mut st, pid, p.step(0u8), states) { continue }
             if d < soil * soil && walking_soil(st, pid, p, cover, d < till * till, d < path * path) is .Some((action, ground)) {
                 let wear = field_wear(st.cat, action)
                 if !apply_field_change(mut st, ground, pid, 36u16, ti, mut boots, mut td, wear, false, creative) { return }
@@ -202,7 +209,7 @@ priv fn place_trail(mut st: TcLiveState, pid: u32, center: BlockCoord, at: marro
                 play_snd(p, "minecraft:block.wool.place", 1.0f32, 1.0f32)
                 // Allow one light per step while the light engine catches up.
                 glow = 0.0f64
-                if soil == 0.0f64 && snow == 0.0f64 && fire == 0.0f64 { return }
+                if lava.is_none() && soil == 0.0f64 && snow == 0.0f64 && fire == 0.0f64 { return }
             }
         }
         z += 1i32

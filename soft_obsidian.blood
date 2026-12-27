@@ -1,0 +1,166 @@
+namespace tinkersconstruct
+
+// Only a random tick delivered to this exact block may turn it back into
+// lava. Timers can request a tick, never place a fluid at a saved location.
+priv const THAW_LIMIT: u32 = 4096u32
+
+@derive(Copy, Eq)
+priv enum ThawKind { Normal, Neighbor, Submitted }
+
+@derive(Copy)
+priv struct Thaw {
+    due: u64
+    state: u32
+    kind: ThawKind
+}
+
+pub struct ThawQueue {
+    deadlines: Map<u64, Vec<BlockCoord>>
+    pending: Map<BlockCoord, Thaw>
+    entries: u32
+}
+
+priv fn empty_thaw_queue() -> ThawQueue {
+    ThawQueue { deadlines: Map.new<u64, Vec<BlockCoord>>(), pending: Map.new<BlockCoord, Thaw>(), entries: 0u32 }
+}
+
+// Validate the complete cycle before crusting a source. Age is saved in
+// the chunk, so native random ticks resume melting after an unload or restart.
+priv fn crust_states() -> Option<[u32; 5]> needs { marrow.WorldRead } {
+    let states = [
+        marrow.WorldRead.block_state_id("tconstruct:soft_obsidian[age=0]")?,
+        marrow.WorldRead.block_state_id("tconstruct:soft_obsidian[age=1]")?,
+        marrow.WorldRead.block_state_id("tconstruct:soft_obsidian[age=2]")?,
+        marrow.WorldRead.block_state_id("tconstruct:soft_obsidian[age=3]")?,
+        marrow.WorldRead.block_state_id("minecraft:lava[level=0]")?,
+    ]
+    for state in states { if state == 0u32 || state == marrow.BLOCK_UNLOADED { return .None } }
+    .Some(states)
+}
+
+priv fn queue_thaw(mut q: ThawQueue, p: BlockCoord, ticket: Thaw) {
+    if q.entries >= THAW_LIMIT { return }
+    if q.pending.lookup(p) is .Some(old) {
+        if old.due == ticket.due {
+            if old.state != ticket.state || ticket.kind == .Neighbor { q.pending.insert(p, ticket) }
+            return
+        }
+        if old.state == ticket.state && old.due < ticket.due { return }
+    }
+    q.pending.insert(p, ticket)
+    q.deadlines.push_entry(ticket.due, p)
+    q.entries += 1u32
+}
+
+priv fn schedule_thaw(mut st: TcLiveState, p: BlockCoord, state: u32, first: bool) {
+    let min = if first { 60u64 } else { 20u64 }
+    let due = st.server_tick + min + rng_next(mut st.world.rng) % (min + 1u64)
+    queue_thaw(mut st.thaw, p, Thaw { due, state, kind: .Normal })
+}
+
+priv fn tick_thaw(mut st: TcLiveState) needs { marrow.WorldRead, marrow.WorldWrite } {
+    if st.thaw.entries == 0u32 { return }
+    let now = st.server_tick
+    let .Some(batch) = st.thaw.deadlines.remove(now) else { return }
+    st.thaw.entries -= batch.len().to_u32()
+    for p in batch {
+        let .Some(job) = st.thaw.pending.lookup(p) else { continue }
+        if job.due != now { continue }
+        let _ = st.thaw.pending.remove(p)
+        if job.kind == .Submitted || st.save_blocked || !mining_loaded(p) { continue }
+        if marrow.WorldRead.get_block(p.dim, p.x, p.y, p.z) != job.state { continue }
+        if !marrow.WorldWrite.random_tick_block(p.dim, p.x, p.y, p.z) {
+            schedule_thaw(mut st, p, job.state, false)
+        } else if job.kind == .Neighbor {
+            // Marrow drains after this server tick. Do not let a dropped
+            // callback turn a later natural tick into a second cascade.
+            queue_thaw(mut st.thaw, p, Thaw { due: now + 1u64, state: job.state, kind: .Submitted })
+        }
+    }
+}
+
+priv fn crust_lava(mut st: TcLiveState, pid: u32, p: BlockCoord, states: [u32; 5])
+    -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    let lava = states[4u64]
+    if st.thaw.entries >= THAW_LIMIT || marrow.WorldRead.get_block(p.dim, p.x, p.y, p.z) != lava
+        || !marrow.WorldRead.player_may_interact(pid, p.dim, p.x, p.y, p.z) || st.world.find(p).is_some()
+        || !supported_placement(p, states[0u64]) || mining_storage(p, pid) { return false }
+    // Marrow includes entities touching a face. Feet on top of the source
+    // touch the cube but do not obstruct solidification.
+    let low = marrow.Vec3d { x: p.x.to_f64() + 0.000001, y: p.y.to_f64() + 0.000001, z: p.z.to_f64() + 0.000001 }
+    let high = marrow.Vec3d { x: p.x.to_f64() + 0.999999, y: p.y.to_f64() + 0.999999, z: p.z.to_f64() + 0.999999 }
+    let ids = [ai.ENTITY_NULL; 1]
+    if marrow.WorldRead.entity_query_box(p.dim, low, high, mut ids) != 0u32 { return false }
+    let edit = FieldEdit { pos: p, before: lava, after: states[0u64] }
+    if !write_field(edit, false, marrow.SET_BLOCK_SUPPRESS_DROPS | marrow.SET_BLOCK_UPDATE_NEIGHBORS) { return false }
+    invalidate_vessels(mut st.world, p)
+    schedule_thaw(mut st, p, edit.after, true)
+    true
+}
+
+@budget(max_heap_allocs: 0)
+priv fn crust_age(states: [u32; 5], state: u32) -> Option<u64> {
+    let i = 0u64
+    while i < 4u64 {
+        if states[i] == state { return .Some(i) }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn melt_crust(mut st: TcLiveState, p: BlockCoord, state: u32) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let .Some(states) = crust_states() else { return }
+    let .Some(age) = crust_age(states, state) else { return }
+    let ticket = st.thaw.pending.remove(p)
+    let neighbor = if ticket is .Some(job) { job.kind == .Submitted && job.state == state } else { false }
+    let adjacent = [0u32; 6]
+    let count = 0u8
+    let face = 0u8
+    while face < 6u8 {
+        let other = p.step(face)
+        if mining_loaded(other) {
+            let sid = marrow.WorldRead.get_block(other.dim, other.x, other.y, other.z)
+            if crust_age(states, sid).is_some() {
+                adjacent[face.to_u64()] = sid
+                count += 1u8
+            }
+        }
+        face += 1u8
+    }
+    if !neighbor && count >= 4u8 && rng_next(mut st.world.rng) % 2u64 != 0u64 {
+        schedule_thaw(mut st, p, state, false)
+        return
+    }
+    let liquid = age == 3u64 || (neighbor && count < 2u8)
+    let after = if liquid { states[4u64] } else { states[age + 1u64] }
+    let updates = if liquid { marrow.SET_BLOCK_UPDATE_NEIGHBORS } else { 0u32 }
+    if !write_field(FieldEdit { pos: p, before: state, after }, false, updates | marrow.SET_BLOCK_SUPPRESS_DROPS) { return }
+    if !liquid { schedule_thaw(mut st, p, after, false); return }
+    invalidate_vessels(mut st.world, p)
+    if neighbor { return }
+    // Request one additional age from each neighbor, never a recursive
+    // write through the section mirror. The neighbor may have been replaced.
+    face = 0u8
+    while face < 6u8 {
+        let sid = adjacent[face.to_u64()]
+        if sid != 0u32 {
+            let due = st.server_tick + 1u64
+            queue_thaw(mut st.thaw, p.step(face), Thaw { due, state: sid, kind: .Neighbor })
+        }
+        face += 1u8
+    }
+}
+
+priv fn crust_event(mut st: TcLiveState, ev: marrow.BlockHookEvent, p: BlockCoord) needs { marrow.WorldRead, marrow.WorldWrite } {
+    if st.save_blocked || (ev.kind != marrow.BEV_RANDOM_TICK && ev.kind != marrow.BEV_STEP_ON)
+        || ev.state == 0u32 || ev.state == marrow.BLOCK_UNLOADED || !mining_loaded(p)
+        || marrow.WorldRead.get_block(p.dim, p.x, p.y, p.z) != ev.state { return }
+    if ev.kind == marrow.BEV_RANDOM_TICK {
+        melt_crust(mut st, p, ev.state)
+        return
+    }
+    let safe = marrow.BEV_FLAG_FIRE_IMMUNE | marrow.BEV_FLAG_STEPPING_CAREFULLY | marrow.BEV_FLAG_FROST_WALKER
+    if ev.entity_id == 0u64 || (ev.flags & (marrow.BEV_FLAG_LIVING | safe)) != marrow.BEV_FLAG_LIVING
+        || state_block_hash(ev.state) != tc_hash("soft_obsidian") { return }
+    let _ = marrow.WorldWrite.apply_damage(ai.EntityId { bits: ev.entity_id }, full_hash("minecraft:hot_floor"), 1.0f32, ai.ENTITY_NULL)
+}
