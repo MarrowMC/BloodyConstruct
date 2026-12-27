@@ -8,7 +8,7 @@ priv const MACHINE_VIEW_VERSION: u8 = 1u8
 priv const MACHINE_VIEW_HEAD: u64 = 26u64
 priv const MACHINE_VIEW_ROW: u64 = 25u64
 priv const MACHINE_VIEW_SLOTS: u64 = 64u64
-priv const MACHINE_VIEW_MAX: u64 = MACHINE_VIEW_HEAD + MACHINE_VIEW_ROW * MACHINE_VIEW_SLOTS
+priv const MACHINE_VIEW_MAX: u64 = 2401u64
 
 // Coordinates use the native dimension and signed chunk X/Z. The Y word
 // selects a page within that column. A column key always has Y zero.
@@ -25,12 +25,18 @@ priv struct DisplayArea {
 }
 
 @budget(max_heap_allocs: 0)
+priv fn display_bit(center: BlockCoord, col: BlockCoord) -> Option<(u64, u16)> {
+    if center.dim != col.dim { return .None }
+    let x = col.x.to_i64() - center.x.to_i64() + 4i64
+    let z = col.z.to_i64() - center.z.to_i64() + 4i64
+    if x < 0i64 || x >= 9i64 || z < 0i64 || z >= 9i64 { return .None }
+    .Some((z.to_u64(), 1u16 << x.to_u16()))
+}
+
+@budget(max_heap_allocs: 0)
 priv fn view_contains(area: DisplayArea, col: BlockCoord) -> bool {
-    if area.center.dim != col.dim { return false }
-    let x = col.x.to_i64() - area.center.x.to_i64() + 4i64
-    let z = col.z.to_i64() - area.center.z.to_i64() + 4i64
-    x >= 0i64 && x < 9i64 && z >= 0i64 && z < 9i64
-        && (area.rows[z.to_u64()] & (1u16 << x.to_u16())) != 0u16
+    let .Some((z, bit)) = display_bit(area.center, col) else { return false }
+    (area.rows[z] & bit) != 0u16
 }
 
 priv fn write_view_area(area: DisplayArea) -> [u8; 40] {
@@ -124,6 +130,7 @@ priv fn empty_machine_page(key: BlockCoord) -> MachinePage {
 
 @budget(max_heap_allocs: 0)
 priv fn write_machine_page(w: TcWorld, page: MachinePage, seq: u64, mut out: [u8]) -> u64 {
+    if out.len() < MACHINE_VIEW_MAX || page.used > MACHINE_VIEW_SLOTS { return 0u64 }
     out[0u64] = S2C_MACHINE_VIEW
     out[1u64] = MACHINE_VIEW_VERSION
     wire.put_u64_le(mut out, 2u64, seq)
@@ -131,6 +138,10 @@ priv fn write_machine_page(w: TcWorld, page: MachinePage, seq: u64, mut out: [u8
     wire.put_i32_le(mut out, 14u64, page.key.x)
     wire.put_i32_le(mut out, 18u64, page.key.y)
     wire.put_i32_le(mut out, 22u64, page.key.z)
+    if page.key.y < 0i32 {
+        if page.used == 0u64 { return MACHINE_VIEW_HEAD }
+        return write_chamber_image(w.nodes[page.nodes[0u64].to_u64()], page.key, mut out)
+    }
     let at = MACHINE_VIEW_HEAD
     let i = 0u64
     while i < page.used {
@@ -170,13 +181,22 @@ priv fn display_center(dim: i32, p: marrow.Vec3d) -> BlockCoord {
     display_column(dim, std.f64.floor(p.x).to_i32() >> 4i32, std.f64.floor(p.z).to_i32() >> 4i32)
 }
 
+priv fn valid_viewer(pid: u32, area: DisplayArea) -> bool needs { marrow.WorldRead } {
+    let .Some((p, _, _)) = marrow.WorldRead.player_pose(pid) else { return false }
+    let here = display_center(marrow.WorldRead.player_dim(pid), p)
+    area.center.dim == here.dim && area.center.x >= here.x - 1i32 && area.center.x <= here.x + 1i32
+        && area.center.z >= here.z - 1i32 && area.center.z <= here.z + 1i32
+}
+
+priv fn respawn_viewer(mut d: DisplayServer, old: u32, pid: u32) needs { marrow.WorldRead } {
+    let area: Option<DisplayArea> = if d.queued.lookup(old) is .Some(pending) { .Some(pending) } else { d.peers.lookup(old) }
+    if area is .Some(current) && valid_viewer(pid, current) { d.queued.insert(pid, current) }
+}
+
 priv fn request_machine_view(mut st: TcLiveState, pid: u32, raw: [u8]) needs { marrow.WorldRead } {
     if pid == 0u32 || online_index(st, pid).is_none() || !check_rate(mut st, pid, false) { return }
     let .Some(area) = read_view_area(raw) else { return }
-    let .Some((p, _, _)) = marrow.WorldRead.player_pose(pid) else { return }
-    let here = display_center(marrow.WorldRead.player_dim(pid), p)
-    if area.center.dim != here.dim || area.center.x < here.x - 1i32 || area.center.x > here.x + 1i32
-        || area.center.z < here.z - 1i32 || area.center.z > here.z + 1i32 { return }
+    if !valid_viewer(pid, area) { return }
     if st.display_server.peers.lookup(pid) == .Some(area) {
         let _ = st.display_server.queued.remove(pid)
     } else { st.display_server.queued.insert(pid, area) }
@@ -206,6 +226,25 @@ priv fn visit_area(area: DisplayArea, previous: Option<DisplayArea>, mut added: 
         }
         z += 1u64
     }
+}
+
+// Nonnegative ordinals group up to 64 ordinary displays. Negative
+// ordinals identify individual clipped chambers in the same column.
+priv fn add_machine_page(mut pages: Vec<MachinePage>, mut index: Map<BlockCoord, u64>,
+    mut counts: Map<BlockCoord, u32>, col: BlockCoord, ni: u32, chamber: bool) {
+    let family = if chamber { col.offset(0i32, -1i32, 0i32) } else { col }
+    let count = counts.lookup(family) ?? 0u32
+    counts.insert(family, count + 1u32)
+    let ordinal = if chamber { -1i32 - count.to_i32() } else { (count / 64u32).to_i32() }
+    let key = col.offset(0i32, ordinal, 0i32)
+    let pi = index.lookup(key) ?? pages.len()
+    if pi == pages.len() {
+        index.insert(key, pi)
+        pages.push(empty_machine_page(key))
+    }
+    let slot = pages[pi].used
+    pages[pi].nodes[slot] = ni
+    pages[pi].used += 1u64
 }
 
 // Stable page ordinals bound a single transfer even in a dense factory.
@@ -246,20 +285,29 @@ priv fn index_machine_views(mut d: DisplayServer, w: TcWorld) needs { marrow.Wor
         let p = w.nodes[ni].pos
         let col = display_column(p.dim, p.x >> 4i32, p.z >> 4i32)
         if !tracked.contains(col) { continue }
-        let count = counts.lookup(col) ?? 0u32
-        counts.insert(col, count + 1u32)
-        let key = col.offset(0i32, (count / 64u32).to_i32(), 0i32)
-        let pi = index.lookup(key) ?? d.pages.len()
-        if pi == d.pages.len() {
-            index.insert(key, pi)
-            d.pages.push(empty_machine_page(key))
+        add_machine_page(mut d.pages, mut index, mut counts, col, ni.to_u32(), false)
+    }
+    for center in w.controllers.view_of() {
+        let .Some(ni) = w.find(center) else { continue }
+        if !w.nodes[ni].in_structure || w.nodes[ni].kind == .Furnace { continue }
+        let lo = w.nodes[ni].mb_min
+        let hi = w.nodes[ni].mb_max
+        // A surveyed interior is at most 14 by 14 and touches at most four columns.
+        if hi.x < lo.x || hi.z < lo.z || hi.x.to_i64() - lo.x.to_i64() >= 14i64
+            || hi.z.to_i64() - lo.z.to_i64() >= 14i64 { continue }
+        let x = lo.x >> 4i32
+        while x <= (hi.x >> 4i32) {
+            let z = lo.z >> 4i32
+            while z <= (hi.z >> 4i32) {
+                let col = display_column(center.dim, x, z)
+                if tracked.contains(col) { add_machine_page(mut d.pages, mut index, mut counts, col, ni.to_u32(), true) }
+                z += 1i32
+            }
+            x += 1i32
         }
-        let slot = d.pages[pi].used
-        d.pages[pi].nodes[slot] = ni.to_u32()
-        d.pages[pi].used += 1u64
     }
     d.layout = w.layout_revision
-    d.cursor = 0u64
+    if d.cursor >= d.pages.len() { d.cursor = 0u64 }
     d.retry = true
 }
 
@@ -274,7 +322,7 @@ priv fn publish_machine_views(mut d: DisplayServer, w: TcWorld, now: u64, channe
     if !d.retry && d.revision == w.revision && !changed { return }
     d.revision = w.revision
     d.retry = false
-    let out = [0u8; 1626]
+    let out = [0u8; 2401]
     let sent = 0u32
     let left = d.pages.len()
     while left > 0u64 {
@@ -282,6 +330,7 @@ priv fn publish_machine_views(mut d: DisplayServer, w: TcWorld, now: u64, channe
         let key = d.pages[i].key
         if marrow.WorldRead.is_loaded(key.dim, key.x, key.z) {
             let len = write_machine_page(w, d.pages[i], d.sequence + 1u64, mut out)
+            if len < MACHINE_VIEW_HEAD || len > MACHINE_VIEW_MAX { return }
             let digest = std.hash.xxh64(out[MACHINE_VIEW_HEAD..len], 0u64)
             let occupied = len > MACHINE_VIEW_HEAD
             let update = if occupied { d.pages[i].fresh || !d.pages[i].occupied || d.pages[i].digest != digest }
@@ -307,6 +356,7 @@ priv struct RemotePage {
     key: BlockCoord
     rows: Vec<MachineWindow>
     visible: u64
+    chamber: Option<ChamberImage>
 }
 
 priv struct DisplayClient {
@@ -317,14 +367,25 @@ priv struct DisplayClient {
     reported: Option<DisplayArea>
     next: u64
     pages: Vec<RemotePage>
+    retained: u64
 }
 
 priv fn empty_display_client() -> DisplayClient {
     DisplayClient { epoch: 0u64, chunk_seq: 0u64, sequence: 0u64, area: .None,
-        reported: .None, next: 0u64, pages: Vec.new<RemotePage>() }
+        reported: .None, next: 0u64, pages: Vec.new<RemotePage>(), retained: 0u64 }
+}
+
+// Charge the decoded geometry. The most expensive page contains many
+// disjoint rectangles even though the wire representation is small.
+priv fn display_weight(page: RemotePage) -> u64 {
+    if page.chamber is .Some(room) {
+        return 128u64 + 64u64 * room.shape.levels.len() + 32u64 * room.shape.rects.len() + 32u64 * room.surfaces.len()
+    }
+    128u64 + page.rows.len() * 64u64
 }
 
 priv fn remove_remote_page(mut d: DisplayClient, i: u64) {
+    d.retained -= display_weight(d.pages[i])
     let tail = try { d.pages.pop()? } catch { NotFound { .. } => return }
     if i < d.pages.len() { d.pages[i] = move tail }
 }
@@ -344,15 +405,22 @@ priv fn check_window_blocks(mut page: RemotePage) needs { marrow.WorldRead } {
 }
 
 priv fn accept_machine_page(mut d: DisplayClient, raw: [u8]) -> bool needs { marrow.WorldRead } {
-    if raw.len() < MACHINE_VIEW_HEAD || raw.len() > MACHINE_VIEW_MAX || (raw.len() - MACHINE_VIEW_HEAD) % MACHINE_VIEW_ROW != 0u64
+    if raw.len() < MACHINE_VIEW_HEAD || raw.len() > MACHINE_VIEW_MAX
         || raw[0u64] != S2C_MACHINE_VIEW || raw[1u64] != MACHINE_VIEW_VERSION { return false }
     let .Some(area) = d.area else { return false }
     let seq = wire.get_u64_le(raw, 2u64)
     let key = get_coord(raw, 10u64)
-    if seq <= d.sequence || key.y < 0i32 || key.y >= 1024i32 || !view_contains(area, key)
+    if seq <= d.sequence || key.y < -65536i32 || key.y >= 1024i32 || !view_contains(area, key)
         || !marrow.WorldRead.is_loaded(key.dim, key.x, key.z) { return false }
-    let page = RemotePage { key, rows: Vec.new<MachineWindow>(), visible: 0u64 }
+    let page = RemotePage { key, rows: Vec.new<MachineWindow>(), visible: 0u64, chamber: .None }
     let at = MACHINE_VIEW_HEAD
+    if key.y < 0i32 && raw.len() > at {
+        let .Some(room) = read_chamber_image(key, raw) else { return false }
+        page.chamber = .Some(move room)
+        at = raw.len()
+    } else if (raw.len() - at) % MACHINE_VIEW_ROW != 0u64 || (raw.len() - at) / MACHINE_VIEW_ROW > MACHINE_VIEW_SLOTS {
+        return false
+    }
     while at < raw.len() {
         let .Some(row) = read_window(key, raw, at) else { return false }
         for old in page.rows.view_of() { if old.pos == row.pos { return false } }
@@ -362,14 +430,18 @@ priv fn accept_machine_page(mut d: DisplayClient, raw: [u8]) -> bool needs { mar
     check_window_blocks(mut page)
     let i = 0u64
     while i < d.pages.len() && d.pages[i].key != key { i += 1u64 }
-    if page.rows.is_empty() {
+    if page.rows.is_empty() && page.chamber.is_none() {
         if i < d.pages.len() { remove_remote_page(mut d, i) }
-    } else if i < d.pages.len() {
-        d.pages[i] = move page
     } else {
-        // At most 65,536 machine positions plus one partial page per column.
-        if d.pages.len() >= 1105u64 { return false }
-        d.pages.push(move page)
+        let previous = if i < d.pages.len() { display_weight(d.pages[i]) } else { 0u64 }
+        let retained = d.retained - previous + display_weight(page)
+        if retained > 8388608u64 { return false }
+        if i < d.pages.len() { d.pages[i] = move page }
+        else {
+            if d.pages.len() >= 4096u64 { return false }
+            d.pages.push(move page)
+        }
+        d.retained = retained
     }
     d.sequence = seq
     true
@@ -391,17 +463,40 @@ priv fn loaded_area(center: BlockCoord, generation: u32) -> DisplayArea needs { 
     DisplayArea { center, rows, generation }
 }
 
+// Crossing a boundary and returning within one coalescing interval can
+// discard a page without sending the intervening mask to the server.
+priv fn restored_columns(d: DisplayClient, area: DisplayArea) -> bool {
+    let .Some(previous) = d.area else { return false }
+    let .Some(reported) = d.reported else { return false }
+    if previous == reported || area.generation != reported.generation { return false }
+    let z = 0u64
+    while z < 9u64 {
+        let x = 0u16
+        while x < 9u16 && reported.rows[z] >> x != 0u16 {
+            if (reported.rows[z] & (1u16 << x)) != 0u16 {
+                let col = reported.center.offset(x.to_i32() - 4i32, 0i32, z.to_i32() - 4i32)
+                if view_contains(area, col) && !view_contains(previous, col) { return true }
+            }
+            x += 1u16
+        }
+        z += 1u64
+    }
+    false
+}
+
 priv fn update_machine_area(mut d: DisplayClient, center: BlockCoord) needs { marrow.WorldRead } {
-    let mutating = true
+    let refresh = true
     let generation = 0u32
     if d.area is .Some(area) {
-        mutating = area.center != center
+        refresh = area.center != center
         generation = area.generation
     }
     let events = [marrow.chunk_event_empty(); 64]
     let left = marrow.CHUNK_EVENT_RING_CAP
     let missed = false
-    let reload = false
+    let changed = [0u16; 9]
+    let unload = [0u16; 9]
+    let blocks = false
     while left > 0u32 {
         let count = marrow.WorldRead.chunk_events(d.chunk_seq, mut events)
         let i = 0u64
@@ -410,33 +505,32 @@ priv fn update_machine_area(mut d: DisplayClient, center: BlockCoord) needs { ma
             i += 1u64
             if ev.seq != d.chunk_seq + 1u64 { missed = true }
             d.chunk_seq = ev.seq
-            if ev.dim != center.dim || ev.cx < center.x - 4i32 || ev.cx > center.x + 4i32
-                || ev.cz < center.z - 4i32 || ev.cz > center.z + 4i32 { continue }
-            if (ev.kind_mask & (marrow.CHUNK_EVENT_LOAD | marrow.CHUNK_EVENT_UNLOAD)) != 0u16 { mutating = true }
-            if (ev.kind_mask & (marrow.CHUNK_EVENT_UNLOAD | marrow.CHUNK_EVENT_BLOCKS)) == 0u16 { continue }
-            let j = d.pages.len()
-            while j > 0u64 {
-                j -= 1u64
-                let key = d.pages[j].key
-                if key.dim != ev.dim || key.x != ev.cx || key.z != ev.cz { continue }
-                if (ev.kind_mask & marrow.CHUNK_EVENT_UNLOAD) != 0u16 {
-                    remove_remote_page(mut d, j)
-                    if marrow.WorldRead.is_loaded(key.dim, key.x, key.z) { reload = true }
-                } else { check_window_blocks(mut d.pages[j]) }
+            let .Some((z, bit)) = display_bit(center, display_column(ev.dim, ev.cx, ev.cz)) else { continue }
+            if (ev.kind_mask & (marrow.CHUNK_EVENT_LOAD | marrow.CHUNK_EVENT_UNLOAD)) != 0u16 { refresh = true }
+            if (ev.kind_mask & marrow.CHUNK_EVENT_UNLOAD) != 0u16 { unload[z] |= bit }
+            if (ev.kind_mask & marrow.CHUNK_EVENT_BLOCKS) != 0u16 {
+                changed[z] |= bit
+                blocks = true
             }
         }
         if count < 64u32 { break }
         left -= count
     }
-    if missed { d.pages.clear() }
-    if !mutating && !missed { return }
-    if reload || missed { generation = if generation == 0xFFFF_FFFFu32 { 0u32 } else { generation + 1u32 } }
-    let area = loaded_area(center, generation)
+    if missed { d.pages.clear(); d.retained = 0u64 }
+    if !refresh && !missed && !blocks { return }
+    let area = if !refresh && !missed && d.area is .Some(known) { known }
+        else { loaded_area(center, generation) }
+    let reload = missed || (refresh && restored_columns(d, area))
     let j = d.pages.len()
     while j > 0u64 {
         j -= 1u64
-        if !view_contains(area, d.pages[j].key) { remove_remote_page(mut d, j) }
+        let key = d.pages[j].key
+        let .Some((z, bit)) = display_bit(center, key) else { remove_remote_page(mut d, j); continue }
+        if (area.rows[z] & bit) == 0u16 { remove_remote_page(mut d, j) }
+        else if (unload[z] & bit) != 0u16 { remove_remote_page(mut d, j); reload = true }
+        else if (changed[z] & bit) != 0u16 { check_window_blocks(mut d.pages[j]) }
     }
+    if reload { area.generation = if generation == 0xFFFF_FFFFu32 { 0u32 } else { generation + 1u32 } }
     d.area = .Some(area)
 }
 
