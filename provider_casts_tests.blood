@@ -1,5 +1,114 @@
 namespace tinkersconstruct
 
+test "Composite pours share provider conditions and per-unit prices with indexed material returns" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    marrow.sim_set_registry_ids(sim, full_hash("minecraft:item"), ["arc:zinc", "arc:nickel", "arc:cadmium", "arc:chromium", "mekanism:ingot_uranium"])
+    for name in ["zinc", "nickel", "cadmium", "chromium"] {
+        marrow.sim_add_named_tag(sim, marrow.TAG_KIND_ITEM, "c:ingots/${name}", [full_hash("arc:${name}")])
+    }
+    provide { marrow.SimHost(sim) } {
+        let .Ok(cat) = load_material_catalog() else { assert false; return }
+        let .Some(rock) = cat.material_index("rock") else { assert false; return }
+        let .Some(white) = cat.material_index("whitestone") else { assert false; return }
+        let .Some(pi) = cat.part_by_hash.lookup(tc_hash("pick_head")) else { assert false; return }
+        let stock = TcStack.new(tc_hash("pick_head"), intern_part_meta(cat, pi, rock), 64u16, 1i32)
+        for row in [("aluminum", 425i32), ("cadmium", 294i32), ("chromium", 900i32),
+            ("nickel", 950i32), ("tin", 225i32), ("zinc", 420i32)] {
+            let metal = tc_hash("molten_${row.0}")
+            let .Some(mf) = cat.find_mat_fluid(metal, rock) else { assert false; return }
+            assert active_mat_fluid(cat, mf) && mf.output_mat == white && mf.temp_c == row.1
+            let job = match_casting_job(cat, false, false, stock, rock, metal)
+            assert job.kind == 3u8 && job.consume_cast && job.target_mb == 180i64
+            assert job.result_key == material_id_key(cat, white) && job.cool_total == part_heating_time(row.1, 180i64)
+        }
+        assert cat.find_mat_melting(white).is_none()
+        for row in [("slimewood", "plated_slimewood", "molten_brass", 605i32), ("necrotic_bone", "necronium", "molten_uranium", 830i32)] {
+            let .Some(base) = cat.material_index(row.0) else { assert false; return }
+            let .Some(out) = cat.material_index(row.1) else { assert false; return }
+            let fluid = tc_hash(row.2)
+            let .Some(mf) = cat.find_mat_fluid(fluid, base) else { assert false; return }
+            let .Some(melt) = cat.find_mat_melting(out) else { assert false; return }
+            assert mf.amount == MB_INGOT && mf.temp_c == row.3 && mf.output_mat == out
+            assert melt.fluid_hash == fluid && melt.amount == mf.amount && melt.temp_c == mf.temp_c && melt.bp_amount == 0i64
+        }
+    }
+}
+
+test "Composite pours honor empty groups with installed provider items and native tin" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    marrow.sim_set_registry_ids(sim, full_hash("minecraft:item"), ["arc:zinc", "mekanism:ingot_uranium"])
+    for name in ["zinc", "tin", "uranium"] {
+        marrow.sim_add_named_tag(sim, marrow.TAG_KIND_ITEM, "c:ingots/${name}", [])
+    }
+    provide { marrow.SimHost(sim) } {
+        let .Ok(clear) = load_material_catalog() else { assert false; return }
+        let .Some(rock) = clear.material_index("rock") else { assert false; return }
+        let .Some(wood) = clear.material_index("slimewood") else { assert false; return }
+        let .Some(necro) = clear.material_index("necronium") else { assert false; return }
+        assert clear.find_mat_fluid(tc_hash("molten_zinc"), rock).is_none()
+        assert clear.find_mat_fluid(tc_hash("molten_tin"), rock).is_none()
+        assert clear.find_mat_fluid(tc_hash("molten_brass"), wood).is_none()
+        assert clear.find_mat_melting(necro).is_none()
+    }
+}
+
+test "Composite pours keep the original part when a provider leaves and recover both paid metals" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let fire = tc_hash("fiery_liquid")
+    marrow.sim_set_registry_ids(sim, full_hash("minecraft:item"), ["arc:fiery"])
+    provide { marrow.SimHost(sim) } {
+        let .Ok(missing) = load_material_catalog() else { assert false; return }
+        marrow.sim_add_named_tag(sim, marrow.TAG_KIND_ITEM, "c:ingots/fiery", [full_hash("arc:fiery")])
+        let .Ok(cat) = load_material_catalog() else { assert false; return }
+        let .Some(iron) = cat.material_index("iron") else { assert false; return }
+        let .Some(fiery) = cat.material_index("fiery") else { assert false; return }
+        let .Some(pi) = cat.part_by_hash.lookup(tc_hash("pick_head")) else { assert false; return }
+        let stock = TcStack.new(tc_hash("pick_head"), intern_part_meta(cat, pi, iron), 64u16, 1i32)
+        let w = TcWorld.new()
+        let at = BlockCoord.new(0i32, 8i32, 64i32, 8i32)
+        let cfg = TcConfig.defaults()
+        let ni = w.put(TcNode.new(at, tc_hash("seared_table"), .CastingTable, 2u8, 0i64, false, false))
+        w.nodes[ni].items[0u64] = stock
+        prepare_cast_input(mut w.nodes[ni], cat)
+        assert world_fluid_fill(mut w, missing, at, fire, 500i64, true) == 0i64
+        assert fill_from_source(mut w, cat, at, fire, 320i64, false, 2u8) == 320i64
+        assert w.nodes[ni].cast.cool_total == 189i32 && w.nodes[ni].cast.target_mb == 500i64
+        rebind_metallurgy(mut w, missing)
+        assert world_fluid_fill(mut w, missing, at, fire, 200i64, false) == 0i64
+        rebind_metallurgy(mut w, cat)
+        assert fill_from_source(mut w, cat, at, fire, 200i64, false, 1u8) == 180i64
+        w.nodes[ni].cast.cool_ticks = 188i32
+        rebind_metallurgy(mut w, missing)
+        let paused = budget_tick_once(mut w, missing, cfg, 1u64)
+        assert !paused.has_pending_meta && w.nodes[ni].items[0u64] == stock
+        assert w.nodes[ni].tank.total_mb() == 500i64 && w.nodes[ni].items[1u64].is_empty()
+        rebind_metallurgy(mut w, cat)
+        let ev = budget_tick_once(mut w, cat, cfg, 2u64)
+        complete_casts(mut w, cat, mut ev)
+        let result = w.nodes[ni].items[1u64]
+        let (mat, grade) = read_loose_id(cat, result.meta_id, false)
+        assert mat == fiery && grade == 1u8
+        let melter = w.put(TcNode.new(at.step(3u8), tc_hash("seared_melter"), .Melter, 2u8, 1000i64, false, false))
+        w.nodes[melter].items[0u64] = result
+        rebind_metallurgy(mut w, cat)
+        let .Some(melt) = melt_recipe(w.nodes[melter], cat, 0u64) else { assert false; return }
+        assert melt.fluid_hash == fire && melt.amount == 500i64 && melt.temp_c == 1500i32
+        assert melt.bp_fluid == tc_hash("molten_iron") && melt.bp_amount == 180i64
+        let .Some(ti) = cat.tool_by_hash.lookup(tc_hash("plate_helmet")) else { assert false; return }
+        let td = ToolData.default_for(cat, ti)
+        td.mats[0u64] = iron
+        let item = TcStack.new(tc_hash("plate_helmet"), intern_tool_meta(cat, ti, td), 1u16, 1i32)
+        w.nodes[ni].items[0u64] = item
+        w.nodes[ni].items[1u64] = TcStack.empty()
+        prepare_cast_input(mut w.nodes[ni], cat)
+        assert world_fluid_fill(mut w, cat, at, fire, 1000i64, false) == 750i64
+        assert w.nodes[ni].cast.kind == RECAST_COMPOSITE && w.nodes[ni].cast.cool_total == 232i32
+    }
+}
+
 test "Provider casts refine registered Mekanism dusts with one ingot of osmium" {
     let sim = marrow.sim_new()
     defer marrow.sim_close(move sim)
@@ -105,7 +214,15 @@ test "Provider casts preserve exact creosote identity and suspend a paid plank o
         let .Ok(cat) = load_material_catalog() else { assert false; return }
         assert cat.cast_basin.contains(CastKey { mold: board, fluid: first })
         assert !cat.cast_basin.contains(CastKey { mold: board, fluid: second })
+        let .Some(wood) = cat.material_index("wood") else { assert false; return }
+        let .Some(result) = cat.material_index("treated_wood") else { assert false; return }
+        let .Some(pi) = cat.part_by_hash.lookup(tc_hash("pick_head")) else { assert false; return }
+        let model = TcStack.new(tc_hash("pick_head"), intern_part_meta(cat, pi, wood), 64u16, 1i32)
+        assert cat.find_mat_melting(result).is_none()
         for liquid in [first, second] {
+            let part = match_casting_job(cat, false, false, model, wood, liquid)
+            assert part.kind == 3u8 && part.target_mb == 250i64 && part.cool_total == 89i32
+            assert part.fluid_hash == liquid && part.result_key == material_id_key(cat, result)
             let job = match_casting_job(cat, true, false, plank, IDX_NONE_U16, liquid)
             assert job.kind == 1u8 && job.result_hash == treated && job.fluid_hash == liquid && job.consume_cast
             assert job.target_mb == 125i64 && job.cool_total == 100i32
