@@ -120,19 +120,21 @@ priv fn depth_protection(y: f64, ranks: u16) -> f32 {
 // damage that would pass through ordinary armor, then solve for the
 // input that will give that result when the host runs its armor rule.
 @budget(max_heap_allocs: 0)
-priv fn armor_damage_input(raw: f32, defense: u32, toughness: f64, points: f32, warded: u16, reduction: u8, pierce: u8, ceiling: f32) -> f32 {
+priv fn armor_damage_input(raw: f32, defense: u32, toughness: f64, points: f32, warded: u16, reduction: u8, pierce: u8,
+    ceiling: f32, bonus: f64 = 0.0f64) -> f32 {
     if raw <= 0.0f32 || !std.f32.is_finite(raw) || !std.f32.is_finite(points) { return raw }
     let armor = std.num.min(30u32, defense).to_f64()
     let tough = if std.f64.is_finite(toughness) { std.num.clamp(toughness, 0.0f64, 20.0f64) } else { 0.0f64 }
     let divisor = 2.0f64 + 0.25f64 * tough
     let effective = std.num.max(0.0f64, armor - pierce.to_f64())
     let strength = std.num.clamp(effective - raw.to_f64() / divisor, effective * 0.2f64, 20.0f64)
+    if bonus > 0.0f64 { strength = std.num.min(20.0f64, strength + bonus) }
     let after = raw.to_f64() * (1.0f64 - strength / 25.0f64)
     let target = after * (1.0f64 - std.num.clamp(points.to_f64(), -20.0f64, 20.0f64) / 25.0f64)
     if reduction != 0u8 { target = std.num.max(0.0f64, target - reduction.to_f64()) }
     if warded != 0u16 && target > 1.0f64 { target = std.num.max(1.0f64, target - warded.to_f64()) }
     if ceiling > 0.0f32 { target = std.num.min(target, ceiling.to_f64()) }
-    if target == after && effective == armor { return raw }
+    if target == after && effective == armor && bonus == 0.0f64 { return raw }
     if armor > 0.0f64 {
         // In the linear armor band x² + b*x = c. The reciprocal form
         // keeps small hits accurate. The two outer bands have fixed rates.
@@ -180,7 +182,7 @@ priv fn armory_resisted_damage(incoming: f32, source: u64, flags: u32, ranks: [u
 // native equipment predicates cannot express.
 priv fn defended_damage(mut st: TcLiveState, ci: marrow.CombatEventInfo, raw: f32, strike: u16)
     -> f32 needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Data } {
-    st.voltaic_hit = .None
+    st.armor_impact = .None
     if raw <= 0.0f32 || !std.f32.is_finite(raw) || ci.target_id == 0u64 { return raw }
     let target = ai.EntityId { bits: ci.target_id }
     let details = marrow.WorldRead.combat_damage_extra()
@@ -217,6 +219,7 @@ priv fn defended_damage(mut st: TcLiveState, ci: marrow.CombatEventInfo, raw: f3
     let barrier = 0u16
     let shielding = 0u8
     let voltaic = 0u8
+    let ratings = plain_effectiveness()
     let plates = [(0u64, META_INVALID); 4]
     let resistance = [0u16; 4]
     let indices = [st.cat.m_warded, st.cat.m_vital_protection, st.cat.m_scorch_protection, st.cat.m_enderdodging,
@@ -224,7 +227,8 @@ priv fn defended_damage(mut st: TcLiveState, ci: marrow.CombatEventInfo, raw: f3
         find_mod_or_none(st.cat.mod_by_hash, "dragonheart"), st.cat.m_loyal, st.cat.m_featherweight,
         find_mod_or_none(st.cat.mod_by_hash, "flame_barrier"), st.cat.m_shielding,
         find_mod_or_none(st.cat.mod_by_hash, "perfect_dodge"), st.cat.m_resistances[0u64],
-        st.cat.m_resistances[1u64], st.cat.m_resistances[2u64], st.cat.m_resistances[3u64], st.cat.m_voltaic]
+        st.cat.m_resistances[1u64], st.cat.m_resistances[2u64], st.cat.m_resistances[3u64], st.cat.m_voltaic,
+        st.cat.m_mundane, st.cat.m_petravidity]
     let selected = marrow.WorldRead.player_selected_slot(pid.to_u64())
     let main = if selected < 9u32 { selected.to_u16() } else { IDX_NONE_U16 }
     for slot in [36u16, 37u16, 38u16, 39u16, main, HK_OFFHAND_SLOT] {
@@ -263,7 +267,7 @@ priv fn defended_damage(mut st: TcLiveState, ci: marrow.CombatEventInfo, raw: f3
             bouncy = falling && tool_mod_level(st.cat, ti, td, st.cat.m_bouncy) > 0u8
             long_fall = long_fall_applies(st.cat, ti, td, falling, source)
         }
-        let ranks = [0u8; 20]
+        let ranks = [0u8; 22]
         modifier_ranks(st.cat, ti, td, indices, mut ranks)
         // Perfect Dodge cancels the projectile without teleporting, so
         // a successful roll does not spend Enderdodging wear or cooldown.
@@ -290,8 +294,11 @@ priv fn defended_damage(mut st: TcLiveState, ci: marrow.CombatEventInfo, raw: f3
         barrier += ranks[12u64].to_u16()
         if !held {
             if ranks[13u64] > 0u8 { shielding += 1u8 }
-            if ranks[19u64] > 0u8 {
-                voltaic += 1u8
+            if armor && (ranks[20u64] | ranks[21u64]) != 0u8 {
+                rate_piece(st, pid, ti, td, slot, details, ranks[20u64], ranks[21u64] > 0u8, mut ratings)
+            }
+            if ranks[19u64] > 0u8 { voltaic += 1u8 }
+            if ranks[19u64] > 0u8 || (armor && ranks[21u64] > 0u8) {
                 plates[(slot - 36u16).to_u64()] = (gear.item_hash, gear.meta_id)
             }
             let i = 0u64
@@ -319,10 +326,10 @@ priv fn defended_damage(mut st: TcLiveState, ci: marrow.CombatEventInfo, raw: f3
     if round is .Some((ti, slot, gear, raised)) && details is .Some(extra) {
         incoming = block_round(mut st, pid, ti, slot, gear, raised, incoming, ci, source, extra.direct_entity)
     }
-    if voltaic > 0u8 && incoming > 0.0f32 && details is .Some(extra) {
-        st.voltaic_hit = .Some(VoltaicHit {
+    if (voltaic > 0u8 || ratings.stone == .Some(true)) && incoming > 0.0f32 && details is .Some(extra) {
+        st.armor_impact = .Some(ArmorImpact {
             target: ci.target_id, attacker: ci.attacker_id, direct: extra.direct_entity.bits,
-            dim: marrow.WorldRead.player_dim(pid), cause: source, damage: incoming, plates,
+            dim: marrow.WorldRead.player_dim(pid), cause: source, damage: incoming, plates, stone: ratings.stone == .Some(true),
         })
     }
     incoming = armory_resisted_damage(incoming, source, ci.flags, resistance, shielding, voltaic)
@@ -348,10 +355,12 @@ priv fn defended_damage(mut st: TcLiveState, ci: marrow.CombatEventInfo, raw: f3
     let ceiling = if heart > 0u16 && std.f32.is_finite(v.max_health) && v.max_health >= 2.0f32 {
         std.num.max(1.0f32, v.max_health - 2.0f32 * heart.to_f32())
     } else { 0.0f32 }
-    if points == 0.0f32 && warded == 0u16 && reduction == 0u8 && pierce == 0u8 && (ceiling == 0.0f32 || incoming <= ceiling) { return incoming }
+    let bonus = additional_armor(ratings, incoming)
+    if points == 0.0f32 && warded == 0u16 && reduction == 0u8 && pierce == 0u8 && bonus == 0.0f64
+        && (ceiling == 0.0f32 || incoming <= ceiling) { return incoming }
     let defense = if armor { v.armor } else { 0u32 }
     let toughness = if defense == 0u32 { 0.0f64 } else {
         marrow.WorldRead.entity_attr_value(ai.EntityId { bits: ci.target_id }, full_hash("minecraft:armor_toughness")) ?? 0.0f64
     }
-    armor_damage_input(incoming, defense, toughness, points, warded, reduction, pierce, ceiling)
+    armor_damage_input(incoming, defense, toughness, points, warded, reduction, pierce, ceiling, bonus)
 }
