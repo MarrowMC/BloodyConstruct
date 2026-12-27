@@ -56,13 +56,50 @@ priv fn restore_channel_links(mut w: TcWorld) {
     }
 }
 
-priv fn disconnect_channel(mut w: TcWorld, pos: BlockCoord) {
-    let face = 2u8
-    while face <= 5u8 {
+@budget(max_heap_allocs: 0)
+priv fn set_channel_bottom(mut w: TcWorld, ni: u64, open: bool) {
+    if w.nodes[ni].ch_down == open { return }
+    w.nodes[ni].ch_down = open
+    w.nodes[ni].state_dirty = true
+    w.revision += 1u64
+}
+
+// This runs only after the machine break has been accepted. A replacement
+// receiver must not inherit an outlet aimed at the previous one.
+priv fn disconnect_channels(mut w: TcWorld, pos: BlockCoord) {
+    if channel_neighbor(w, pos, 1u8) is .Some(above) { set_channel_bottom(mut w, above, false) }
+    for face in [2u8, 3u8, 4u8, 5u8] {
         if channel_neighbor(w, pos, face) is .Some(other) {
             set_channel_side(mut w, other, dir_opposite(face), CHANNEL_NONE)
         }
-        face += 1u8
+    }
+}
+
+// An unsided event (255) can be caused by unrelated redstone. Only outputs
+// require a receiver. A player may have deliberately opened an input to air.
+priv fn refresh_channel(mut w: TcWorld, ni: u64, event: marrow.BlockHookEvent) needs { marrow.WorldRead } {
+    let p = w.nodes[ni].pos
+    if w.nodes[ni].block_hash != event.block_hash || event.state == 0u32 || event.state == marrow.BLOCK_UNLOADED
+        || marrow.WorldRead.get_block(p.dim, p.x, p.y, p.z) != event.state { return }
+    for face in [0u8, 2u8, 3u8, 4u8, 5u8] {
+        if event.face != 255u8 && event.face != face { continue }
+        if face == 0u8 {
+            if !w.nodes[ni].ch_down { continue }
+        } else {
+            let mode = w.nodes[ni].ch_sides[(face - 2u8).to_u64()]
+            if mode == CHANNEL_NONE || (mode == CHANNEL_IN && event.face == 255u8) { continue }
+        }
+        let dst = p.step(face)
+        if w.find(dst).is_some() || !mining_loaded(dst) { continue }
+        let state = marrow.WorldRead.get_block(dst.dim, dst.x, dst.y, dst.z)
+        if state == marrow.BLOCK_UNLOADED { continue }
+        if state != 0u32 {
+            let facts = [marrow.block_facts_empty()]
+            if marrow.WorldRead.block_facts([state], mut facts) != 1u32
+                || (facts[0u64].flags & marrow.BLOCK_AIR) == 0u32 { continue }
+        }
+        if face == 0u8 { set_channel_bottom(mut w, ni, false) }
+        else { set_channel_side(mut w, ni, face, CHANNEL_NONE) }
     }
 }
 
@@ -117,9 +154,7 @@ priv fn use_channel(mut st: TcLiveState, ni: u64, ev: marrow.EventContext)
     if face == 0u8 {
         let down = !st.world.nodes[ni].ch_down
         if down && !channel_receiver(st.world, pos, face) { return }
-        st.world.nodes[ni].ch_down = down
-        st.world.nodes[ni].state_dirty = true
-        st.world.revision += 1u64
+        set_channel_bottom(mut st.world, ni, down)
         msg_player(ev.player_id, if down { "Bottom output open" } else { "Bottom output closed" }, true)
     } else {
         let peer = channel_neighbor(st.world, pos, face)
@@ -149,6 +184,7 @@ priv struct ChannelFlow {
     fluid: u64
     remaining: i64
     rate: i64
+    outputs: u8
     next: u8
 }
 
@@ -157,9 +193,15 @@ priv fn channel_flow(n: TcNode) -> ChannelFlow {
     let layer = n.tank.bottom()
     let available = layer.amount - n.ch_fresh
     let exits = 0i64
-    for mode in n.ch_sides { if mode == CHANNEL_OUT { exits += 1i64 } }
+    let outputs = 0u8
+    for face in [2u8, 3u8, 4u8, 5u8] {
+        if n.ch_sides[(face - 2u8).to_u64()] == CHANNEL_OUT {
+            outputs |= 1u8 << face
+            exits += 1i64
+        }
+    }
     let rate = if exits == 0i64 { 0i64 } else { std.num.clamp(available / exits, 1i64, FAUCET_MB_PER_TICK) }
-    ChannelFlow { fluid: layer.fluid_hash, remaining: available, rate, next: if n.ch_down { 0u8 } else { 1u8 } }
+    ChannelFlow { fluid: layer.fluid_hash, remaining: available, rate, outputs, next: if n.ch_down { 0u8 } else { 1u8 } }
 }
 
 @budget(max_heap_allocs: 0)
@@ -181,7 +223,7 @@ priv fn route_channel(mut w: TcWorld, cat: TcCatalog, ni: u64, mut flow: Channel
         flow.next += 1u8
         if side != 0u8 {
             if flow.rate == 0i64 { break }
-            if w.nodes[ni].ch_sides[(side - 2u8).to_u64()] != CHANNEL_OUT { continue }
+            if (flow.outputs & (1u8 << side)) == 0u8 { continue }
         }
         let amount = std.num.min(flow.remaining, if side == 0u8 { FAUCET_MB_PER_TICK } else { flow.rate })
         let dst = w.nodes[ni].pos.step(side)

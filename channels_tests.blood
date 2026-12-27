@@ -152,9 +152,121 @@ test "Casting channels pair placed faces and expose only verified input directio
     }
 }
 
+test "Casting channels close broken tank outlets without leaking a reserved stream into replacements" {
+    let p = BlockCoord.new(0i32, 15i32, 64i32, 8i32)
+    let metal = tc_hash("molten_gold")
+    let tank = tc_hash("seared_ingot_tank")
+    let w = TcWorld.new()
+    let _ = w.put(TcNode.new(p.step(5u8), tank, .Tank, 2u8, CAP_INGOT_TANK, false, false))
+    let _ = w.put(TcNode.new(p.step(0u8), tank, .Tank, 2u8, CAP_INGOT_TANK, false, false))
+    let ch = w.put(channel_at(p))
+    w.nodes[ch].ch_sides[2u64] = CHANNEL_IN
+    w.nodes[ch].ch_sides[3u64] = CHANNEL_OUT
+    w.nodes[ch].ch_down = true
+    w.nodes[ch].last_powered = true
+    w.nodes[ch].pour_grade = 2u8
+    assert w.nodes[ch].tank.fill(metal, 37i64, false) == 37i64
+    for face in [0u8, 5u8] {
+        let _ = w.remove(p.step(face))
+        let _ = w.put(TcNode.new(p.step(face), tank, .Tank, 2u8, CAP_INGOT_TANK, false, false))
+    }
+    let raw = encode_world_save(w, Vec.new<(u32, Vec<u8>)>())
+    let .Some(saved) = decode_world_save(raw.view_of()) else { assert false; return }
+    let .Some(i) = saved.world.find(p) else { assert false; return }
+    assert !saved.world.nodes[i].ch_down && saved.world.nodes[i].last_powered
+    assert saved.world.nodes[i].ch_sides[3u64] == CHANNEL_NONE && saved.world.nodes[i].ch_sides[2u64] == CHANNEL_IN
+    let cat = TcCatalog.build()
+    tick_channel(mut saved.world, cat, i)
+    assert saved.world.nodes[i].tank.amount_of(metal) == 37i64 && saved.world.nodes[i].pour_grade == 2u8
+}
+
+test "Casting channels distinguish empty outlets from unloaded, stale and unsided input events" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    table_block(sim, 1961u32, "tconstruct:seared_channel")
+    table_block(sim, 1962u32, "supplier:outlet")
+    let p = BlockCoord.new(0i32, 15i32, 64i32, 8i32)
+    provide { marrow.SimHost(sim) } {
+        let box = TcLiveState.new_boxed()
+        let live = std.Box.view_of_mut<TcLiveState>(mut box)
+        let i = live[0u64].world.put(channel_at(p))
+        live[0u64].world.nodes[i].ch_down = true
+        live[0u64].world.nodes[i].ch_sides = [CHANNEL_OUT, CHANNEL_OUT, CHANNEL_IN, CHANNEL_OUT]
+        marrow.sim_set_chunk_loaded(sim, 0i32, 0i32, 0i32, true)
+        marrow.sim_set_chunk_loaded(sim, 0i32, 1i32, 0i32, false)
+        marrow.WorldWrite.set_block(p.dim, p.x, p.y, p.z, 1961u32)
+        marrow.WorldWrite.set_block(p.dim, p.x, p.y, p.z - 1i32, 1962u32)
+        let event = marrow.block_hook_event_empty()
+        event.kind = marrow.BEV_NEIGHBOR_CHANGED
+        event.face = 255u8
+        event.state = 1962u32
+        event.block_hash = tc_hash("seared_channel")
+        event.x = p.x
+        event.y = p.y
+        event.z = p.z
+        hk_on_block_event(mut live[0u64], event)
+        assert live[0u64].world.nodes[i].ch_down
+        event.state = 1961u32
+        hk_on_block_event(mut live[0u64], event)
+        assert !live[0u64].world.nodes[i].ch_down && live[0u64].world.nodes[i].ch_sides[1u64] == CHANNEL_NONE
+        assert live[0u64].world.nodes[i].ch_sides[0u64] == CHANNEL_OUT && live[0u64].world.nodes[i].ch_sides[3u64] == CHANNEL_OUT
+        assert live[0u64].world.nodes[i].ch_sides[2u64] == CHANNEL_IN
+        let rev = live[0u64].world.revision
+        hk_on_block_event(mut live[0u64], event)
+        assert live[0u64].world.revision == rev
+        marrow.sim_set_chunk_loaded(sim, 0i32, 1i32, 0i32, true)
+        event.face = 5u8
+        hk_on_block_event(mut live[0u64], event)
+        assert live[0u64].world.nodes[i].ch_sides[3u64] == CHANNEL_NONE
+        assert live[0u64].world.nodes[i].ch_sides[2u64] == CHANNEL_IN
+    }
+}
+
+test "Channel delivery pauses across unloaded boundaries without rerouting a missing receiver share" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let w = TcWorld.new()
+    let cat = TcCatalog.build()
+    let metal = tc_hash("molten_iron")
+    let p = BlockCoord.new(0i32, -1i32, 64i32, 15i32)
+    let i = w.put(channel_at(p))
+    w.nodes[i].ch_sides = [CHANNEL_OUT, CHANNEL_OUT, CHANNEL_NONE, CHANNEL_OUT]
+    assert w.nodes[i].tank.fill(metal, 18i64, false) == 18i64
+    let tank = tc_hash("seared_ingot_tank")
+    let north = w.put(TcNode.new(p.step(2u8), tank, .Tank, 2u8, CAP_INGOT_TANK, false, false))
+    let east = w.put(TcNode.new(p.step(5u8), tank, .Tank, 2u8, CAP_INGOT_TANK, false, false))
+    let south = marrow.port_endpoint_key(0i32, -1i32, 64i32, 16i32, 2u8, marrow.PORT_DOMAIN_FLUID)
+    assert marrow.sim_port_register_full(sim, south, 2u16, marrow.PORT_ACCESS_INSERT, metal, 0u32, 0i64, 100i64, 0u32)
+    for column in [(-1i32, 0i32), (-1i32, 1i32), (0i32, 0i32)] {
+        marrow.sim_set_chunk_loaded(sim, 0i32, column.0, column.1, false)
+    }
+    provide { marrow.SimHost(sim) } {
+        tick_faucets_portbus(mut w, cat)
+        tick_channel(mut w, cat, i)
+        assert w.nodes[i].tank.amount_of(metal) == 18i64
+        marrow.sim_set_chunk_loaded(sim, 0i32, -1i32, 0i32, true)
+        tick_faucets_portbus(mut w, cat)
+        tick_channel(mut w, cat, i)
+        assert w.nodes[i].tank.amount_of(metal) == 12i64
+        assert w.nodes[north].tank.amount_of(metal) == 6i64 && w.nodes[east].tank.count == 0u8
+        let .Some(paused) = marrow.sim_port_get(sim, south) else { assert false; return }
+        assert paused.amount == 0i64
+        marrow.sim_set_chunk_loaded(sim, 0i32, -1i32, 1i32, true)
+        marrow.sim_set_chunk_loaded(sim, 0i32, 0i32, 0i32, true)
+        tick_faucets_portbus(mut w, cat)
+        tick_channel(mut w, cat, i)
+        assert w.nodes[i].tank.count == 0u8 && w.nodes[north].tank.amount_of(metal) == 10i64
+        let .Some(active) = marrow.sim_port_get(sim, south) else { assert false; return }
+        assert active.amount == 4i64 && w.nodes[east].tank.amount_of(metal) == 4i64
+    }
+}
+
 test "Channel delivery prioritizes a real lower port and settles each mixed outlet once" {
     let sim = marrow.sim_new()
     defer marrow.sim_close(move sim)
+    marrow.sim_set_chunk_loaded(sim, 0i32, 0i32, 0i32, true)
+    marrow.sim_set_chunk_loaded(sim, 0i32, -1i32, 0i32, true)
     let cat = TcCatalog.build()
     let cfg = TcConfig.defaults()
     let pos = BlockCoord.new(0i32, 0i32, 65i32, 2i32)
@@ -193,6 +305,7 @@ test "Channel delivery prioritizes a real lower port and settles each mixed outl
 test "Channel delivery holds new faucet liquid and publishes a fill-only endpoint" {
     let sim = marrow.sim_new()
     defer marrow.sim_close(move sim)
+    marrow.sim_set_chunk_loaded(sim, 0i32, 0i32, 0i32, true)
     let cat = TcCatalog.build()
     let cfg = TcConfig.defaults()
     let w = TcWorld.new()
