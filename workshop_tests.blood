@@ -135,24 +135,97 @@ test "every assembled family resolves in reverse slot order and a different part
             let slots = [TcStack.empty(); 6]
             let mats = [IDX_NONE_U16; 6]
             let p = 0u64
-            let allowed = true
             while p < count {
                 let part = cat.tools[i].parts[p]
                 let key = cat.parts[part.to_u64()].item_hash
                 slots[count - p] = TcStack.new(key, 0u32, 64u16, 1i32)
                 mats[count - p] = cat.tools[i].def_mats[p]
-                if !cat.accepts_part(mats[count - p], part) { allowed = false }
+                assert accepts_installation(cat, i, mats[count - p], part)
                 p += 1u64
             }
-            if allowed {
-                let result = eval_tinker_station(cat, cfg, true, slots, empty, mats, [IDX_NONE_U16; 6], "")
-                assert result.ok && result.tool_idx.to_u64() == i
-                checked += 1u64
-                slots[1u64].item_hash = slots[1u64].item_hash ^ 1u64
-                assert !eval_tinker_station(cat, cfg, true, slots, empty, mats, [IDX_NONE_U16; 6], "").ok
-            }
+            let .Ok(guide) = quote_guide(cat, cfg, i.to_u16(), cat.tools[i].def_mats, false) else { assert false; return }
+            assert guide.tool.to_u64() == i && guide.plan.row_count() == count
+            let result = eval_tinker_station(cat, cfg, true, slots, empty, mats, [IDX_NONE_U16; 6], "")
+            assert result.ok && result.tool_idx.to_u64() == i
+            checked += 1u64
+            slots[1u64].item_hash = slots[1u64].item_hash ^ 1u64
+            assert !eval_tinker_station(cat, cfg, true, slots, empty, mats, [IDX_NONE_U16; 6], "").ok
         }
         i += 1u64
     }
     assert checked >= 20u64
+}
+
+test "Equipment showcases use complete ranged examples and preserve old material records" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    provide { marrow.SimHost(sim) } {
+        let cat = TcCatalog.build()
+        let .Some(wood) = cat.material_index("wood") else { assert false; return }
+        let .Some(hide) = cat.material_index("leather") else { assert false; return }
+        for id in ["longbow", "crossbow", "javelin"] {
+            let .Some(ti) = cat.tool_by_hash.lookup(tc_hash(id)) else { assert false; return }
+            let td = read_tool_meta(cat, ti, 0u32)
+            assert !td.unreadable && td.mat_count == cat.tools[ti.to_u64()].part_count
+            let grip = if id == "crossbow" { 1u64 } else if id == "longbow" { 2u64 } else { 3u64 }
+            assert td.mats[grip] == wood
+            if id == "javelin" { assert td.mats[2u64] == wood }
+            // Before this change the built-in examples used a leather grip.
+            td.mats[grip] = hide
+            td.custom_name = "Keepsake"
+            let mid = intern_tool_meta(cat, ti, td)
+            let saved = read_tool_meta(cat, ti, mid)
+            assert saved.custom_name == "Keepsake" && saved.mats[grip] == hide
+        }
+    }
+}
+
+test "Equipment showcases follow an optional provider and suspend an unavailable role across reloads" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let registry = full_hash("minecraft:item")
+    let base = TcCatalog.build()
+    let i = 0u64
+    while i < base.materials.len() {
+        if (base.materials[i].stat_mask & 32u32) != 0u32 {
+            let id = base.material_key(i.to_u16())
+            marrow.sim_push_data_resource(sim, marrow.DATA_DOMAIN_SERVER, "field:bloodyconstruct/materials/off_${i}.json",
+                "{\"id\":\"${id}\",\"enabled\":false}")
+        }
+        i += 1u64
+    }
+    marrow.sim_set_registry_ids(sim, registry, ["field:wire_ingot"])
+    marrow.sim_push_data_resource(sim, marrow.DATA_DOMAIN_SERVER, "field:bloodyconstruct/materials/wire.json",
+        "{\"id\":\"field:wire\",\"name\":\"Wire\",\"template\":\"tconstruct:iron\",\"ingots\":[\"field:wire_ingot\"],\"fluid\":\"tconstruct:molten_nickel\",\"roles\":[\"bowstring\"],\"optional\":true}")
+    provide { marrow.SimHost(sim) } {
+        let .Ok(before) = load_material_catalog() else { assert false; return }
+        let .Some(ti) = before.tool_by_hash.lookup(tc_hash("shortbow")) else { assert false; return }
+        let .Some(wire) = before.material_index("field:wire") else { assert false; return }
+        let td = read_tool_meta(before, ti, 0u32)
+        assert td.mats[2u64] == wire
+        assert quote_guide(before, TcConfig.defaults(), ti, td.mats, false) is .Ok(_)
+        let saved = intern_tool_meta(before, ti, td)
+        assert saved != 0u32 && saved != META_INVALID
+        assert marrow.sim_remove_registry_ids(sim, registry)
+        marrow.sim_set_data_revision(sim, 2u64)
+        let .Ok(after) = load_material_catalog() else { assert false; return }
+        let missing = read_tool_meta(after, ti, 0u32)
+        assert after.material_index("field:wire").is_none() && missing.unreadable && missing.broken
+        assert intern_tool_meta(after, ti, missing) == 0u32
+        assert quote_guide(after, TcConfig.defaults(), ti, after.tools[ti.to_u64()].def_mats, false) is .Err(_)
+        let held = read_tool_meta(after, ti, saved)
+        assert tool_has_missing_ids(held) && intern_tool_meta(after, ti, held) == saved
+        for id in ["earth_staff", "wood_helmet"] {
+            let .Some(other) = after.tool_by_hash.lookup(tc_hash(id)) else { assert false; return }
+            let intrinsic = read_tool_meta(after, other, 0u32)
+            assert !intrinsic.unreadable && !intrinsic.broken
+            assert intrinsic.mat_count == (if id == "earth_staff" { 0u8 } else { 1u8 })
+        }
+        marrow.sim_set_registry_ids(sim, registry, ["field:wire_ingot"])
+        marrow.sim_set_data_revision(sim, 3u64)
+        let .Ok(restored) = load_material_catalog() else { assert false; return }
+        let prior = read_tool_meta(restored, ti, saved)
+        assert !tool_has_missing_ids(prior) && prior.mats == td.mats
+        assert read_tool_meta(restored, ti, 0u32).mats == prior.mats
+    }
 }
