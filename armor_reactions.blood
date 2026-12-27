@@ -7,28 +7,74 @@ priv fn living_attacker(hit: marrow.LivingDamagedEvent) -> bool needs { marrow.W
         && (attacker.flags & (marrow.ENTITY_FLAG_DEAD | marrow.ENTITY_FLAG_SPECTATOR)) == 0u32
 }
 
-// A piece pays for its counters and the hit in one durability transaction.
+// Stage counters and ordinary wear together. Five independent wear rules
+// give 32 possible prices. Equal prices share a single reduction roll.
 @derive(Copy)
 priv struct ArmorPayment {
     wear: i32
+    groups: [i32; 32]
+    end: u8
     subterranean: bool
+}
+
+@budget(max_heap_allocs: 0)
+priv fn empty_armor_payment() -> ArmorPayment {
+    ArmorPayment { wear: 0i32, groups: [0i32; 32], end: 0u8, subterranean: false }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn add_armor_wear(mut payment: ArmorPayment, cost: WearCost) {
+    let i = ((cost.policy >> 8u16) & 31u16).to_u8()
+    payment.groups[i.to_u64()] += cost.amount
+    payment.wear += cost.amount
+    payment.end = std.num.max(payment.end, i + 1u8)
+}
+
+// One candidate stack, one Barkskin reservation and a single slot write
+// cover the whole hit. A bypass on one counter does not affect its peers.
+priv fn pay_armor_wear(mut st: TcLiveState, pid: u32, slot: u16, ti: u16, mut td: ToolData,
+    payment: ArmorPayment, mut gift: Option<BarkGift>, mut rng: u64) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    if payment.wear == 0i32 { return false }
+    let stats = compute_tool_stats(st.cat, ti, td)
+    let due = 0i32
+    let i = 0u64
+    while i < payment.end.to_u64() {
+        if payment.groups[i] > 0i32 {
+            due += wear_amount(stats, WearCost { amount: payment.groups[i], policy: i.to_u16() << 8u16 })
+        }
+        i += 1u64
+    }
+    if due == 0i32 { return false }
+    temper_wear(mut stats, pid)
+    let sky = sky_light(pid, stats.wear)
+    gift = reserve_bark(mut st, pid, slot, ti, mut td, due, mut rng)
+    let changed = gift.is_some()
+    i = 0u64
+    while i < payment.end.to_u64() && !td.broken {
+        if payment.groups[i] > 0i32 {
+            let cost = WearCost { amount: payment.groups[i], policy: i.to_u16() << 8u16 }
+            changed = charge_wear(stats, mut td, cost, sky, mut rng).0 || changed
+        }
+        i += 1u64
+    }
+    changed
 }
 
 // A hit collects its consequences on a candidate copy of ArmorCounters.
 // Only successful equipment writes reach finish_defense_reactions.
 priv fn defense_reactions(cat: TcCatalog, ti: u16, td: ToolData, hit: marrow.LivingDamagedEvent,
     mut counters: ArmorCounters, mut rng: u64) -> ArmorPayment needs { marrow.WorldRead } {
-    if (hit.flags & marrow.COMBAT_FLAG_BYPASSES_INVULN) != 0u32 { return ArmorPayment { wear: 0i32, subterranean: false } }
+    let payment = empty_armor_payment()
+    if (hit.flags & marrow.COMBAT_FLAG_BYPASSES_INVULN) != 0u32 { return payment }
     let ranks = [0u8; 11]
     modifier_ranks(cat, ti, td, [cat.m_recurrent_protection, cat.m_restore, cat.m_rebuff, cat.m_piercing_guard,
         cat.m_vengeful, cat.m_blessed, cat.m_steady, cat.m_rough, cat.m_subterranean,
         cat.m_slimey_green, cat.m_slimey_blue], mut ranks)
     counters.recurrent += ranks[0u64].to_u16()
-    let wear = 0i32
     let damage = std.num.min(4_000_000.0f32, hit.damage)
     if ranks[1u64] != 0u8 && damage >= 4.0f32 && rng_fraction(mut rng) < 0.15f32 {
         counters.regeneration = std.num.max(counters.regeneration, (damage * 0.25f32).to_i32() * 50i32)
-        wear += ranks[1u64].to_i32()
+        add_armor_wear(mut payment, modifier_wear(cat, cat.m_restore, ranks[1u64].to_i32()))
     }
     if ranks[2u64] != 0u8 && damage >= 2.0f32 {
         // The source shortens the duration for higher ranks while keeping
@@ -36,15 +82,15 @@ priv fn defense_reactions(cat: TcCatalog, ti: u16, td: ToolData, hit: marrow.Liv
         let shift = std.num.min(5u8, ranks[2u64] - 1u8).to_u32()
         let ticks = (damage * 0.5f32).to_i32() * (50u32 >> shift).to_i32()
         counters.regeneration = std.num.max(counters.regeneration, ticks)
-        wear += ranks[2u64].to_i32()
+        add_armor_wear(mut payment, modifier_wear(cat, cat.m_rebuff, ranks[2u64].to_i32()))
     }
     if ranks[3u64] != 0u8 && counters.yaw.is_some() && (hit.flags & marrow.COMBAT_FLAG_BYPASSES_ARMOR) == 0u32 {
         counters.pierce = std.num.max(counters.pierce, ranks[3u64])
-        wear += 1i32
+        add_armor_wear(mut payment, modifier_wear(cat, cat.m_piercing_guard, 1i32))
     }
     // Armory counts worn pieces once, including a base and trim with the
     // same trait. Vengeful can reach a shooter, other counters need contact.
-    if cat.tools[ti.to_u64()].armor_slot == 0u8 { return ArmorPayment { wear, subterranean: false } }
+    if cat.tools[ti.to_u64()].armor_slot == 0u8 { return payment }
     if ranks[9u64] != 0u8 { counters.slimey[0u64] += 1u8 }
     if ranks[10u64] != 0u8 { counters.slimey[1u64] += 1u8 }
     if (hit.flags & (marrow.COMBAT_FLAG_IS_FIRE | marrow.COMBAT_FLAG_IS_EXPLOSION)) != 0u32
@@ -58,7 +104,7 @@ priv fn defense_reactions(cat: TcCatalog, ti: u16, td: ToolData, hit: marrow.Liv
     }
     if ranks[4u64] > 0u8 && (counters.yaw.is_some() || living_attacker(hit)) && rng_fraction(mut rng) < 0.15f32 {
         counters.vengeful |= 1u32 << (rng_next(mut rng) % 4u64).to_u32()
-        wear += 3i32
+        add_armor_wear(mut payment, modifier_wear(cat, cat.m_vengeful, 3i32))
     }
     if counters.yaw.is_some() {
         if ranks[5u64] > 0u8 { counters.blessed += 1u8 }
@@ -69,7 +115,8 @@ priv fn defense_reactions(cat: TcCatalog, ti: u16, td: ToolData, hit: marrow.Liv
             counters.thorns = std.num.max(counters.thorns, backlash.to_f32())
         }
     }
-    ArmorPayment { wear, subterranean: ranks[8u64] > 0u8 }
+    payment.subterranean = ranks[8u64] > 0u8
+    payment
 }
 
 priv fn recurrent_reduction(st: TcLiveState, pid: u32) -> u8 needs { marrow.WorldRead } {
