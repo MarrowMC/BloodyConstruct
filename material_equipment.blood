@@ -46,26 +46,38 @@ priv fn same_station_recipe(a: ToolSpec, b: ToolSpec) -> bool {
 }
 
 priv fn read_tool_parts(mut cat: TcCatalog, ti: u64, parts: std.json.DocNode) -> Option<str> {
-    let count = cat.tools[ti].part_count.to_u64()
-    if !parts.is_array() || count == 0u64 || parts.len() != count { return .Some("expected ${count} part slots") }
+    let expected = cat.tools[ti].part_count.to_u64()
+    let plate = has_armory_slots(cat, ti)
+    let count = parts.len()
+    if !parts.is_array() || expected == 0u64 || (count != expected && !(plate && (count == 2u64 || count == 3u64))) {
+        return .Some("expected ${expected} part slots")
+    }
     // Compare the final recipe to the embedded layout, even after several
     // patches. A stats-only patch must leave an ordinary save readable.
     let original = cat.tools[ti].replaced_parts ?? cat.tools[ti].parts
-    let changed = false
+    let resolved = [IDX_NONE_U16; 5]
     let i = 0u64
     while i < count {
         let .Some(node) = parts.at(i) else { return .Some("missing part in slot ${i}") }
         let id = node.as_str() ?? "".clone()
         let .Some(pi) = cat.part_by_hash.lookup(full_hash(id)) else { return .Some("unknown part ${id}") }
-        let prev = cat.tools[ti].parts[i].to_u64()
-        if cat.parts[pi.to_u64()].stat_bit != cat.parts[prev].stat_bit {
+        // A polishing kit also exposes plating stats. Neither that kit nor
+        // a cheaper armor shape can stand in for the actual required shell.
+        if plate && count == 3u64 {
+            let shells = ["helmet_plating", "chestplate_plating", "leggings_plating", "boots_plating"]
+            let key = if i == 0u64 { shells[(cat.tools[ti].armor_slot - 1u8).to_u64()] }
+                else if i == 1u64 { "maille" } else { "armor_trim" }
+            if cat.parts[pi.to_u64()].item_hash != tc_hash(key) { return .Some("expected ${key} in slot ${i}") }
+        } else if cat.parts[pi.to_u64()].stat_bit != cat.parts[cat.tools[ti].parts[i].to_u64()].stat_bit {
             return .Some("incompatible role for ${id} in slot ${i}")
         }
-        if pi != original[i] { changed = true }
-        cat.tools[ti].parts[i] = pi
+        resolved[i] = pi
         i += 1u64
     }
-    cat.tools[ti].replaced_parts = if changed { .Some(original) } else { .None }
+    cat.tools[ti].parts = resolved
+    cat.tools[ti].part_count = count.to_u8()
+    if count < expected { cat.tools[ti].def_mats[count] = IDX_NONE_U16 }
+    cat.tools[ti].replaced_parts = if resolved != original { .Some(original) } else { .None }
     i = 0u64
     while i < cat.tools.len() {
         if i != ti && same_station_recipe(cat.tools[ti], cat.tools[i]) {
@@ -89,8 +101,8 @@ priv fn update_family_layout(mut cat: TcCatalog, ti: u64, fresh: bool) {
     let source = if fresh { cat.tools[ti].behavior.clone() } else { cat.tools[ti].id.clone() }
     i = 0u64
     while i < cat.layouts.len() {
-        if cat.layouts[i].id == source && cat.layouts[i].slot_count == count {
-            slots = cat.layouts[i].slots
+        if cat.layouts[i].id == source {
+            if cat.layouts[i].slot_count == count { slots = cat.layouts[i].slots }
             break
         }
         i += 1u64
@@ -100,7 +112,7 @@ priv fn update_family_layout(mut cat: TcCatalog, ti: u64, fresh: bool) {
         slots[p].icon_hash = cat.parts[cat.tools[ti].parts[p].to_u64()].item_hash
         p += 1u64
     }
-    if fresh {
+    if fresh || (i == cat.layouts.len() && requires_trim(cat, ti)) {
         cat.layouts.push(StationLayout {
             id: cat.tools[ti].id.clone(), sort_idx: cat.layouts.len().to_i32(),
             icon_hash: cat.tools[ti].item_hash, tool_idx: ti.to_u16(), slots, slot_count: count,
@@ -108,6 +120,7 @@ priv fn update_family_layout(mut cat: TcCatalog, ti: u64, fresh: bool) {
         })
     } else if i < cat.layouts.len() {
         cat.layouts[i].slots = slots
+        cat.layouts[i].slot_count = count
         cat.layouts[i].name = cat.tools[ti].name.clone()
     }
 }
@@ -288,6 +301,11 @@ priv fn apply_equipment_rule(mut cat: TcCatalog, items: Map<u64, str>, mut write
     }
     let .Some(index) = cat.tool_by_hash.lookup(h) else { return .Some("missing tool ${id}") }
     let ti = index.to_u64()
+    // Resolve the layout before validating any slot references, independent
+    // of the order in which the pack wrote its JSON fields.
+    if root.get("parts") is .Some(parts) {
+        if read_tool_parts(mut cat, ti, parts) is .Some(err) { return .Some(err) }
+    }
     let replace = false
     if root.get("replace_traits") is .Some(value) {
         let .Some(flag) = value.as_bool() else { return .Some("expected boolean replace_traits") }
@@ -302,7 +320,7 @@ priv fn apply_equipment_rule(mut cat: TcCatalog, items: Map<u64, str>, mut write
         if !seen.insert(field.clone()) { return .Some("duplicate field ${field}") }
         if field == "id" || field == "priority" || field == "layer" || field == "replace_traits" { continue }
         if record_rule(mut cat, mut writers, r, id, field) is .Some(err) { return .Some(err) }
-        if field == "template" { continue }
+        if field == "template" || field == "parts" { continue }
         if field == "name" {
             let name = entry.value.as_str() ?? "".clone()
             if name.is_empty() || !content.is_safe_mcnt_text(name, 96u64) { return .Some("invalid equipment name") }
@@ -314,8 +332,6 @@ priv fn apply_equipment_rule(mut cat: TcCatalog, items: Map<u64, str>, mut write
         } else if field == "unbreakable_requirements" {
             let .Some(flag) = entry.value.as_bool() else { return .Some("expected boolean unbreakable_requirements") }
             cat.tools[ti].unbreakable_requirements = flag
-        } else if field == "parts" {
-            if read_tool_parts(mut cat, ti, entry.value) is .Some(err) { return .Some(err) }
         } else if field == "traits" {
             let traits = if replace { [empty_mod_entry(); 4] } else { cat.tools[ti].traits }
             let count = if replace { 0u64 } else { cat.tools[ti].trait_count.to_u64() }
@@ -351,6 +367,9 @@ priv fn apply_equipment_rule(mut cat: TcCatalog, items: Map<u64, str>, mut write
         } else if !set_equipment_stat(mut cat.tools[ti], field, entry.value) {
             return .Some("unknown or out-of-range equipment field ${field}")
         }
+    }
+    if cat.tools[ti].part_count > 0u8 && cat.tools[ti].primary_part >= cat.tools[ti].part_count {
+        return .Some("primary slot is outside the equipment layout")
     }
     if cat.tools[ti].part_count > 3u8 && (cat.tools[ti].flags & 1u32) == 0u32 {
         return .Some("large equipment needs an anvil")
