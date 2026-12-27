@@ -5,6 +5,7 @@ namespace tinkersconstruct
 priv const DRAW_FAST: u8 = 1u8
 priv const DRAW_PORT: u8 = 2u8
 priv const DRAW_HIGH: u8 = 4u8
+priv const DRAW_PUNCH: u8 = 16u8
 priv const DRAW_XP: str = "tconstruct:draw_xp"
 
 // The high bit distinguishes a hand throw from every existing bow and
@@ -89,26 +90,33 @@ priv fn fast_projectile(v: marrow.Vec3d) -> bool {
     std.f64.is_finite(speed2) && speed2 > 0.4f64 * 0.4f64
 }
 
-priv fn record_draw(mut spec: marrow.ProjectileSpawnSpec, after: u32, pid: u32, ticks: u32, port: bool)
-    -> bool needs { marrow.WorldWrite } {
-    if after == 0u32 || (ticks == 0u32 && !port) || ticks > MAX_DRAW_BASE.to_u32() * 10u32 { return false }
+priv fn record_draw(mut spec: marrow.ProjectileSpawnSpec, after: u32, pid: u32, ticks: u32, port: bool, punch: u8)
+    -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    if after == 0u32 || after == META_INVALID || ticks > MAX_DRAW_BASE.to_u32() * 10u32 { return false }
+    let base = if punch > 0u8 { punched_weapon(after, punch) } else { after }
+    if ticks == 0u32 && !port {
+        if base == after { return false }
+        spec.weapon_meta_id = base
+        return true
+    }
     let data = [0u8; 6]
     wire.put_u32_le(mut data, 0u64, pid)
     data[4u64] = (ticks & 255u32).to_u8()
     if fast_projectile(spec.vel) { data[5u64] = DRAW_FAST }
     if port { data[5u64] |= DRAW_PORT }
     if ticks >= 256u32 { data[5u64] |= DRAW_HIGH }
-    let mid = draw_snapshot(after, data)
+    if base != after { data[5u64] |= DRAW_PUNCH }
+    let mid = draw_snapshot(base, data)
     if mid == 0u32 { return false }
     spec.weapon_meta_id = mid
     true
 }
 
-// Extend the original six-byte snapshot with one bit in its flags.
-// Draws up to 255 ticks retain their original wire representation.
+// Preserve the original six-byte format. The Punch bit distinguishes an
+// effect added to the arrow from one already present on the held weapon.
 priv fn read_draw(meta: u32, pid: u32, mut data: [u8; 6]) -> Option<u32> needs { marrow.WorldRead } {
     if marrow.WorldRead.component_read(meta, component.component_key_hash(DRAW_XP), mut data) != 6i64
-        || wire.get_u32_le(data, 0u64) != pid || data[5u64] > (DRAW_FAST | DRAW_PORT | DRAW_HIGH) { return .None }
+        || wire.get_u32_le(data, 0u64) != pid || (data[5u64] & ~(DRAW_FAST | DRAW_PORT | DRAW_HIGH | DRAW_PUNCH)) != 0u8 { return .None }
     let ticks = data[4u64].to_u32() + (if (data[5u64] & DRAW_HIGH) != 0u8 { 256u32 } else { 0u32 })
     if ticks > MAX_DRAW_BASE.to_u32() * 10u32 || (ticks == 0u32 && (data[5u64] & DRAW_PORT) == 0u8) { return .None }
     .Some(ticks)
@@ -139,6 +147,11 @@ priv fn award_draw(mut st: TcLiveState, pid: u32, hit: WeaponImpact, damage: f32
     let data = [0u8; 6]
     let .Some(ticks) = read_draw(hit.held.meta_id, pid, mut data) else { return }
     if ticks == 0u32 { return }
+    let punch = 0u8
+    if (data[5u64] & DRAW_PUNCH) != 0u8 {
+        punch = native_punch(hit.held.meta_id) ?? 0u8
+        if punch == 0u8 { return }
+    }
     let .Some(actor) = marrow.WorldRead.player_vitals(pid) else { return }
     if actor.game_mode == marrow.GAME_MODE_CREATIVE || actor.game_mode == marrow.GAME_MODE_SPECTATOR { return }
     let fast = (data[5u64] & DRAW_FAST) != 0u8
@@ -154,7 +167,13 @@ priv fn award_draw(mut st: TcLiveState, pid: u32, hit: WeaponImpact, damage: f32
         i += 1u16
         let raw = marrow.WorldRead.player_slot_get(pid, at)
         if raw.key.bits != hit.held.item_hash || raw.amount != 1i64 || raw.aux_val >= META_INVALID.to_u64() { continue }
-        if !same_draw(hit.held.meta_id, draw_snapshot(raw.aux_val.to_u32(), data)) { continue }
+        let base = raw.aux_val.to_u32()
+        if punch > 0u8 {
+            let projected = punched_weapon(base, punch)
+            if projected == base { continue }
+            base = projected
+        }
+        if !same_draw(hit.held.meta_id, draw_snapshot(base, data)) { continue }
         if !found.is_empty() { return }
         found = sh_to_stack(st.cat, raw)
         slot = at

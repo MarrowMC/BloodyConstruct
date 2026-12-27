@@ -151,6 +151,98 @@ test "Flight modifiers apply Punch once after hurt using the arrow direction and
     }
 }
 
+test "Flight modifiers give tagged arrows one native Punch while the original launcher earns its own XP" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    marrow.sim_add_named_tag(sim, marrow.TAG_KIND_ENTITY_TYPE, "minecraft:arrows", [tc_hash("arrow")])
+    let pos = marrow.Vec3d { x: 8.5, y: 64.0, z: 7.0 }
+    let target = marrow.sim_add_entity(sim, "minecraft:cow", 0i32, pos, 0.5f32, 1.8f32, 20.0f32)
+    let arrow = marrow.sim_add_entity(sim, "tconstruct:arrow", 0i32, pos, 0.2f32, 0.2f32, 1.0f32)
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        marrow.Save.cfg_set("tinkersconstruct.damage_xp", "true")
+        on_init()
+        on_world_load()
+        defer reset_live_state()
+        let cat = TcCatalog.build()
+        let ev = armed_use(sim, cat, "shortbow")
+        let .Some(ti) = cat.tool_by_hash.lookup(ev.item_hash) else { assert false; return }
+        let td = ToolData.default_for(cat, ti)
+        assert tool_add_mod(mut td, cat.m_punch, 2u8)
+        ev.meta_id = intern_tool_meta(cat, ti, td)
+        let bow = TcStack.new(ev.item_hash, ev.meta_id, 1u16, 1i32)
+        let stock = launch_supply(cat, "arrow", 2i32)
+        assert marrow.WorldWrite.set_player_slot(1u32, 0u16, stack_to_sh(bow))
+        assert marrow.WorldWrite.set_player_slot(1u32, 2u16, stack_to_sh(stock))
+        assert release_bow(sim, ev, 40u32)
+        let spec = std.sync.Shared.with_mutex<marrow.SimState, marrow.ProjectileSpawnSpec>(sim,
+            |mut host: marrow.SimState| -> marrow.ProjectileSpawnSpec { host.entity_combat.projectiles[0u64].spec })
+        let flags = [0u8; 6]
+        let .Some(ticks) = read_draw(spec.weapon_meta_id, 1u32, mut flags) else { assert false; return }
+        assert (flags[5u64] & DRAW_PUNCH) != 0u8
+        assert native_punch(spec.weapon_meta_id) == .Some(2u8)
+        assert native_punch(spec.meta_id) == .Some(0u8)
+        assert native_punch(ev.meta_id) == .Some(0u8)
+        let hit = shot_hit(spec, target, pos)
+        hit.projectile = arrow
+        assert marrow.WorldWrite.entity_set_velocity(arrow, 1.0f32, 0.0f32, 0.0f32)
+        on_projectile_event(hit)
+        on_living_damaged(shot_damage(hit))
+        hit.kind = marrow.PROJ_EV_POST_HURT
+        on_projectile_event(hit)
+        let result = marrow.WorldRead.player_slot_get(1u32, 0u16)
+        let earned = read_tool_meta(cat, ti, result.aux_val.to_u32())
+        assert earned.xp == (ticks + 3u32) / 4u32 && earned.damage == 1i32
+        assert native_punch(result.aux_val.to_u32()) == .Some(0u8)
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut host: marrow.SimState| {
+            assert host.ei.knockbacks.is_empty()
+        })
+    }
+}
+
+test "Flight modifiers preserve original enchantments and keep Drawback's pull when Punch ranks match" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    let pos = marrow.Vec3d { x: 8.5, y: 64.0, z: 7.0 }
+    let target = marrow.sim_add_entity(sim, "minecraft:cow", 0i32, pos, 0.5f32, 1.8f32, 20.0f32)
+    let arrow = marrow.sim_add_entity(sim, "tconstruct:arrow", 0i32, pos, 0.2f32, 0.2f32, 1.0f32)
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        on_init()
+        defer reset_live_state()
+        let cat = TcCatalog.build()
+        let .Some(ti) = cat.tool_by_hash.lookup(tc_hash("shortbow")) else { assert false; return }
+        let .Some(ai) = cat.tool_by_hash.lookup(tc_hash("arrow")) else { assert false; return }
+        let .Some(earth) = cat.material_index("earthslime") else { assert false; return }
+        let td = ToolData.default_for(cat, ti)
+        assert tool_add_mod(mut td, cat.m_punch, 1u8)
+        let ammo = ToolData.default_for(cat, ai)
+        ammo.mats[0u64] = earth
+        let spec = conditioned_arrow(cat, ti, td, ai, ammo)
+        let hit = shot_hit(spec, target, pos)
+        hit.projectile = arrow
+        hit.kind = marrow.PROJ_EV_POST_HURT
+        assert marrow.WorldWrite.entity_set_velocity(arrow, 1.0f32, 0.0f32, 0.0f32)
+        on_projectile_event(hit)
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut host: marrow.SimState| {
+            assert host.ei.knockbacks.len() == 1u64
+            assert host.ei.knockbacks[0u64] == (target.bits, 0.8f32, 1.0f64, 0.0f64)
+        })
+        let old = [component.EnchantmentEntry { id: .Named("minecraft:looting".clone()), level: 2i32 }]
+        let patch = component.ComponentPatch.new()
+        let payload = component.encode_enchantments_payload(old)
+        patch.set_key(component.KEY_ENCHANTMENTS, payload.view_of())
+        let merged = component.encode_patch(patch)
+        let base = marrow.WorldWrite.component_merge(spec.weapon_meta_id, merged.view_of())
+        assert record_draw(mut spec, base, 1u32, 0u32, false, 1u8)
+        let .Some((entries, rank)) = arrow_enchantments(spec.weapon_meta_id) else { assert false; return }
+        assert entries.len() == 2u64 && rank == 1u8 && native_punch(base) == .Some(0u8)
+        assert punched_weapon(spec.weapon_meta_id, 3u8) == spec.weapon_meta_id
+    }
+}
+
 test "Flight modifiers persist the bounce budget, damp tangents and channel only on a final open hit" {
     let sim = marrow.sim_new()
     defer marrow.sim_close(move sim)

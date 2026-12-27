@@ -1,5 +1,44 @@
 namespace tinkersconstruct
 
+// AbstractArrow reads Punch from the launcher it copied at spawn. Leave
+// the original tool, ammunition and all unrelated enchantments intact.
+priv fn arrow_enchantments(meta: u32) -> Option<(Vec<component.EnchantmentEntry>, u8)> needs { marrow.WorldRead } {
+    let raw = [0u8; 4096]
+    let n = marrow.WorldRead.component_read(meta, component.component_key_hash(component.KEY_ENCHANTMENTS), mut raw)
+    if n == -1i64 { return .Some((Vec.new<component.EnchantmentEntry>(), 0u8)) }
+    if n < 4i64 || n > raw.len().to_i64() { return .None }
+    let entries = component.decode_enchantments_payload(raw[0u64..n.to_u64()])?
+    let rank = 0u8
+    for entry in entries.view_of() {
+        let .Named(name) = entry.id else { return .None }
+        if name == "minecraft:punch" {
+            if rank != 0u8 || entry.level <= 0i32 || entry.level > 255i32 { return .None }
+            rank = entry.level.to_u8()
+        }
+    }
+    .Some((move entries, rank))
+}
+
+priv fn native_punch(meta: u32) -> Option<u8> needs { marrow.WorldRead } {
+    let (_, rank) = arrow_enchantments(meta)?
+    .Some(rank)
+}
+
+priv fn punched_weapon(meta: u32, rank: u8) -> u32 needs { marrow.WorldRead, marrow.WorldWrite } {
+    let .Some((original, present)) = arrow_enchantments(meta) else { return meta }
+    if present > 0u8 || rank == 0u8 { return meta }
+    let entries = move original
+    entries.push(component.EnchantmentEntry { id: .Named("minecraft:punch".clone()), level: rank.to_i32() })
+    let payload = component.encode_enchantments_payload(entries.view_of())
+    if payload.is_empty() { return meta }
+    let patch = component.ComponentPatch.new()
+    patch.set_key(component.KEY_ENCHANTMENTS, payload.view_of())
+    let raw = component.encode_patch(patch)
+    if raw.is_empty() { return meta }
+    let merged = marrow.WorldWrite.component_merge(meta, raw.view_of())
+    if merged == 0u32 || merged == META_INVALID { meta } else { merged }
+}
+
 // Ammo applies its launch properties first. The launcher's Arrow Pierce
 // sets a level, never an additional pass through the same targets.
 @budget(max_heap_allocs: 0)
@@ -14,6 +53,7 @@ priv fn flight_modifiers(cat: TcCatalog, ti: u16, td: ToolData, mut spec: marrow
         let id = entry.mod_idx
         if id.to_u64() >= cat.modifiers.len() { continue }
         if id == cat.m_impaling { pierce += entry.level.to_u16() }
+        else if id == cat.m_punch { effects.punch = melee_rank(effects.punch, entry.level) }
         // Native arrows restore the target's burn on refusal. Typed damage
         // cannot, so those shots apply fire only after confirmed damage.
         else if id == cat.m_fiery && entry.level > 0u8 && spec.damage_type_hash == 0u64 {
@@ -117,7 +157,6 @@ priv fn collect_contact(cat: TcCatalog, item: u64, meta: u32, block: bool,
     // Read enabled traits once per component. The launcher replaces the
     // ammunition's Punch level. Drawback and bounce ranks accumulate.
     let bounce = find_mod_or_none(cat.mod_by_hash, "bounce")
-    let punch = find_mod_or_none(cat.mod_by_hash, "punch")
     let channel = find_mod_or_none(cat.mod_by_hash, "channeling")
     let push = 0u16
     let cursor = trait_cursor()
@@ -142,7 +181,7 @@ priv fn collect_contact(cat: TcCatalog, item: u64, meta: u32, block: bool,
         } else if block {
             if has_fins(cat.modifiers[id.to_u64()].id, ammo) { effects.burst.fins = true }
             else if id == bounce { effects.bounce = std.num.min(255u16, effects.bounce.to_u16() + entry.level.to_u16()).to_u8() }
-        } else if id == punch { push += entry.level.to_u16() }
+        } else if id == cat.m_punch { push += entry.level.to_u16() }
         else if id == cat.m_drawback { effects.drawback += entry.level.to_u16() }
         else if id == cat.m_lacerating { effects.bleeding += entry.level.to_u16() }
         else if id == cat.m_enderference { effects.enderference = true }
@@ -212,20 +251,22 @@ priv fn projectile_contact(mut st: TcLiveState, ev: marrow.ProjectileEvent) need
         marrow.Core.cancel_event()
         return
     }
-    let push = effects.punch.to_i32() - effects.drawback.to_i32()
+    // Tagged arrows already received the launcher's Punch. Old shots and
+    // untagged carriers use Marrow's ordinary knockback callback instead.
+    let punch = effects.punch
+    if punch > 0u8 && st.cat.arrow_types.contains(ev.entity_type_hash)
+        && native_punch(ev.weapon_meta_id) != .Some(0u8) { punch = 0u8 }
+    let push = 0.6f32 * (punch.to_f32() - effects.drawback.to_f32()) - (if effects.drawback > 0u16 { 0.8f32 } else { 0.0f32 })
     let star = ev.entity_type_hash == tc_hash("thrown_shuriken")
     let legacy = star && !block && plain_shuriken(ev.item_hash)
-    if (push != 0i32 || legacy) && marrow.WorldRead.entity_get(ev.projectile) is .Some(arrow) {
+    if (push != 0.0f32 || legacy) && marrow.WorldRead.entity_get(ev.projectile) is .Some(arrow) {
         let v = arrow.vel
         if v.x * v.x + v.z * v.z > 0.00000001f64 {
             if legacy {
                 let force = if ev.item_hash == tc_hash("flint_shuriken") { 0.6f32 } else { 0.4f32 }
                 let _ = tool_knockback(st, ev.target, force, -v.x, -v.z)
-            } else if push < 0i32 {
-                let _ = tool_knockback(st, ev.target, 0.8f32 - 0.6f32 * push.to_f32(), v.x, v.z)
-            } else {
-                let _ = tool_knockback(st, ev.target, 0.6f32 * push.to_f32(), -v.x, -v.z)
-            }
+            } else if push < 0.0f32 { let _ = tool_knockback(st, ev.target, -push, v.x, v.z) }
+            else { let _ = tool_knockback(st, ev.target, push, -v.x, -v.z) }
         }
     }
     if !block {
