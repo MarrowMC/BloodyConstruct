@@ -3,7 +3,7 @@ namespace tinkersconstruct
 // The stack owns the inventory. Child component handles are valid only for
 // this interaction and must never enter a player record or a screen cache.
 @derive(Copy, Eq)
-priv enum StorageKind { Bag, Sleeves, Bow, Crossbow, Helmet, Sliver }
+priv enum StorageKind { Bag, Sleeves, Bow, Crossbow, Helmet, Sliver, PotionBelt }
 
 // Both compartments have stable addresses. Adding a rank must never
 // change a reserve arrow into a priority shot or a map into a display.
@@ -25,17 +25,17 @@ priv const SMELTING_START: u64 = STRAP_START + 5u64
 // can provide 36 + 9 + 9 + 3 pockets in addition to five straps.
 priv const EXTRA_POCKETS: u64 = SMELTING_START + 8u64
 priv const MAX_POCKETS: u64 = 57u64
-priv const GEAR_ROWS: u64 = MAX_POCKETS + 5u64
+priv const GEAR_ROWS: u64 = MAX_POCKETS + 5u64 + POTION_CELLS
 
 @budget(max_heap_allocs: 0)
-priv fn empty_gear_rows() -> [marrow.ContainerSlot; 62] {
-    [marrow.container_slot_empty(); 62]
+priv fn empty_gear_rows() -> [marrow.ContainerSlot; 69] {
+    [marrow.container_slot_empty(); 69]
 }
 
 @budget(max_heap_allocs: 0)
 priv fn reserve_start(layout: StorageLayout) -> u64 {
     if layout.kind == .Sleeves { return SACK_START }
-    if layout.kind == .Bag { STRAP_START } else { BULK_START }
+    if layout.kind == .Bag || layout.kind == .PotionBelt { STRAP_START } else { BULK_START }
 }
 
 @budget(max_heap_allocs: 0)
@@ -54,13 +54,16 @@ priv fn empty_knapsack(cat: TcCatalog, item: TcStack) -> bool needs { marrow.Wor
 @budget(max_heap_allocs: 0)
 priv fn StorageLayout.slot(layout: StorageLayout, index: u64) -> u64 {
     if index >= layout.main { return reserve_start(layout) + index - layout.main }
+    if layout.kind == .PotionBelt && index >= pocket_count(layout) { return POTION_START + index - pocket_count(layout) }
     if index >= STRAP_START { EXTRA_POCKETS + index - STRAP_START } else { index }
 }
 
 @budget(max_heap_allocs: 0)
 priv fn storage_primary(layout: StorageLayout, slot: u64) -> bool {
-    if slot < STRAP_START { return slot < layout.main }
-    slot >= EXTRA_POCKETS && slot - EXTRA_POCKETS + STRAP_START < layout.main
+    if slot >= POTION_START { return layout.kind == .PotionBelt && slot < POTION_START + POTION_CELLS }
+    let pockets = pocket_count(layout)
+    if slot < STRAP_START { return slot < pockets }
+    slot >= EXTRA_POCKETS && slot - EXTRA_POCKETS + STRAP_START < pockets
 }
 
 // The reserve is the final queue in storage_open, even when the last
@@ -147,6 +150,10 @@ priv fn leg_storage(cat: TcCatalog, ti: u16, td: ToolData) -> StorageLayout {
     if shulker > 0u64 { slots += 3u64 * (1u64 + shulker) }
     if reverted && cat.tools[ti.to_u64()].behavior == "slime_leggings" { slots += 3u64 }
     let layout = bag_layout(std.num.min(MAX_POCKETS, slots))
+    if tool_applied_level(td, find_mod_or_none(cat.mod_by_hash, "potion_belt")) > 0u8 {
+        layout.kind = .PotionBelt
+        layout.main += POTION_CELLS
+    }
     layout.reserve = std.num.min(5u64, straps)
     layout
 }
@@ -157,7 +164,9 @@ priv fn retained_storage(cat: TcCatalog, ti: u16, before: ToolData, after: ToolD
     if before.source_meta == 0u32 { return true }
     let old = gear_storage(cat, ti, before)
     let next = gear_storage(cat, ti, after)
-    if next.main >= old.main && next.reserve >= old.reserve && next.smelting >= old.smelting { return true }
+    let keeps_belt = old.kind != .PotionBelt || next.kind == .PotionBelt
+    if keeps_belt && pocket_count(next) >= pocket_count(old)
+        && next.reserve >= old.reserve && next.smelting >= old.smelting { return true }
     let rows = empty_gear_rows()
     storage_read(before.source_meta, next, mut rows).is_some()
 }
@@ -203,8 +212,8 @@ priv fn storage_read(meta: u32, layout: StorageLayout, mut rows: [marrow.Contain
 priv fn storage_open(meta: u32, layout: StorageLayout, mut rows: [marrow.ContainerSlot], mut oven: [marrow.ContainerSlot; 8])
     -> Option<u64> needs { marrow.WorldRead } {
     oven = [marrow.container_slot_empty(); 8]
-    if layout.smelting == 0u8 && layout.main <= STRAP_START { return storage_rows(meta, layout, mut rows) }
-    let all = [marrow.container_slot_empty(); 70]
+    if layout.smelting == 0u8 && layout.main <= STRAP_START && layout.kind != .PotionBelt { return storage_rows(meta, layout, mut rows) }
+    let all = [marrow.container_slot_empty(); 98]
     let n = storage_rows(meta, layout, mut all)?
     let count = 0u64
     let reserve = 0u64
@@ -214,6 +223,8 @@ priv fn storage_open(meta: u32, layout: StorageLayout, mut rows: [marrow.Contain
         let slot = row.slot.to_u64()
         if slot >= SMELTING_START && slot < EXTRA_POCKETS {
             oven[slot - SMELTING_START] = row
+        } else if slot >= POTION_START {
+            count = read_bottle(mut rows, count, row)?
         } else if storage_primary(layout, slot) {
             if count == rows.len() { return .None }
             rows[count] = row
@@ -235,8 +246,9 @@ priv fn storage_rows(meta: u32, layout: StorageLayout, mut rows: [marrow.Contain
     let .Some(info) = marrow.WorldRead.item_container_info(meta) else { return .None }
     let foreign = marrow.CONTAINER_INFO_HAS_BUNDLE | marrow.CONTAINER_INFO_HAS_LOOT_TABLE
         | marrow.CONTAINER_INFO_HAS_BLOCK_ENTITY_DATA | marrow.CONTAINER_INFO_TRUNCATED
+    let extra = if layout.kind == .PotionBelt { POTION_CELLS * (BOTTLES_PER_CELL - 1u64) } else { 0u64 }
     if (info.flags & foreign) != 0u32 || info.slot_count.to_u64() > rows.len()
-        || info.non_empty_count.to_u64() > layout.main + layout.reserve + layout.smelting.to_u64() * 2u64
+        || info.non_empty_count.to_u64() > layout.main + layout.reserve + layout.smelting.to_u64() * 2u64 + extra
         || info.non_empty_count > info.slot_count { return .None }
     if (info.flags & marrow.CONTAINER_INFO_HAS_CONTAINER) == 0u32 {
         if info.slot_count != 0u32 { return .None }
@@ -255,6 +267,9 @@ priv fn storage_rows(meta: u32, layout: StorageLayout, mut rows: [marrow.Contain
         let slot = row.slot.to_u64()
         if slot >= SMELTING_START && slot < EXTRA_POCKETS {
             if (slot - SMELTING_START) % 4u64 >= layout.smelting.to_u64() { return .None }
+        } else if slot >= POTION_START {
+            if layout.kind != .PotionBelt || slot >= POTION_START + POTION_CELLS * BOTTLES_PER_CELL
+                || row.count != 1u32 || !belt_potion(row.item_hash) { return .None }
         } else if !layout.contains(slot) { return .None }
         else if layout.kind == .Helmet && (row.count != 1u32
             || row.slot.to_u64() >= reserve_start(layout) && (row.item_hash != full_hash("minecraft:filled_map") || row.meta_id == 0u32)) { return .None }
@@ -265,26 +280,38 @@ priv fn storage_rows(meta: u32, layout: StorageLayout, mut rows: [marrow.Contain
 
 priv fn storage_write(after: u32, rows: [marrow.ContainerSlot], oven: [marrow.ContainerSlot; 8]) -> u32 needs { marrow.WorldWrite } {
     if rows.len() > GEAR_ROWS { return META_INVALID }
-    let all = [marrow.container_slot_empty(); 70]
-    let n = rows.len()
+    let all = [marrow.container_slot_empty(); 98]
+    let n = 0u64
+    for row in rows {
+        if row.slot.to_u64() >= POTION_START {
+            let .Some(end) = write_bottles(mut all, n, row) else { return META_INVALID }
+            n = end
+        } else {
+            if n == all.len() { return META_INVALID }
+            all[n] = row
+            n += 1u64
+        }
+    }
     let i = 0u64
     while i < oven.len() {
         if oven[i].count > 0u32 {
+            if n == all.len() { return META_INVALID }
             all[n] = oven[i]
             all[n].slot = (SMELTING_START + i).to_u16()
             n += 1u64
         }
         i += 1u64
     }
-    if n == rows.len() { return marrow.WorldWrite.component_set_container(after, rows) }
-    i = 0u64
-    while i < rows.len() { all[i] = rows[i]; i += 1u64 }
     marrow.WorldWrite.component_set_container(after, all[0u64..n])
 }
 
-priv fn spend_stored(after: u32, mut rows: [marrow.ContainerSlot], n: u64, index: u64, oven: [marrow.ContainerSlot; 8]) -> u32 needs { marrow.WorldWrite } {
+// A use always consumes one. Inventory transfers take a whole stack,
+// except for the belt which dispenses one native potion at a time.
+priv fn take_stored(mut rows: [marrow.ContainerSlot], n: u64, index: u64, one: bool) -> (marrow.ContainerSlot, u64) {
     let i = index
-    rows[i].count -= 1u32
+    let out = rows[i]
+    if one || out.slot.to_u64() >= POTION_START { out.count = 1u32 }
+    rows[i].count -= out.count
     let len = n
     if rows[i].count == 0u32 {
         len -= 1u64
@@ -293,6 +320,11 @@ priv fn spend_stored(after: u32, mut rows: [marrow.ContainerSlot], n: u64, index
             i += 1u64
         }
     }
+    (out, len)
+}
+
+priv fn spend_stored(after: u32, mut rows: [marrow.ContainerSlot], n: u64, index: u64, oven: [marrow.ContainerSlot; 8]) -> u32 needs { marrow.WorldWrite } {
+    let (_, len) = take_stored(mut rows, n, index, true)
     storage_write(after, rows[0u64..len], oven)
 }
 
@@ -368,11 +400,12 @@ priv fn storage_exchange(cat: TcCatalog, c: marrow.ItemStackClickContext, layout
     let len = n
     if c.other_count == 0u32 {
         if n == 0u64 { return false }
-        len -= 1u64
-        out = rows[len]
+        let (taken, remaining) = take_stored(mut rows, n, n - 1u64, false)
+        len = remaining
+        out = taken
         if !storage_fits(c, out.count) { return false }
     } else {
-        if n == capacity || !storage_accepts(c.self_item_hash, c.other_item_hash, c.other_meta_id, c.other_count) { return false }
+        if !storage_accepts(c.self_item_hash, c.other_item_hash, c.other_meta_id, c.other_count) { return false }
         if layout.kind == .Sliver && (c.other_count > 32u32 || slime_shot(c.other_item_hash).is_none()) { return false }
         let quiver = layout.kind == .Bow || layout.kind == .Crossbow
         if quiver && arrow_entity(cat, c.other_item_hash, layout.kind == .Crossbow, true) == 0u64
@@ -391,12 +424,24 @@ priv fn storage_exchange(cat: TcCatalog, c: marrow.ItemStackClickContext, layout
                 index = layout.main
             } else { end = layout.main }
         }
-        let .Some(free) = storage_space(layout, rows[0u64..n], index, end) else { return false }
-        rows[n].slot = free
-        rows[n].item_hash = c.other_item_hash
-        rows[n].meta_id = c.other_meta_id
-        rows[n].count = c.other_count
-        len += 1u64
+        let child = marrow.container_slot_empty()
+        child.item_hash = c.other_item_hash
+        child.meta_id = c.other_meta_id
+        child.count = c.other_count
+        if layout.kind == .PotionBelt && store_bottles(layout, mut rows, n, child) is .Some(total) {
+            len = total
+        } else {
+            if n == capacity { return false }
+            if layout.kind == .PotionBelt { end = pocket_count(layout) }
+            let space = storage_space(layout, rows[0u64..n], index, end)
+            if layout.kind == .PotionBelt && space.is_none() {
+                space = storage_space(layout, rows[0u64..n], layout.main, capacity)
+            }
+            let .Some(free) = space else { return false }
+            rows[n] = child
+            rows[n].slot = free
+            len += 1u64
+        }
     }
 
     // Building a component only interns a candidate. The host installs the
@@ -452,6 +497,9 @@ priv fn storage_tooltip(ctx: marrow.TooltipContext, layout: StorageLayout) needs
     if capacity == 0u64 { return }
     if layout.kind == .Sliver {
         let _ = marrow.Ui.tooltip_add_line("modifier.tconstruct.sliver.controls", 0x9DCBE3FFu32, marrow.TOOLTIP_STYLE_TRANSLATABLE)
+    }
+    if layout.kind == .PotionBelt {
+        let _ = marrow.Ui.tooltip_add_line("modifier.tconstruct.potion_belt.controls", 0x9DCBE3FFu32, marrow.TOOLTIP_STYLE_TRANSLATABLE)
     }
     if layout.kind == .Sleeves && layout.reserve > 0u64 && layout.main > 0u64 {
         let _ = marrow.Ui.tooltip_add_line("modifier.tconstruct.travel_sack.controls", 0x9DCBE3FFu32, marrow.TOOLTIP_STYLE_TRANSLATABLE)
