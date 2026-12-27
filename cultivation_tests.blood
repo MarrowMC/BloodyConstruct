@@ -38,6 +38,137 @@ priv fn field_fixture(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>) {
     marrow.sim_set_block_plant_info(sim, 703u32, .Some(crop))
 }
 
+priv fn berry_fixture(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>) {
+    field_fixture(sim)
+    let names = ["minecraft:sweet_berry_bush[age=2]", "minecraft:sweet_berry_bush[age=1]",
+        "minecraft:cave_vines[age=12,berries=true]", "minecraft:cave_vines_plant[berries=true]",
+        "minecraft:cave_vines[age=0,berries=false]", "minecraft:sweet_berry_bush[age=3]"]
+    let boxes: [f32; 0] = []
+    let i = 0u64
+    while i < names.len() {
+        marrow.sim_register_block_state(sim, 740u32 + i.to_u32(), names[i], true, 0u32, 0.2f32, boxes)
+        i += 1u64
+    }
+    let berries = [full_hash("minecraft:sweet_berry_bush"), full_hash("minecraft:cave_vines"),
+        full_hash("minecraft:cave_vines_plant"), full_hash("minecraft:stone")]
+    marrow.sim_add_named_tag(sim, marrow.TAG_KIND_BLOCK, "tconstruct:harvestable", berries)
+    marrow.sim_add_named_tag(sim, marrow.TAG_KIND_BLOCK, "tconstruct:harvestable/interact", berries)
+}
+
+priv fn berry_click(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, tool: u64, state: u32) {
+    let ev = marrow.event_context_empty()
+    ev.player_id = 1u32
+    ev.item_hash = tool
+    ev.x = 8i32
+    ev.y = 64i32
+    ev.z = 8i32
+    ev.face = 3u8
+    ev.block_state_id = state
+    marrow.sim_set_event_cancelled(sim, false)
+    marrow.sim_set_event_context(sim, ev)
+}
+
+test "Cultivation picks berries through the native block action once per ready plant" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    berry_fixture(sim)
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        on_init()
+        on_world_load()
+        defer reset_live_state()
+        let cat = TcCatalog.build()
+        let ti = mining_equip(cat, "scythe", 0i32)
+        marrow.WorldWrite.set_block(0i32, 8i32, 64i32, 8i32, 740u32)
+        marrow.WorldWrite.set_block(0i32, 7i32, 64i32, 8i32, 742u32)
+        marrow.WorldWrite.set_block(0i32, 9i32, 64i32, 8i32, 743u32)
+        marrow.WorldWrite.set_block(0i32, 8i32, 64i32, 7i32, 744u32)
+        marrow.WorldWrite.set_block(0i32, 8i32, 64i32, 9i32, 741u32)
+        marrow.WorldWrite.set_block(0i32, 7i32, 64i32, 7i32, 745u32)
+        marrow.WorldWrite.set_block(0i32, 9i32, 64i32, 9i32, 600u32)
+        marrow.sim_set_player_may_interact(sim, 1u32, 0i32, 7i32, 64i32, 7i32, false)
+        berry_click(sim, tc_hash("scythe"), 740u32)
+        on_block_interact()
+        assert marrow.sim_event_cancelled(sim)
+        let picks = marrow.sim_player_used_blocks(sim)
+        assert picks.len() == 3u64 && picks[0u64].x == 8i32 && picks[0u64].face == 3u8
+        assert picks[1u64].x == 7i32 && picks[2u64].x == 9i32
+        assert marrow.sim_dropped_items_ex(sim).is_empty()
+        let held = marrow.WorldRead.player_slot_get(1u32, 0u16)
+        let td = read_tool_meta(cat, ti, held.aux_val.to_u32())
+        assert td.damage == 3i32 && td.xp == 1u32
+        // SimHost records the native action without ripening or resetting
+        // blocks. Even with a stale ripe mirror, the deferred click must stop.
+        berry_click(sim, 0u64, 740u32)
+        on_block_interact()
+        assert marrow.sim_player_used_blocks(sim).len() == 3u64
+        assert marrow.WorldRead.player_slot_get(1u32, 0u16).aux_val == held.aux_val
+    }
+}
+
+test "Cultivation restores a refused berry pick and never calls the host after a failed debit" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    berry_fixture(sim)
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        on_init()
+        on_world_load()
+        defer reset_live_state()
+        let cat = TcCatalog.build()
+        let ti = mining_equip(cat, "kama", 0i32)
+        let original = marrow.WorldRead.player_slot_get(1u32, 0u16)
+        marrow.WorldWrite.set_block(0i32, 8i32, 64i32, 8i32, 745u32)
+        berry_click(sim, tc_hash("kama"), 745u32)
+        marrow.sim_set_faults(sim, marrow.SimFaultConfig.fail_next(marrow.SIM_FAULT_SET_PLAYER_SLOT, 1u16))
+        on_block_interact()
+        assert marrow.sim_event_cancelled(sim) && marrow.sim_player_used_blocks(sim).is_empty()
+        assert marrow.WorldRead.player_slot_get(1u32, 0u16).aux_val == original.aux_val
+        marrow.sim_set_player_use_block_result(sim, 0i32, 8i32, 64i32, 8i32, .Some(false))
+        berry_click(sim, tc_hash("kama"), 745u32)
+        on_block_interact()
+        let picks = marrow.sim_player_used_blocks(sim)
+        assert marrow.sim_event_cancelled(sim) && picks.len() == 1u64 && !picks[0u64].consumed
+        assert marrow.WorldRead.player_slot_get(1u32, 0u16).aux_val == original.aux_val
+        assert marrow.WorldRead.get_block(0i32, 8i32, 64i32, 8i32) == 745u32
+        marrow.sim_set_player_use_block_result(sim, 0i32, 8i32, 64i32, 8i32, .None)
+        on_block_interact()
+        assert marrow.sim_player_used_blocks(sim).len() == 2u64
+        let td = read_tool_meta(cat, ti, marrow.WorldRead.player_slot_get(1u32, 0u16).aux_val.to_u32())
+        assert td.damage == 1i32 && td.xp == 1u32
+    }
+}
+
+test "Cultivation sweeps from a growing crop only when a permitted neighbor can pay for the action" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    field_fixture(sim)
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        on_init()
+        on_world_load()
+        defer reset_live_state()
+        let cat = TcCatalog.build()
+        let ti = mining_equip(cat, "scythe", 0i32)
+        let original = marrow.WorldRead.player_slot_get(1u32, 0u16)
+        marrow.WorldWrite.set_block(0i32, 8i32, 64i32, 8i32, 701u32)
+        mine_event(sim, 701u32, 0u32)
+        on_block_interact()
+        assert !marrow.sim_event_cancelled(sim)
+        marrow.WorldWrite.set_block(0i32, 9i32, 64i32, 8i32, 702u32)
+        marrow.sim_set_player_may_interact(sim, 1u32, 0i32, 8i32, 64i32, 8i32, false)
+        on_block_interact()
+        assert marrow.WorldRead.player_slot_get(1u32, 0u16).aux_val == original.aux_val
+        assert marrow.WorldRead.get_block(0i32, 9i32, 64i32, 8i32) == 702u32
+        marrow.sim_set_player_may_interact(sim, 1u32, 0i32, 8i32, 64i32, 8i32, true)
+        on_block_interact()
+        assert marrow.WorldRead.get_block(0i32, 8i32, 64i32, 8i32) == 701u32
+        assert marrow.WorldRead.get_block(0i32, 9i32, 64i32, 8i32) == 703u32
+        let td = read_tool_meta(cat, ti, marrow.WorldRead.player_slot_get(1u32, 0u16).aux_val.to_u32())
+        assert td.damage == 1i32 && td.xp == 1u32
+    }
+}
+
 test "Cultivation replants a provider crop once, keeps one seed and charges the kama once" {
     let sim = marrow.sim_new()
     defer marrow.sim_close(move sim)
@@ -283,6 +414,28 @@ test "Stripping stops a broad axe at protected bark and charges the trunk once f
         assert marrow.WorldRead.get_block(0i32, 8i32, 67i32, 8i32) == 720u32
         let td = read_tool_meta(cat, ti, marrow.WorldRead.player_slot_get(1u32, 0u16).aux_val.to_u32())
         assert td.xp == 1u32 && td.damage == 2i32
+    }
+}
+
+test "Stripping respects a Broad Axe with connected work disabled" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    field_tool_fixture(sim)
+    marrow.sim_push_data_resource(sim, marrow.DATA_DOMAIN_SERVER, "field:bloodyconstruct/equipment/axe.json",
+        "{\"id\":\"tconstruct:broad_axe\",\"tree_limit\":0}")
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        on_init()
+        on_world_load()
+        defer reset_live_state()
+        let cat = TcCatalog.build()
+        let _ = mining_equip(cat, "broad_axe", 0i32)
+        marrow.WorldWrite.set_block(0i32, 8i32, 64i32, 8i32, 720u32)
+        marrow.WorldWrite.set_block(0i32, 8i32, 65i32, 8i32, 720u32)
+        mine_event(sim, 720u32, 0u32)
+        on_block_interact()
+        assert marrow.WorldRead.get_block(0i32, 8i32, 64i32, 8i32) == 721u32
+        assert marrow.WorldRead.get_block(0i32, 8i32, 65i32, 8i32) == 720u32
     }
 }
 
