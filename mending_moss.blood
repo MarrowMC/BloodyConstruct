@@ -1,0 +1,154 @@
+namespace tinkersconstruct
+
+// The orb balance belongs to this piece, independently of tool leveling.
+// A depleted balance keeps its timestamp so a refill cannot skip the delay.
+priv const MENDING_KEY: str = "tconstruct:mending_xp"
+
+@derive(Copy, Eq)
+priv struct MendingCharge {
+    xp: u16
+    last: u64
+}
+
+priv fn mending_charge(meta: u32) -> Option<MendingCharge> needs { marrow.WorldRead } {
+    let raw = [0u8; 10]
+    let n = marrow.WorldRead.component_read(meta, component.component_key_hash(MENDING_KEY), mut raw)
+    if n == -1i64 { return .Some(MendingCharge { xp: 0u16, last: 0u64 }) }
+    if n != 10i64 { return .None }
+    let xp = wire.get_u16_le(raw, 0u64)
+    let last = wire.get_u64_le(raw, 2u64)
+    if xp > 900u16 || last > 0x7FFF_FFFF_FFFF_FFFFu64 { return .None }
+    .Some(MendingCharge { xp, last })
+}
+
+priv fn store_mending(meta: u32, charge: MendingCharge) -> u32 needs { marrow.WorldWrite } {
+    let raw = [0u8; 10]
+    wire.put_u16_le(mut raw, 0u64, charge.xp)
+    wire.put_u64_le(mut raw, 2u64, charge.last)
+    let patch = component.ComponentPatch.new()
+    patch.set_key(MENDING_KEY, raw)
+    marrow.WorldWrite.component_merge(meta, component.encode_patch(patch).view_of())
+}
+
+priv fn mending_capacity(cat: TcCatalog, ti: u16, td: ToolData) -> u16 {
+    let base = if cat.tools[ti.to_u64()].armor_slot == 0u8 { 100u16 } else { 30u16 }
+    match tool_mod_level(cat, ti, td, cat.m_moss) {
+        0u8 => 0u16,
+        1u8 => base,
+        2u8 => base * 3u16,
+        _ => base * 9u16,
+    }
+}
+
+priv fn mending_tooltip(cat: TcCatalog, ti: u16, td: ToolData) needs { marrow.WorldRead, marrow.Ui } {
+    let cap = mending_capacity(cat, ti, td)
+    if cap == 0u16 { return }
+    if mending_charge(td.source_meta) is .Some(charge) {
+        let _ = marrow.Ui.tooltip_add_line("Mending Moss XP ${charge.xp}/${cap}", 0x43AB32FFu32, 0u8)
+    }
+}
+
+pub fn on_xp_orb() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite } {
+    let .Some(ev) = marrow.WorldRead.xp_orb_event() else { return }
+    if ev.kind != marrow.XP_ORB_EV_PICKUP { return }
+    let .Some(lease) = hk_claim() else { return }
+    defer marrow.state_release<std.Box<TcLiveState>>(move lease)
+    let st = std.Box.view_of_mut<TcLiveState>(mut lease.value)
+    mend_from_orb(mut st[0u64], ev)
+}
+
+// Reborn's selected tool takes its share first. Armory then fills worn
+// pieces in vanilla order. Each accepted slot owns only its own debit.
+priv fn mend_from_orb(mut st: TcLiveState, ev: marrow.XpOrbEvent) needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite } {
+    let pid = ev.player_id
+    if !st.cat.mending_enabled || st.save_blocked || pid == 0u32 || ev.player_xp_delay != 0i32
+        || (ev.flags & marrow.XP_ORB_FLAG_PLAYER_ALIVE) == 0u32
+        || (ev.flags & (marrow.XP_ORB_FLAG_PLAYER_SPECTATOR | marrow.XP_ORB_FLAG_HAS_ENTITY_DATA)) != 0u32
+        || ev.orb_value <= 0i32 || ev.orb_count <= 0i32 || ev.orb_health <= 0i32 { return }
+    let .Some(v) = marrow.WorldRead.player_vitals(pid) else { return }
+    if v.health <= 0.0f32 || v.game_mode == marrow.GAME_MODE_SPECTATOR
+        || (v.flags & marrow.PLAYER_FLAG_DEAD) != 0u32 || ev.dim != marrow.WorldRead.player_dim(pid) { return }
+    let .Some(live) = marrow.WorldRead.xp_orb_get(ev.orb_id) else { return }
+    if live.value != ev.orb_value || live.count != ev.orb_count || live.age != ev.orb_age || live.health != ev.orb_health { return }
+    let hand = marrow.WorldRead.player_selected_slot(pid.to_u64())
+    if hand > 8u32 { return }
+    let remaining = live.value
+    for slot in [hand.to_u16(), 36u16, 37u16, 38u16, 39u16] {
+        let raw = marrow.WorldRead.player_slot_get(pid, slot)
+        if raw.amount != 1i64 || raw.aux_val == 0u64 || raw.aux_val >= META_INVALID.to_u64() { continue }
+        let .Some(ti) = st.cat.tool_by_hash.lookup(raw.key.bits) else { continue }
+        if !st.cat.tools[ti.to_u64()].repairs.mending { continue }
+        let armor = st.cat.tools[ti.to_u64()].armor_slot.to_u16()
+        if (slot <= 8u16 && armor != 0u16) || (slot > 8u16 && armor != 40u16 - slot) { continue }
+        let stack = sh_to_stack(st.cat, raw)
+        if !current_hand(st, pid, slot, stack) { continue }
+        let td = read_tool_meta(st.cat, ti, stack.meta_id)
+        if td.unreadable || tool_has_missing_ids(td) { continue }
+        let cap = mending_capacity(st.cat, ti, td)
+        if cap == 0u16 { continue }
+        let .Some(charge) = mending_charge(stack.meta_id) else { continue }
+        if charge.xp >= cap { continue }
+        let grant = std.num.min(remaining, (cap - charge.xp).to_i32())
+        // A merged orb has a single value shared by every charge. Only take
+        // a whole charge here. Vanilla can collect a partial fit normally.
+        let merged = live.count > 1i32
+        if merged && grant < remaining { return }
+        charge.xp += grant.to_u16()
+        let meta = store_mending(stack.meta_id, charge)
+        if meta == 0u32 || meta == META_INVALID || meta == stack.meta_id { return }
+        let mask = if merged { marrow.XP_ORB_SET_COUNT } else { marrow.XP_ORB_SET_VALUE }
+        if !marrow.WorldWrite.xp_orb_set(ev.orb_id, remaining - grant, live.count - 1i32, live.age, mask) { return }
+        if !commit_tool_edit(mut st, pid, slot, stack, meta) {
+            let _ = marrow.WorldWrite.xp_orb_set(ev.orb_id, remaining, live.count, live.age, mask)
+            return
+        }
+        if merged {
+            marrow.Core.cancel_event()
+            let _ = marrow.WorldWrite.player_take_entity(pid, ev.orb_id, 1i32)
+            let _ = marrow.WorldWrite.player_set_xp_delay(pid, 2i32)
+            return
+        }
+        remaining -= grant
+        if remaining == 0i32 { return }
+    }
+}
+
+// Carry only a mask and the nearest deadline between regular visits.
+// Each due piece checks its own world timestamp and exact slot revision.
+@derive(Copy)
+priv struct MendingQueue {
+    slots: u64
+    next: u64
+}
+
+priv fn empty_mending() -> MendingQueue {
+    MendingQueue { slots: 0u64, next: 0u64 }
+}
+
+priv fn mend_equipment(cat: TcCatalog, ti: u16, mut td: ToolData, pid: u32, rank: u8, bit: u64,
+    mut queue: MendingQueue, tick: u64) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    let .Some(charge) = mending_charge(td.source_meta) else { return false }
+    if charge.xp == 0u16 { return false }
+    let .Some(world) = marrow.WorldRead.world_info(marrow.WorldRead.player_dim(pid)) else { return false }
+    if world.game_time < 0i64 { return false }
+    let now = world.game_time.to_u64()
+    let delay = if cat.tools[ti.to_u64()].armor_slot == 0u8 { 151u64 } else { 601u64 }
+    let due = charge.last + delay
+    if due > now {
+        let next = tick + std.num.min(delay, due - now)
+        if queue.slots == 0u64 || next < queue.next { queue.next = next }
+        queue.slots |= bit
+        return false
+    }
+    let before = td.damage
+    if repair_tool(cat, ti, mut td, 2i32 + std.num.min(3u8, rank).to_i32()) == 0i32 { return false }
+    charge.xp -= 1u16
+    charge.last = now
+    let meta = store_mending(td.source_meta, charge)
+    if meta == 0u32 || meta == META_INVALID || meta == td.source_meta {
+        td.damage = before
+        return false
+    }
+    td.source_meta = meta
+    true
+}
