@@ -317,23 +317,30 @@ test "Sliver bounces once before the final magma explosion and expired shots dis
     mining_fixture(sim)
     marrow.sim_set_entity_data_mod_id(sim, "tconstruct")
     let pos = marrow.Vec3d { x: 8.5, y: 64.0, z: 7.0 }
-    let ball = marrow.sim_add_entity(sim, "tconstruct:slimeball", 0i32, pos, 0.2f32, 0.2f32, 1.0f32)
     provide { marrow.SimHost(sim) } {
         reset_live_state()
         on_init()
+        on_world_load()
         defer reset_live_state()
         let spec = marrow.projectile_spawn_spec_default()
         spec.entity_type_hash = tc_hash("slimeball")
         spec.item_hash = full_hash("minecraft:magma_cream")
         spec.owner_eid = marrow.player_entity(1u32).bits
-        let hit = shot_hit(spec, ball, pos)
+        let hit = shot_hit(spec, ai.ENTITY_NULL, pos)
         hit.kind = marrow.PROJ_EV_TICK
         hit.age_ticks = 2401u32
         on_projectile_event(hit)
         std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut host: marrow.SimState| {
             assert host.entity_combat.projectiles[0u64].discarded && host.entity_combat.explosions.is_empty()
         })
-        hit.projectile = ball
+        hit = live_shot(sim, spec, "slimeball", ai.ENTITY_NULL, pos)
+        let ball = hit.projectile
+        hit.damage = 2.0f32
+        hit.bx = 8i32
+        hit.by = 64i32
+        hit.bz = 7i32
+        hit.block_state_id = 611u32
+        marrow.WorldWrite.set_block(0i32, 8i32, 64i32, 7i32, 611u32)
         hit.kind = marrow.PROJ_EV_HIT_BLOCK
         hit.age_ticks = 3u32
         hit.face = 2u8
@@ -343,8 +350,78 @@ test "Sliver bounces once before the final magma explosion and expired shots dis
         assert marrow.sim_explosions(sim).is_empty()
         marrow.sim_set_event_cancelled(sim, false)
         on_projectile_event(hit)
-        let blasts = marrow.sim_explosions(sim)
-        assert !marrow.sim_event_cancelled(sim) && blasts.len() == 1u64
-        assert blasts[0u64].power == 2.0f32 && blasts[0u64].by.bits == spec.owner_eid
+        assert marrow.sim_event_cancelled(sim) && marrow.WorldRead.get_block(0i32, 8i32, 64i32, 7i32) == 0u32
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut host: marrow.SimState| {
+            assert host.entity_combat.projectiles[1u64].discarded
+            assert host.entity_combat.explosions.is_empty() && host.entity_combat.game_events.len() == 1u64
+            assert host.block_ops.loot_drops.len() == 1u64
+        })
+    }
+}
+
+test "Sliver magma spends denied impacts and scales the allowed explosion with flight speed" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    let pos = marrow.Vec3d { x: 8.5, y: 65.0, z: 7.5 }
+    let mob = burst_mob(sim, 8.5, 65.0, 7.5)
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        on_init()
+        on_world_load()
+        defer reset_live_state()
+        let spec = marrow.projectile_spawn_spec_default()
+        spec.entity_type_hash = tc_hash("slimeball")
+        spec.item_hash = full_hash("minecraft:magma_cream")
+        spec.owner_eid = marrow.player_entity(1u32).bits
+        marrow.WorldWrite.set_block(0i32, 8i32, 65i32, 7i32, 611u32)
+        for allowed in [false, true] {
+            let hit = live_shot(sim, spec, "slimeball", mob, pos)
+            assert marrow.WorldWrite.entity_set_velocity(hit.projectile, 0.0f32, 0.0f32, 1.5f32)
+            hit.damage = 2.0f32
+            assert blast_power(hit) == 5.0f64
+            marrow.sim_set_player_may_interact(sim, 1u32, 0i32, 8i32, 65i32, 7i32, allowed)
+            marrow.sim_set_event_cancelled(sim, false)
+            on_projectile_event(hit)
+            assert marrow.sim_event_cancelled(sim)
+            marrow.sim_set_player_may_interact(sim, 1u32, 0i32, 8i32, 65i32, 7i32, true)
+            on_projectile_event(hit)
+            assert (marrow.WorldRead.get_block(0i32, 8i32, 65i32, 7i32) == 0u32) == allowed
+        }
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut host: marrow.SimState| {
+            assert host.automation.damage_ex_calls.len() == 1u64 && host.automation.damage_ex_calls[0u64].amount == 6.0f32
+            assert host.entity_combat.explosions.is_empty() && host.entity_combat.game_events.len() == 1u64
+            assert host.block_ops.loot_drops.len() == 1u64
+        })
+    }
+}
+
+test "Sliver and powder ammunition respect reusable entity types independently of item tags" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    marrow.sim_add_named_tag(sim, marrow.TAG_KIND_ENTITY_TYPE, "c:reusable_ammo", [tc_hash("arrow")])
+    marrow.sim_add_named_tag(sim, marrow.TAG_KIND_ITEM, "c:reusable_ammo", [tc_hash("slimeball")])
+    let pos = marrow.Vec3d { x: 8.5, y: 65.0, z: 7.5 }
+    let mob = burst_mob(sim, 8.5, 65.0, 7.5)
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        on_init()
+        on_world_load()
+        defer reset_live_state()
+        let .Ok(cat) = load_material_catalog() else { assert false; return }
+        assert cat.reusable_ammo.contains(tc_hash("arrow")) && !cat.reusable_ammo.contains(tc_hash("slimeball"))
+        let .Some(ti) = cat.tool_by_hash.lookup(tc_hash("arrow")) else { assert false; return }
+        let .Some(powder) = cat.material_index("gunpowder") else { assert false; return }
+        let td = ToolData.default_for(cat, ti)
+        td.mats[0u64] = powder
+        let spec = test_flight_spec(cat, ti, td)
+        let hit = live_shot(sim, spec, "arrow", mob, pos)
+        on_projectile_event(hit)
+        assert !marrow.sim_event_cancelled(sim)
+        spend_lit_arrow(cat, hit)
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut host: marrow.SimState| {
+            assert !host.entity_combat.projectiles[0u64].discarded && host.entity_combat.game_events.is_empty()
+        })
     }
 }
