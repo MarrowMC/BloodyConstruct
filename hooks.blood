@@ -873,7 +873,10 @@ pub fn refresh_multiblocks(mut st: TcLiveState) -> u64 needs { marrow.WorldRead,
         let c: BlockCoord = st.world.controllers[(i + start) % len]
         if st.world.find(c) is .Some(ci) {
             if st.world.nodes[ci].shape.dirty {
-                if scans < 4u64 {
+                if st.world.nodes[ci].mb_error == 9u8 && st.server_tick % 20u64 != 0u64 {
+                    // A refused return pauses this controller. Keep other surveys moving.
+                    st.world.recheck = true
+                } else if scans < 4u64 {
                     scan_multiblock(mut st, c)
                     scans += 1u64
                     st.world.scan_cursor = (i + start + 1u64) % len
@@ -960,6 +963,17 @@ pub fn scan_multiblock(mut st: TcLiveState, ctrl_pos: BlockCoord) needs { marrow
         }
         i += 1u64
     }
+    let slots = match k {
+        .TinkerTank => 0u32,
+        .Furnace => std.num.min(shape.volume * 3u32 + 9u32, MAX_SMELTERY_SLOTS),
+        _ => std.num.min(shape.volume, MAX_SMELTERY_SLOTS),
+    }
+    if slots.to_u64() < st.world.nodes[ci].items.len() && !return_block_items(mut st, ci, slots.to_u64(), true) {
+        mb_mark_fail(mut st, ctrl_pos, 9u8)
+        st.world.nodes[ci].shape.dirty = true
+        st.world.recheck = true
+        return
+    }
     let bound: Set<BlockCoord> = Set.new<BlockCoord>()
     i = 0u64
     while i < servants.len() {
@@ -982,20 +996,13 @@ pub fn scan_multiblock(mut st: TcLiveState, ctrl_pos: BlockCoord) needs { marrow
     } else {
         CAP_SMELTERY_PER_BLOCK * shape.volume.to_i64()
     }
-    let slots = match k {
-        .TinkerTank => 0u32,
-        .Furnace => std.num.min(shape.volume * 3u32 + 9u32, MAX_SMELTERY_SLOTS),
-        _ => std.num.min(shape.volume, MAX_SMELTERY_SLOTS),
-    }
     let changed: bool = !st.world.nodes[ci].in_structure || st.world.nodes[ci].tank.capacity != cap
         || st.world.nodes[ci].mb_min != survey.lo || st.world.nodes[ci].mb_max != survey.hi
         || replaced || st.world.nodes[ci].fuel_tanks.len() != tanks.len()
         || st.world.nodes[ci].shape.fuel_cost != shape.fuel_cost
         || st.world.nodes[ci].shape.quality != shape.quality || st.world.nodes[ci].items.len() != slots.to_u64()
     if st.world.nodes[ci].items.len() != slots.to_u64() {
-        let ejected: Vec<TcStack> = resize_melting_slots(mut st.world.nodes[ci], slots)
-        i = 0u64
-        while i < ejected.len() { drop_or_queue(mut st, ctrl_pos, ejected[i]); i += 1u64 }
+        let _ = resize_melting_slots(mut st.world.nodes[ci], slots)
     }
     st.world.nodes[ci].in_structure = true
     st.world.nodes[ci].mb_error = 0u8
@@ -1970,23 +1977,27 @@ pub fn on_screen_lifecycle() needs { marrow.Core, marrow.Ui, marrow.Save } {
     let _ = marrow.Ui.open_local_screen(TC_SCREEN_CONFIG)
 }
 
-// Eject from the top down so a skillet keeps its original pan until the
-// end. On refusal, the next attempt starts with the first unpaid slot.
-priv fn drop_block_inventory(mut st: TcLiveState, ni: u64) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
-    let k = st.world.nodes[ni].kind
+// Return excess items from the top down. Break and replacement must stop
+// on refusal. A smaller chamber can also reserve a saved retry at its wall.
+// Keep the original component handle in the save until ownership transfers.
+priv fn return_block_items(mut st: TcLiveState, ni: u64, keep: u64, resizing: bool) -> bool
+    needs { marrow.WorldRead, marrow.WorldWrite } {
     let pos = st.world.nodes[ni].pos
     let i = st.world.nodes[ni].items.len()
-    while i > 0u64 {
+    while i > keep {
         i -= 1u64
         let .Some(item) = stored_item(st.cat, st.world.components, st.world.nodes[ni], i) else { return false }
         if item.is_empty() { continue }
-        if !try_drop_at(pos, item) { return false }
-        st.world.nodes[ni].items[i] = TcStack.empty()
-        if k == .Skillet || k == .DryingRack || k == .Furnace {
-            st.world.nodes[ni].state_dirty = true
-            st.world.nodes[ni].melt_prog[i] = 0i32
-            st.world.nodes[ni].melt_need[i] = 0i32
+        if !try_drop_at(pos, item) {
+            if !resizing || !room_for_saved_drop(st) { return false }
+            let stored = st.world.nodes[ni].items[i]
+            queue_pending_drop(mut st.world, pos, stored)
         }
+        st.world.nodes[ni].items[i] = TcStack.empty()
+        st.world.nodes[ni].state_dirty = true
+        if i < st.world.nodes[ni].melt_prog.len() { st.world.nodes[ni].melt_prog[i] = 0i32 }
+        if i < st.world.nodes[ni].melt_need.len() { st.world.nodes[ni].melt_need[i] = 0i32 }
+        if i < st.world.nodes[ni].melt_inputs.len() { st.world.nodes[ni].melt_inputs[i] = .Empty }
         st.world.revision += 1u64
     }
     true
@@ -2087,7 +2098,7 @@ pub fn on_block_place() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite
             marrow.Core.cancel_event()
             return
         }
-        if !drop_block_inventory(mut sl[0u64], old_i) {
+        if !return_block_items(mut sl[0u64], old_i, 0u64, false) {
             marrow.Save.mark_dirty()
             marrow.Core.cancel_event()
             return
@@ -2130,7 +2141,7 @@ pub fn on_block_break() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite
     if sl[0u64].world.find(pos) is .Some(bni) {
         let bk = sl[0u64].world.nodes[bni].kind
         // A material block is its own loot. It has no separate contents.
-        if bk != .MaterialBlock && !drop_block_inventory(mut sl[0u64], bni) {
+        if bk != .MaterialBlock && !return_block_items(mut sl[0u64], bni, 0u64, false) {
             marrow.Save.mark_dirty()
             marrow.Core.cancel_event()
             return
