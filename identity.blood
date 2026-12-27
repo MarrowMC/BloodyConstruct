@@ -86,10 +86,10 @@ pub fn encode_tool_bytes(cat: TcCatalog, td: ToolData) -> Vec<u8> {
     encode_bound_record(cat, IDX_NONE_U16, td, .Equipment)
 }
 
-// The base buffer holds 50 layout bytes, 44 settings bytes and 497 bytes
+// The base buffer holds 50 layout bytes, 44 settings bytes and 501 bytes
 // of tool data. Large receipts take the overflow path in both readers.
 @budget(max_heap_allocs: 0)
-priv fn tool_record_buffer() -> [u8; 591] { [0u8; 591] }
+priv fn tool_record_buffer() -> [u8; 595] { [0u8; 595] }
 
 priv fn load_tool_record(cat: TcCatalog, ti: u16, mid: u32, expected: ToolRecord) -> Option<ToolData> needs { marrow.WorldRead } {
     let buf = tool_record_buffer()
@@ -127,6 +127,11 @@ priv fn encode_bound_record(cat: TcCatalog, ti: u16, td: ToolData, kind: ToolRec
     // contributing part or modifier. Unbound exports have no tool identity.
     let keep_fuel = paid && (ti == IDX_NONE_U16 || tool_applied_level(td, cat.m_overburn) != 0u8
         || tool_mod_level(cat, ti, td, cat.m_overburn) != 0u8)
+    if !std.f32.is_finite(td.voltaic) || td.voltaic < 0.0f32 || td.voltaic > VOLTAIC_LIMIT
+        || (td.voltaic > 0.0f32 && kind != .Equipment) { return Vec.new<u8>() }
+    let charged = td.voltaic > 0.0f32 && (ti == IDX_NONE_U16 || (cat.tools[ti.to_u64()].armor_slot != 0u8
+        && (tool_applied_level(td, cat.m_voltaic) > 0u8 || tool_mod_level(cat, ti, td, cat.m_voltaic) > 0u8)))
+    if charged { size += 4u64 }
     if !valid_receipts(td) { return Vec.new<u8>() }
     let (flags, extra) = equipment_settings(td, keep_fuel)
     size += extra
@@ -146,7 +151,8 @@ priv fn encode_bound_record(cat: TcCatalog, ti: u16, td: ToolData, kind: ToolRec
     put_settings(mut b, flags, td)
     b.push_byte(if shielded { 5u8 } else if td.pick_xp > 0u32 { 3u8 } else { 2u8 })
     b.push_byte(td.mat_count)
-    b.push_byte((if td.broken { 1u8 } else { 0u8 }) | (if td.mark == MakerMark.raised(td.mark.bits) { 2u8 } else { 0u8 }))
+    let status = (if td.broken { 1u8 } else { 0u8 }) | (if td.mark == MakerMark.raised(td.mark.bits) { 2u8 } else { 0u8 })
+    b.push_byte(if charged { status | 4u8 } else { status })
     b.push_byte(td.mod_count)
     let i: u64 = 0u64
     while i < 5u64 {
@@ -169,6 +175,7 @@ priv fn encode_bound_record(cat: TcCatalog, ti: u16, td: ToolData, kind: ToolRec
         b.push_u32_le(td.shields.stone.to_u32())
         b.push_u32_le(td.shields.frost.to_u32())
     }
+    if charged { b.push_u32_le(td.voltaic.to_bits()) }
     if history {
         if td.damage != 0i32 || td.ammo_repairs > 100u8
             || td.ammo_credit.to_i32() >= AMMO_WEAR { return Vec.new<u8>() }
@@ -233,6 +240,7 @@ priv fn decode_bound_record(cat: TcCatalog, ti: u16, raw: [u8], expected: ToolRe
         }
     }
     let td = decode_tool_record(cat, raw[offset..raw.len()], expected)?
+    if td.voltaic > 0.0f32 && cat.tools[t].armor_slot == 0u8 { return .None }
     if td.mat_count == 5u8 && !has_armory_slots(cat, t) && applied_row(td, cat.m_armor_embossment).is_some() { return .None }
     .Some(td)
 }
@@ -252,14 +260,21 @@ priv fn decode_base_record(cat: TcCatalog, raw: [u8], expected: ToolRecord) -> O
     if legacy && expected != .Equipment { return .None }
     let mc: u8 = raw[1u64]
     let mdc: u8 = raw[3u64]
-    if mc > 5u8 || raw[2u64] > (if legacy { 1u8 } else { 3u8 }) || mdc.to_u64() > MAX_TOOL_MODS { return .None }
+    let charged = (raw[2u64] & 4u8) != 0u8
+    if mc > 5u8 || raw[2u64] > (if legacy { 1u8 } else { 7u8 }) || mdc.to_u64() > MAX_TOOL_MODS
+        || (charged && expected != .Equipment) { return .None }
     let stats: u64 = if legacy { 14u64 } else if shielded { 80u64 } else if raw[0u64] == 3u8 { 68u64 } else { 64u64 }
+    if charged { stats += 4u64 }
     let width: u64 = if legacy { 2u64 } else { 8u64 }
     let label: u64 = stats + 32u64 + mdc.to_u64() * (width + 6u64)
     if label >= raw.len() || raw[label].to_u64() > MAX_TOOL_NAME_BYTES || raw.len() != label + 1u64 + raw[label].to_u64() {
         return .None
     }
     let td: ToolData = ToolData.from_mats([IDX_NONE_U16; 5], mc)
+    if charged {
+        td.voltaic = wire.get_f32_le(raw, stats - 4u64)
+        if !std.f32.is_finite(td.voltaic) || td.voltaic <= 0.0f32 || td.voltaic > VOLTAIC_LIMIT { return .None }
+    }
     td.broken = (raw[2u64] & 1u8) != 0u8
     if !legacy {
         if raw[49u64] != record_tag(expected) {

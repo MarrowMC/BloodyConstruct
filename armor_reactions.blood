@@ -16,11 +16,12 @@ priv struct ArmorPayment {
     end: u8
     subterranean: bool
     autoforge: bool
+    voltaic: bool
 }
 
 @budget(max_heap_allocs: 0)
 priv fn empty_armor_payment() -> ArmorPayment {
-    ArmorPayment { wear: 0i32, groups: [0i32; 32], end: 0u8, subterranean: false, autoforge: false }
+    ArmorPayment { wear: 0i32, groups: [0i32; 32], end: 0u8, subterranean: false, autoforge: false, voltaic: false }
 }
 
 @budget(max_heap_allocs: 0)
@@ -58,10 +59,10 @@ priv fn defense_reactions(cat: TcCatalog, ti: u16, td: ToolData, hit: marrow.Liv
     mut counters: ArmorCounters, mut rng: u64) -> ArmorPayment needs { marrow.WorldRead } {
     let payment = empty_armor_payment()
     if (hit.flags & marrow.COMBAT_FLAG_BYPASSES_INVULN) != 0u32 { return payment }
-    let ranks = [0u8; 14]
+    let ranks = [0u8; 15]
     modifier_ranks(cat, ti, td, [cat.m_recurrent_protection, cat.m_restore, cat.m_rebuff, cat.m_piercing_guard,
         cat.m_vengeful, cat.m_blessed, cat.m_steady, cat.m_rough, cat.m_subterranean,
-        cat.m_slimey_green, cat.m_slimey_blue, cat.m_autoforge, cat.m_baconlicious, cat.m_enderport], mut ranks)
+        cat.m_slimey_green, cat.m_slimey_blue, cat.m_autoforge, cat.m_baconlicious, cat.m_enderport, cat.m_voltaic], mut ranks)
     counters.recurrent += ranks[0u64].to_u16()
     let damage = std.num.min(4_000_000.0f32, hit.damage)
     if ranks[1u64] != 0u8 && damage >= 4.0f32 && rng_fraction(mut rng) < 0.15f32 {
@@ -84,6 +85,7 @@ priv fn defense_reactions(cat: TcCatalog, ti: u16, td: ToolData, hit: marrow.Liv
     // same trait. Vengeful can reach a shooter, other counters need contact.
     if cat.tools[ti.to_u64()].armor_slot == 0u8 { return payment }
     payment.autoforge = ranks[11u64] > 0u8
+    payment.voltaic = ranks[14u64] > 0u8
     if ranks[12u64] > 0u8 && hit.post_mitigation > 0.0f32 && hit.health_before > 0.0f32 {
         counters.baconlicious += 1u8
     }
@@ -123,7 +125,9 @@ priv fn recurrent_reduction(st: TcLiveState, pid: u32) -> u8 needs { marrow.Worl
 
 priv fn finish_defense_reactions(mut st: TcLiveState, pid: u32, hit: marrow.LivingDamagedEvent,
     counters: ArmorCounters) needs { marrow.WorldRead, marrow.WorldWrite, marrow.Data } {
-    if counters.combustible > 0u8 { ignite_nearby(st.cat, pid, hit.dim, counters.combustible) }
+    if counters.combustible > 0u8 || counters.discharge > 0u8 || counters.charged {
+        armor_pulse(st.cat, pid, hit.dim, counters.combustible, counters.discharge, counters.charged)
+    }
     let rolls = counters.baconlicious
     let bacon = 0i32
     while rolls > 0u8 {
@@ -178,15 +182,21 @@ priv fn finish_defense_reactions(mut st: TcLiveState, pid: u32, hit: marrow.Livi
     }
 }
 
-// Firewood affects the box around the wearer's block, including corners.
-// Restrict damage to the same permitted targets as other area abilities.
-priv fn ignite_nearby(cat: TcCatalog, pid: u32, dim: i32, pieces: u8) needs { marrow.WorldRead, marrow.WorldWrite } {
+// Both reactions use the wearer's block as the box center. Query once,
+// then clip each effect to its own reach when the set has both traits.
+priv fn armor_pulse(cat: TcCatalog, pid: u32, dim: i32, pieces: u8, discharge: u8, charged: bool)
+    needs { marrow.WorldRead, marrow.WorldWrite } {
     let pos = marrow.WorldRead.player_pos(pid)
     if !marrow.entity_nav_pos_valid(pos) || marrow.WorldRead.player_dim(pid) != dim { return }
+    if discharge > 0u8 { marrow.WorldWrite.play_sound(tc_hash("discharge"), 0u64, dim, pos, 1.0f32, 1.0f32, 0u16) }
+    if charged { marrow.WorldWrite.play_sound(tc_hash("charged"), 0u64, dim, pos, 0.8f32, 0.9f32, 0u16) }
+    if pieces == 0u8 && discharge == 0u8 { return }
     let x = floor_f64_i32(pos.x).to_f64()
     let y = floor_f64_i32(pos.y).to_f64()
     let z = floor_f64_i32(pos.z).to_f64()
-    let radius = 1.5f64 * pieces.to_f64()
+    let heat = 1.5f64 * pieces.to_f64()
+    let shock = 2.0f64 * discharge.to_f64()
+    let radius = std.num.max(heat, shock)
     let low = marrow.Vec3d { x: x - radius, y: y - radius, z: z - radius }
     let high = marrow.Vec3d { x: x + radius, y: y + radius, z: z + radius }
     let ids = [ai.ENTITY_NULL; 64]
@@ -194,7 +204,10 @@ priv fn ignite_nearby(cat: TcCatalog, pid: u32, dim: i32, pieces: u8) needs { ma
     let source = marrow.player_entity(pid)
     for target in ids[0u64..count] {
         let .Some(e) = permitted_living(pid, dim, target, false) else { continue }
-        if cat.fire_immune_types.contains(e.type_hash) { continue }
+        if discharge > 0u8 && (shock == radius || intersects_pulse(e, x, y, z, shock)) {
+            let _ = marrow.WorldWrite.apply_damage_ex(target, full_hash("minecraft:lightning_bolt"), shock.to_f32(), source, 0u32, 0u8)
+        }
+        if pieces == 0u8 || cat.fire_immune_types.contains(e.type_hash) || (heat < radius && !intersects_pulse(e, x, y, z, heat)) { continue }
         // The host exposes only a burning flag. A blind timer assignment
         // can shorten a longer fire already on the target.
         if marrow.WorldWrite.apply_damage_ex(target, tc_hash("firewood"), pieces.to_f32(), source, 0u32, 0u8)
@@ -202,6 +215,49 @@ priv fn ignite_nearby(cat: TcCatalog, pid: u32, dim: i32, pieces: u8) needs { ma
             let _ = marrow.WorldWrite.entity_set_fire(target, 20i32 * (1i32 + pieces.to_i32()))
         }
     }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn intersects_pulse(e: marrow.EntityInfo, x: f64, y: f64, z: f64, r: f64) -> bool {
+    e.bb_max.x > x - r && e.bb_min.x < x + r && e.bb_max.y > y - r && e.bb_min.y < y + r
+        && e.bb_max.z > z - r && e.bb_min.z < z + r
+}
+
+priv const VOLTAIC_LIMIT: f32 = 25.0f32
+
+// LivingDamaged omits the attack's original power. Bind that value to a
+// single attack and only the exact plates present before mitigation.
+@derive(Copy)
+priv struct VoltaicHit {
+    target: u64
+    attacker: u64
+    direct: u64
+    dim: i32
+    cause: u64
+    damage: f32
+    plates: [(u64, u32); 4]
+}
+
+@budget(max_heap_allocs: 0)
+priv fn charge_plate(pending: Option<VoltaicHit>, hit: marrow.LivingDamagedEvent, slot: u16, item: u64,
+    mut td: ToolData, mut counters: ArmorCounters) -> bool {
+    let damage = hit.damage
+    if pending is .Some(prior) {
+        if prior.target != hit.victim.bits || prior.attacker != hit.attacker.bits || prior.direct != hit.direct_entity.bits
+            || prior.dim != hit.dim || prior.cause != hit.damage_type_hash
+            || prior.plates[(slot - 36u16).to_u64()] != (item, td.source_meta) { return false }
+        damage = prior.damage
+    }
+    // A full piece releases first. The same hit starts its next charge.
+    let before = td.voltaic
+    if before >= VOLTAIC_LIMIT {
+        counters.discharge += 1u8
+        td.voltaic = 0.0f32
+    }
+    td.voltaic = if hit.damage_type_hash == full_hash("minecraft:lightning_bolt") { VOLTAIC_LIMIT }
+        else { std.num.min(VOLTAIC_LIMIT, td.voltaic + damage * 0.25f32) }
+    if td.voltaic == VOLTAIC_LIMIT { counters.charged = true }
+    td.voltaic != before
 }
 
 // LivingDamaged observes the exact loss before health changes. Only the

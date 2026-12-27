@@ -156,9 +156,9 @@ priv fn pierced_damage(target: ai.EntityId, damage: f32, pierce: u8) -> f32 need
 
 // All matching pieces deduct a fraction of the same hit before ordinary
 // armor. Reflected damage skips this pass. Shielding shares its 80% cap.
-priv fn armory_resisted_damage(incoming: f32, source: u64, flags: u32, ranks: [u16; 4], shielding: u8)
+priv fn armory_resisted_damage(incoming: f32, source: u64, flags: u32, ranks: [u16; 4], shielding: u8, voltaic: u8)
     -> f32 needs { marrow.Data } {
-    if (shielding == 0u8 && ranks == [0u16; 4]) || source == full_hash("minecraft:thorns") { return incoming }
+    if (shielding == 0u8 && voltaic == 0u8 && ranks == [0u16; 4]) || source == full_hash("minecraft:thorns") { return incoming }
     let percent = 2u16 * ranks[0u64]
     if ranks[1u64] > 0u16 && is_fire_damage(flags, source) {
         percent += 4u16 * ranks[1u64]
@@ -172,6 +172,7 @@ priv fn armory_resisted_damage(incoming: f32, source: u64, flags: u32, ranks: [u
     if shielding > 0u8 && (source == full_hash("minecraft:wither") || damage_in_tag(source, "tconstruct:protection/magic")) {
         percent += 10u16 * shielding.to_u16()
     }
+    if voltaic > 0u8 && source == full_hash("minecraft:lightning_bolt") { percent += 25u16 * voltaic.to_u16() }
     incoming * ((100u16 - std.num.min(percent, 80u16)).to_f32() / 100.0f32)
 }
 
@@ -179,6 +180,7 @@ priv fn armory_resisted_damage(incoming: f32, source: u64, flags: u32, ranks: [u
 // native equipment predicates cannot express.
 priv fn defended_damage(mut st: TcLiveState, ci: marrow.CombatEventInfo, raw: f32, strike: u16)
     -> f32 needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Data } {
+    st.voltaic_hit = .None
     if raw <= 0.0f32 || !std.f32.is_finite(raw) || ci.target_id == 0u64 { return raw }
     let target = ai.EntityId { bits: ci.target_id }
     let details = marrow.WorldRead.combat_damage_extra()
@@ -214,13 +216,15 @@ priv fn defended_damage(mut st: TcLiveState, ci: marrow.CombatEventInfo, raw: f3
     let light = 0u16
     let barrier = 0u16
     let shielding = 0u8
+    let voltaic = 0u8
+    let plates = [(0u64, META_INVALID); 4]
     let resistance = [0u16; 4]
     let indices = [st.cat.m_warded, st.cat.m_vital_protection, st.cat.m_scorch_protection, st.cat.m_enderdodging,
         st.cat.m_depth_protection, st.cat.m_temperate, st.cat.m_flamestance, st.cat.m_invariant, st.cat.m_recurrent_protection,
         find_mod_or_none(st.cat.mod_by_hash, "dragonheart"), st.cat.m_loyal, st.cat.m_featherweight,
         find_mod_or_none(st.cat.mod_by_hash, "flame_barrier"), st.cat.m_shielding,
         find_mod_or_none(st.cat.mod_by_hash, "perfect_dodge"), st.cat.m_resistances[0u64],
-        st.cat.m_resistances[1u64], st.cat.m_resistances[2u64], st.cat.m_resistances[3u64]]
+        st.cat.m_resistances[1u64], st.cat.m_resistances[2u64], st.cat.m_resistances[3u64], st.cat.m_voltaic]
     let selected = marrow.WorldRead.player_selected_slot(pid.to_u64())
     let main = if selected < 9u32 { selected.to_u16() } else { IDX_NONE_U16 }
     for slot in [36u16, 37u16, 38u16, 39u16, main, HK_OFFHAND_SLOT] {
@@ -259,7 +263,7 @@ priv fn defended_damage(mut st: TcLiveState, ci: marrow.CombatEventInfo, raw: f3
             bouncy = falling && tool_mod_level(st.cat, ti, td, st.cat.m_bouncy) > 0u8
             long_fall = long_fall_applies(st.cat, ti, td, falling, source)
         }
-        let ranks = [0u8; 19]
+        let ranks = [0u8; 20]
         modifier_ranks(st.cat, ti, td, indices, mut ranks)
         // Perfect Dodge cancels the projectile without teleporting, so
         // a successful roll does not spend Enderdodging wear or cooldown.
@@ -286,6 +290,10 @@ priv fn defended_damage(mut st: TcLiveState, ci: marrow.CombatEventInfo, raw: f3
         barrier += ranks[12u64].to_u16()
         if !held {
             if ranks[13u64] > 0u8 { shielding += 1u8 }
+            if ranks[19u64] > 0u8 {
+                voltaic += 1u8
+                plates[(slot - 36u16).to_u64()] = (gear.item_hash, gear.meta_id)
+            }
             let i = 0u64
             while i < resistance.len() {
                 resistance[i] += ranks[15u64 + i].to_u16()
@@ -311,7 +319,13 @@ priv fn defended_damage(mut st: TcLiveState, ci: marrow.CombatEventInfo, raw: f3
     if round is .Some((ti, slot, gear, raised)) && details is .Some(extra) {
         incoming = block_round(mut st, pid, ti, slot, gear, raised, incoming, ci, source, extra.direct_entity)
     }
-    incoming = armory_resisted_damage(incoming, source, ci.flags, resistance, shielding)
+    if voltaic > 0u8 && incoming > 0.0f32 && details is .Some(extra) {
+        st.voltaic_hit = .Some(VoltaicHit {
+            target: ci.target_id, attacker: ci.attacker_id, direct: extra.direct_entity.bits,
+            dim: marrow.WorldRead.player_dim(pid), cause: source, damage: incoming, plates,
+        })
+    }
+    incoming = armory_resisted_damage(incoming, source, ci.flags, resistance, shielding, voltaic)
     let points = std.num.clamp((11.0f32 - v.health) / 10.0f32, 0.0f32, 1.0f32) * 2.5f32 * vital.to_f32()
     points += 2.5f32 * uncovered.to_f32() * loyal.to_f32() - 0.625f32 * light.to_f32()
     if barrier > 0u16 && !is_fire_damage(ci.flags, source) {
