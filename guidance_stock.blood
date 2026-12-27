@@ -1,27 +1,30 @@
 namespace tinkersconstruct
 
+@derive(Copy, Eq)
+pub enum GuideTarget {
+    Missing
+    Equipment { tool: u16, mats: [u16; 5], luck: bool, anvil: bool }
+    Alloy { order: MixOrder }
+    Chamber { design: ChamberDesign }
+}
+
 /// Live stock is separate from a player's Echo checkmarks. A comparison never
 /// mutates the saved plan, the station or the inventory.
 @derive(Copy, Eq)
 pub struct GuideCheck {
-    pub mix: Option<MixOrder> = .None
-    pub tool: u16
-    pub mats: [u16; 5]
+    pub target: GuideTarget
     pub required: [i32; 6]
     pub held: [i32; 6]
     pub finished: [bool; 5]
     pub ready: u64
     pub total: u64
-    pub luck: bool
-    pub anvil: bool
-    pub unavailable: bool
     pub changed: bool
 }
 
 priv fn empty_guide_check(plan: echo.Plan) -> GuideCheck {
     GuideCheck {
-        tool: IDX_NONE_U16, mats: [IDX_NONE_U16; 5], required: [0i32; 6], held: [0i32; 6],
-        finished: [false; 5], ready: 0u64, total: plan.row_count(), luck: false, anvil: false, unavailable: true, changed: false,
+        target: .Missing, required: [0i32; 6], held: [0i32; 6],
+        finished: [false; 5], ready: 0u64, total: plan.row_count(), changed: false,
     }
 }
 
@@ -32,9 +35,9 @@ priv fn identify_plan(cat: TcCatalog, cfg: TcConfig, plan: echo.Plan) -> GuideCh
     let t = ti.to_u64()
     let count = cat.tools[t].part_count.to_u64()
     if count == 0u64 || count > 5u64 || out.total < count || out.total > count + 1u64 { return out }
-    out.anvil = (cat.tools[t].flags & 1u32) != 0u32
-    out.luck = out.total > count
-    out.tool = ti
+    let anvil = (cat.tools[t].flags & 1u32) != 0u32
+    let luck = out.total > count
+    let mats = [IDX_NONE_U16; 5]
     let i = 0u64
     while i < out.total {
         let .Some(row) = plan.row(i) else { return out }
@@ -45,7 +48,7 @@ priv fn identify_plan(cat: TcCatalog, cfg: TcConfig, plan: echo.Plan) -> GuideCh
             if !accepts_installation(cat, t, mi, pi) { return out }
             if item.kind != "bloodyconstruct:${cat.parts[pi.to_u64()].id}/${i}" { return out }
             out.required[i] = cat.parts[pi.to_u64()].cost
-            out.mats[i] = mi
+            mats[i] = mi
         } else {
             if item.kind != "minecraft:item" || lapis_units(cat, full_hash(item.id)) != 1u16 { return out }
             let .Some(pay) = payment_recipe(cat, cfg.progression, ti, full_hash(item.id)) else { return out }
@@ -55,7 +58,7 @@ priv fn identify_plan(cat: TcCatalog, cfg: TcConfig, plan: echo.Plan) -> GuideCh
         if row.quantity != out.required[i].to_u32() { out.changed = true }
         i += 1u64
     }
-    out.unavailable = false
+    out.target = .Equipment { tool: ti, mats, luck, anvil }
     out
 }
 
@@ -63,9 +66,10 @@ priv fn identify_plan(cat: TcCatalog, cfg: TcConfig, plan: echo.Plan) -> GuideCh
 // material units across whatever remains, including duplicate slot types.
 pub fn check_guide(cat: TcCatalog, cfg: TcConfig, plan: echo.Plan, inv: [TcStack; 36], station: [TcStack]) -> GuideCheck needs { marrow.WorldRead } {
     if plan.anchor.kind == ALLOY_TOPIC { return check_guide_mix(cat, plan, inv) }
+    if plan.anchor.kind == "bloodyconstruct:workshop" { return check_chamber(cat, plan, inv) }
     let out = identify_plan(cat, cfg, plan)
-    if out.unavailable { return out }
-    let t = out.tool.to_u64()
+    let .Equipment { tool, mats, luck, .. } = out.target else { return out }
+    let t = tool.to_u64()
     let count = cat.tools[t].part_count.to_u64()
     let slots = 36u64 + std.num.min(6u64, station.len())
     // At most one unspent fraction per form, with 36 inventory and 6 station slots.
@@ -85,7 +89,7 @@ pub fn check_guide(cat: TcCatalog, cfg: TcConfig, plan: echo.Plan, inv: [TcStack
                 let left = s.count
                 let j = 0u64
                 while j < count && left > 0i32 {
-                    if out.held[j] == 0i32 && cat.tools[t].parts[j] == pi && out.mats[j] == mi {
+                    if out.held[j] == 0i32 && cat.tools[t].parts[j] == pi && mats[j] == mi {
                         out.held[j] = out.required[j]
                         out.finished[j] = true
                         left -= 1i32
@@ -94,7 +98,7 @@ pub fn check_guide(cat: TcCatalog, cfg: TcConfig, plan: echo.Plan, inv: [TcStack
                 }
                 continue
             }
-            if out.luck {
+            if luck {
                 let units = lapis_units(cat, s.item_hash)
                 if units == LAPIS_PER_BLOCK.to_u16() {
                     blocks += std.num.min(s.count, out.required[count] / LAPIS_PER_BLOCK)
@@ -118,7 +122,7 @@ pub fn check_guide(cat: TcCatalog, cfg: TcConfig, plan: echo.Plan, inv: [TcStack
                 let units = (amount / mr.needed.to_i64()) * mr.value.to_i64()
                 let j = 0u64
                 while j < count && units > 0i64 {
-                    if out.mats[j] == mr.mat_idx {
+                    if mats[j] == mr.mat_idx {
                         let take = std.num.min(units, (out.required[j] - out.held[j]).to_i64())
                         out.held[j] += take.to_i32()
                         units -= take
@@ -129,7 +133,7 @@ pub fn check_guide(cat: TcCatalog, cfg: TcConfig, plan: echo.Plan, inv: [TcStack
         }
         pass += 1u64
     }
-    if out.luck {
+    if luck {
         // Use whole blocks first. Loose pieces can then settle any balance
         // regardless of the order of the stacks in the player's inventory.
         out.held[count] = std.num.min(out.required[count], out.held[count] + LAPIS_PER_BLOCK * std.num.min(blocks, out.required[count] / LAPIS_PER_BLOCK))

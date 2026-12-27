@@ -1,0 +1,244 @@
+namespace tinkersconstruct
+
+// The middle fourteen rows hold the footprint. The outer bit on each
+// side leaves space for the frame even in the widest supported chamber.
+@derive(Copy, Eq)
+pub struct ChamberDesign {
+    pub kind: NodeKind
+    pub rows: [u16; 16]
+    pub height: u8
+    pub kit: u8
+}
+
+@derive(Copy, Eq)
+priv struct ChamberLayout {
+    walls: [u16; 16]
+    control: u64
+    access: u64
+    fuel: u64
+    size: VesselSize
+    blocks: [u64; 4]
+    quantities: [u32; 4]
+}
+
+pub struct ChamberGuide {
+    design: ChamberDesign
+    layout: Option<ChamberLayout>
+    offer: Option<(echo.Plan, echo.Snapshot)>
+    layer: u8
+}
+
+priv fn initial_chamber(kind: NodeKind) -> ChamberDesign {
+    let rows = [0u16; 16]
+    rows[6u64] = 0x01C0u16
+    rows[7u64] = 0x01C0u16
+    rows[8u64] = 0x01C0u16
+    ChamberDesign { kind, rows, height: 2u8, kit: 0u8 }
+}
+
+priv fn chamber_title(kind: NodeKind) -> str {
+    match kind {
+        .Smeltery => "Smeltery",
+        .Foundry => "Foundry",
+        .Furnace => "Seared Furnace",
+        .TinkerTank => "Tinker Tank",
+        _ => "",
+    }
+}
+
+priv fn guide_controller(anchor: echo.Ref) -> Option<NodeKind> {
+    if anchor.kind != "bloodyconstruct:workshop" || anchor.version != 1u32 { return .None }
+    let .Some((kind, _, _, _)) = classify_node_block(full_hash(anchor.id)) else { return .None }
+    if vessel_controller(kind) { .Some(kind) } else { .None }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn chamber_blocks(d: ChamberDesign) -> [u64; 4] {
+    let control = match d.kind {
+        .Smeltery => tc_hash("smeltery_controller"),
+        .Foundry => tc_hash("foundry_controller"),
+        .Furnace => tc_hash("seared_furnace_controller"),
+        .TinkerTank => tc_hash("tinker_tank_controller"),
+        _ => 0u64,
+    }
+    if d.kind == .Foundry {
+        let bricks = if d.kit == 0u8 { tc_hash("scorched_bricks") } else { tc_hash("chiseled_scorched_bricks") }
+        let fuel = if d.kit == 2u8 { tc_hash("scorched_fuel_gauge") } else { tc_hash("scorched_fuel_tank") }
+        return [bricks, control, tc_hash("scorched_drain"), fuel]
+    }
+    let bricks = if d.kit == 0u8 { tc_hash("seared_bricks") } else { tc_hash("seared_fancy_bricks") }
+    let access = if d.kind == .Furnace { tc_hash("seared_chute") } else { tc_hash("seared_drain") }
+    let fuel = if d.kind == .TinkerTank { 0u64 } else if d.kit == 2u8 { tc_hash("seared_fuel_gauge") } else { tc_hash("seared_fuel_tank") }
+    [bricks, control, access, fuel]
+}
+
+// Flood the air cells from the controller face. An enclosed island of
+// bricks is fine. Two disconnected chambers would need two controllers.
+@budget(max_heap_allocs: 0)
+priv fn connected_chamber(rows: [u16; 16], first: u64) -> bool {
+    let seen = [0u16; 16]
+    seen[first / 16u64] = 1u16 << (first % 16u64).to_u16()
+    let changed = true
+    while changed {
+        changed = false
+        let z = 1u64
+        while z < 15u64 {
+            let row = seen[z]
+            let near = (row << 1u16) | (row >> 1u16) | seen[z - 1u64] | seen[z + 1u64]
+            let spread = row | (near & rows[z])
+            if spread != row { changed = true; seen[z] = spread }
+            z += 1u64
+        }
+    }
+    seen == rows
+}
+
+// This editor builds repeated storeys from one footprint. For each row
+// take the union of the required neighbours before counting corners, so
+// even the common wall of two branches costs one block.
+@budget(max_heap_allocs: 0)
+priv fn chamber_layout(cat: TcCatalog, d: ChamberDesign) -> Option<ChamberLayout> {
+    let storage = d.kind == .TinkerTank
+    if !vessel_controller(d.kind) || d.height == 0u8 || d.height.to_i32() > MAX_MULTIBLOCK_HEIGHT
+        || d.kit > 2u8 || (storage && d.kit != 0u8) || d.rows[0u64] != 0u16 || d.rows[15u64] != 0u16 { return .None }
+    let walls = [0u16; 16]
+    let area = 0u32
+    let ring = 0u32
+    let first = 0u64
+    let z = 0u64
+    while z < 16u64 {
+        let row = d.rows[z]
+        if (row & 0x8001u16) != 0u16 { return .None }
+        if first == 0u64 && row != 0u16 {
+            let x = 1u64
+            while (row & (1u16 << x.to_u16())) == 0u16 { x += 1u64 }
+            first = z * 16u64 + x
+        }
+        let adjacent = 0u16
+        if z > 0u64 { adjacent |= d.rows[z - 1u64] }
+        if z < 15u64 { adjacent |= d.rows[z + 1u64] }
+        let wide = if d.kind == .Foundry { row | adjacent } else { row }
+        walls[z] = (adjacent | (wide << 1u16) | (wide >> 1u16)) & ~row
+        area += std.u64.popcount(row.to_u64()).to_u32()
+        ring += std.u64.popcount(walls[z].to_u64()).to_u32()
+        z += 1u64
+    }
+    if first == 0u64 || !connected_chamber(d.rows, first) { return .None }
+    // The west face of the first cell is exposed. Find the east face of
+    // its row for the fuel block, including on a single-cell floor.
+    let access = first - 1u64
+    let fuel = first + 1u64
+    while (d.rows[first / 16u64] & (1u16 << (fuel % 16u64).to_u16())) != 0u16 { fuel += 1u64 }
+    if storage { fuel = 256u64 }
+    let floor = if d.kind == .Foundry { area + ring } else { area }
+    let roof = if storage || d.kind == .Furnace { area } else { 0u32 }
+    let shell = floor + ring * d.height.to_u32() + roof
+    let tanks = if storage { 0u32 } else { 1u32 }
+    let lining = shell - 2u32 - tanks
+    let blocks = chamber_blocks(d)
+    let premium = if cat.machine_grade(blocks[0u64]) == 1u8 { lining.to_u64() } else { 0u64 }
+    let gauge = !storage && cat.machine_grade(blocks[3u64]) == 2u8
+    let size = vessel_size(cat.metallurgy, d.kind, area * d.height.to_u32(), shell.to_u64(), lining.to_u64(), premium, gauge)
+    .Some(ChamberLayout { walls, control: first - 16u64, access, fuel, size, blocks, quantities: [lining, 1u32, 1u32, tanks] })
+}
+
+// Layers run from the floor through the roof. An empty result is air.
+@budget(max_heap_allocs: 0)
+priv fn chamber_block(d: ChamberDesign, layout: ChamberLayout, cell: u64, layer: u8) -> u64 {
+    let z = cell / 16u64
+    let bit = 1u16 << (cell % 16u64).to_u16()
+    if layer == 0u8 {
+        if (d.rows[z] & bit) != 0u16 || (d.kind == .Foundry && (layout.walls[z] & bit) != 0u16) { return layout.blocks[0u64] }
+    } else if layer <= d.height {
+        if layer == 1u8 {
+            if cell == layout.control { return layout.blocks[1u64] }
+            if cell == layout.access { return layout.blocks[2u64] }
+            if cell == layout.fuel { return layout.blocks[3u64] }
+        }
+        if (layout.walls[z] & bit) != 0u16 { return layout.blocks[0u64] }
+    } else if (d.kind == .Furnace || d.kind == .TinkerTank) && (d.rows[z] & bit) != 0u16 {
+        return layout.blocks[0u64]
+    }
+    0u64
+}
+
+// The key carries only editable inputs and the resulting rating. Never
+// reconstruct geometry from saved quantities or trust them as live prices.
+priv fn chamber_key(d: ChamberDesign, size: VesselSize) -> echo.Ref {
+    let id = "bloodyconstruct:layers/${d.height}/${d.kit}/${size.capacity}/${size.quality}/${size.fuel_cost}"
+    let z = 1u64
+    while z < 15u64 {
+        id.push("/${d.rows[z]}")
+        z += 1u64
+    }
+    guide_ref(id, "bloodyconstruct:layers")
+}
+
+priv fn saved_chamber(kind: NodeKind, key: echo.Ref) -> Option<ChamberDesign> {
+    if key.kind != "bloodyconstruct:layers" || key.version != 1u32 { return .None }
+    let parts = key.id.split("/")
+    if parts.len() != 20u64 || parts[0u64] != "bloodyconstruct:layers" || parts[1u64].len() > 2u64 || parts[2u64].len() != 1u64 { return .None }
+    let height = parse_i32_or(parts[1u64], 0i32)
+    let kit = parse_i32_or(parts[2u64], -1i32)
+    if height < 1i32 || height > MAX_MULTIBLOCK_HEIGHT || kit < 0i32 || kit > 2i32 { return .None }
+    let rows = [0u16; 16]
+    let z = 1u64
+    while z < 15u64 {
+        if parts[z + 5u64].len() > 5u64 { return .None }
+        let n = parse_i32_or(parts[z + 5u64], -1i32)
+        if n < 0i32 || n > 32766i32 { return .None }
+        rows[z] = n.to_u16()
+        z += 1u64
+    }
+    .Some(ChamberDesign { kind, rows, height: height.to_u8(), kit: kit.to_u8() })
+}
+
+priv fn chamber_offer(cat: TcCatalog, d: ChamberDesign, layout: ChamberLayout) -> Option<(echo.Plan, echo.Snapshot)> {
+    let anchor = guide_ref(cat.item_id_of(layout.blocks[1u64]), "bloodyconstruct:workshop")
+    let rows = Vec.new<echo.Material>()
+    let i = 0u64
+    while i < 4u64 && layout.quantities[i] > 0u32 {
+        let key = guide_ref(cat.item_id_of(layout.blocks[i]), "minecraft:block")
+        let name = if i == 0u64 {
+            if d.kind == .Foundry { if d.kit == 0u8 { "Scorched Bricks" } else { "Chiseled Scorched Bricks" } }
+            else { if d.kit == 0u8 { "Seared Bricks" } else { "Seared Fancy Bricks" } }
+        } else if i == 1u64 { "Controller" }
+        else if i == 2u64 { if d.kind == .Furnace { "Chute" } else { "Drain" } }
+        else if d.kit == 2u8 { "Fuel Gauge" } else { "Fuel Tank" }
+        rows.push(echo.Material { item: .Some(move key), name: name.clone(), quantity: layout.quantities[i] })
+        i += 1u64
+    }
+    let size = layout.size
+    let note = "${size.volume} spaces, ${d.height} wall layers. Open Review to see where each block goes."
+    let .Ok(pair) = guide_offer(move anchor, chamber_key(d, size), chamber_title(d.kind), move rows, move note) else { return .None }
+    .Some(move pair)
+}
+
+priv fn check_chamber(cat: TcCatalog, plan: echo.Plan, inv: [TcStack; 36]) -> GuideCheck {
+    let out = empty_guide_check(plan)
+    let .Some(kind) = guide_controller(plan.anchor) else { return out }
+    let .Some(recipe) = plan.recipe else { return out }
+    if !plan.materials.is_empty() { return out }
+    let .Some(d) = saved_chamber(kind, recipe.key) else { return out }
+    let .Some(layout) = chamber_layout(cat, d) else { return out }
+    out.target = .Chamber { design: d }
+    let count = if kind == .TinkerTank { 3u64 } else { 4u64 }
+    out.changed = out.total != count || recipe.key != chamber_key(d, layout.size)
+    let i = 0u64
+    while i < count {
+        let .Some(row) = plan.row(i) else { out.changed = true; return out }
+        let .Some(key) = row.item else { out.changed = true; return out }
+        if key.kind != "minecraft:block" || full_hash(key.id) != layout.blocks[i] || row.quantity != layout.quantities[i] {
+            out.changed = true
+        }
+        out.required[i] = layout.quantities[i].to_i32()
+        for item in inv {
+            if item.item_hash == layout.blocks[i] && !item.is_empty() {
+                out.held[i] += std.num.min(item.count, out.required[i] - out.held[i])
+            }
+        }
+        if out.held[i] == out.required[i] { out.ready += 1u64 }
+        i += 1u64
+    }
+    out
+}
