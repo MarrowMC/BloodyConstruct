@@ -160,3 +160,139 @@ test "Faucet controls carry a vessel grade through two local channels, reload an
         assert restored.world.nodes[ci].pour_grade == 0u8
     }
 }
+
+test "Faucet packets finish exactly the reserved metal after a reorder, manual stop and reload" {
+    let cat = TcCatalog.build()
+    let w = TcWorld.new()
+    let p = BlockCoord.new(0i32, 9i32, 65i32, 8i32)
+    let iron = tc_hash("molten_iron")
+    let gold = tc_hash("molten_gold")
+    let source = TcNode.new(p.step(3u8), tc_hash("smeltery_controller"), .Smeltery, 2u8, 4000i64, false, false)
+    source.in_structure = true
+    source.shape.dirty = false
+    source.shape.quality = 2u8
+    assert source.tank.fill(iron, 120i64, false) == 120i64
+    assert source.tank.fill(gold, 180i64, false) == 180i64
+    let si = w.put(move source)
+    let fi = fixture_faucet(mut w, p)
+    let dst = p.step(0u8)
+    let ti = w.put(TcNode.new(dst, tc_hash("seared_fuel_tank"), .Tank, 2u8, 1000i64, false, true))
+    tick_faucet(mut w, cat, fi)
+    assert w.nodes[si].tank.amount_of(iron) == 30i64 && w.nodes[ti].tank.total_mb() == 10i64
+    assert w.nodes[fi].tank.amount_of(iron) == 80i64 && w.nodes[fi].pour_grade == 2u8
+    assert world_fluid_drain(mut w, p, iron, 80i64, false).is_empty()
+    assert world_fluid_fill(mut w, cat, p, iron, 1i64, false) == 0i64
+    let _ = w.nodes[si].tank.move_to_bottom(1u8)
+    assert w.nodes[si].tank.bottom().fluid_hash == gold
+    activate_faucet(mut w, fi)
+    activate_faucet(mut w, fi)
+    assert !w.nodes[fi].pouring
+    let .Some(first) = w.remove(dst) else { assert false; return }
+    let replacement = TcNode.new(dst, tc_hash("seared_fuel_tank"), .Tank, 2u8, CAP_FUEL_TANK, false, true)
+    assert replacement.tank.fill(gold, 100i64, false) == 100i64
+    let _ = w.put(move replacement)
+    tick_faucet(mut w, cat, fi)
+    assert w.nodes[fi].tank.amount_of(iron) == 80i64 && w.nodes[fi].pour_fluid == 0u64
+    let raw = encode_world_save(w, Vec.new<(u32, Vec<u8>)>())
+    let .Some(save) = decode_world_save(raw.view_of()) else { assert false; return }
+    assert !save.world.nodes[fi].pouring && save.world.nodes[fi].pour_grade == 2u8
+    let .Some(removed) = save.world.remove(dst) else { assert false; return }
+    assert removed.tank.bottom() == FluidStack.new(gold, 100i64)
+    let table = TcNode.new(dst, tc_hash("seared_table"), .CastingTable, 2u8, 0i64, false, false)
+    table.items[0u64] = TcStack.new(tc_hash("pick_head_cast"), 0u32, 1u16, 1i32)
+    let next = save.world.put(move table)
+    let i = 0i64
+    while i < 8i64 {
+        tick_faucet(mut save.world, cat, fi)
+        i += 1i64
+        assert save.world.nodes[next].cast.quality == 2u8
+        assert save.world.nodes[next].tank.amount_of(iron) == i * 10i64
+    }
+    tick_faucet(mut save.world, cat, fi)
+    assert !faucet_running(save.world.nodes[fi]) && save.world.nodes[fi].pour_grade == 0u8
+    assert first.tank.total_mb() + save.world.nodes[next].tank.total_mb() + save.world.nodes[si].tank.amount_of(iron) == 120i64
+    assert save.world.nodes[si].tank.amount_of(gold) == 180i64 && save.world.nodes[next].tank.amount_of(gold) == 0i64
+}
+
+test "Faucet packets follow an external replacement receiver without a second source payment" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let cat = TcCatalog.build()
+    let w = TcWorld.new()
+    let p = BlockCoord.new(0i32, 0i32, 65i32, 2i32)
+    let dst = p.step(0u8)
+    let fluid = tc_hash("molten_iron")
+    let fi = fixture_faucet(mut w, p)
+    let si = w.put(TcNode.new(p.step(3u8), tc_hash("seared_fuel_tank"), .Tank, 2u8, CAP_FUEL_TANK, false, true))
+    assert w.nodes[si].tank.fill(fluid, 140i64, false) == 140i64
+    let _ = w.put(TcNode.new(dst, tc_hash("seared_fuel_tank"), .Tank, 2u8, 43i64, false, true))
+    tick_faucet(mut w, cat, fi)
+    let .Some(removed) = w.remove(dst) else { assert false; return }
+    assert removed.tank.amount_of(fluid) == 10i64
+    assert w.nodes[fi].tank.amount_of(fluid) == 33i64 && w.nodes[si].tank.amount_of(fluid) == 97i64
+    let key = marrow.port_endpoint_key(0i32, dst.x, dst.y, dst.z, 1u8, marrow.PORT_DOMAIN_FLUID)
+    assert marrow.sim_port_register_full(sim, key, 2u16, marrow.PORT_ACCESS_INSERT, fluid, 0u32, 0i64, 13i64, 0u32)
+    provide { marrow.SimHost(sim) } {
+        tick_faucets_portbus(mut w, cat)
+        tick_faucets_portbus(mut w, cat)
+        tick_faucets_portbus(mut w, cat)
+        let .Some(port) = marrow.sim_port_get(sim, key) else { assert false; return }
+        assert port.amount == 13i64
+        assert w.nodes[fi].tank.amount_of(fluid) == 20i64 && w.nodes[si].tank.amount_of(fluid) == 97i64
+    }
+}
+
+priv fn expect_stored_pour(at: BlockCoord, fluid: FluidStack, grade: u8) needs { marrow.Core } {
+    let .Some(lease) = hk_claim() else { assert false; return }
+    defer marrow.state_release<std.Box<TcLiveState>>(move lease)
+    let view = std.Box.view_of<TcLiveState>(lease.value)
+    let .Some(i) = view[0u64].world.find(at) else { assert false; return }
+    let n = view[0u64].world.nodes[i]
+    assert n.tank.bottom() == fluid && n.pour_grade == grade && !n.pouring
+}
+
+test "Faucet packets and channel contents survive denied drops, mining and replacement with their grade" {
+    for channel in [false, true] {
+        let sim = marrow.sim_new()
+        defer marrow.sim_close(move sim)
+        mining_fixture(sim)
+        let p = BlockCoord.new(0i32, 8i32, 64i32, 8i32)
+        let state = if channel { "tconstruct:seared_channel" } else { "tconstruct:seared_faucet[facing=north]" }
+        table_block(sim, 883u32, state)
+        provide { marrow.SimHost(sim) } {
+            reset_live_state()
+            on_init()
+            on_world_load()
+            defer reset_live_state()
+            let cat = TcCatalog.build()
+            let fluid = FluidStack.new(tc_hash("molten_iron"), 27i64)
+            let n = if channel { channel_at(p) } else { TcNode.new(p, tc_hash("seared_faucet"), .Faucet, 2u8, 0i64, false, false) }
+            assert n.tank.fill(fluid.fluid_hash, fluid.amount, false) == fluid.amount
+            n.pour_grade = 2u8
+            let mid = stored_liquid_meta(cat, n)
+            assert mid != 0u32 && mid != META_INVALID
+            let item = TcStack.new(n.block_hash, mid, 64u16, 1i32)
+            place_workshop_item(sim, p, 883u32, stack_to_sh(item))
+            expect_stored_pour(p, fluid, 2u8)
+            marrow.sim_set_event_cancelled(sim, false)
+            mine_event(sim, 883u32, marrow.EV_FLAG_CAN_HARVEST)
+            marrow.sim_set_faults(sim, marrow.SimFaultConfig.fail_next(marrow.SIM_FAULT_DROP_ITEM, 1u16))
+            on_block_break()
+            assert marrow.sim_event_cancelled(sim) && marrow.sim_dropped_items_ex(sim).is_empty()
+            expect_stored_pour(p, fluid, 2u8)
+            marrow.sim_set_event_cancelled(sim, false)
+            mine_event(sim, 883u32, marrow.EV_FLAG_CAN_HARVEST)
+            on_block_break()
+            let drops = marrow.sim_dropped_items_ex(sim)
+            assert !marrow.sim_event_cancelled(sim) && drops.len() == 1u64
+            assert drops[0u64].stack.key.bits == n.block_hash && drops[0u64].stack.amount == 1i64
+            let target = p.step(5u8)
+            place_workshop_item(sim, target, 883u32, drops[0u64].stack)
+            expect_stored_pour(target, fluid, 2u8)
+            let over = FluidStack.new(fluid.fluid_hash, MB_INGOT + 1i64)
+            let damaged = intern_fluid_item_meta(cat, over, MB_BUCKET, false)
+            let empty = TcNode.new(p, n.block_hash, n.kind, 2u8, n.tank.capacity, false, false)
+            assert !restore_pour(cat, mut empty, damaged) && empty.tank.count == 0u8
+        }
+    }
+}

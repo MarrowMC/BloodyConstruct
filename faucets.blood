@@ -1,24 +1,36 @@
 namespace tinkersconstruct
 
-// A click and a scheduled redstone pulse have the same effect. A powered
-// faucet with a blocked outlet stays enabled until stopped or unpowered.
+// An open faucet may start another packet. A closed faucet may only finish
+// the one it already paid for. A second stop cannot cancel the remaining pour.
+@budget(max_heap_allocs: 0)
+priv fn faucet_running(n: TcNode) -> bool {
+    n.pouring || n.tank.count != 0u8
+}
+
 @budget(max_heap_allocs: 0)
 priv fn activate_faucet(mut w: TcWorld, ni: u64) {
-    w.nodes[ni].pouring = !w.nodes[ni].pouring
-    w.nodes[ni].pour_fluid = 0u64
+    if w.nodes[ni].tank.count != 0u8 {
+        if !w.nodes[ni].pouring { return }
+        w.nodes[ni].pouring = false
+    } else {
+        w.nodes[ni].pouring = !w.nodes[ni].pouring
+        w.nodes[ni].pour_fluid = 0u64
+    }
     w.nodes[ni].faucet_wait = 0u8
     w.revision += 1u64
 }
 
 @budget(max_heap_allocs: 0)
 priv fn faucet_result(mut w: TcWorld, ni: u64, fluid: u64) {
-    let enabled = fluid != 0u64 || w.nodes[ni].last_powered
-    if w.nodes[ni].pouring != enabled || w.nodes[ni].pour_fluid != fluid {
+    let pending = w.nodes[ni].tank.count != 0u8
+    let enabled = w.nodes[ni].pouring && (pending || fluid != 0u64 || w.nodes[ni].last_powered)
+    let stream = if pending || enabled { fluid } else { 0u64 }
+    if w.nodes[ni].pouring != enabled || w.nodes[ni].pour_fluid != stream {
         w.nodes[ni].pouring = enabled
-        w.nodes[ni].pour_fluid = fluid
+        w.nodes[ni].pour_fluid = stream
         w.revision += 1u64
     }
-    if enabled && fluid == 0u64 { w.nodes[ni].faucet_wait = 4u8 }
+    if (pending || enabled) && fluid == 0u64 { w.nodes[ni].faucet_wait = 4u8 }
 }
 
 // The host runs this gate before either the local or PortBus transfer. A
@@ -30,28 +42,99 @@ priv fn prepare_faucet(mut w: TcWorld, ni: u64) needs { marrow.WorldRead } {
     }
     let pos = w.nodes[ni].pos
     let src = pos.step(dir_opposite(w.nodes[ni].facing))
-    if !mining_loaded(pos) || (((src.x >> 4i32) != (pos.x >> 4i32) || (src.z >> 4i32) != (pos.z >> 4i32)) && !mining_loaded(src)) {
+    let across = (src.x >> 4i32) != (pos.x >> 4i32) || (src.z >> 4i32) != (pos.z >> 4i32)
+    if !mining_loaded(pos) || (w.nodes[ni].tank.count == 0u8 && across && !mining_loaded(src)) {
         w.nodes[ni].faucet_wait = 20u8
         return
     }
     if pulse_ready(mut w, ni) { activate_faucet(mut w, ni) }
 }
 
+// Never withdraw a packet that cannot enter the destination at stream rate.
+// A local source and receiver are both held for this entire operation.
+@budget(max_heap_allocs: 0)
+priv fn reserve_pour(mut w: TcWorld, cat: TcCatalog, ni: u64, src: BlockCoord, dst: BlockCoord) -> bool {
+    let available = world_fluid_drain(mut w, src, 0u64, MB_INGOT, true)
+    if available.is_empty() { return false }
+    let grade = pour_quality(w, src)
+    let fluid = available.fluid_hash
+    let accepted = fill_from_source(mut w, cat, dst, fluid, available.amount, true, grade)
+    if accepted <= 0i64 || (accepted > FAUCET_MB_PER_TICK
+        && fill_from_source(mut w, cat, dst, fluid, FAUCET_MB_PER_TICK, true, grade) <= 0i64) { return false }
+    let packet = world_fluid_drain(mut w, src, fluid, accepted, false)
+    if packet.is_empty() { return false }
+    let _ = w.nodes[ni].tank.fill(fluid, packet.amount, false)
+    w.nodes[ni].pour_grade = grade
+    true
+}
+
+@budget(max_heap_allocs: 0)
+priv fn settle_pour(mut w: TcWorld, ni: u64, fluid: u64, paid: i64) {
+    if paid > 0i64 {
+        let _ = w.nodes[ni].tank.drain(fluid, paid, false)
+        if w.nodes[ni].tank.count == 0u8 { w.nodes[ni].pour_grade = 0u8 }
+        w.revision += 1u64
+    }
+    faucet_result(mut w, ni, if paid > 0i64 { fluid } else { 0u64 })
+}
+
 @budget(max_heap_allocs: 0)
 priv fn tick_faucet(mut w: TcWorld, cat: TcCatalog, ni: u64) {
-    if !w.nodes[ni].pouring || w.nodes[ni].faucet_wait > 0u8 { return }
+    if !faucet_running(w.nodes[ni]) || w.nodes[ni].faucet_wait > 0u8 { return }
     let pos = w.nodes[ni].pos
-    let src = pos.step(dir_opposite(w.nodes[ni].facing))
     let dst = pos.step(0u8)
-    // The host handles a missing local endpoint through PortBus.
+    // The host handles any missing local endpoint through PortBus.
     let .Some(ti) = w.find(dst) else { return }
-    if w.find(src).is_none() { return }
-    let avail = world_fluid_drain(mut w, src, 0u64, FAUCET_MB_PER_TICK, true)
-    let grade = pour_quality(w, src)
-    let put = fill_from_source(mut w, cat, dst, avail.fluid_hash, avail.amount, false, grade)
-    if put > 0i64 {
-        let _ = world_fluid_drain(mut w, src, avail.fluid_hash, put, false)
-        defer_channel_input(mut w, ni, ti, put)
+    if w.nodes[ni].tank.count == 0u8 {
+        let src = pos.step(dir_opposite(w.nodes[ni].facing))
+        if w.find(src).is_none() { return }
+        if !reserve_pour(mut w, cat, ni, src, dst) { faucet_result(mut w, ni, 0u64); return }
     }
-    faucet_result(mut w, ni, if put > 0i64 { avail.fluid_hash } else { 0u64 })
+    let packet = w.nodes[ni].tank.bottom()
+    let grade = w.nodes[ni].pour_grade
+    let amount = std.num.min(packet.amount, FAUCET_MB_PER_TICK)
+    let paid = fill_from_source(mut w, cat, dst, packet.fluid_hash, amount, false, grade)
+    defer_channel_input(mut w, ni, ti, paid)
+    settle_pour(mut w, ni, packet.fluid_hash, paid)
+}
+
+priv const POUR_GRADE: str = "tconstruct:pour_grade"
+
+@budget(max_heap_allocs: 0)
+priv fn flow_block(hash: u64) -> bool {
+    hash == tc_hash("seared_faucet") || hash == tc_hash("scorched_faucet")
+        || hash == tc_hash("seared_channel") || hash == tc_hash("scorched_channel")
+}
+
+// A removed channel or faucet keeps its own paid liquid, never a claim on
+// the source. Replacing the spout finishes only that liquid by default.
+priv fn restore_pour(cat: TcCatalog, mut n: TcNode, meta: u32) -> bool needs { marrow.WorldRead } {
+    let .Some(fluid) = checked_item_fluid(cat, meta) else { return false }
+    let grade = [0u8; 1]
+    let len = marrow.WorldRead.component_read(meta, component.component_key_hash(POUR_GRADE), mut grade)
+    if len != -1i64 && (len != 1i64 || grade[0u64] > 2u8 || fluid.is_empty()) { return false }
+    if fluid.is_empty() { return true }
+    if fluid.amount > n.tank.capacity || n.tank.count > 0u8 { return false }
+    if n.tank.fill(fluid.fluid_hash, fluid.amount, false) != fluid.amount { return false }
+    n.pour_grade = grade[0u64]
+    true
+}
+
+priv fn stored_liquid_meta(cat: TcCatalog, n: TcNode) -> u32 needs { marrow.WorldWrite } {
+    let fluid = n.tank.bottom()
+    if fluid.is_empty() || n.tank.count != 1u8 || n.pour_grade > 2u8 { return 0u32 }
+    let base = 0u32
+    if n.pour_grade > 0u8 {
+        let patch = component.ComponentPatch.new()
+        patch.set_key(POUR_GRADE, [n.pour_grade])
+        let encoded = component.encode_patch(patch)
+        base = marrow.WorldWrite.component_merge(0u32, encoded.view_of())
+        if base == 0u32 || base == META_INVALID { return 0u32 }
+    }
+    filled_container_meta(cat, base, fluid, n.tank.capacity, false)
+}
+
+priv fn drop_stored_liquid(cat: TcCatalog, n: TcNode) -> bool needs { marrow.WorldWrite } {
+    let mid = stored_liquid_meta(cat, n)
+    mid != 0u32 && mid != META_INVALID && try_drop_at(n.pos, TcStack.new(n.block_hash, mid, cat.max_stack_of(n.block_hash), 1i32))
 }

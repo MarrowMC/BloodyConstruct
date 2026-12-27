@@ -2051,13 +2051,20 @@ pub fn on_block_place() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite
         let skin = alloy_skin(material_id_key(sl[0u64].cat, material))
         if !skin.is_empty() { set_block_quiet(mut sl[0u64], pos, "tconstruct:fake_storage_block[alloy=${skin}]") }
     } else if mid != 0u32 {
-        if kind == .Tank || kind == .CastingTank {
+        if kind == .Faucet || kind == .Channel {
+            if !restore_pour(sl[0u64].cat, mut nd, mid) { marrow.Core.cancel_event(); return }
+        } else if kind == .Tank || kind == .CastingTank {
             let fs: FluidStack = read_fluid_item_meta(sl[0u64].cat, mid)
             if !fs.is_empty() { let _ = nd.tank.fill(fs.fluid_hash, fs.amount, false) }
         }
         if textured_workshop_block(bh) { place_table_finish(mut nd, sl[0u64].cat, mid) }
     }
     if existing is .Some(old_i) {
+        if flow_block(sl[0u64].world.nodes[old_i].block_hash) && sl[0u64].world.nodes[old_i].tank.count != 0u8
+            && !drop_stored_liquid(sl[0u64].cat, sl[0u64].world.nodes[old_i]) {
+            marrow.Core.cancel_event()
+            return
+        }
         if !drop_block_inventory(mut sl[0u64], old_i) {
             marrow.Save.mark_dirty()
             marrow.Core.cancel_event()
@@ -2082,8 +2089,9 @@ pub fn on_block_place() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite
 
 // Sealed metal blocks and decorated workshop blocks give the same item to a
 // player and to the host's explosion loot roll.
-priv fn block_drop_meta(n: TcNode) -> u32 needs { marrow.WorldWrite } {
+priv fn block_drop_meta(cat: TcCatalog, n: TcNode) -> u32 needs { marrow.WorldWrite } {
     if n.kind == .MaterialBlock { return n.items[0u64].meta_id }
+    if n.kind == .Faucet || n.kind == .Channel { return stored_liquid_meta(cat, n) }
     workshop_item_meta(n.block_hash, n.retex_id, n.tool_forge, n.anvil_metal)
 }
 
@@ -2107,11 +2115,9 @@ pub fn on_block_break() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite
         }
         if bk == .Skillet { marrow.Core.suppress_vanilla_drops() }
         let bbh: u64 = sl[0u64].world.nodes[bni].block_hash
-        if !creative && (bk == .Tank || bk == .CastingTank) && sl[0u64].world.nodes[bni].tank.total_mb() > 0i64 {
-            let bot: FluidStack = sl[0u64].world.nodes[bni].tank.bottom()
-            let cap: i64 = sl[0u64].world.nodes[bni].tank.capacity
-            let mid: u32 = intern_fluid_item_meta(sl[0u64].cat, bot, cap, false)
-            if mid == 0u32 || mid == META_INVALID || !try_drop_at(pos, TcStack.new(bbh, mid, 64u16, 1i32)) {
+        let flow = (bk == .Faucet || bk == .Channel) && ev.player_id != 0u32 && (ev.flags & marrow.EV_FLAG_COMMITTED) == 0u32
+        if !creative && (bk == .Tank || bk == .CastingTank || flow) && sl[0u64].world.nodes[bni].tank.count > 0u8 {
+            if !drop_stored_liquid(sl[0u64].cat, sl[0u64].world.nodes[bni]) {
                 marrow.Core.cancel_event()
                 return
             }
@@ -2119,7 +2125,7 @@ pub fn on_block_break() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite
         } else if (bk == .MaterialBlock || !sl[0u64].world.nodes[bni].retex_id.is_empty())
             && ev.player_id != 0u32 && (ev.flags & marrow.EV_FLAG_COMMITTED) == 0u32 {
             if !creative && marrow.event_can_harvest(ev) {
-                let mid = block_drop_meta(sl[0u64].world.nodes[bni])
+                let mid = block_drop_meta(sl[0u64].cat, sl[0u64].world.nodes[bni])
                 if mid == 0u32 || mid == META_INVALID || !try_drop_at(pos, TcStack.new(bbh, mid, sl[0u64].cat.max_stack_of(bbh), 1i32)) {
                     marrow.Core.cancel_event()
                     return
@@ -2685,7 +2691,8 @@ pub fn on_living_death() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrit
 /// Apply workshop, mining and confirmed kill effects to the live loot list.
 pub fn on_loot_modify() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Data } {
     let .Some(info) = marrow.WorldWrite.loot_info() else { return }
-    if info.block_hash != 0u64 && (info.block_hash == tc_hash("fake_storage_block") || textured_workshop_block(info.block_hash)) {
+    if info.block_hash != 0u64 && (info.block_hash == tc_hash("fake_storage_block") || textured_workshop_block(info.block_hash)
+        || flow_block(info.block_hash)) {
         if (info.flags & marrow.LOOT_FLAG_HAS_ORIGIN) == 0u32 || !can_edit_loot(info) { return }
         let .Some(lease) = hk_claim() else { return }
         defer marrow.state_release<std.Box<TcLiveState>>(move lease)
@@ -2693,7 +2700,7 @@ pub fn on_loot_modify() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite
         let pos = BlockCoord.new(info.dim, floor_f64_i32(info.origin_x), floor_f64_i32(info.origin_y), floor_f64_i32(info.origin_z))
         let .Some(ni) = data[0u64].world.find(pos) else { return }
         if data[0u64].world.nodes[ni].block_hash != info.block_hash { return }
-        let mid = block_drop_meta(data[0u64].world.nodes[ni])
+        let mid = block_drop_meta(data[0u64].cat, data[0u64].world.nodes[ni])
         if mid == 0u32 || mid == META_INVALID { return }
         // Preserve the host's survival roll, including no drop at all.
         let _ = marrow.WorldWrite.loot_edit(marrow.LootEdit {
@@ -3347,7 +3354,7 @@ priv fn tick_workshop_cooking(mut st: TcLiveState) needs { marrow.WorldRead, mar
     let i: u64 = 0u64
     while i < n {
         if st.world.nodes[i].kind == .Faucet {
-            if st.world.nodes[i].pulse_ticks > 0u8 || st.world.nodes[i].pouring { prepare_faucet(mut st.world, i) }
+            if st.world.nodes[i].pulse_ticks > 0u8 || faucet_running(st.world.nodes[i]) { prepare_faucet(mut st.world, i) }
         } else if st.world.nodes[i].pulse_ticks > 0u8 {
             tick_tank_pulse(mut st.world, st.cat, i)
         } else if st.world.nodes[i].kind == .Furnace {
