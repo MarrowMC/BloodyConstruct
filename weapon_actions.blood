@@ -55,15 +55,26 @@ priv fn next_weapon_use(previous: Option<WeaponUse>, ev: marrow.EventContext, no
     }
 }
 
-priv fn weapon_use_slot(st: TcLiveState, pid: u32, active: WeaponUse) -> Option<u16> needs { marrow.WorldRead } {
+// Release and movement must see the same hand and stack. Single-tool
+// actions pass one, while a held knife can belong to a stack.
+priv fn drawn_stack(st: TcLiveState, pid: u32, active: WeaponUse, limit: u16)
+    -> Option<(u16, TcStack)> needs { marrow.WorldRead } {
     if active.meta == META_INVALID || active.hand > marrow.USE_HAND_OFF { return .None }
     let slot = if active.hand == marrow.USE_HAND_OFF { HK_OFFHAND_SLOT } else {
         let selected = marrow.WorldRead.player_selected_slot(pid.to_u64())
         if selected > 8u32 { return .None }
         selected.to_u16()
     }
-    let held = TcStack.new(active.item, active.meta, 1u16, 1i32)
-    if !current_hand(st, pid, slot, held) || marrow.WorldRead.player_slot_get(pid, slot) != stack_to_sh(held) { return .None }
+    let raw = marrow.WorldRead.player_slot_get(pid, slot)
+    if raw.key.bits != active.item || raw.aux_val != active.meta.to_u64()
+        || raw.amount <= 0i64 || raw.amount > limit.to_i64() { return .None }
+    let held = TcStack.new(active.item, active.meta, limit, raw.amount.to_i32())
+    if !current_hand(st, pid, slot, held) { return .None }
+    .Some((slot, held))
+}
+
+priv fn weapon_use_slot(st: TcLiveState, pid: u32, active: WeaponUse) -> Option<u16> needs { marrow.WorldRead } {
+    let (slot, _) = drawn_stack(st, pid, active, 1u16)?
     .Some(slot)
 }
 
@@ -80,6 +91,7 @@ priv fn active_walk_multiplier(tool: ToolSpec) -> f32 {
     if tool.behavior == "dagger" { return 5.0f32 }
     if tool.behavior == "travelers_shield" { return 4.0f32 }
     if tool.behavior == "round_shield" { return 3.5f32 }
+    if tool.behavior == "throwing_knife" { return 3.0f32 }
     if (tool.flags & 32u32) != 0u32 { return 2.0f32 }
     1.0f32
 }
@@ -90,10 +102,14 @@ priv fn use_movement(st: TcLiveState, pid: u32, flags: u32, wards: WornProtectio
     let base = 1.0f32
     if (flags & marrow.PLAYER_FLAG_USING_ITEM) != 0u32 && st.weapon_use.lookup(pid) is .Some(active)
         && st.server_tick >= active.tick && st.server_tick - active.tick <= 1u64
-        && st.cat.tool_by_hash.lookup(active.item) is .Some(ti) && weapon_use_slot(st, pid, active).is_some() {
-        let td = read_tool_meta(st.cat, ti, active.meta)
-        if !td.broken && !td.unreadable && !tool_has_missing_ids(td) {
-            base = active_walk_multiplier(st.cat.tools[ti.to_u64()]) + tool_mod_level(st.cat, ti, td, st.cat.m_unburdened).to_f32() * 0.5f32
+        && st.cat.tool_by_hash.lookup(active.item) is .Some(ti) {
+        let tool = st.cat.tools[ti.to_u64()]
+        let limit = if tool.behavior == "throwing_knife" { st.cat.max_stack_of(active.item) } else { 1u16 }
+        if drawn_stack(st, pid, active, limit).is_some() {
+            let td = read_tool_meta(st.cat, ti, active.meta)
+            if !td.broken && !td.unreadable && !tool_has_missing_ids(td) {
+                base = active_walk_multiplier(tool) + tool_mod_level(st.cat, ti, td, st.cat.m_unburdened).to_f32() * 0.5f32
+            }
         }
     }
     std.num.min(5.0f32, base + wards.melee.to_f32() * 0.25f32 + wards.use_bonus)
@@ -216,13 +232,8 @@ priv fn weapon_use_event(ev: marrow.EventContext) needs { marrow.Core, marrow.Wo
     let .Some(vit) = marrow.WorldRead.player_vitals(pid) else { return }
     if vit.health <= 0.0f32 || vit.game_mode == marrow.GAME_MODE_SPECTATOR || (vit.flags & marrow.PLAYER_FLAG_DEAD) != 0u32 { return }
     if knife {
-        let selected = marrow.WorldRead.player_selected_slot(pid.to_u64())
-        if ev.hand == 0u8 && selected > 8u32 { return }
-        let slot = if ev.hand == 1u8 { HK_OFFHAND_SLOT } else { selected.to_u16() }
-        let raw = marrow.WorldRead.player_slot_get(pid, slot)
-        if raw.key.bits != active.item || raw.aux_val != active.meta.to_u64() || active.meta == META_INVALID
-            || raw.amount <= 0i64 || raw.amount > sl[0u64].cat.max_stack_of(active.item).to_i64() { return }
-        let held = sh_to_stack(sl[0u64].cat, raw)
+        let limit = sl[0u64].cat.max_stack_of(active.item)
+        let .Some((slot, held)) = drawn_stack(sl[0u64], pid, active, limit) else { return }
         let creative = vit.game_mode == marrow.GAME_MODE_CREATIVE || (ev.flags & HK_CREATIVE) != 0u32
         if try_throw_tool(mut sl[0u64], pid, slot, held, creative, elapsed) { marrow.Core.cancel_event() }
         return
