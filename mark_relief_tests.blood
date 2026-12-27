@@ -1,0 +1,154 @@
+namespace tinkersconstruct
+
+// The first mask is the stamp. The second selects which cells stand proud.
+test "Mixed mark accepts an exact pair of masks and refuses raised gaps and duplicate representations" {
+    let packet = std.bytes.Bytes.with_capacity(21u64)
+    packet.push_byte(18u8)
+    packet.push_u32_le(7u32)
+    packet.push_u64_le(0x8000_0000_0000_0013u64)
+    packet.push_u64_le(0x8000_0000_0000_0001u64)
+    let raw = std.bytes.Bytes.into_vec(move packet)
+    let .Some(.Mark { session_id, mark }) = decode_c2s(raw.view_of()) else { assert false; return }
+    assert session_id == 7u32 && mark.bits == 0x8000_0000_0000_0013u64
+    let encoded = encode_c2s(.Mark { session_id, mark })
+    assert encoded.len() == raw.len()
+    let i = 0u64
+    while i < raw.len() {
+        assert encoded[i] == raw[i]
+        assert decode_c2s(raw.view_of()[0u64..i]).is_none()
+        i += 1u64
+    }
+    raw[13u64] = 4u8
+    assert decode_c2s(raw.view_of()).is_none()
+    raw[13u64] = 19u8
+    assert decode_c2s(raw.view_of()).is_none()
+    raw[13u64] = 0u8
+    raw[20u64] = 0u8
+    assert decode_c2s(raw.view_of()).is_none()
+    raw[13u64] = 1u8
+    raw.push(0u8)
+    assert decode_c2s(raw.view_of()).is_none()
+}
+
+test "Mixed mark editor keeps ink and relief separate through rotation and paste" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let edit = StampEditor.new()
+    edit.open = true
+    let expected = MakerMark { bits: 3u64, relief: 1u64 }
+    provide { marrow.SimHost(sim) } {
+        let keys = ["sculpt", "0", "0", "1", "finish", "copy", "reset", "paste"]
+        let i = 0u64
+        while i < keys.len() {
+            marrow.sim_click(sim, "tc.stamp.${keys[i]}")
+            assert render_stamp_editor(mut edit, 7u32, 20.0f32, 20.0f32).is_none()
+            if i == 3u64 { assert edit.draft == expected && edit.turn == 0u8 }
+            if i == 4u64 { assert edit.draft == expected && edit.turn == 1u8 }
+            if i == 6u64 { assert edit.draft == MakerMark.flat(0u64) }
+            marrow.sim_advance_frame(sim)
+            i += 1u64
+        }
+        assert edit.draft == expected && edit.saved == expected && edit.proposed.is_none()
+        marrow.sim_click(sim, "tc.stamp.preview")
+        let .Some(.Mark { session_id, mark }) = render_stamp_editor(mut edit, 7u32, 20.0f32, 20.0f32) else { assert false; return }
+        assert session_id == 7u32 && mark == expected && !edit.open
+    }
+    assert paint_stamp(expected, 0u64, true) == MakerMark.flat(2u64)
+    assert paint_stamp(expected, 1u64, true) == MakerMark.raised(3u64)
+    assert paint_stamp(expected, 0u64, false) == MakerMark.flat(2u64)
+    assert paint_stamp(MakerMark.raised(0u64), 1u64, true) == MakerMark.flat(2u64)
+}
+
+test "Mixed mark stores a canonical settings mask and draws each finish on its own cells" {
+    let cat = TcCatalog.build()
+    let .Some(ti) = cat.tool_by_hash.lookup(tc_hash("pickaxe")) else { assert false; return }
+    let td = ToolData.default_for(cat, ti)
+    let plain = encode_tool_bytes(cat, td)
+    td.mark = MakerMark { bits: 3u64, relief: 1u64 }
+    let bytes = encode_tool_bytes(cat, td)
+    assert bytes.len() == plain.len() + 10u64 && bytes[0u64] == 6u8 && bytes[1u64] == 128u8
+    let .Some(saved) = decode_tool_bytes(cat, bytes.view_of()) else { assert false; return }
+    assert saved.mark == td.mark
+    let model = build_tool_item_layers(cat, ti, saved, false)
+    let last = model.len() - 1u64
+    assert model[last].sprite == "tconstruct:item/mark/row_1"
+    assert model[last - 1u64].sprite == "tconstruct:item/mark/row_2"
+    assert (model[last].flags & marrow.ITEM_LAYER_FLAG_NO_EXTRUDE) == 0u32
+    assert (model[last - 1u64].flags & marrow.ITEM_LAYER_FLAG_NO_EXTRUDE) != 0u32
+    bytes[12u64] |= 2u8
+    assert decode_tool_bytes(cat, bytes.view_of()).is_none()
+    bytes[12u64] = 0u8
+    bytes[2u64] = 4u8
+    assert decode_tool_bytes(cat, bytes.view_of()).is_none()
+    bytes[2u64] = 3u8
+    assert decode_tool_bytes(cat, bytes.view_of()).is_none()
+    td.mark.relief = 4u64
+    assert encode_tool_bytes(cat, td).is_empty()
+    td.mark.bits = 0xFFFF_FFFF_FFFF_FFFFu64
+    td.mark.relief = 0x5555_5555_5555_5555u64
+    let dense = build_tool_item_layers(cat, ti, td, false)
+    assert dense.len() == marrow.MAX_ITEM_LAYERS.to_u64()
+    assert dense[dense.len() - 1u64].sprite == "tconstruct:item/mark/row_15"
+    assert dense[dense.len() - 1u64].offset_y == -1.75f32
+}
+
+test "Mixed mark remote workshop rejects an invalid elevation without replacing the open design" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let a = BlockCoord.new(0i32, 0i32, 64i32, 0i32)
+    let _ = marrow.sim_add_player(sim, 7u32, 0i32, marrow.Vec3d { x: 0.5, y: 64.0, z: 0.5 })
+    let design = MakerMark { bits: 7u64, relief: 2u64 }
+    let frame = Vec.new<u8>()
+    provide { marrow.SimHost(sim) } {
+        let server = TcLiveState.new_boxed()
+        let v = std.Box.view_of_mut<TcLiveState>(mut server)
+        let n = v[0u64].world.put(TcNode.new(a, tc_hash("tinker_station"), .TinkerStation, 2u8, 0i64, false, false))
+        open_node_screen(mut v[0u64], 7u32, a)
+        v[0u64].screen.stamp.proposed = .Some(design)
+        frame = workshop_frame(v[0u64], n, 3u32)
+        assert !frame.is_empty() && (frame[16u64] & 44u8) == 36u8
+    }
+    let remote = marrow.sim_new()
+    defer marrow.sim_close(move remote)
+    provide { marrow.SimHost(remote) } {
+        let client = TcLiveState.new_boxed()
+        let c = std.Box.view_of_mut<TcLiveState>(mut client)
+        c[0u64].link.ticket = 3u32
+        assert apply_workshop_frame(mut c[0u64], frame.view_of())
+        assert c[0u64].screen.stamp.proposed == .Some(design)
+        let at = 87u64 + wire.get_u16_le(frame.view_of(), 83u64).to_u64() + 4u64 * wire.get_u16_le(frame.view_of(), 85u64).to_u64()
+        frame[at] = 8u8
+        assert !apply_workshop_frame(mut c[0u64], frame.view_of())
+        frame[at] = 4u8
+        frame[16u64] |= 8u8
+        assert !apply_workshop_frame(mut c[0u64], frame.view_of())
+        assert c[0u64].screen.stamp.proposed == .Some(design)
+    }
+}
+
+test "Inspection relief follows the item pose and stays inside the draw budget even for a checkerboard" {
+    let base = marrow.WorldItemInstance.at(tc_hash("pickaxe"), 0.0f64, 0.125f64, -0.5f64)
+    base.display_ctx = marrow.ITEM_DISPLAY_NONE
+    base.space = marrow.WORLD_ITEM_SPACE_CAMERA
+    base.scale = [0.5f32; 3]
+    base.meta_id = 7u32
+    let models = [base; 33]
+    assert inspection_relief(mut models, MakerMark.flat(3u64)) == 1u64
+    assert inspection_relief(mut models, MakerMark.raised(3u64)) == 2u64
+    assert models[0u64] == base
+    let run = models[1u64]
+    assert run.meta_id == 0u32 && (run.flags & marrow.WORLD_ITEM_FLAG_BLOCK_STATE) != 0u16
+    assert run.pos[0u64] == -3.0f64 / 128.0f64 && run.pos[1u64] == 0.125f64 + 3.5f64 / 128.0f64
+    assert run.scale[0u64] == 2.0f32 / 128.0f32 && run.scale[1u64] == 1.0f32 / 128.0f32
+    assert run.scale[2u64] > 0.5f32 / 16.0f32
+    models[0u64].quat = marrow.quat_from_euler_deg(0.0f32, 90.0f32, 0.0f32)
+    assert inspection_relief(mut models, MakerMark { bits: 7u64, relief: 3u64 }) == 2u64
+    assert models[1u64].pos[0u64] < 0.00001f64 && models[1u64].pos[0u64] > -0.00001f64
+    assert models[1u64].pos[2u64] > -0.477f64 && models[1u64].pos[2u64] < -0.476f64
+    assert inspection_relief(mut models, MakerMark.raised(0u64)) == 9u64
+    assert models[1u64].item_hash == full_hash("minecraft:redstone_block")
+    assert inspection_relief(mut models, MakerMark.raised(0xFFFF_FFFF_FFFF_FFFFu64)) == 9u64
+    assert models[8u64].scale[0u64] == 8.0f32 / 128.0f32
+    assert inspection_relief(mut models, MakerMark.raised(0xAA55_AA55_AA55_AA55u64)) == 33u64
+    assert models[32u64].scale[0u64] == 1.0f32 / 128.0f32
+}
