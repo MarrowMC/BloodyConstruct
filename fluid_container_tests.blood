@@ -467,3 +467,219 @@ test "Gauge transfer leaves full inventories and unformed or protected Foundries
         assert live[0u64].world.nodes[ni].tank.bottom() == FluidStack.new(water, MB_BUCKET)
     }
 }
+
+test "Portable tanks take one active layer, return only the accepted volume and retain foreign components" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    provide { marrow.SimHost(sim) } {
+        let box = TcLiveState.new_boxed()
+        let live = std.Box.view_of_mut<TcLiveState>(mut box)
+        live[0u64].save_blocked = false
+        let pos = BlockCoord.new(0i32, 8i32, 64i32, 8i32)
+        let ni = live[0u64].world.put(TcNode.new(pos, tc_hash("seared_fuel_tank"), .Tank, 2u8, 300i64, false, true))
+        let water = full_hash("minecraft:water")
+        let iron = tc_hash("molten_iron")
+        live[0u64].world.nodes[ni].tank = MultiTank.new(300i64, 2u8)
+        assert live[0u64].world.nodes[ni].tank.fill(iron, 113i64, false) == 113i64
+        assert live[0u64].world.nodes[ni].tank.fill(water, 80i64, false) == 80i64
+        let marked = marked_container(tc_hash("scorched_ingot_gauge"), 1i32)
+        assert marrow.WorldWrite.set_player_slot(1u32, 0u16, stack_to_sh(marked))
+        let gauge = sh_to_stack(live[0u64].cat, marrow.WorldRead.player_slot_get(1u32, 0u16))
+        let click = container_use(pos, gauge, false)
+        marrow.sim_set_faults(sim, marrow.SimFaultConfig.fail_next(marrow.SIM_FAULT_SET_PLAYER_SLOT, 1u16))
+        assert try_fluid_container_interact(mut live[0u64], click, 0u16, gauge, ni)
+        assert live[0u64].world.nodes[ni].tank.total_mb() == 193i64
+        assert marrow.WorldRead.player_slot_get(1u32, 0u16) == stack_to_sh(gauge)
+        assert try_fluid_container_interact(mut live[0u64], click, 0u16, gauge, ni)
+        let filled = sh_to_stack(live[0u64].cat, marrow.WorldRead.player_slot_get(1u32, 0u16))
+        assert filled.item_hash == gauge.item_hash && has_container_mark(filled.meta_id)
+        assert read_fluid_item_meta(live[0u64].cat, filled.meta_id) == FluidStack.new(iron, 113i64)
+        assert live[0u64].world.nodes[ni].tank.bottom() == FluidStack.new(water, 80i64)
+        assert live[0u64].world.nodes[ni].tank.fill(water, 213i64, false) == 213i64
+        let pour = container_use(pos, filled, false)
+        assert try_fluid_container_interact(mut live[0u64], pour, 0u16, filled, ni)
+        let rest = sh_to_stack(live[0u64].cat, marrow.WorldRead.player_slot_get(1u32, 0u16))
+        assert has_container_mark(rest.meta_id) && read_fluid_item_meta(live[0u64].cat, rest.meta_id) == FluidStack.new(iron, 106i64)
+        assert live[0u64].world.nodes[ni].tank.amount_of(iron) == 7i64
+        assert try_fluid_container_interact(mut live[0u64], pour, 0u16, filled, ni)
+        assert marrow.WorldRead.player_slot_get(1u32, 0u16) == stack_to_sh(rest)
+        assert live[0u64].world.nodes[ni].tank.total_mb() == 300i64
+    }
+}
+
+test "Portable tanks share the controller gauge, block capacities and stale component refusal" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    provide { marrow.SimHost(sim) } {
+        let box = TcLiveState.new_boxed()
+        let live = std.Box.view_of_mut<TcLiveState>(mut box)
+        let pos = BlockCoord.new(0i32, 8i32, 64i32, 8i32)
+        let fluid = tc_hash("molten_gold")
+        let node = TcNode.new(pos, tc_hash("tinker_tank_controller"), .TinkerTank, 2u8, 8000i64, false, false)
+        node.in_structure = true
+        node.shape.dirty = false
+        assert node.tank.fill(fluid, 5100i64, false) == 5100i64
+        watch_vessels(mut live[0u64].world)
+        let ni = live[0u64].world.put(move node)
+        open_node_screen(mut live[0u64], 1u32, pos)
+        for row in [("seared_lantern", 50i64), ("scorched_ingot_tank", 4320i64), ("seared_fuel_gauge", 4000i64),
+            ("seared_casting_tank", 4000i64), ("scorched_fluid_cannon", 2000i64), ("end_fluid_cannon", 4000i64)] {
+            let item = marked_container(tc_hash(row.0), 1i32)
+            assert admit_component(mut live[0u64].world, item.meta_id)
+            live[0u64].screen.carried = item
+            assert transfer_cursor_container(mut live[0u64], 1u32, ni, false)
+            let full = live[0u64].screen.carried
+            assert full.item_hash == item.item_hash && has_container_mark(full.meta_id)
+            assert read_fluid_item_meta(live[0u64].cat, full.meta_id) == FluidStack.new(fluid, row.1)
+            assert live[0u64].world.nodes[ni].tank.total_mb() == 5100i64 - row.1
+            assert transfer_cursor_container(mut live[0u64], 1u32, ni, false)
+            let empty = live[0u64].screen.carried
+            assert has_container_mark(empty.meta_id) && read_fluid_item_meta(live[0u64].cat, empty.meta_id).is_empty()
+            assert live[0u64].world.nodes[ni].tank.total_mb() == 5100i64
+        }
+        for name in ["seared_channel", "scorched_faucet", "scorched_proxy_tank"] {
+            assert !measured_item(live[0u64].cat, tc_hash(name))
+        }
+        let old = marked_container(tc_hash("seared_lantern"), 1i32)
+        marrow.sim_clear_interned_components(sim)
+        let reservoir = live[0u64].world.nodes[ni].tank
+        assert tray_exchange(live[0u64].cat, old, mut reservoir).is_none()
+        assert reservoir.total_mb() == 5100i64
+    }
+}
+
+test "Portable tanks leave a partial lantern available for a casting top up only on a matching surface" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    provide { marrow.SimHost(sim) } {
+        let box = TcLiveState.new_boxed()
+        let live = std.Box.view_of_mut<TcLiveState>(mut box)
+        live[0u64].save_blocked = false
+        let pos = BlockCoord.new(0i32, 8i32, 64i32, 8i32)
+        let ni = live[0u64].world.put(TcNode.new(pos, tc_hash("seared_table"), .CastingTable, 2u8, 0i64, false, false))
+        let fluid = full_hash("minecraft:water")
+        let lamp = marked_container(tc_hash("scorched_lantern"), 1i32)
+        let .Some(item) = repack_container(live[0u64].cat, lamp, FluidStack.new(fluid, 46i64)) else { assert false; return }
+        assert marrow.WorldWrite.set_player_slot(1u32, 0u16, stack_to_sh(item))
+        use_casting_surface(mut live[0u64], ni, container_use(pos, item, false), 0u16, item)
+        assert live[0u64].world.nodes[ni].items[0u64] == item
+        assert marrow.stack_handle_is_empty(marrow.WorldRead.player_slot_get(1u32, 0u16))
+        let .Some(rule) = live[0u64].cat.container_fills.lookup(item.item_hash) else { assert false; return }
+        let amount = container_cast(live[0u64].cat, false, item, rule, fluid, .Some(FluidStack.new(fluid, 46i64))).target_mb
+        assert amount == 4i64
+        assert measured_item(live[0u64].cat, item.item_hash)
+        assert measure_container(live[0u64].cat, item, FluidStack.new(fluid, 51i64)).is_none()
+    }
+}
+
+test "Inventory tanks exchange marked buckets from slot and cursor with one atomic result" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    provide { marrow.SimHost(sim) } {
+        defer reset_live_state()
+        let cat = TcCatalog.build()
+        let tank = marked_container(tc_hash("seared_casting_tank"), 1i32)
+        let bucket = marked_container(full_hash("minecraft:water_bucket"), 1i32)
+        let c = bag_click(tank.meta_id, bucket.item_hash, bucket.meta_id, 1u32)
+        c.self_item_hash = tank.item_hash
+        let .Some(filled) = bag_action(sim, c) else { assert false; return }
+        assert filled.self_item_hash == tank.item_hash && has_container_mark(filled.self_meta_id)
+        assert filled.self_count == 1u32 && filled.other_count == 1u32
+        assert read_fluid_item_meta(cat, filled.self_meta_id) == FluidStack.new(full_hash("minecraft:water"), MB_BUCKET)
+        assert filled.other_item_hash == full_hash("minecraft:bucket") && filled.other_meta_id == bucket.meta_id
+        c.kind = marrow.STACK_CLICK_ON_OTHER
+        c.flags = marrow.STACK_CLICK_FLAG_ALLOW_MOD
+        c.self_meta_id = filled.self_meta_id
+        c.other_item_hash = filled.other_item_hash
+        let .Some(poured) = bag_action(sim, c) else { assert false; return }
+        assert poured.other_item_hash == bucket.item_hash && poured.other_meta_id == bucket.meta_id
+        assert has_container_mark(poured.self_meta_id) && read_fluid_item_meta(cat, poured.self_meta_id).is_empty()
+        assert marrow.sim_dropped_items_ex(sim).is_empty()
+    }
+}
+
+test "Inventory tanks divide each dose evenly across stacked lanterns and keep the residue on the cursor" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    provide { marrow.SimHost(sim) } {
+        defer reset_live_state()
+        let cat = TcCatalog.build()
+        let dose = FluidStack.new(tc_hash("molten_iron"), 113i64)
+        let tank = marked_container(tc_hash("scorched_ingot_tank"), 1i32)
+        let .Some(source) = repack_container(cat, tank, dose) else { assert false; return }
+        let c = bag_click(0u32, source.item_hash, source.meta_id, 1u32)
+        c.self_item_hash = tc_hash("seared_lantern")
+        c.self_count = 20u32
+        let .Some(result) = bag_action(sim, c) else { assert false; return }
+        assert result.self_count == 20u32 && result.other_count == 1u32
+        assert read_fluid_item_meta(cat, result.self_meta_id) == FluidStack.new(dose.fluid_hash, 5i64)
+        assert read_fluid_item_meta(cat, result.other_meta_id) == FluidStack.new(dose.fluid_hash, 13i64)
+        assert has_container_mark(result.other_meta_id)
+        c.self_meta_id = result.self_meta_id
+        c.other_meta_id = result.other_meta_id
+        assert bag_action(sim, c).is_none()
+        c.other_meta_id = tank.meta_id
+        let .Some(returned) = bag_action(sim, c) else { assert false; return }
+        assert read_fluid_item_meta(cat, returned.self_meta_id).is_empty()
+        assert read_fluid_item_meta(cat, returned.other_meta_id) == FluidStack.new(dose.fluid_hash, 100i64)
+        c.self_item_hash = tank.item_hash
+        c.self_meta_id = 0u32
+        c.other_meta_id = source.meta_id
+        assert bag_action(sim, c).is_none()
+        c.self_count = 2u32
+        let .Some(pair) = bag_action(sim, c) else { assert false; return }
+        assert read_fluid_item_meta(cat, pair.self_meta_id).amount == 56i64
+        assert read_fluid_item_meta(cat, pair.other_meta_id).amount == 1i64
+    }
+}
+
+test "Inventory tanks respect equipment identity, permission, stale components and pending writes" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    provide { marrow.SimHost(sim) } {
+        defer reset_live_state()
+        let cat = TcCatalog.build()
+        let pick = tc_hash("pickaxe")
+        let .Some(ti) = cat.tool_by_hash.lookup(pick) else { assert false; return }
+        let .Some(tank) = cat.mod_by_hash.lookup(full_hash("tank")) else { assert false; return }
+        let td = ToolData.default_for(cat, ti)
+        assert tool_add_mod(mut td, tank, 1u8)
+        td.damage = 7i32
+        td.mark = MakerMark.flat(42u64)
+        let base = intern_tool_meta(cat, ti, td)
+        let c = bag_click(base, full_hash("minecraft:lava_bucket"), 0u32, 1u32)
+        c.self_item_hash = pick
+        c.flags = marrow.STACK_CLICK_FLAG_SELF_IN_SLOT
+        assert bag_action(sim, c).is_none()
+        c.flags |= marrow.STACK_CLICK_FLAG_ALLOW_MOD
+        c.other_count = 2u32
+        assert bag_action(sim, c).is_none()
+        c.other_count = 1u32
+        let .Some(full) = bag_action(sim, c) else { assert false; return }
+        let got = read_tool_meta(cat, ti, full.self_meta_id)
+        assert got.damage == 7i32 && got.mark == td.mark
+        assert read_fluid_item_meta(cat, full.self_meta_id) == FluidStack.new(full_hash("minecraft:lava"), MB_BUCKET)
+        c.self_meta_id = full.self_meta_id
+        c.other_item_hash = tc_hash("scorched_fuel_tank")
+        c.other_count = 1u32
+        let .Some(out) = bag_action(sim, c) else { assert false; return }
+        assert read_fluid_item_meta(cat, out.other_meta_id) == FluidStack.new(full_hash("minecraft:lava"), MB_BUCKET)
+        assert read_fluid_item_meta(cat, out.self_meta_id).is_empty()
+        let .Some(lease) = hk_claim() else { assert false; return }
+        let live = std.Box.view_of_mut<TcLiveState>(mut lease.value)
+        let expire = live[0u64].server_tick + 1u64
+        live[0u64].pending_inv.push(PendingInv { pid: 1u32, slot: 0u8, stack: TcStack.empty(), expire })
+        marrow.state_release<std.Box<TcLiveState>>(move lease)
+        assert bag_action(sim, c).is_none()
+        c.player_id = 2u32
+        assert bag_action(sim, c).is_some()
+        c.self_item_hash = tc_hash("scorched_ingot_gauge")
+        c.self_meta_id = out.other_meta_id
+        c.other_item_hash = full_hash("minecraft:bucket")
+        marrow.sim_clear_interned_components(sim)
+        assert bag_action(sim, c).is_none()
+    }
+}

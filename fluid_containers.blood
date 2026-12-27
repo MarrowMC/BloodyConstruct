@@ -10,6 +10,18 @@ priv fn exchange_container(mut st: TcLiveState, pid: u32, slot: u16, held: TcSta
     true
 }
 
+// A missing fluid key and an evicted handle both report "not found".
+// A present key already proves the handle is live. Otherwise distinguish
+// those cases before treating the stack as empty or giving it to a player.
+priv fn resolved_container_fluid(cat: TcCatalog, mid: u32) -> Option<FluidStack> needs { marrow.WorldRead } {
+    let .Some(fluid) = checked_item_fluid(cat, mid) else { return .None }
+    if mid != 0u32 && fluid.is_empty() {
+        let probe: [u8; 0] = []
+        if marrow.WorldRead.component_read(mid, 0u64, mut probe) < 12i64 { return .None }
+    }
+    .Some(fluid)
+}
+
 // Empty hands can remove a mounted container. Every transfer must still
 // match both the event and the latest player inventory.
 priv fn fluid_hand_matches(st: TcLiveState, ev: marrow.EventContext, slot: u16, held: TcStack, pos: BlockCoord)
@@ -22,7 +34,7 @@ priv fn fluid_hand_matches(st: TcLiveState, ev: marrow.EventContext, slot: u16, 
 priv fn container_hand(st: TcLiveState, ev: marrow.EventContext, slot: u16, held: TcStack, pos: BlockCoord)
     -> Option<FluidStack> needs { marrow.WorldRead } {
     if held.is_empty() || !fluid_hand_matches(st, ev, slot, held, pos) { return .None }
-    checked_item_fluid(st.cat, held.meta_id)
+    resolved_container_fluid(st.cat, held.meta_id)
 }
 
 // Fixed buckets carry their identity in the item. A potion bucket can
@@ -42,7 +54,7 @@ priv fn duct_filter(cat: TcCatalog, item: TcStack) -> u64 needs { marrow.WorldRe
     let bucket = cat.fluid_by_bucket.contains(item.item_hash)
     if !cat.duct_containers.contains(item.item_hash)
         && !(bucket && cat.duct_containers.contains(full_hash("minecraft:bucket"))) { return 0u64 }
-    let .Some(stored) = checked_item_fluid(cat, item.meta_id) else { return 0u64 }
+    let .Some(stored) = resolved_container_fluid(cat, item.meta_id) else { return 0u64 }
     if bucket {
         let .Some(fluid) = bucket_fluid(cat, item.item_hash, stored) else { return 0u64 }
         return fluid.fluid_hash
@@ -61,17 +73,24 @@ priv fn prepare_port_input(mut node: TcNode, cat: TcCatalog) needs { marrow.Worl
     }
 }
 
-// A single measure governs both hand transfers and the Casting Tank.
+@budget(max_heap_allocs: 0)
+priv fn portable_capacity(item: u64) -> i64 {
+    if item == tc_hash("copper_can") { CAP_COPPER_CAN } else { portable_tank_capacity(item) }
+}
+
+// One measure governs the hand, controller gauge and Casting Tank.
 // The empty item identifies the returned vessel, including non-potion bottles.
 @derive(Copy, Eq)
 priv struct ContainerMeasure {
     empty: u64
     capacity: i64
     current: FluidStack
+    partial: bool
 }
 
 priv fn measured_item(cat: TcCatalog, item: u64) -> bool {
-    if item == tc_hash("copper_can") || item == full_hash("minecraft:bucket") || cat.fluid_by_bucket.contains(item)
+    if portable_capacity(item) > 0i64
+        || item == full_hash("minecraft:bucket") || cat.fluid_by_bucket.contains(item)
         || item == full_hash("minecraft:bowl") || cat.servings.contains(item) { return true }
     if brew_container(item) is .Some(form) { return form.amount == TIP_BOTTLE }
     false
@@ -80,34 +99,40 @@ priv fn measured_item(cat: TcCatalog, item: u64) -> bool {
 priv fn measure_container(cat: TcCatalog, input: TcStack, stored: FluidStack) -> Option<ContainerMeasure>
     needs { marrow.WorldRead, marrow.WorldWrite } {
     let item = input.item_hash
-    if item == tc_hash("copper_can") {
-        if stored.amount > CAP_COPPER_CAN { return .None }
-        return .Some(ContainerMeasure { empty: item, capacity: CAP_COPPER_CAN, current: stored })
+    let capacity = portable_capacity(item)
+    if capacity > 0i64 {
+        if stored.amount > capacity || (!stored.is_empty() && !cat.fluid_by_hash.contains(stored.fluid_hash)) { return .None }
+        return .Some(ContainerMeasure { partial: item != tc_hash("copper_can"), empty: item, capacity, current: stored })
     }
     if item == full_hash("minecraft:bucket") || cat.fluid_by_bucket.contains(item) {
         let .Some(current) = bucket_fluid(cat, item, stored) else { return .None }
-        return .Some(ContainerMeasure { empty: full_hash("minecraft:bucket"), capacity: MB_BUCKET, current })
+        return .Some(ContainerMeasure { partial: false, empty: full_hash("minecraft:bucket"), capacity: MB_BUCKET, current })
     }
     if !stored.is_empty() { return .None }
     if input.meta_id == 0u32 {
         if item == full_hash("minecraft:bowl") {
-            return .Some(ContainerMeasure { empty: item, capacity: TIP_BOTTLE, current: FluidStack.empty() })
+            return .Some(ContainerMeasure { partial: false, empty: item, capacity: TIP_BOTTLE, current: FluidStack.empty() })
         }
         if cat.servings.lookup(item) is .Some(key) {
-            return .Some(ContainerMeasure { empty: key.mold, capacity: TIP_BOTTLE, current: FluidStack.new(key.fluid, TIP_BOTTLE) })
+            return .Some(ContainerMeasure { partial: false, empty: key.mold, capacity: TIP_BOTTLE, current: FluidStack.new(key.fluid, TIP_BOTTLE) })
         }
     }
     let .Some(form) = brew_container(item) else { return .None }
     if form.amount != TIP_BOTTLE { return .None }
     let .Some(current) = bottled_fluid(cat, input, form) else { return .None }
-    .Some(ContainerMeasure { empty: form.empty, capacity: TIP_BOTTLE, current })
+    .Some(ContainerMeasure { partial: false, empty: form.empty, capacity: TIP_BOTTLE, current })
 }
 
 priv fn transferred_container(cat: TcCatalog, input: TcStack, measure: ContainerMeasure, fluid: FluidStack) -> Option<TcStack>
     needs { marrow.WorldRead, marrow.WorldWrite } {
     let pour = !measure.current.is_empty()
-    if fluid.is_empty() || !cat.fluid_by_hash.contains(fluid.fluid_hash)
-        || (pour && fluid != measure.current) || (!pour && fluid.amount != measure.capacity) { return .None }
+    if fluid.is_empty() || fluid.amount > measure.capacity || !cat.fluid_by_hash.contains(fluid.fluid_hash) { return .None }
+    if measure.partial {
+        if pour && (fluid.fluid_hash != measure.current.fluid_hash || fluid.amount > measure.current.amount) { return .None }
+        let next = if pour { FluidStack.new(fluid.fluid_hash, measure.current.amount - fluid.amount) } else { fluid }
+        return repack_container(cat, input.with_count(1i32), next)
+    }
+    if (pour && fluid != measure.current) || (!pour && fluid.amount != measure.capacity) { return .None }
     let item = measure.empty
     let mid = input.meta_id
     if measure.capacity == TIP_BOTTLE {
@@ -149,25 +174,29 @@ priv enum ContainerPlan {
 
 priv fn plan_container(mut st: TcLiveState, ni: u64, measure: ContainerMeasure) -> ContainerPlan {
     let pos = st.world.nodes[ni].pos
-    let can = measure.empty == tc_hash("copper_can")
     let capacity = measure.capacity
     let current = measure.current
     let pour = !current.is_empty()
     let fluid = if pour {
         if current.amount > capacity || !st.cat.fluid_by_hash.contains(current.fluid_hash) { return .Blocked }
         let accepted = world_fluid_fill(mut st.world, st.cat, pos, current.fluid_hash, current.amount, true)
-        if accepted != current.amount {
-            // A partially filled can is a valid top-up input on an empty table.
-            if can && current.amount < capacity && accepted == 0i64 && st.world.nodes[ni].kind == .CastingTable
-                && st.world.nodes[ni].items[0u64].is_empty() && st.world.nodes[ni].tank.total_mb() == 0i64 { return .Pass }
+        if accepted == 0i64 {
+            let kind = st.world.nodes[ni].kind
+            if current.amount < capacity && (kind == .CastingTable || kind == .CastingBasin)
+                && st.world.nodes[ni].items[0u64].is_empty() && st.world.nodes[ni].tank.total_mb() == 0i64
+                && st.cat.container_fills.lookup(measure.empty) is .Some(rule) {
+                let dose = if kind == .CastingTable { rule.table } else { rule.basin }
+                if dose > 0i64 { return .Pass }
+            }
             return .Blocked
         }
-        current
+        if !measure.partial && accepted != current.amount { return .Blocked }
+        FluidStack.new(current.fluid_hash, accepted)
     } else {
         // Leave empty containers available as casts on an empty table.
         let offered = world_fluid_drain(mut st.world, pos, 0u64, capacity, true)
         if offered.is_empty() { return .Pass }
-        if offered.amount != capacity || !st.cat.fluid_by_hash.contains(offered.fluid_hash) { return .Blocked }
+        if (!measure.partial && offered.amount != capacity) || !st.cat.fluid_by_hash.contains(offered.fluid_hash) { return .Blocked }
         offered
     }
     .Transfer { fluid }
@@ -225,7 +254,7 @@ priv fn transfer_cursor_container(mut st: TcLiveState, pid: u32, ni: u64, shift:
     if held.is_empty() || held.count > held.max_stack.to_i32() || !measured_item(st.cat, held.item_hash) { return false }
     watch_vessels(mut st.world)
     if !st.world.nodes[ni].in_structure || st.world.nodes[ni].shape.dirty { return false }
-    let .Some(stored) = checked_item_fluid(st.cat, held.meta_id) else { return false }
+    let .Some(stored) = resolved_container_fluid(st.cat, held.meta_id) else { return false }
     let .Some(measure) = measure_container(st.cat, held, stored) else { return false }
     let .Transfer { fluid } = plan_container(mut st, ni, measure) else { return false }
     let .Some(out) = transferred_container(st.cat, held, measure, fluid) else { return false }
@@ -239,6 +268,42 @@ priv fn transfer_cursor_container(mut st: TcLiveState, pid: u32, ni: u64, shift:
     let pos = st.world.nodes[ni].pos
     commit_container(mut st, pos, measure, fluid)
     true
+}
+
+// The menu owns both items. Submit one complete result or leave the click
+// alone. Splitting a third output into player inventory cannot be atomic.
+priv fn inventory_tanks(cat: TcCatalog, c: marrow.ItemStackClickContext) -> bool
+    needs { marrow.WorldRead, marrow.WorldWrite } {
+    if c.other_count == 0u32 || c.self_count > cat.max_stack_of(c.self_item_hash).to_u32()
+        || c.other_count > cat.max_stack_of(c.other_item_hash).to_u32() { return false }
+    let in_slot = c.kind == marrow.STACK_CLICK_ON_ME
+    let count = if in_slot { c.self_count } else { c.other_count }
+    let carried = if in_slot { c.other_count } else { c.self_count }
+    if carried != 1u32 { return false }
+    let own = TcStack.new(c.self_item_hash, c.self_meta_id, cat.max_stack_of(c.self_item_hash), 1i32)
+    let other = TcStack.new(c.other_item_hash, c.other_meta_id, cat.max_stack_of(c.other_item_hash), 1i32)
+    let variable = portable_tank_capacity(other.item_hash) > 0i64 || cat.tool_by_hash.contains(other.item_hash)
+    if !variable && !measured_item(cat, other.item_hash) { return false }
+    if count > 1u32 && (portable_tank_capacity(own.item_hash) == 0i64 || portable_tank_capacity(other.item_hash) == 0i64) { return false }
+    let .Some(initial) = item_tank(cat, own) else { return false }
+    let tank = initial
+    let result = if variable {
+        let .Some(before) = item_tank(cat, other) else { return false }
+        let vessel = before
+        // Only lanterns can be filled in stacks larger than sixteen.
+        let capacity = if in_slot { tank.capacity } else { vessel.capacity }
+        if count > 16u32 && capacity != CAP_LANTERN { return false }
+        let moved = if in_slot { exchange_reservoirs(mut tank, mut vessel, count.to_i64()) }
+            else { exchange_reservoirs(mut vessel, mut tank, count.to_i64()) }
+        if !moved { return false }
+        repack_container(cat, other, vessel.bottom())
+    } else {
+        tray_exchange(cat, other, mut tank)
+    }
+    let .Some(out) = result else { return false }
+    let .Some(updated) = repack_container(cat, own, tank.bottom()) else { return false }
+    marrow.WorldWrite.item_stack_click_set_result(updated.item_hash, updated.meta_id, c.self_count,
+        out.item_hash, out.meta_id, c.other_count)
 }
 
 // Vanilla and external buckets retain their provider's world behavior.
