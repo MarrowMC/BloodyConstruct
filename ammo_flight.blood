@@ -6,17 +6,23 @@ namespace tinkersconstruct
 priv struct AmmoBurst {
     explosive: u16
     attractive: u16
+    fins: bool
 }
 
 @budget(max_heap_allocs: 0)
 priv fn empty_burst() -> AmmoBurst {
-    AmmoBurst { explosive: 0u16, attractive: 0u16 }
+    AmmoBurst { explosive: 0u16, attractive: 0u16, fins: false }
 }
 
 @budget(max_heap_allocs: 0)
 priv fn add_burst(mut burst: AmmoBurst, cat: TcCatalog, entry: ModEntry) {
     if entry.mod_idx == cat.m_explosive { burst.explosive += entry.level.to_u16() }
     else if entry.mod_idx == cat.m_attractive { burst.attractive += entry.level.to_u16() }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn has_fins(name: str, ammo: bool) -> bool {
+    name == "fins" || (ammo && name == "fins_ammo")
 }
 
 @budget(max_heap_allocs: 0)
@@ -31,6 +37,7 @@ priv fn timed_ammo(mut st: TcLiveState, ev: marrow.ProjectileEvent) needs { marr
     let .Some(ti) = cat.tool_by_hash.lookup(ev.item_hash) else { return }
     let td = read_tool_meta(cat, ti, ev.item_meta_id)
     if td.broken || td.unreadable || tool_has_missing_ids(td) { return }
+    let ammo = (cat.tools[ti.to_u64()].flags & 64u32) != 0u32
     let burst = empty_burst()
     let armed = false
     let cursor = trait_cursor()
@@ -44,11 +51,27 @@ priv fn timed_ammo(mut st: TcLiveState, ev: marrow.ProjectileEvent) needs { marr
         }
         if entry.mod_idx == cat.m_fuse { armed = true }
         add_burst(mut burst, cat, entry)
+        if entry.mod_idx.to_u64() < cat.modifiers.len() && has_fins(cat.modifiers[entry.mod_idx.to_u64()].id, ammo) {
+            burst.fins = true
+        }
     }
     if !armed { return }
+    if ev.weapon_hash != 0u64 && ev.weapon_hash != ev.item_hash && cat.tool_by_hash.lookup(ev.weapon_hash) is .Some(launcher) {
+        let weapon = read_tool_meta(cat, launcher, ev.weapon_meta_id)
+        if !weapon.broken && !weapon.unreadable && !tool_has_missing_ids(weapon) {
+            let traits = trait_cursor()
+            while true {
+                let .Some(entry) = next_trait(cat, launcher, weapon, mut traits) else { break }
+                add_burst(mut burst, cat, entry)
+                if entry.mod_idx.to_u64() < cat.modifiers.len() && cat.modifiers[entry.mod_idx.to_u64()].id == "fins" {
+                    burst.fins = true
+                }
+            }
+        }
+    }
     let _ = ender_shot(st, ev)
     release_fused_smashing(mut st, ti, td, ev)
-    let _ = release_burst(ev, burst, true)
+    let _ = release_burst(mut st, ev, burst, true)
 }
 
 priv fn combat_neighbors(dim: i32, p: marrow.Vec3d, radius: f64, mut entities: [ai.EntityId; 64]) -> u64 needs { marrow.WorldRead } {
@@ -57,7 +80,7 @@ priv fn combat_neighbors(dim: i32, p: marrow.Vec3d, radius: f64, mut entities: [
     std.num.min(entities.len(), marrow.WorldRead.entity_query_box(dim, low, high, mut entities).to_u64())
 }
 
-priv fn attract_mobs(ev: marrow.ProjectileEvent, rank: u16) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+priv fn attract_mobs(pid: u32, ev: marrow.ProjectileEvent, rank: u16) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
     let p = ev.pos
     let radius = 3.0f64 * std.num.min(16u16, rank).to_f64()
     let entities = [ai.ENTITY_NULL; 64]
@@ -68,8 +91,7 @@ priv fn attract_mobs(ev: marrow.ProjectileEvent, rank: u16) -> bool needs { marr
         let id = entities[i]
         i += 1u64
         if id == ev.projectile { continue }
-        let .Some(e) = marrow.WorldRead.entity_get(id) else { continue }
-        if e.dim != ev.dim || (e.flags & (marrow.ENTITY_FLAG_LIVING | marrow.ENTITY_FLAG_DEAD | marrow.ENTITY_FLAG_SPECTATOR)) != marrow.ENTITY_FLAG_LIVING { continue }
+        let .Some(e) = permitted_living(pid, ev.dim, id, false) else { continue }
         let x = p.x - e.pos.x
         let y = p.y - e.pos.y
         let z = p.z - e.pos.z
@@ -82,19 +104,37 @@ priv fn attract_mobs(ev: marrow.ProjectileEvent, rank: u16) -> bool needs { marr
     pulled != 0u8
 }
 
-// Only a spent explosive replaces an ordinary impact. Attraction can pull
-// nearby mobs and still leave the original hit for the host to resolve.
-priv fn release_burst(ev: marrow.ProjectileEvent, burst: AmmoBurst, spent: bool) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
-    if !spent && burst == empty_burst() { return false }
-    if !expendable_shot(ev.entity_type_hash) || !marrow.entity_nav_pos_valid(ev.pos) { return false }
-    let pulled = burst.attractive > 0u16 && attract_mobs(ev, burst.attractive)
-    if burst.explosive > 0u16 {
-        if !discard_projectile(ev) { return false }
-        let power = std.num.min(marrow.EXPLODE_MAX_POWER, 1.0f32 + burst.explosive.to_f32())
-        let _ = marrow.WorldWrite.explode(ev.dim, ev.pos.x, ev.pos.y, ev.pos.z, power,
-            marrow.EXPLODE_BLOCKS | marrow.EXPLODE_DROPS, ev.owner)
+// Arrow base damage scales with the speed at impact. A thrown weapon
+// already carries its full power. Read velocity before discarding the shot.
+priv fn blast_power(ev: marrow.ProjectileEvent) -> f64 needs { marrow.WorldRead } {
+    if !std.f32.is_finite(ev.damage) || ev.damage <= 0.0f32 { return 0.0f64 }
+    let power = ev.damage.to_f64()
+    if ev.entity_type_hash != tc_hash("thrown_shuriken") && marrow.WorldRead.entity_get(ev.projectile) is .Some(shot) {
+        let v = shot.vel
+        let speed = std.f64.sqrt(v.x * v.x + v.y * v.y + v.z * v.z)
+        if !std.f64.is_finite(speed) || shot.dim != ev.dim { return 0.0f64 }
+        power = std.f64.ceil(power * speed)
+    }
+    std.num.min(2147483646.0f64, power)
+}
+
+// Explosive ammo replaces the ordinary impact, even when an invalid
+// owner or lost permission prevents the blast from changing the world.
+priv fn release_burst(mut st: TcLiveState, ev: marrow.ProjectileEvent, burst: AmmoBurst, spent: bool) -> bool
+    needs { marrow.WorldRead, marrow.WorldWrite } {
+    let explosive = burst.explosive > 0u16
+    if !spent && !explosive && burst.attractive == 0u16 { return false }
+    if !expendable_shot(ev.entity_type_hash) { return false }
+    let owner = marrow.entity_player_id(ev.owner) ?? 0u32
+    if explosive {
+        let damage = blast_power(ev)
+        if !spend_projectile(ev, .Terminal) || st.save_blocked || owner == 0u32 { return true }
+        let radius = 1.0f32 + std.num.min(3u16, burst.explosive).to_f32() + (if burst.fins { 0.5f32 } else { 0.0f32 })
+        detonate(mut st, owner, ev, radius, damage, burst.fins)
         return true
     }
+    let pulled = burst.attractive > 0u16 && !st.save_blocked && spill_actor(owner, ev.dim).is_some()
+        && blast_center(owner, ev.dim, ev.pos).is_some() && attract_mobs(owner, ev, burst.attractive)
     if spent || pulled { let _ = discard_projectile(ev) }
     false
 }
