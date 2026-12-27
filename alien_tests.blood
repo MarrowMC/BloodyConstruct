@@ -1,0 +1,248 @@
+namespace tinkersconstruct
+
+test "Alien distributes 800 points once and respects the shared growth cadence and category limits" {
+    let td = ToolData.from_mats([IDX_NONE_U16; 5], 0u8)
+    let deadline = empty_deadline()
+    let rng = 7u64
+    assert !alien_tick(mut td, 0u64, 8u64, 11u64, false, mut deadline, mut rng)
+    assert deadline.next == 83u64 && deadline.slots == 8u64 && rng == 7u64
+    assert !alien_tick(mut td, 72u64, 8u64, 83u64, true, mut deadline, mut rng)
+    assert td.alien.is_none() && rng == 7u64
+    assert alien_tick(mut td, 72u64, 8u64, 83u64, false, mut deadline, mut rng)
+    let .Some(first) = td.alien else { assert false; return }
+    assert valid_alien(first) && first.earned == [1u16, 0u16, 0u16]
+    let after = rng
+    let age = 144u64
+    while age <= 432u64 {
+        assert alien_tick(mut td, age, 8u64, age + 11u64, false, mut deadline, mut rng)
+        age += 72u64
+    }
+    let .Some(current) = td.alien else { assert false; return }
+    assert current.pool == first.pool && current.earned == [2u16, 2u16, 2u16] && rng == after
+    td.alien = .Some(AlienGrowth { pool: [1u16, 0u16, 799u16], earned: [1u16, 0u16, 798u16] })
+    assert !alien_tick(mut td, 504u64, 8u64, 515u64, false, mut deadline, mut rng)
+    assert !alien_tick(mut td, 576u64, 8u64, 587u64, false, mut deadline, mut rng)
+    assert alien_tick(mut td, 648u64, 8u64, 659u64, false, mut deadline, mut rng)
+    deadline = empty_deadline()
+    assert !alien_tick(mut td, 864u64, 8u64, 875u64, false, mut deadline, mut rng)
+    assert deadline.slots == 0u64 && rng == after
+}
+
+test "Alien keeps the base format intact and rejects excess growth, padding and bundle records" {
+    let cat = TcCatalog.build()
+    let .Some(pick) = cat.tool_by_hash.lookup(tc_hash("pickaxe")) else { assert false; return }
+    let td = ToolData.default_for(cat, pick)
+    let plain = encode_tool_bytes(cat, td)
+    assert plain.len() == 97u64 && plain[2u64] == 0u8
+    let .Some(old) = decode_tool_bytes(cat, plain.view_of()) else { assert false; return }
+    assert old.alien.is_none()
+    td.alien = .Some(AlienGrowth { pool: [0u16, 0u16, 800u16], earned: [0u16, 0u16, 799u16] })
+    let raw = encode_tool_bytes(cat, td)
+    assert raw.len() == plain.len() + 7u64 && raw[2u64] == 8u8
+    let .Some(saved) = decode_tool_bytes(cat, raw.view_of()) else { assert false; return }
+    assert saved.alien == td.alien
+    assert encode_bound_record(cat, pick, td, .ArrowBundle).is_empty()
+    assert decode_tool_bytes(cat, raw[0u64..103u64]).is_none()
+    raw[70u64] |= 4u8
+    assert decode_tool_bytes(cat, raw.view_of()).is_none()
+    raw[70u64] &= 3u8
+    raw[66u64] = 16u8
+    assert decode_tool_bytes(cat, raw.view_of()).is_none()
+    raw[66u64] = 0u8
+    raw[64u64] = 255u8
+    raw[65u64] = 3u8
+    assert decode_tool_bytes(cat, raw.view_of()).is_none()
+    td.alien = .Some(AlienGrowth { pool: [800u16, 1u16, 0u16], earned: [0u16; 3] })
+    assert encode_tool_bytes(cat, td).is_empty()
+    td.alien = .Some(AlienGrowth { pool: [800u16, 0u16, 0u16], earned: [0u16, 1u16, 0u16] })
+    assert encode_tool_bytes(cat, td).is_empty()
+}
+
+test "Alien projects earned steps once for each family and retains subcent increments" {
+    let cat = TcCatalog.build()
+    for item in ["pickaxe", "plate_chestplate"] {
+        let .Some(ti) = cat.tool_by_hash.lookup(tc_hash(item)) else { assert false; return }
+        let td = ToolData.default_for(cat, ti)
+        let base = compute_tool_stats(cat, ti, td)
+        assert tool_add_mod(mut td, cat.m_alien, 2u8)
+        td.alien = .Some(AlienGrowth { pool: [300u16, 200u16, 300u16], earned: [17u16, 10u16, 8u16] })
+        let stats = compute_tool_stats(cat, ti, td)
+        assert stats.max_dur == base.max_dur + 17i32 && stats.assembly_dur == base.assembly_dur
+        if item == "pickaxe" {
+            assert stats.atk_x100 == base.atk_x100 + 4i32 && stats.mspd_x100 == base.mspd_x100 + 7i32
+            assert stats.armor_x100 == base.armor_x100 && stats.tough_x100 == base.tough_x100
+        } else {
+            assert stats.armor_x100 == base.armor_x100 + 16i32 && stats.tough_x100 == base.tough_x100 + 10i32
+            assert stats.atk_x100 == base.atk_x100 && stats.mspd_x100 == base.mspd_x100
+        }
+        td.disabled_mask = 1u32
+        let paused = compute_tool_stats(cat, ti, td)
+        assert paused.max_dur == base.max_dur && paused.atk_x100 == base.atk_x100 && paused.armor_x100 == base.armor_x100
+    }
+}
+
+test "Alien holds the original pool through a real head swap and a provider reload" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    marrow.sim_push_data_resource(sim, marrow.DATA_DOMAIN_SERVER, "field:bloodyconstruct/materials/white.json",
+        "{\"id\":\"tconstruct:whitestone\",\"role_traits\":{\"head\":{\"tconstruct:alien\":1}}}")
+    provide { marrow.SimHost(sim) } {
+        let .Ok(cat) = load_material_catalog() else { assert false; return }
+        let .Some(ti) = cat.tool_by_hash.lookup(tc_hash("pickaxe")) else { assert false; return }
+        let .Some(pi) = cat.part_by_hash.lookup(tc_hash("pick_head")) else { assert false; return }
+        let .Some(stone) = cat.material_index("whitestone") else { assert false; return }
+        let .Some(iron) = cat.material_index("iron") else { assert false; return }
+        let td = ToolData.default_for(cat, ti)
+        td.mats[0u64] = stone
+        let plain = compute_tool_stats(cat, ti, td)
+        td.alien = .Some(AlienGrowth { pool: [300u16, 200u16, 300u16], earned: [17u16, 10u16, 8u16] })
+        assert compute_tool_stats(cat, ti, td).max_dur == plain.max_dur + 17i32
+        let slots = [TcStack.empty(); 6]
+        slots[0u64] = TcStack.new(tc_hash("pickaxe"), intern_tool_meta(cat, ti, td), 1u16, 1i32)
+        let ids = [IDX_NONE_U16; 6]
+        let blank = [IDX_NONE_U16; 6]
+        let cfg = TcConfig.defaults()
+        for material in [iron, stone] {
+            ids[1u64] = material
+            slots[1u64] = TcStack.new(tc_hash("pick_head"), intern_part_meta(cat, pi, material), 64u16, 1i32)
+            let before = read_tool_meta(cat, ti, slots[0u64].meta_id)
+            let swap = eval_tinker_station(cat, cfg, true, slots, before, ids, blank, "")
+            assert swap.ok && swap.consume[1u64] == 1i32 && swap.swap_return_part == pi
+            slots[0u64] = station_product(cat, swap, 0u32)
+            let read = read_tool_meta(cat, ti, slots[0u64].meta_id)
+            assert read.alien == td.alien && read.mats[0u64] == material
+            let stats = compute_tool_stats(cat, ti, read)
+            read.alien = .None
+            let bare = compute_tool_stats(cat, ti, read)
+            let bonus = if material == stone { 17i32 } else { 0i32 }
+            assert stats.max_dur == bare.max_dur + bonus
+        }
+        let native = TcCatalog.build()
+        let current = read_tool_meta(native, ti, slots[0u64].meta_id)
+        assert current.alien == td.alien && tool_mod_level(native, ti, current, native.m_alien) == 0u8
+        let id = intern_tool_meta(native, ti, current)
+        let enabled = read_tool_meta(cat, ti, id)
+        assert enabled.alien == td.alien && compute_tool_stats(cat, ti, enabled).max_dur == plain.max_dur + 17i32
+    }
+}
+
+test "Alien grows carried tools and intact worn armor on the same deadline without consuming the new durability" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    provide { marrow.SimHost(sim) } {
+        let state = TcLiveState.new_boxed()
+        let st = std.Box.view_of_mut<TcLiveState>(mut state)
+        st[0u64].save_blocked = false
+        st[0u64].server_tick = 10u64
+        track_player(mut st[0u64], 1u32)
+        let .Some(boots) = st[0u64].cat.tool_by_hash.lookup(tc_hash("plate_boots")) else { assert false; return }
+        let .Some(pick) = st[0u64].cat.tool_by_hash.lookup(tc_hash("pickaxe")) else { assert false; return }
+        let armor = ToolData.default_for(st[0u64].cat, boots)
+        assert tool_add_mod(mut armor, st[0u64].cat.m_alien, 1u8)
+        armor.damage = 7i32
+        let original = compute_tool_stats(st[0u64].cat, boots, armor).max_dur
+        armor_trait_slot(st[0u64].cat, boots, armor, 36u16)
+        armor_trait_slot(st[0u64].cat, boots, armor, 20u16)
+        let tool = ToolData.default_for(st[0u64].cat, pick)
+        assert tool_add_mod(mut tool, st[0u64].cat.m_alien, 1u8)
+        armor_trait_slot(st[0u64].cat, pick, tool, 19u16)
+        tool.disabled_mask = 1u32
+        armor_trait_slot(st[0u64].cat, pick, tool, 18u16)
+        st[0u64].server_tick = 16u64
+        tick_inventory(mut st[0u64], 0u64)
+        assert st[0u64].players[0u64].deadline.next == 82u64
+        assert st[0u64].players[0u64].deadline.slots == ((1u64 << 36u64) | (1u64 << 19u64))
+        st[0u64].server_tick = 81u64
+        tick_passive_equipment(mut st[0u64])
+        assert st[0u64].pending_inv.is_empty()
+        st[0u64].server_tick = 82u64
+        tick_passive_equipment(mut st[0u64])
+        assert st[0u64].pending_inv.len() == 2u64
+        let grown = read_tool_meta(st[0u64].cat, boots, marrow.WorldRead.player_slot_get(1u32, 36u16).aux_val.to_u32())
+        let .Some(points) = grown.alien else { assert false; return }
+        assert points.earned == [1u16, 0u16, 0u16] && grown.damage == 7i32
+        assert compute_tool_stats(st[0u64].cat, boots, grown).max_dur == original + 1i32
+        let carried = read_tool_meta(st[0u64].cat, pick, marrow.WorldRead.player_slot_get(1u32, 19u16).aux_val.to_u32())
+        let .Some(bonus) = carried.alien else { assert false; return }
+        assert bonus.earned == points.earned
+        assert st[0u64].players[0u64].deadline.next == 154u64
+        st[0u64].server_tick = 154u64
+        tick_passive_equipment(mut st[0u64])
+        let again = read_tool_meta(st[0u64].cat, boots, marrow.WorldRead.player_slot_get(1u32, 36u16).aux_val.to_u32())
+        let .Some(next) = again.alien else { assert false; return }
+        assert next.pool == points.pool && next.earned == [1u16, 1u16, 0u16]
+    }
+}
+
+test "Alien skips active hands and refused writes and never transfers the deadline to another stack" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    provide { marrow.SimHost(sim) } {
+        let state = TcLiveState.new_boxed()
+        let st = std.Box.view_of_mut<TcLiveState>(mut state)
+        st[0u64].save_blocked = false
+        track_player(mut st[0u64], 1u32)
+        let .Some(pick) = st[0u64].cat.tool_by_hash.lookup(tc_hash("pickaxe")) else { assert false; return }
+        let td = ToolData.default_for(st[0u64].cat, pick)
+        assert tool_add_mod(mut td, st[0u64].cat.m_alien, 1u8)
+        armor_trait_slot(st[0u64].cat, pick, td, 0u16)
+        let original = marrow.WorldRead.player_slot_get(1u32, 0u16)
+        let .Some(v) = marrow.WorldRead.player_vitals(1u32) else { assert false; return }
+        assert marrow.WorldRead.player_selected_slot(1u64) == 0u32
+        st[0u64].server_tick = 16u64
+        tick_inventory(mut st[0u64], 0u64)
+        let seed = st[0u64].world.rng
+        for flags in [marrow.PLAYER_FLAG_USING_ITEM, marrow.PLAYER_FLAG_SWINGING] {
+            v.flags = flags
+            marrow.sim_set_player_vitals(sim, 1u32, .Some(v))
+            let next = st[0u64].players[0u64].deadline.next
+            st[0u64].server_tick = next
+            tick_passive_equipment(mut st[0u64])
+            assert marrow.WorldRead.player_slot_get(1u32, 0u16) == original
+            assert st[0u64].players[0u64].deadline.next == next + 72u64
+        }
+        v.flags = 0u32
+        marrow.sim_set_player_vitals(sim, 1u32, .Some(v))
+        st[0u64].server_tick = 216u64
+        marrow.sim_set_faults(sim, marrow.SimFaultConfig.fail_next(marrow.SIM_FAULT_SET_PLAYER_SLOT, 1u16))
+        // Tick 216 is the normal inventory turn for this player.
+        tick_inventory(mut st[0u64], 0u64)
+        assert marrow.WorldRead.player_slot_get(1u32, 0u16) == original && st[0u64].world.rng == seed
+        td.mark = MakerMark.flat(7u64)
+        armor_trait_slot(st[0u64].cat, pick, td, 0u16)
+        let replacement = marrow.WorldRead.player_slot_get(1u32, 0u16)
+        st[0u64].server_tick = 288u64
+        tick_passive_equipment(mut st[0u64])
+        assert marrow.WorldRead.player_slot_get(1u32, 0u16) == replacement
+        assert st[0u64].players[0u64].deadline.slots == 0u64
+    }
+}
+
+test "Alien lets a broken Reborn tool grow without repairing it while broken armor stays dormant" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    provide { marrow.SimHost(sim) } {
+        let state = TcLiveState.new_boxed()
+        let st = std.Box.view_of_mut<TcLiveState>(mut state)
+        st[0u64].save_blocked = false
+        track_player(mut st[0u64], 1u32)
+        let .Some(pick) = st[0u64].cat.tool_by_hash.lookup(tc_hash("pickaxe")) else { assert false; return }
+        let .Some(head) = st[0u64].cat.tool_by_hash.lookup(tc_hash("plate_helmet")) else { assert false; return }
+        for ti in [pick, head] {
+            let td = ToolData.default_for(st[0u64].cat, ti)
+            assert tool_add_mod(mut td, st[0u64].cat.m_alien, 1u8)
+            td.damage = compute_tool_stats(st[0u64].cat, ti, td).max_dur
+            td.broken = true
+            armor_trait_slot(st[0u64].cat, ti, td, if ti == pick { 0u16 } else { 39u16 })
+        }
+        let original = marrow.WorldRead.player_slot_get(1u32, 39u16)
+        st[0u64].server_tick = 72u64
+        tick_inventory(mut st[0u64], 0u64)
+        assert marrow.WorldRead.player_slot_get(1u32, 39u16) == original
+        let saved = read_tool_meta(st[0u64].cat, pick, marrow.WorldRead.player_slot_get(1u32, 0u16).aux_val.to_u32())
+        assert saved.alien.is_some() && saved.broken && saved.damage == compute_tool_stats(st[0u64].cat, pick, saved).max_dur
+    }
+}
