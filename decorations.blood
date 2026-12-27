@@ -1,0 +1,170 @@
+namespace tinkersconstruct
+
+@budget(max_heap_allocs: 0)
+priv fn is_tc_armor_stand_item(ih: u64) -> bool {
+    ih == tc_hash("bamboo_armor_stand") || ih == tc_hash("bone_armor_stand")
+        || ih == tc_hash("necrotic_bone_armor_stand") || ih == tc_hash("clear_armor_stand")
+}
+
+@budget(max_heap_allocs: 0)
+priv fn is_tc_item_frame_item(ih: u64) -> bool {
+    ih == tc_hash("gold_item_frame") || ih == tc_hash("reversed_gold_item_frame")
+        || ih == tc_hash("diamond_item_frame") || ih == tc_hash("manyullyn_item_frame")
+        || ih == tc_hash("clear_item_frame") || ih == tc_hash("netherite_item_frame")
+}
+
+// Armor stands check the full adult bounds before their individual traits
+// (including Bamboo's smaller size) are applied. A frame occupies the inner
+// twelve pixels of its face and only one pixel of depth.
+@derive(Copy)
+priv struct DisplayBounds {
+    spawn: marrow.Vec3d
+    low: marrow.Vec3d
+    high: marrow.Vec3d
+}
+
+priv fn display_bounds(p: BlockCoord, face: u8, stand: bool) -> DisplayBounds {
+    let x = p.x.to_f64() + 0.5f64
+    let y = p.y.to_f64()
+    let z = p.z.to_f64() + 0.5f64
+    if stand {
+        return DisplayBounds {
+            spawn: marrow.Vec3d { x, y, z },
+            low: marrow.Vec3d { x: x - 0.25f64, y, z: z - 0.25f64 },
+            high: marrow.Vec3d { x: x + 0.25f64, y: y + 1.975f64, z: z + 0.25f64 },
+        }
+    }
+    let normal = BlockCoord.new(0i32, 0i32, 0i32, 0i32).step(face)
+    x -= normal.x.to_f64() * 0.46875f64
+    y += 0.5f64 - normal.y.to_f64() * 0.46875f64
+    z -= normal.z.to_f64() * 0.46875f64
+    let dx = if normal.x == 0i32 { 0.375f64 } else { 0.03125f64 }
+    let dy = if normal.y == 0i32 { 0.375f64 } else { 0.03125f64 }
+    let dz = if normal.z == 0i32 { 0.375f64 } else { 0.03125f64 }
+    DisplayBounds {
+        spawn: marrow.Vec3d { x, y, z },
+        low: marrow.Vec3d { x: x - dx, y: y - dy, z: z - dz },
+        high: marrow.Vec3d { x: x + dx, y: y + dy, z: z + dz },
+    }
+}
+
+// A missing or dynamic shape is not proof of free space. Refuse a
+// truncated result instead of silently accepting the first few boxes.
+priv fn display_boxes(state: u32, mut boxes: [f32]) -> Option<u64> needs { marrow.WorldRead } {
+    let facts = [marrow.block_facts_empty()]
+    if state == marrow.BLOCK_UNLOADED || marrow.WorldRead.block_facts([state], mut facts) != 1u32 { return .None }
+    let f = facts[0u64]
+    if (f.flags & (marrow.BLOCK_KNOWN | marrow.BLOCK_SHAPE_VARIES | marrow.BLOCK_FULL_CUBE)) != marrow.BLOCK_KNOWN { return .None }
+    let n = f.box_count.to_u64() * 6u64
+    if n > boxes.len() || (n != 0u64 && marrow.WorldRead.block_boxes(f.first_box, mut boxes[0u64..n]) != f.box_count) { return .None }
+    .Some(n)
+}
+
+// Vanilla uses the outer collision bounds for a block's solidity. Diodes
+// accept a frame on their horizontal faces as a separate rule.
+priv fn frame_support(state: u32, flags: u32, face: u8) -> bool needs { marrow.WorldRead } {
+    if (flags & marrow.BLOCK_FULL_CUBE) != 0u32 { return true }
+    if face >= 2u8 {
+        let id = state_block_id(state_name_of(state))
+        if id == "minecraft:repeater" || id == "minecraft:comparator" { return true }
+    }
+    let boxes = [0.0f32; 192]
+    let .Some(n) = display_boxes(state, mut boxes) else { return false }
+    if n == 0u64 { return false }
+    let i = 6u64
+    while i < n {
+        let axis = 0u64
+        while axis < 3u64 {
+            boxes[axis] = std.num.min(boxes[axis], boxes[i + axis])
+            let hi = axis + 3u64
+            boxes[hi] = std.num.max(boxes[hi], boxes[i + hi])
+            axis += 1u64
+        }
+        i += 6u64
+    }
+    let height = boxes[4u64] - boxes[1u64]
+    height >= 1.0f32 || boxes[3u64] - boxes[0u64] + height + boxes[5u64] - boxes[2u64] >= 2.1875f32
+}
+
+priv fn clear_display_cell(pid: u32, p: BlockCoord, bounds: DisplayBounds) -> bool needs { marrow.WorldRead } {
+    if !slime_growth_allowed(pid, p) { return false }
+    let sid = marrow.WorldRead.get_block(p.dim, p.x, p.y, p.z)
+    if sid == 0u32 { return true }
+    let boxes = [0.0f32; 192]
+    let .Some(n) = display_boxes(sid, mut boxes) else { return false }
+    let x = p.x.to_f64()
+    let y = p.y.to_f64()
+    let z = p.z.to_f64()
+    let i = 0u64
+    while i < n {
+        if boxes[i].to_f64() + x < bounds.high.x && boxes[i + 3u64].to_f64() + x > bounds.low.x
+            && boxes[i + 1u64].to_f64() + y < bounds.high.y && boxes[i + 4u64].to_f64() + y > bounds.low.y
+            && boxes[i + 2u64].to_f64() + z < bounds.high.z && boxes[i + 5u64].to_f64() + z > bounds.low.z { return false }
+        i += 6u64
+    }
+    true
+}
+
+priv fn display_occupied(dim: i32, bounds: DisplayBounds, stand: bool) -> bool needs { marrow.WorldRead } {
+    let ids = [ai.ENTITY_NULL; 16]
+    let n = marrow.WorldRead.entity_query_box(dim, bounds.low, bounds.high, mut ids).to_u64()
+    if stand { return n != 0u64 }
+    if n >= ids.len() { return true }
+    // A mob walking past a wall should not block the frame. Hanging
+    // entities on other faces have disjoint bounding boxes.
+    let i = 0u64
+    while i < n {
+        let .Some(actor) = marrow.WorldRead.entity_get(ids[i]) else { return true }
+        let h = actor.type_hash
+        if h == 0u64 || h == full_hash("minecraft:painting") || h == full_hash("minecraft:item_frame")
+            || h == full_hash("minecraft:glow_item_frame") || is_tc_item_frame_item(h) { return true }
+        i += 1u64
+    }
+    false
+}
+
+priv fn stand_rotation(yaw: f32) -> i32 {
+    let rotation = yaw - 180.0f32
+    rotation -= 360.0f32 * std.f32.floor((rotation + 180.0f32) / 360.0f32)
+    std.f32.floor((rotation + 22.5f32) / 45.0f32).to_i32() * 45i32
+}
+
+priv fn spawn_decoration(mut st: TcLiveState, ev: marrow.EventContext, slot: u16, held: TcStack,
+    pos: marrow.Vec3d, tag: str) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    let creative = (ev.flags & HK_CREATIVE) != 0u32
+    if !reserve_items(mut st, ev.player_id, slot, held, 1i32, creative) { return false }
+    let eid = marrow.WorldWrite.spawn_entity_nbt(ev.dim, pos, held.item_hash, tag)
+    if eid.bits != 0u64 { return true }
+    refund_items(mut st, ev.player_id, slot, held, 1i32, creative)
+    false
+}
+
+// A recognized display owns the click even if support or payment fails.
+priv fn place_decoration(mut st: TcLiveState, ev: marrow.EventContext, slot: u16, held: TcStack,
+    p: BlockCoord, state: u32) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    if held.is_empty() { return false }
+    let stand = is_tc_armor_stand_item(held.item_hash)
+    if !stand && !is_tc_item_frame_item(held.item_hash) { return false }
+    if ev.face > 5u8 || (stand && ev.face == 0u8) || ev.item_hash != held.item_hash
+        || held.meta_id == META_INVALID || held.count > held.max_stack.to_i32()
+        || !block_hand_access(st, ev, slot, held, p) { return true }
+    let .Some(flags) = support_flags(state) else { return true }
+    if !stand && !frame_support(state, flags, ev.face) { return true }
+    let target = if stand && (flags & marrow.BLOCK_REPLACEABLE) != 0u32 { p } else { p.step(ev.face) }
+    let bounds = display_bounds(target, ev.face, stand)
+    if !clear_display_cell(ev.player_id, target, bounds)
+        || (stand && !clear_display_cell(ev.player_id, target.step(1u8), bounds))
+        || display_occupied(p.dim, bounds, stand) { return true }
+    let tag = if stand {
+        let .Some((_, yaw, _)) = marrow.WorldRead.player_pose(ev.player_id) else { return true }
+        if !std.f32.is_finite(yaw) { return true }
+        "{Rotation:[${stand_rotation(yaw)}.0f,0.0f]}"
+    } else {
+        "{Facing:${ev.face}b,Pos:[${bounds.spawn.x}d,${bounds.spawn.y}d,${bounds.spawn.z}d],block_pos:[I;${target.x},${target.y},${target.z}]}"
+    }
+    if spawn_decoration(mut st, ev, slot, held, bounds.spawn, tag) {
+        if stand { play_snd(target, "minecraft:entity.armor_stand.place", 0.75f32, 0.8f32) }
+        else { play_snd(target, "minecraft:entity.item_frame.place", 0.8f32, 1.0f32) }
+    }
+    true
+}
