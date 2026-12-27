@@ -1,0 +1,358 @@
+namespace tinkersconstruct
+priv fn drop_vec(dim: i32, pos: marrow.Vec3d, ih: u64, cnt: i32) needs { marrow.WorldWrite } {
+    let vel: marrow.Vec3d = marrow.Vec3d { x: 0.0f64, y: 0.12f64, z: 0.0f64 }
+    let _ = marrow.WorldWrite.drop_item_ex(dim, pos, vel, stack_to_sh(TcStack.new(ih, 0u32, 64u16, cnt)), 10i32)
+}
+
+/// Shear before an offhand strike or the host's default mob interaction.
+pub fn on_entity_interact() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Data } {
+    let .Some(ev) = marrow.WorldRead.entity_interact_event() else { return }
+    if ev.player_id == 0u32 || ev.hand > marrow.HAND_OFF { return }
+    let .Some(lease) = hk_claim() else { return }
+    defer marrow.state_release<std.Box<TcLiveState>>(move lease)
+    let sl: [TcLiveState] = std.Box.view_of_mut<TcLiveState>(mut lease.value)
+    if ev.item_hash == tc_hash("piggy_backpack") {
+        if pickup_rider(mut sl[0u64], ev) { marrow.Core.cancel_event() }
+        return
+    }
+    if shear_interaction(mut sl[0u64], ev, false) || splash_interaction(mut sl[0u64], ev, false) {
+        marrow.Core.cancel_event()
+        return
+    }
+    if ev.hand == marrow.HAND_OFF && offhand_attack(mut sl[0u64], ev) { marrow.Core.cancel_event() }
+}
+
+/// Handles modular tool combat modifiers (`necrotic`, `lacerating`, `fiery`, `bouncy` boots, `bonk` sound, tool/armor durability).
+pub fn on_combat_damage() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Data } {
+    let ci: marrow.CombatEventInfo = marrow.Core.combat_info()
+    if (ci.flags & marrow.COMBAT_FLAG_ITEM_ENTITY) != 0u32 {
+        protect_dropped_equipment(ci)
+        return
+    }
+    let .Some(lease) = hk_claim() else { return }
+    defer marrow.state_release<std.Box<TcLiveState>>(move lease)
+    let sl: [TcLiveState] = std.Box.view_of_mut<TcLiveState>(mut lease.value)
+
+    let damage = ci.damage_in
+    let armor = StrikeArmor { pierce: 0u16, bypass: 0u8 }
+    if (ci.flags & marrow.COMBAT_FLAG_IS_FALL) == 0u32 {
+        attack_with_tool(mut sl[0u64], ci, mut damage, mut armor)
+    }
+    let result = defended_damage(mut sl[0u64], ci, damage, armor)
+    if result != ci.damage_in { marrow.WorldWrite.set_damage_out(result) }
+}
+
+/// A respawn replaces the entity even when the inventory and ID survive.
+/// Never reuse a cache of successful writes against the previous entity.
+priv fn refresh_respawned_player(mut st: TcLiveState, old: u32, pid: u32) needs { marrow.WorldRead, marrow.WorldWrite, marrow.Data } {
+    if pid == 0u32 { return }
+    if online_index(st, pid) is .Some(index) {
+        st.players[index].reload = .None
+        st.players[index].hurt_until = 0u64
+    }
+    finish_piggyback(mut st, pid)
+    cancel_helmet(mut st, pid)
+    let _ = st.last_traits.remove(pid)
+    let _ = st.effect_writes.remove(pid)
+    let _ = st.offhand_ready.remove(pid)
+    restore_kinetic(mut st, pid)
+    if old != 0u32 && old != pid {
+        cancel_helmet(mut st, old)
+        forget_kinetic(mut st, old)
+        let _ = st.last_traits.remove(old)
+        let _ = st.effect_writes.remove(old)
+        let _ = st.offhand_ready.remove(old)
+        if st.local_pid == old { st.local_pid = pid }
+        if practice_slot(st, old) is .Some(k) && practice_slot(st, pid).is_none() {
+            st.practice[k] = (pid, st.practice[k].1)
+        }
+        finish_piggyback(mut st, old)
+        respawn_viewer(mut st.display_server, old, pid)
+        untrack_player(mut st, old)
+    }
+    track_player(mut st, pid)
+    refresh_player_traits(mut st, pid, [false; 4])
+}
+
+/// Retain eligible kill traits until Minecraft rolls the victim's drops.
+pub fn on_living_death() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Data } {
+    let .Some(ev) = marrow.WorldRead.living_death_event() else { return }
+    if ev.kind == marrow.LIVING_DEATH_EV_TOTEM_CHECK {
+        if ev.player_id == 0u32 || (ev.flags & marrow.LIVING_DEATH_FLAG_IS_PLAYER) == 0u32 { return }
+        let .Some(lease) = hk_claim() else { return }
+        defer marrow.state_release<std.Box<TcLiveState>>(move lease)
+        let sl = std.Box.view_of_mut<TcLiveState>(mut lease.value)
+        if dramatic_save(mut sl[0u64], ev) { marrow.Core.cancel_event() }
+        return
+    }
+    if ev.kind != marrow.LIVING_DEATH_EV_DEATH && ev.kind != marrow.LIVING_DEATH_EV_RESPAWN { return }
+    let .Some(lease) = hk_claim() else { return }
+    defer marrow.state_release<std.Box<TcLiveState>>(move lease)
+    let sl: [TcLiveState] = std.Box.view_of_mut<TcLiveState>(mut lease.value)
+    sl[0u64].death_roll = .None
+    if ev.kind == marrow.LIVING_DEATH_EV_RESPAWN {
+        refresh_respawned_player(mut sl[0u64], ev.old_player_id, ev.player_id)
+        return
+    }
+    let kills = death_traits(mut sl[0u64], ev)
+    let player = (ev.flags & marrow.LIVING_DEATH_FLAG_IS_PLAYER) != 0u32
+    if !player { apply_kill_experience(mut sl[0u64], ev, kills.experienced) }
+    kills.experienced = 0.0f32
+    if (kills != empty_kill_traits() || (player && sl[0u64].cfg.drop_player_heads)) && ev.entity_id.bits != 0u64 {
+        sl[0u64].death_roll = .Some(DeathRoll {
+            dim: ev.dim, target: ev.entity_id.bits, kind: ev.entity_type_hash, owner: ev.attacker_id.bits, kills,
+        })
+    }
+    if player {
+        forget_return(ev.entity_id)
+        cancel_helmet(mut sl[0u64], ev.player_id)
+        forget_kinetic(mut sl[0u64], ev.player_id)
+        let _ = sl[0u64].last_traits.remove(ev.player_id)
+        stop_steps(mut sl[0u64], ev.player_id)
+        discard_exchanges(mut sl[0u64], ev.player_id)
+        discard_slimey(mut sl[0u64], ev.player_id)
+        close_player_workshop(mut sl[0u64], ev.player_id)
+        return
+    }
+
+    if ev.entity_type_hash == tc_hash("king_slime") { king_slime_death(ev, mut sl[0u64].world.rng) }
+}
+
+/// Apply workshop, mining and confirmed kill effects to the live loot list.
+pub fn on_loot_modify() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Data } {
+    let .Some(info) = marrow.WorldWrite.loot_info() else { return }
+    if info.block_hash != 0u64 && (info.block_hash == tc_hash("fake_storage_block") || textured_workshop_block(info.block_hash)
+        || flow_block(info.block_hash) || portable_tank_capacity(info.block_hash) > 0i64) {
+        if (info.flags & marrow.LOOT_FLAG_HAS_ORIGIN) == 0u32 || !can_edit_loot(info) { return }
+        let .Some(lease) = hk_claim() else { return }
+        defer marrow.state_release<std.Box<TcLiveState>>(move lease)
+        let data = std.Box.view_of<TcLiveState>(lease.value)
+        let pos = BlockCoord.new(info.dim, floor_f64_i32(info.origin_x), floor_f64_i32(info.origin_y), floor_f64_i32(info.origin_z))
+        let .Some(ni) = data[0u64].world.find(pos) else { return }
+        if data[0u64].world.nodes[ni].block_hash != info.block_hash { return }
+        let mid = block_drop_meta(data[0u64].cat, data[0u64].world.nodes[ni])
+        if mid == 0u32 || mid == META_INVALID { return }
+        // Preserve the host's survival roll, including no drop at all.
+        let _ = marrow.WorldWrite.loot_edit(marrow.LootEdit {
+            op: marrow.LOOT_EDIT_REPLACE, count: 0u32, flags: 0u32,
+            meta_id: mid,
+            a_hash: info.block_hash, b_hash: info.block_hash,
+        })
+        return
+    }
+    if info.block_hash == 0u64 {
+        // Minecraft counts any stack from this roll against the creeper's
+        // single skull. Keep ordinary death rewards on the victim's table.
+        if info.table_hash == full_hash("minecraft:charged_creeper/root") {
+            if info.stack_count != 0u16 || (info.flags & marrow.LOOT_FLAG_HAS_ENTITY) == 0u32 { return }
+            let .Some(actors) = marrow.WorldWrite.loot_actors() else { return }
+            if actors.attacker_entity.bits == 0u64 { return }
+            let .Some(target) = marrow.WorldRead.entity_details(actors.this_entity) else { return }
+            if (target.flags & marrow.ED_FLAG_LIVING) != 0u32 && target.health <= 0.0f32 {
+                let _ = marrow.loot_add_table(tc_hash("gameplay/charged_creeper"))
+            }
+            return
+        }
+        if info.table_hash == 0u64 {
+            if info.stack_count != 1u16 || info.entity_type_hash != full_hash("minecraft:wandering_trader") { return }
+            let .Some(lease) = hk_claim() else { return }
+            defer marrow.state_release<std.Box<TcLiveState>>(move lease)
+            let data = std.Box.view_of<TcLiveState>(lease.value)
+            supply_ancient_trade(data[0u64].cat, info)
+        } else {
+            let .Some(lease) = hk_claim() else { return }
+            defer marrow.state_release<std.Box<TcLiveState>>(move lease)
+            let data = std.Box.view_of_mut<TcLiveState>(mut lease.value)
+            apply_death_loot(mut data[0u64], info)
+            add_chest_hearts(info.table_hash)
+            add_discoveries(data[0u64].cat, info.table_hash)
+            if data[0u64].cfg.slimy_loot { add_slime_foliage(data[0u64].cat, info) }
+            add_workshop_loot(data[0u64].cat, info)
+        }
+        return
+    }
+    let .Some(actors) = marrow.WorldWrite.loot_actors() else { return }
+    let .Some(pid) = marrow.entity_player_id(actors.this_entity) else { return }
+    let .Some(lease) = hk_claim() else { return }
+    defer marrow.state_release<std.Box<TcLiveState>>(move lease)
+    let sl: [TcLiveState] = std.Box.view_of_mut<TcLiveState>(mut lease.value)
+    let sel: u32 = marrow.WorldRead.player_selected_slot(pid.to_u64())
+    if sel > 8u32 { return }
+    let held: TcStack = sh_to_stack(sl[0u64].cat, marrow.WorldRead.player_slot_get(pid, sel.to_u16()))
+    apply_mining_loot(mut sl[0u64], pid, sel.to_u16(), held, info)
+}
+
+/// Handles custom projectile impacts: `glow_ball` (places `tconstruct:glow`), `efln_ball`
+/// (100%-drop mining explosion), `fireball`, and modular ranged/thrown modifiers.
+pub fn on_projectile_event(ev: marrow.ProjectileEvent) needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Data } {
+    if ev.kind == marrow.PROJ_EV_HIT_ENTITY && reflect_impact(ev) {
+        marrow.Core.cancel_event()
+        return
+    }
+    let eh: u64 = ev.entity_type_hash
+    let ball = is_fireball(eh)
+    if eh == tc_hash("fluid_spit") && (ev.kind == marrow.PROJ_EV_HIT_ENTITY || ev.kind == marrow.PROJ_EV_HIT_BLOCK) {
+        marrow.WorldWrite.set_damage_out(0.0f32)
+        marrow.Core.cancel_event()
+        let .Some(lease) = hk_claim() else { return }
+        defer marrow.state_release<std.Box<TcLiveState>>(move lease)
+        let sl = std.Box.view_of_mut<TcLiveState>(mut lease.value)
+        spit_contact(mut sl[0u64], ev)
+        return
+    }
+    if ev.kind == marrow.PROJ_EV_TICK {
+        if ball { fireball_tick(ev) }
+        else if (ev.age_ticks == 10u32 || ev.age_ticks == 20u32) && expendable_shot(eh) {
+            let .Some(lease) = hk_claim() else { return }
+            defer marrow.state_release<std.Box<TcLiveState>>(move lease)
+            let sl = std.Box.view_of_mut<TcLiveState>(mut lease.value)
+            timed_ammo(mut sl[0u64], ev)
+        }
+        return
+    }
+    if eh == tc_hash("glass_arrow") { shatter_arrow(ev) }
+    if impact_ball(eh) && (ev.kind == marrow.PROJ_EV_HIT_BLOCK || ev.kind == marrow.PROJ_EV_HIT_ENTITY) {
+        marrow.Core.cancel_event()
+        if !spend_projectile(ev, .Terminal) { return }
+        let .Some(lease) = hk_claim() else { return }
+        defer marrow.state_release<std.Box<TcLiveState>>(move lease)
+        let sl = std.Box.view_of_mut<TcLiveState>(mut lease.value)
+        ball_contact(mut sl[0u64], ev)
+        return
+    }
+    if ev.kind == marrow.PROJ_EV_HIT_BLOCK || ((ev.kind == marrow.PROJ_EV_HIT_ENTITY || ev.kind == marrow.PROJ_EV_POST_HURT) && ev.target.bits != 0u64) {
+        if eh == tc_hash("arrow") || eh == tc_hash("glass_arrow") || eh == tc_hash("bolt")
+            || eh == tc_hash("thrown_shuriken") || eh == tc_hash("thrown_tool") || ball || crystal_entity(eh) {
+            let .Some(lease) = hk_claim() else { return }
+            defer marrow.state_release<std.Box<TcLiveState>>(move lease)
+            let sl: [TcLiveState] = std.Box.view_of_mut<TcLiveState>(mut lease.value)
+            if ev.kind != marrow.PROJ_EV_HIT_ENTITY {
+                if sl[0u64].impact is .Some(shot) && shot.direct == ev.projectile.bits {
+                    sl[0u64].impact = .None
+                }
+                projectile_contact(mut sl[0u64], ev)
+                return
+            }
+            if throw_receipt(ev) is .Some(receipt) {
+                marrow.WorldWrite.set_damage_out(thrown_hit(mut sl[0u64], ev, receipt))
+                return
+            }
+            let wh: u64 = if ev.weapon_hash != 0u64 { ev.weapon_hash } else { ev.item_hash }
+            let wm: u32 = if ev.weapon_hash != 0u64 { ev.weapon_meta_id } else { ev.item_meta_id }
+            let bonus = ammo_bonus(sl[0u64].cat, ev)
+            if sl[0u64].cat.tool_by_hash.lookup(wh) is .Some(ti) {
+                let td: ToolData = read_tool_meta(sl[0u64].cat, ti, wm)
+                if !td.broken && !td.unreadable && !tool_has_missing_ids(td) {
+                    let stats = compute_tool_stats(sl[0u64].cat, ti, td)
+                    collect_shot_traits(sl[0u64].cat, ti, td, stats, mut bonus, wh == ev.item_hash)
+                }
+            }
+            bonus.burst.fins = bonus.power.fins > 0u16
+            if release_burst(mut sl[0u64], ev, bonus.burst, false) {
+                marrow.Core.cancel_event()
+                return
+            }
+            if !bonus.soft {
+                bonus.damage += contact_power(sl[0u64].cat, bonus.power, ev)
+                if bonus.effects.strike.splintering { bonus.damage += splinter_damage(ev.target) }
+            }
+            let impact = projectile_impact(mut sl[0u64], ev, bonus)
+            bonus.damage += impact
+            if !bonus.soft && bonus.effects.strike.enderference > 0u16 { projectile_lock(ev) }
+            if eh == tc_hash("slimeball") && slime_shot(ev.item_hash) == .Some(.Ender) { bonus.clearance += 1u16 }
+            if bonus.clearance > 0u16 && marrow.entity_player_id(ev.owner) is .Some(pid) {
+                enderclearance(pid, ev.target, bonus.clearance, mut sl[0u64].world.rng)
+            }
+            apply_hit_effects(ev.target, bonus.effects, .None, mut sl[0u64].world.rng)
+            if bonus.soft { marrow.WorldWrite.set_damage_out(0.0f32) }
+            else if ball { marrow.WorldWrite.set_damage_out(fireball_damage(ev, ev.damage + bonus.damage)) }
+            else if bonus.damage != 0.0f32 { marrow.WorldWrite.set_damage_out(std.num.max(0.0f32, ev.damage + bonus.damage)) }
+        }
+    }
+}
+
+/// Handles post-mitigation living damage (`thorns` reflection via `apply_damage_ex`).
+pub fn on_living_damaged(ev: marrow.LivingDamagedEvent) needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Data } {
+    if !std.f32.is_finite(ev.damage) || ev.damage <= 0.0f32 || ev.victim.bits == 0u64 || ev.damage_type_hash == tc_hash("armor_spines") { return }
+    confirm_weapon_damage(ev)
+    confirmed_tool_contact(ev)
+    let victim = marrow.WorldRead.entity_get(ev.victim)
+    if victim is .Some(target) && (target.flags & marrow.ENTITY_FLAG_PLAYER) == 0u32 {
+        if target.type_hash == tc_hash("ender_slime") { wounded_enderslime(ev, target) }
+        else if target.type_hash == full_hash("minecraft:creeper") { wounded_creeper(ev, target) }
+        else if target.type_hash == full_hash("minecraft:ender_dragon") && ev.damage >= 2.0f32
+            && (ev.flags & marrow.COMBAT_FLAG_IS_EXPLOSION) != 0u32 {
+            if marrow.entity_player_id(ev.attacker).is_none() { return }
+            let .Some(lease) = hk_claim() else { return }
+            defer marrow.state_release<std.Box<TcLiveState>>(move lease)
+            let live = std.Box.view_of_mut<TcLiveState>(mut lease.value)
+            if !live[0u64].cfg.drop_dragon_scales { return }
+            let hearts = std.num.min(10.0f32, ev.damage).to_u64() / 2u64
+            let count = 1i32 + (rng_next(mut live[0u64].world.rng) % hearts).to_i32()
+            drop_vec(target.dim, target.pos, tc_hash("dragon_scale"), count)
+        }
+        return
+    }
+    let player = if victim.is_some() { marrow.entity_network_id(ev.victim) } else { marrow.entity_player_id(ev.victim) }
+    let .Some(vid) = player else { return }
+    let .Some(vitals) = marrow.WorldRead.player_vitals(vid) else { return }
+    if vitals.game_mode == marrow.GAME_MODE_CREATIVE || vitals.game_mode == marrow.GAME_MODE_SPECTATOR { return }
+    let .Some(lease) = hk_claim() else { return }
+    defer marrow.state_release<std.Box<TcLiveState>>(move lease)
+    let sl: [TcLiveState] = std.Box.view_of_mut<TcLiveState>(mut lease.value)
+    if online_index(sl[0u64], vid) is .Some(index) {
+        sl[0u64].players[index].hurt_until = sl[0u64].server_tick + 40u64
+    }
+    if ev.damage_type_hash == full_hash("minecraft:thorns") { return }
+    cutlass_reaction(sl[0u64], vid, vitals)
+    react_equipment(mut sl[0u64], vid, ev, vitals.flags)
+    enderslime_contact(mut sl[0u64], vid, vitals, ev)
+}
+
+/// Worn protection stacks by effect level. A level-one effect has amplifier zero.
+pub fn on_effect_apply(ev: marrow.EffectApplyEvent) needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite } {
+    if ev.effect_hash == tc_hash("returning") { returning_applied(ev); return }
+    if (ev.flags & marrow.EFFECT_APPLY_EV_IS_PLAYER) == 0u8 || ev.player_id == 0u32 || ev.amplifier < 0i32 { return }
+    let effect = ev.effect_hash
+    let poison = effect == full_hash("minecraft:poison")
+    let hunger = effect == full_hash("minecraft:hunger")
+    let id = if poison || hunger || effect == full_hash("minecraft:nausea") { "shell_gut" }
+        else if effect == full_hash("minecraft:slowness") { "slow_bones" }
+        else if effect == full_hash("minecraft:wither") { "withered" }
+        else if effect == tc_hash("conductive") { "fireborn" }
+        else { return }
+    let .Some(lease) = hk_claim() else { return }
+    defer marrow.state_release<std.Box<TcLiveState>>(move lease)
+    let sl = std.Box.view_of<TcLiveState>(lease.value)
+    if armor_blocks_effect(sl[0u64].cat, ev, id, poison, hunger) {
+        let _ = marrow.WorldWrite.effect_apply_set_result(true, 0i32, 0i32)
+        marrow.Core.cancel_event()
+    }
+}
+
+/// Enforces upstream `SlimePlacementPredicate` for natural `sky_slime` and `ender_slime` spawns
+/// (restricting ambient spawns to `#tconstruct:slime_spawn/{sky,ender}` while allowing spawners,
+/// spawn eggs, and commands anywhere).
+pub fn on_entity_spawn() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite } {
+    let .Some(ev) = marrow.WorldRead.entity_spawn_event() else { return }
+    if ev.kind == marrow.SPAWN_KIND_FINALIZE {
+        if (ev.flags & (marrow.SPAWN_FLAG_CHUNK_GEN | marrow.SPAWN_FLAG_CANCELLED)) != 0u8
+            || ev.reason == marrow.SPAWN_REASON_LOAD || ev.reason == marrow.SPAWN_REASON_DIMENSION_TRAVEL { return }
+        if !finish_slime_spawn(ev) { equip_ancient(ev) }
+        return
+    }
+    if ev.kind != marrow.SPAWN_KIND_CHECK { return }
+    if ev.reason != marrow.SPAWN_REASON_NATURAL
+        && ev.reason != marrow.SPAWN_REASON_CHUNK_GENERATION
+        && ev.reason != marrow.SPAWN_REASON_STRUCTURE {
+        return
+    }
+    let family = if ev.entity_type_hash == tc_hash("sky_slime") { SPAWN_SKY }
+        else if ev.entity_type_hash == tc_hash("ender_slime") { SPAWN_ENDER }
+        else { return }
+    let .Some(lease) = hk_claim() else { marrow.Core.cancel_event(); return }
+    defer marrow.state_release<std.Box<TcLiveState>>(move lease)
+    let live = std.Box.view_of<TcLiveState>(lease.value)
+    let below = marrow.WorldRead.get_block(ev.dim, floor_f64_i32(ev.x), floor_f64_i32(ev.y) - 1i32, floor_f64_i32(ev.z))
+    if !slime_surface(live[0u64].cat, family, below) { marrow.Core.cancel_event() }
+}

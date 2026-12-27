@@ -1,0 +1,465 @@
+namespace tinkersconstruct
+
+/// Active pending casting recipe resolution stored on a `CastingTable` or `CastingBasin`.
+@derive(Copy, Eq)
+pub struct CastJob {
+    /// `0=none, 1=item, 2=material_part, 3=composite_part, 4=tool, 5=copy_components, 6=container_fill, 7=tipping, 8..11=recasting`.
+    pub kind: u8
+    /// True if input cast is consumed on completion.
+    pub consume_cast: bool
+    /// True if result goes into slot 0 (`switch_slots`, e.g. gold cast).
+    pub switch_slots: bool
+    /// Required fluid hash.
+    pub fluid_hash: u64
+    /// Required total fluid mB.
+    pub target_mb: i64
+    /// Result item hash.
+    pub result_hash: u64
+    /// Result count.
+    pub result_count: i32
+    /// Stable result material or potion key. A clearing job stores zero.
+    pub result_key: u64
+    /// Optional composite input or shield core.
+    pub base_key: u64
+    /// Workmanship recorded at pour time.
+    pub quality: u8
+    /// Elapsed cooling ticks.
+    pub cool_ticks: i32
+    /// Total cooling ticks required once full.
+    pub cool_total: i32
+}
+
+/// Returns an empty `CastJob`.
+@budget(max_heap_allocs: 0)
+pub fn CastJob.empty() -> CastJob {
+    CastJob {
+        kind: 0u8, consume_cast: false, switch_slots: false,
+        fluid_hash: 0u64, target_mb: 0i64, result_hash: 0u64, result_count: 0i32,
+        result_key: 0u64, base_key: 0u64, quality: 0u8, cool_ticks: 0i32, cool_total: 0i32,
+    }
+}
+
+/// Component-derived slot data. Rebuilt on load and recipe changes.
+@derive(Copy)
+pub enum MeltInput {
+    Empty
+    Part { item: u64, meta: u32, material: u16, cost: i32, time: i32 }
+    Fixed { item: u64, meta: u32, amount: i64, byproduct: i64 }
+    Mold { item: u64, meta: u32, fluid: u64, amount: i64, heat: i32, time: i32 }
+}
+
+/// Keep generic blocks and their nine ingots on the same material and price
+/// schedule, including packs which adjust the cost of the ingot form.
+@budget(max_heap_allocs: 0)
+priv fn material_form(cat: TcCatalog, item: u64) -> Option<(u16, i32)> {
+    let block = item == tc_hash("fake_storage_block")
+    let shape = if block { tc_hash("fake_ingot") } else { item }
+    let .Some(pi) = cat.part_by_hash.lookup(shape) else { return .None }
+    let cost = cat.parts[pi.to_u64()].cost
+    .Some((pi, if block { cost * 9i32 } else { cost }))
+}
+
+// All material pours cool according to the paid volume and the active
+// fluid recipe. Keep both values on the job when accepting the first drop.
+@budget(max_heap_allocs: 0)
+priv fn material_pour(cat: TcCatalog, mf: MatFluidRecipe, units: i32, kind: u8, consume: bool, result: u64, base: u16, variant: u16 = 0u16) -> CastJob {
+    if units <= 0i32 || mf.amount <= 0i64 || mf.amount > 100_000_000i64 / units.to_i64() { return CastJob.empty() }
+    let amount = mf.amount * units.to_i64()
+    let result_key = part_key(cat, mf.output_mat, mf.output_variant)
+    let base_key = part_key(cat, base, variant)
+    if result_key == 0u64 || (base != IDX_NONE_U16 && base_key == 0u64) { return CastJob.empty() }
+    CastJob {
+        kind, consume_cast: consume, switch_slots: false,
+        fluid_hash: mf.fluid_hash, target_mb: amount, result_hash: result, result_count: 1i32,
+        result_key, base_key,
+        quality: 0u8, cool_ticks: 0i32, cool_total: part_heating_time(mf.temp_c, amount),
+    }
+}
+
+/// Resolves a casting recipe for `(is_basin, is_scorched, cast_stack, cast_part_mat, fluid_hash)`.
+@budget(max_heap_allocs: 0)
+pub fn match_casting_job(
+    cat: TcCatalog,
+    is_basin: bool,
+    is_scorched: bool,
+    cast: TcStack,
+    cast_part_mat: u16,
+    fluid_hash: u64,
+    variant: u16 = 0u16,
+) -> CastJob {
+    match_pour(cat, is_basin, is_scorched, cast, cast_part_mat, fluid_hash, .Part { variant })
+}
+
+@budget(max_heap_allocs: 0)
+priv fn match_pour(cat: TcCatalog, is_basin: bool, is_scorched: bool, cast: TcStack, cast_part_mat: u16,
+    fluid_hash: u64, contents: CastingInput) -> CastJob {
+    let job = installed_pour(cat, is_basin, is_scorched, cast, cast_part_mat, fluid_hash, contents)
+    if (job.kind >= 2u8 && job.kind <= 4u8) || recasting(job.kind) {
+        let key = if job.kind == 3u8 || job.kind >= RECAST_COMPOSITE {
+            material_id_key(cat, resolve_part_material(cat, job.result_key, 0u8).material)
+        } else { job.result_key }
+        if !fresh_material(cat, key) { return CastJob.empty() }
+    }
+    job
+}
+
+@budget(max_heap_allocs: 0)
+priv fn installed_pour(cat: TcCatalog, is_basin: bool, is_scorched: bool, cast: TcStack, cast_part_mat: u16,
+    fluid_hash: u64, contents: CastingInput, paid: bool = false) -> CastJob {
+    if fluid_hash == 0u64 { return CastJob.empty() }
+    let ch = if cast.is_empty() { 0u64 } else { cast.item_hash }
+    if is_scorched && ch == 0u64 { return CastJob.empty() }
+    if !is_basin && contents is .Tip { brew, amount } && cat.tool_by_hash.contains(ch) {
+        if fluid_hash == full_hash("minecraft:water") && brew != 0u64 { return tip_job(cast, 0u64, amount) }
+        if cat.brew_by_fluid.lookup(fluid_hash) is .Some(id) && id != brew {
+            let job = tip_job(cast, id, amount)
+            job.fluid_hash = fluid_hash
+            return job
+        }
+    }
+    if !is_basin && ch != 0u64 && (cat.brew_by_fluid.contains(fluid_hash) || fluid_hash == full_hash("minecraft:water")) {
+        let bottle = brew_cast(cat, cast, fluid_hash)
+        if bottle.kind != 0u8 { return bottle }
+    }
+    if cast.count > 1i32 && cat.tool_by_hash.contains(ch) { return CastJob.empty() }
+    if contents is .Equipment { source, offers } {
+        if source != cast { return CastJob.empty() }
+        let key = cat.cast_fluids.lookup(fluid_hash) ?? fluid_hash
+        let .Some(offer) = offers.lookup(key) else { return CastJob.empty() }
+        let job = offer
+        job.fluid_hash = fluid_hash
+        return job
+    }
+    if ch != 0u64 && cat.container_fills.lookup(ch) is .Some(rule) {
+        let current: Option<FluidStack> = if contents is .Tank { liquid } { .Some(liquid) } else { .None }
+        return container_cast(cat, is_basin, cast, rule, fluid_hash, current)
+    }
+
+    // Direct casts share the same milk recipes for the local fallback
+    // and the one milk provider selected for this catalog.
+    let primary = if milk_fluid(cat, fluid_hash) {
+        tc_hash("milk")
+    } else { cat.cast_fluids.lookup(fluid_hash) ?? fluid_hash }
+    let mold = if !is_basin && ch != 0u64 { cat.cast_aliases.lookup(ch) ?? ch } else { ch }
+    if ch != 0u64 && mold == 0u64 { return CastJob.empty() }
+    let key = CastKey { mold, fluid: primary }
+    let fixed = if is_basin { cat.cast_basin.lookup(key) } else { cat.cast_table.lookup(key) }
+    if fixed is .Some(recipe) && fixed_mold(cat, recipe, cast, cast_part_mat) {
+        if ch != 0u64 && (cast.count != 1i32 || cast.meta_id == META_INVALID) { return CastJob.empty() }
+        if recipe.kind == COPY_CAST && !recipe.consume_cast && cat.cast_items.contains(ch) { return CastJob.empty() }
+        if !is_basin && model_cast(cat, recipe) {
+            if !cat.fluid_by_hash.contains(fluid_hash) { return CastJob.empty() }
+            if cast_metal_price(cat, fluid_hash, primary) is .Some(price) {
+                return metal_cast(recipe, fluid_hash, price)
+            }
+        }
+        let job = recipe
+        job.fluid_hash = fluid_hash
+        return job
+    }
+
+    let stock = if contents is .Part { variant } { variant } else { 0u16 }
+    // 3. Material-part casting (gold/sand/red_sand cast + molten material -> tool part)
+    let i = 0u64
+    if cat.find_mat_fluid(fluid_hash, IDX_NONE_U16) is .Some(mf) {
+        while i < cat.mat_cast.len() {
+            let mc: MatCastRecipe = cat.mat_cast[i]
+            if mc.is_basin == is_basin && mc.cast_hash == mold {
+                if ch != 0u64 && (cast.count != 1i32 || cast.meta_id == META_INVALID) { return CastJob.empty() }
+                if material_form(cat, mc.result_hash) is .Some((pi, units)) && cat.accepts_part(mf.output_mat, pi) {
+                    let cost = if mc.result_hash == tc_hash("fake_storage_block") { units } else { mc.item_cost }
+                    return material_pour(cat, mf, cost, 2u8, mc.consume_cast, mc.result_hash, IDX_NONE_U16)
+                }
+            }
+            i += 1u64
+        }
+        // 4. Tool casting (e.g. shield_core + molten metal -> plate_shield)
+        i = 0u64
+        while i < cat.tool_cast.len() {
+            let tc: ToolCastRecipe = cat.tool_cast[i]
+            if tc.is_basin == is_basin && tc.cast_hash == ch
+                && (tc.result_hash != tc_hash("bolt_core") || valid_bolt_cast(cat, cast_part_mat, mf.output_mat)) {
+                let base = cast_part_mat
+                let consume = tc.consume_cast
+                if tc.result_hash == tc_hash("plate_shield") {
+                    // A non-plating fluid may still form a composite core.
+                    if !valid_plate_shield(cat, cast, base, mf.output_mat) { i += 1u64; continue }
+                    consume = true
+                }
+                if cat.tool_by_hash.lookup(tc.result_hash) is .Some(ti) && slime_suit(cat.tools[ti.to_u64()].behavior) {
+                    if cast.count != 1i32 { return CastJob.empty() }
+                    let .Some(core) = suit_cast_base(cat, cat.tools[ti.to_u64()].behavior, ch, base, mf.output_mat)
+                        else { return CastJob.empty() }
+                    base = core
+                    consume = true
+                }
+                return material_pour(cat, mf, tc.item_cost, 4u8, consume, tc.result_hash, base, stock)
+            }
+            i += 1u64
+        }
+    }
+
+    // 5. Composite casting (e.g. wood part + molten obsidian -> nahuatl, wood + slime -> slimewood)
+    if cast_part_mat != IDX_NONE_U16 {
+        if cat.find_mat_fluid(fluid_hash, cast_part_mat) is .Some(mf) && transforms_material(mf, cast_part_mat, stock, paid) {
+            i = 0u64
+            while i < cat.comp_cast.len() {
+                let cc: CompCastRecipe = cat.comp_cast[i]
+                if cc.is_basin == is_basin && cc.part_hash == ch {
+                    let .Some((pi, units)) = material_form(cat, ch) else { return CastJob.empty() }
+                    if cast.count != 1i32 || cast.meta_id == 0u32 || cast.meta_id == META_INVALID
+                        || !cat.accepts_part(cast_part_mat, pi) || !cat.accepts_part(mf.output_mat, pi) { return CastJob.empty() }
+                    let cost = if ch == tc_hash("fake_storage_block") { units } else { cc.item_cost }
+                    return material_pour(cat, mf, cost, 3u8, true, ch, cast_part_mat, stock)
+                }
+                i += 1u64
+            }
+        }
+    }
+
+    if !is_basin && ch != 0u64 && cast.count == 1i32 && cast.meta_id != META_INVALID {
+        return alternative_cast(cat, ch, fluid_hash)
+    }
+    CastJob.empty()
+}
+
+// Recipe amounts are positive signed 32-bit values, so multiplication by
+// the unsigned remaining durability fits in i64 even for modded gear.
+@budget(max_heap_allocs: 0)
+priv fn worn_yield(amount: i64, unit: u8, damage: u32, maximum: u32) -> i64 {
+    if maximum == 0u32 || amount <= 0i64 || unit == 0u8 { return amount }
+    let left = maximum - std.num.min(maximum, damage)
+    let scaled = amount * left.to_i64() / maximum.to_i64()
+    let step = unit.to_i64()
+    std.num.max(step, scaled - scaled % step)
+}
+
+// A filled vessel returns its empty shell when used as an ingredient.
+// It cannot also supply the metal in that shell. The Casting Tank stores
+// its own fluid even though it is not a mold on the table or basin.
+@budget(max_heap_allocs: 0)
+priv fn melt_container(cat: TcCatalog, item: u64) -> bool {
+    cat.container_fills.contains(item) || portable_tank_capacity(item) > 0i64
+}
+
+// Melting and casting share the same volume factor and exponent. The
+// furnace progresses at its heating rate and the mold advances every tick.
+@budget(max_heap_allocs: 0)
+priv fn part_heating_time(temp_c: i32, amount: i64) -> i32 {
+    let volume = amount.to_f32() / MB_INGOT.to_f32()
+    thermal_time(temp_c, std.f64.sqrt(volume.to_f64()).to_f32())
+}
+
+@budget(max_heap_allocs: 0)
+priv fn thermal_time(temp_c: i32, factor: f32) -> i32 {
+    let exponent = 0.585f32
+    (std.f64.pow(temp_c.to_f64() + 300.0f64, exponent.to_f64()) * factor.to_f64() + 0.5f64).to_i32()
+}
+
+priv fn resolve_melt_input(cat: TcCatalog, it: TcStack, cached: MeltInput) -> Option<MeltInput> needs { marrow.WorldRead } {
+    if it.is_empty() || it.meta_id == 0u32 || it.meta_id == META_INVALID { return .None }
+    if cached is .Part { item, meta, .. } && item == it.item_hash && meta == it.meta_id { return .None }
+    if material_form(cat, it.item_hash) is .Some((part, cost)) {
+        let (material, _quality) = read_loose_id(cat, it.meta_id, false)
+        if !cat.accepts_part(material, part) { return .None }
+        let product = cat.find_mat_melting(material)?
+        if cost <= 0i32 || cost > 10000i32 || product.amount <= 0i64 || product.bp_amount < 0i64 { return .None }
+        if std.num.max(product.amount, product.bp_amount) > 1_000_000_000i64 / cost.to_i64() { return .None }
+        let time = part_heating_time(product.temp_c, product.amount * cost.to_i64())
+        return .Some(.Part { item: it.item_hash, meta: it.meta_id, material, cost, time })
+    }
+    if cached is .Fixed { item, meta, .. } && item == it.item_hash && meta == it.meta_id { return .None }
+    if cached is .Mold { item, meta, .. } && item == it.item_hash && meta == it.meta_id { return .None }
+    let recipe = cat.find_melting(it.item_hash)?
+    if permanent_cast(cat, recipe) { return .Some(resolve_mold_stock(cat, it, recipe)) }
+    let amount = recipe.amount
+    let byproduct = recipe.bp_amount
+    if recipe.wear_unit != 0u8 {
+        let info = marrow.WorldRead.item_details_for(it.item_hash, it.meta_id)?
+        amount = worn_yield(amount, recipe.wear_unit, info.damage, info.max_damage)
+        byproduct = worn_yield(byproduct, recipe.bp_wear_unit, info.damage, info.max_damage)
+    } else if melt_container(cat, it.item_hash) {
+        let contents = checked_item_fluid(cat, it.meta_id)?
+        if !contents.is_empty() { amount = 0i64 }
+    } else { return .None }
+    .Some(.Fixed { item: it.item_hash, meta: it.meta_id, amount, byproduct })
+}
+
+/// Resolve components once per changed input. The hot loop is pure,
+/// and the cache is bounded by the number of slots, including after reload.
+pub fn prepare_melting_inputs(mut w: TcWorld, cat: TcCatalog) -> u64 needs { marrow.WorldRead } {
+    if w.prepared_revision == w.revision { return 0u64 }
+    let reads: u64 = 0u64
+    let i: u64 = 0u64
+    while i < w.nodes.len() {
+        if w.nodes[i].unloaded { i += 1u64; continue }
+        let kind: NodeKind = w.nodes[i].kind
+        if kind == .Heater && !w.nodes[i].items.is_empty() {
+            prepare_heater(mut w, cat, i)
+        } else if melting_inventory(kind) {
+            let s = next_input_slot(w.nodes[i], 0u64)
+            while s < w.nodes[i].items.len() {
+                let cached: MeltInput = if s < w.nodes[i].melt_inputs.len() { w.nodes[i].melt_inputs[s] } else { .Empty }
+                if resolve_melt_input(cat, w.nodes[i].items[s], cached) is .Some(input) {
+                    while w.nodes[i].melt_inputs.len() <= s { w.nodes[i].melt_inputs.push(.Empty) }
+                    w.nodes[i].melt_inputs[s] = input
+                    reads += 1u64
+                }
+                s = next_input_slot(w.nodes[i], s + 1u64)
+            }
+        }
+        i += 1u64
+    }
+    w.prepared_revision = w.revision
+    reads
+}
+
+@budget(max_heap_allocs: 0)
+priv fn melt_recipe(n: TcNode, cat: TcCatalog, slot: u64) -> Option<MeltingRecipe> {
+    let it: TcStack = n.items[slot]
+    if it.is_empty() || it.meta_id == META_INVALID { return .None }
+    if it.meta_id != 0u32 && slot < n.melt_inputs.len()
+        && n.melt_inputs[slot] is .Part { item, meta, material, cost, time }
+        && item == it.item_hash && meta == it.meta_id {
+        let product = cat.find_mat_melting(material)?
+        return .Some(MeltingRecipe {
+            item_hash: item, fluid_hash: product.fluid_hash, amount: product.amount * cost.to_i64(),
+            temp_c: product.temp_c, time, rate: 0u8, wear_unit: 0u8, bp_wear_unit: 0u8,
+            bp_fluid: product.bp_fluid, bp_amount: product.bp_amount * cost.to_i64(), bp_rate: 0u8,
+        })
+    }
+    let recipe = cat.find_melting(it.item_hash)?
+    if it.meta_id == 0u32 { return .Some(recipe) }
+    // A foreign vessel may hold a fluid outside our component format.
+    // Only its plain item can be proven safe to recycle.
+    if cat.bindings.plain_melts.contains(it.item_hash) { return .None }
+    if permanent_cast(cat, recipe) {
+        if slot >= n.melt_inputs.len() { return .None }
+        let .Mold { item, meta, fluid, amount, heat, time } = n.melt_inputs[slot] else { return .None }
+        if item != it.item_hash || meta != it.meta_id || amount <= 0i64 { return .None }
+        recipe.fluid_hash = fluid
+        recipe.amount = amount
+        recipe.temp_c = heat
+        recipe.time = time
+        return .Some(recipe)
+    }
+    if recipe.wear_unit == 0u8 && !melt_container(cat, it.item_hash) { return .Some(recipe) }
+    if slot >= n.melt_inputs.len() { return .None }
+    let .Fixed { item, meta, amount, byproduct } = n.melt_inputs[slot] else { return .None }
+    if item != it.item_hash || meta != it.meta_id || amount <= 0i64 { return .None }
+    recipe.amount = amount
+    recipe.bp_amount = byproduct
+    .Some(recipe)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn begin_cast(mut node: TcNode, job: CastJob) {
+    // Claim the ingredient only after the hand or supplying port accepts.
+    if !node.items[1u64].is_empty() {
+        node.items[0u64] = node.items[1u64]
+        node.items[1u64] = TcStack.empty()
+    }
+    node.cast = job
+    node.tank = MultiTank.new(job.target_mb, 1u8)
+}
+
+// Fixed and material pours must still resolve to the same result before
+// accepting more liquid and again before releasing the finished item.
+@budget(max_heap_allocs: 0)
+priv fn verify_cast_recipe(job: CastJob) -> bool {
+    (job.kind >= 1u8 && job.kind <= 3u8) || job.kind == COPY_CAST
+}
+
+@budget(max_heap_allocs: 0)
+priv fn accepts_top_up(n: TcNode, cat: TcCatalog, fluid: u64) -> bool {
+    let job = n.cast
+    if job.fluid_hash != fluid { return false }
+    if recasting(job.kind) { return recast_matches(n, cat) }
+    !verify_cast_recipe(job) || fixed_cast_matches(n, cat)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn valid_plate_shield(cat: TcCatalog, cast: TcStack, core: u16, plating: u16) -> bool {
+    if cast.count != 1i32 || cast.meta_id == 0u32 || cast.item_hash != tc_hash("shield_core") { return false }
+    let .Some(pi) = cat.part_by_hash.lookup(cast.item_hash) else { return false }
+    cat.accepts_part(core, pi) && plating.to_u64() < cat.materials.len() && (cat.materials[plating.to_u64()].stat_mask & 64u32) != 0u32
+}
+
+priv fn cast_metadata(n: TcNode, cat: TcCatalog) -> u32 needs { marrow.WorldRead, marrow.WorldWrite } {
+    if n.pending_cast_meta == 1u8 {
+        let .Some((pi, _)) = material_form(cat, n.cast.result_hash) else { return 0u32 }
+        if !cat.accepts_part(n.pending_cast_mat, pi) { return 0u32 }
+        let result = resolve_part_material(cat, n.cast.result_key, n.pending_cast_quality)
+        if result.material != n.pending_cast_mat { return 0u32 }
+        if n.cast.kind == 3u8 {
+            let input = n.items[0u64]
+            if input.item_hash != n.cast.result_hash || input.count != 1i32 || !n.cast.consume_cast
+                || loose_key(cat, input.meta_id, false).0 != n.cast.base_key { return 0u32 }
+        }
+        if n.cast.result_hash == tc_hash("fake_storage_block") {
+            if n.kind != .CastingBasin || n.cast.result_count != 1i32 { return 0u32 }
+            return intern_material_block(cat, result.material, result.quality, result.variant)
+        }
+        return intern_part_meta_quality(cat, pi, result.material, result.quality, result.variant)
+    }
+    if n.pending_cast_meta == 2u8 {
+        if n.cast.result_hash == tc_hash("bolt_core") { return cast_bolt_core(n, cat) }
+        let .Some(ti) = cat.tool_by_hash.lookup(n.cast.result_hash) else { return 0u32 }
+        if slime_suit(cat.tools[ti.to_u64()].behavior) { return cast_suit(n, cat, ti) }
+        if n.cast.result_hash == tc_hash("plate_shield") &&
+            !valid_plate_shield(cat, n.items[0u64], n.pending_cast_base_mat, n.pending_cast_mat) { return 0u32 }
+        let mats: [u16; 5] = [n.pending_cast_base_mat, n.pending_cast_mat, IDX_NONE_U16, IDX_NONE_U16, IDX_NONE_U16]
+        let td: ToolData = ToolData.from_mats(mats, 2u8)
+        if n.items[0u64].meta_id != 0u32 {
+            let (key, grade) = loose_key(cat, n.items[0u64].meta_id, false)
+            let part = resolve_part_material(cat, key, grade)
+            if part.material != n.pending_cast_base_mat || key != n.cast.base_key { return 0u32 }
+            fit_equipment_material(mut td, 0u64, part.material, grade, part.variant)
+        }
+        td.qualities[1u64] = n.pending_cast_quality
+        return intern_tool_meta(cat, ti, td)
+    }
+    if n.pending_cast_meta == 3u8 { return finish_container_cast(n, cat) }
+    if n.pending_cast_meta == 4u8 { return finish_tip(n, cat) }
+    if n.pending_cast_meta == 6u8 { return finish_recast(n, cat) }
+    if n.pending_cast_meta == 7u8 { return intern_mold_stock(cat, n.cast) }
+    0u32
+}
+
+// Recipes read the live mold, but a retry must retain its original saved ID.
+priv fn finish_cast_metadata(mut n: TcNode, cat: TcCatalog, cache: InventoryComponents) -> Option<u32> needs { marrow.WorldRead, marrow.WorldWrite } {
+    if n.pending_cast_meta == 5u8 { return controller_finish(n, cat) }
+    if n.pending_cast_meta == 6u8 && !recast_matches(n, cat) { return .None }
+    let original = n.items[0u64]
+    let .Some(input) = live_stack(cache, original) else { return .None }
+    n.items[0u64] = input
+    let mid = cast_metadata(n, cat)
+    n.items[0u64] = original
+    if mid == 0u32 || mid == META_INVALID { .None } else { .Some(mid) }
+}
+
+/// Intern before spending any metal. A failed write leaves the original
+/// job, mold and liquid ready for another attempt, including across a save.
+pub fn complete_casts(mut w: TcWorld, cat: TcCatalog, mut ev: TickEvents) needs { marrow.WorldRead, marrow.WorldWrite } {
+    if !ev.has_pending_meta { return }
+    let i: u64 = 0u64
+    while i < w.nodes.len() {
+        if !w.nodes[i].unloaded && w.nodes[i].pending_cast_meta != 0u8 {
+            if finish_cast_metadata(mut w.nodes[i], cat, w.components) is .Some(mid) && admit_component(mut w, mid) {
+                // Old pours can predate the consumed-base flag.
+                if cat.tool_by_hash.lookup(w.nodes[i].cast.result_hash) is .Some(ti)
+                    && (slime_suit(cat.tools[ti.to_u64()].behavior) || cat.tools[ti.to_u64()].behavior == "plate_shield") {
+                    w.nodes[i].cast.consume_cast = true
+                }
+                commit_cast(mut w.nodes[i], cat, mid, mut ev)
+                prepare_cast_input(mut w.nodes[i], cat)
+                w.revision += 1u64
+            }
+            w.nodes[i].pending_cast_meta = 0u8
+            w.nodes[i].pending_cast_quality = 0u8
+            w.nodes[i].pending_cast_mat = IDX_NONE_U16
+        }
+        i += 1u64
+    }
+    ev.has_pending_meta = false
+}

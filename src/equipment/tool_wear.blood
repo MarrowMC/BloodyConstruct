@@ -1,0 +1,147 @@
+namespace tinkersconstruct
+/// Durability rules resolved in the same pass as the tool attributes.
+@derive(Copy, Eq)
+pub struct ToolWear {
+    /// Fixed point rank, including paid progress toward the next level.
+    pub reinforced_milli: i32
+    /// Bonus reduction per point of sky light.
+    pub solar_rank: u8
+    /// Resolved Temperate chance in basis points for this holder.
+    pub hot_chance: i32
+    /// Leather caps primary wear and absorbs secondary wear.
+    pub tanned: bool
+    /// Alumite rolls once per action.
+    pub duritos: bool
+    /// Modern Dense rolls per point. Classic Dense rolls once per use.
+    pub dense: u8
+    pub dense_legacy: bool
+}
+
+@budget(max_heap_allocs: 0)
+priv fn plain_wear() -> ToolWear {
+    ToolWear { reinforced_milli: 0i32, solar_rank: 0u8, hot_chance: 0i32, tanned: false, duritos: false,
+        dense: 0u8, dense_legacy: false }
+}
+
+/// Applies ordinary wear without a holder. Returns (changed, just broke).
+@budget(max_heap_allocs: 0)
+pub fn damage_tool(cat: TcCatalog, tool_idx: u16, mut td: ToolData, amount: i32, mut rng: u64) -> (bool, bool) {
+    apply_wear(compute_tool_stats(cat, tool_idx, td), mut td, amount, 0u8, mut rng)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sky_light(pid: u32, wear: ToolWear) -> u8 needs { marrow.WorldRead } {
+    if wear.solar_rank == 0u8 || pid == 0u32 { return 0u8 }
+    let pos = marrow.WorldRead.player_pos(pid)
+    let (_, sky) = marrow.WorldRead.light_at(marrow.WorldRead.player_dim(pid),
+        floor_f64_i32(pos.x), floor_f64_i32(pos.y), floor_f64_i32(pos.z))
+    std.num.min(15u8, sky)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn held_damage(cat: TcCatalog, ti: u16, mut td: ToolData, amount: i32, pid: u32, mut rng: u64)
+    -> (bool, bool) needs { marrow.WorldRead } {
+    held_wear(cat, ti, mut td, ordinary_wear(amount), pid, mut rng)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn held_wear(cat: TcCatalog, ti: u16, mut td: ToolData, cost: WearCost, pid: u32, mut rng: u64)
+    -> (bool, bool) needs { marrow.WorldRead } {
+    if cost.amount <= 0i32 { return (false, false) }
+    let stats = compute_tool_stats(cat, ti, td)
+    temper_wear(mut stats, pid)
+    charge_wear(stats, mut td, cost, sky_light(pid, stats.wear), mut rng)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn reinforced_chance(milli: i32) -> i32 {
+    if milli >= 10000i32 { return 10000i32 }
+    if milli > 5000i32 { return 5000i32 + milli / 2i32 }
+    milli * (11000i32 - milli) / 4000i32
+}
+
+// Dense needs more precision than basis points for its geometric curve.
+// At rank 43 the float reduction already rounds to one.
+priv const DENSE_ROLLS: i32 = 16777216i32
+
+@budget(max_heap_allocs: 0)
+priv fn dense_chance(rank: u8) -> i32 {
+    if rank >= 43u8 { return DENSE_ROLLS }
+    let saved = 1.0f32 - 1.0f32 / std.f64.pow(1.5f64, rank.to_f64()).to_f32()
+    std.f32.ceil(saved * DENSE_ROLLS.to_f32()).to_i32()
+}
+
+// Roll per point for ordinary strikes. A command or extreme amount of
+// incoming damage cannot make a server tick loop over millions of points.
+@budget(max_heap_allocs: 0)
+priv fn reduce_wear(amount: i32, chance: i32, scale: i32, mut rng: u64) -> i32 {
+    if amount == 0i32 || chance <= 0i32 { return amount }
+    if chance >= scale { return 0i32 }
+    if amount > 32i32 {
+        let expected = amount.to_i64() * (scale - chance).to_i64()
+        let whole = (expected / scale.to_i64()).to_i32()
+        let fraction = (expected % scale.to_i64()).to_u64()
+        if fraction != 0u64 && rng_next(mut rng) % scale.to_u64() < fraction { return whole + 1i32 }
+        return whole
+    }
+    let taken = 0i32
+    let i = 0i32
+    while i < amount {
+        if rng_next(mut rng) % scale.to_u64() >= chance.to_u64() { taken += 1i32 }
+        i += 1i32
+    }
+    taken
+}
+
+@budget(max_heap_allocs: 0)
+priv fn apply_wear(st: ToolStats, mut td: ToolData, amount: i32, sky: u8, mut rng: u64) -> (bool, bool) {
+    charge_wear(st, mut td, ordinary_wear(amount), sky, mut rng)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn charge_wear(st: ToolStats, mut td: ToolData, cost: WearCost, sky: u8, mut rng: u64) -> (bool, bool) {
+    if td.broken || td.unreadable || tool_has_missing_ids(td) { return (false, false) }
+    let rem = wear_amount(st, cost)
+    if rem <= 0i32 { return (false, false) }
+    if st.wear.duritos { rem = duritos_wear(rem, mut rng) }
+    if st.wear.dense_legacy {
+        let remaining = st.max_dur - scaled_damage(td, st.max_dur)
+        rem = std.num.max(0i32, rem - classic_dense_saving(cost.amount, remaining, st.max_dur, mut rng))
+    }
+    if st.wear.solar_rank > 0u8 && sky > 0u8 {
+        rem = reduce_wear(rem, (4i32 + st.wear.solar_rank.to_i32()) * sky.to_i32() * 100i32, 10000i32, mut rng)
+    }
+    let absorbed = absorb_layers(mut td.shields, st.shield_capacity, rem, (cost.policy & BYPASS_FROST) == 0u16)
+    rem -= absorbed
+    if (cost.policy & BYPASS_REINFORCED) == 0u16 {
+        rem = reduce_wear(rem, reinforced_chance(st.wear.reinforced_milli), 10000i32, mut rng)
+        if st.wear.hot_chance > 0i32 { rem = reduce_wear(rem, st.wear.hot_chance, 10000i32, mut rng) }
+    }
+    if rem > 0i32 && st.wear.dense > 0u8 {
+        rem = reduce_wear(rem, dense_chance(st.wear.dense), DENSE_ROLLS, mut rng)
+    }
+    if rem == 0i32 { return (absorbed > 0i32, false) }
+    if td.overslime > 0i32 && (cost.policy & BYPASS_OVERSLIME) == 0u16 {
+        let absorb: i32 = if rem < td.overslime { rem } else { td.overslime }
+        td.overslime -= absorb
+        rem -= absorb
+        if rem <= 0i32 { return (true, false) }
+    }
+    direct_wear(mut td, rem, st.max_dur)
+}
+
+// Direct payments go straight to the durability bar. Edible equipment
+// and Barkskin use this same clamp without consuming a second shield.
+@budget(max_heap_allocs: 0)
+priv fn direct_wear(mut td: ToolData, amount: i32, maximum: i32) -> (bool, bool) {
+    if amount <= 0i32 || td.broken { return (false, false) }
+    let nd = td.damage.to_i64() + amount.to_i64()
+    if nd >= maximum.to_i64() {
+        td.damage = maximum
+        td.broken = true
+        (true, true)
+    } else {
+        td.damage = nd.to_i32()
+        (true, false)
+    }
+}

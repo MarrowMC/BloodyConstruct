@@ -1,0 +1,557 @@
+namespace tinkersconstruct
+
+/// One stateful Tinkers' Construct block entity.
+pub struct TcNode {
+    /// Block position.
+    pub pos: BlockCoord
+    /// Block registry ID hash.
+    pub block_hash: u64
+    /// Node kind.
+    pub kind: NodeKind
+    /// Vanilla 6-way facing (`0=D,1=U,2=N,3=S,4=W,5=E`).
+    pub facing: u8
+    /// True for scorched variants (`scorched_table`/`scorched_basin` require a cast).
+    pub is_scorched: bool
+    /// Legacy tank hint. Only a projected wall meter uses this as the payable-charge flag.
+    pub is_fuel_tank: bool
+    /// True when part of a valid multiblock (or melter/alloyer has fuel block below).
+    pub in_structure: bool
+    /// True when actively burning/melting/alloying.
+    pub active: bool
+    /// True when blockstate or comparator needs syncing to the host world.
+    pub state_dirty: bool
+    /// Transient host lifecycle. A suspended device still owns all paid work.
+    pub unloaded: bool
+    /// Item inventory slots.
+    pub items: Vec<TcStack>
+    /// Occupied slots of a large heating inventory, derived from items.
+    pub occupied: Vec<u64>
+    /// Persistent processing progress per slot. Each type of station defines its own units.
+    pub melt_prog: Vec<i32>
+    /// Cached recipe requirement per slot, reconstructed after loading.
+    pub melt_need: Vec<i32>
+    /// Lazily allocated for component-bearing parts and equipment.
+    pub melt_inputs: Vec<MeltInput>
+    /// Fluid tank (1 layer for tank/melter/alloyer/casting/channel, 32 for smeltery/foundry).
+    pub tank: MultiTank
+    /// Component-sensitive heater quote, rebuilt on first use and catalog reload.
+    pub heater_charge: Option<HeaterCharge>
+    /// Remaining fuel units, consumed by the machine on its burn phase.
+    pub fuel_ticks: i32
+    /// Total duration of current fuel cycle.
+    pub fuel_total: i32
+    /// Current fuel temperature in Celsius.
+    pub fuel_temp: i32
+    /// Current fuel heat rate (`8` solid, `10` lava, `15` blazing blood).
+    pub fuel_rate: i32
+    /// Current fuel fluid hash (for GUI/render display; `0` = solid).
+    pub fuel_fluid: u64
+    /// Multiblock interior min corner (inclusive, for Smeltery/Foundry).
+    pub mb_min: BlockCoord
+    /// Transient contained volume, rebuilt from server blocks on load.
+    pub shape: VesselShape
+    /// Multiblock interior max corner (inclusive, for Smeltery/Foundry).
+    pub mb_max: BlockCoord
+    /// All fuel tanks touching the surveyed wall, in survey order.
+    pub fuel_tanks: Vec<BlockCoord>
+    /// Index of the tank that most recently supplied a charge.
+    pub fuel_selected: u64
+    /// Master controller coordinate (for Drain, Duct, Chute).
+    pub master: BlockCoord
+    /// True when `master` is valid.
+    pub has_master: bool
+    /// Faucet: allowed to withdraw the next packet.
+    pub pouring: bool
+    /// Last observed power for a faucet, cannon or Casting Tank.
+    pub last_powered: bool
+    /// Faucet: fluid hash currently streaming (for 3D render).
+    pub pour_fluid: u64
+    /// Transient retry delay for a blocked or unloaded faucet.
+    pub faucet_wait: u8
+    /// Lowest source grade of the current local channel or faucet contents.
+    pub pour_grade: u8
+    /// Ticks remaining before a scheduled tray swap, cannon shot or faucet pulse.
+    pub pulse_ticks: u8
+    /// Channel: `down` output enabled + 4 side modes (`0=none, 1=in, 2=out` for N,S,W,E).
+    pub ch_down: bool
+    /// Channel side modes `[N, S, W, E]`.
+    pub ch_sides: [u8; 4]
+    /// Transient lower stream. Only a settled transfer starts this clock.
+    pub ch_drop: u8
+    /// Fluid received earlier in the current machine pass. Cleared on visit.
+    pub ch_fresh: i64
+    /// Casting table/basin active job.
+    pub cast: CastJob
+    /// Selected pattern index (Part Builder), layout index (Tinker Station), or mode (Worktable).
+    pub sel_idx: u32
+    /// Optional retextured block ID (`"minecraft:spruce_planks"`, `"tconstruct:manyullyn_block"`).
+    pub retex_id: str
+    /// Stable material key and grade for an anvil made from generic storage blocks.
+    pub anvil_metal: Option<(u64, u8)>
+    /// A crafted Tool Forge keeps its translated name when mined.
+    pub tool_forge: bool
+    /// Fluid identity selected by the Duct item. Zero closes both directions.
+    pub filter_fluid: u64
+    /// Pending material-part/tool/container meta-intern marker after casting completes (`0` = none).
+    pub pending_cast_meta: u8
+    /// Workmanship for the part or tool awaiting metadata.
+    pub pending_cast_quality: u8
+    /// Pending cast result material index.
+    pub pending_cast_mat: u16
+    /// Pending cast secondary material index.
+    pub pending_cast_base_mat: u16
+    /// Contents of a component-bearing input, rebuilt on insertion and load.
+    pub cast_contents: CastingInput
+    /// Live survey diagnosis. Rebuilt after loading, never part of a paid job.
+    pub mb_error: u8
+    pub mb_fault: Option<BlockCoord>
+}
+
+/// Constructs a fresh `TcNode` with default slot counts and tank capacity.
+pub fn TcNode.new(pos: BlockCoord, block_hash: u64, kind: NodeKind, facing: u8, cap: i64, is_scorched: bool, is_fuel_tank: bool) -> TcNode {
+    let n_slots: u64 = match kind {
+        .CraftingStation => 9u64,
+        .PartBuilder => 3u64,
+        .TinkerStation => 6u64,
+        .TinkersAnvil | .ScorchedAnvil => 6u64,
+        .ModifierWorktable => 3u64,
+        .TinkersChest | .PartChest | .CastChest => 64u64,
+        .Melter => 3u64,
+        .Heater | .DryingRack | .MaterialBlock | .BattleSign | .ProxyTank => 1u64,
+        .CastingTank => 2u64,
+        .Tank => if cannon_profile(block_hash).is_some() { 1u64 } else { 0u64 },
+        .Duct => 1u64,
+        .CastingTable | .CastingBasin => 2u64,
+        .Skillet => 10u64,
+        _ => 0u64,
+    }
+    let max_layers: u8 = match kind {
+        .Smeltery | .Foundry | .TinkerTank => MAX_TANK_FLUIDS,
+        _ => 1u8,
+    }
+    let items: Vec<TcStack> = Vec.with_capacity<TcStack>(n_slots)
+    let mp: Vec<i32> = Vec.new<i32>()
+    let mn: Vec<i32> = Vec.new<i32>()
+    let i: u64 = 0u64
+    while i < n_slots {
+        items.push(TcStack.empty())
+        if kind == .Melter || kind == .Skillet || kind == .DryingRack { mp.push(0i32) }
+        if kind == .Melter || kind == .Skillet { mn.push(0i32) }
+        i += 1u64
+    }
+    let zero: BlockCoord = BlockCoord.new(pos.dim, 0i32, 0i32, 0i32)
+    TcNode {
+        pos, block_hash, kind, facing, is_scorched, is_fuel_tank,
+        in_structure: false, active: false, state_dirty: true, unloaded: false,
+        items, occupied: Vec.new<u64>(), melt_prog: mp, melt_need: mn, melt_inputs: Vec.new<MeltInput>(),
+        tank: MultiTank.new(if kind == .Faucet { MB_INGOT } else { cap }, max_layers),
+        heater_charge: .None, fuel_ticks: 0i32, fuel_total: 0i32, fuel_temp: 0i32, fuel_rate: 0i32, fuel_fluid: 0u64,
+        mb_min: zero, mb_max: zero, shape: VesselShape.empty(vessel_controller(kind)),
+        fuel_tanks: Vec.new<BlockCoord>(), fuel_selected: 0u64,
+        master: zero, has_master: false,
+        pouring: false, last_powered: false, pour_fluid: 0u64, faucet_wait: 0u8, pour_grade: 0u8, pulse_ticks: 0u8,
+        ch_down: true, ch_sides: [0u8; 4], ch_drop: 0u8, ch_fresh: 0i64,
+        cast: CastJob.empty(),
+        sel_idx: 0u32,
+        retex_id: "".clone(), anvil_metal: .None, tool_forge: false,
+        filter_fluid: 0u64,
+        pending_cast_meta: 0u8, pending_cast_quality: 0u8, pending_cast_mat: IDX_NONE_U16, pending_cast_base_mat: IDX_NONE_U16, cast_contents: .None,
+        mb_error: 0u8, mb_fault: .None,
+    }
+}
+
+priv fn valid_sealed_item(n: TcNode) -> bool {
+    if n.items.len() != 1u64 || !n.retex_id.is_empty()
+        || n.tank.capacity != 0i64 || n.tank.count != 0u8 || n.cast.kind != 0u8 || n.has_master { return false }
+    let block = n.items[0u64]
+    if block.count != 1i32 || block.meta_id == 0u32 || block.meta_id == META_INVALID { return false }
+    if n.kind == .BattleSign {
+        return (n.block_hash == tc_hash("battle_sign") || n.block_hash == tc_hash("battle_wall_sign"))
+            && block.item_hash != 0u64 && block.max_stack == 1u16
+    }
+    n.kind == .MaterialBlock && n.block_hash == tc_hash("fake_storage_block") && block.item_hash == n.block_hash
+}
+
+/// Returns the per-slot max stack limit for `node`.
+@budget(max_heap_allocs: 0)
+pub fn node_slot_limit(kind: NodeKind, item_max: u16) -> i32 {
+    let im: i32 = item_max.to_i32()
+    match kind {
+        .TinkersChest | .Furnace => std.num.min(im, 16i32),
+        .PartChest => std.num.min(im, 8i32),
+        .CastChest => std.num.min(im, 4i32),
+        .Melter | .Smeltery | .Foundry | .CastingTable | .CastingBasin | .CastingTank | .Duct | .DryingRack | .MaterialBlock | .BattleSign | .ProxyTank => 1i32,
+        _ => im,
+    }
+}
+
+/// Returns `true` when `item_hash` is allowed in `kind` slot `slot`.
+@budget(max_heap_allocs: 0)
+pub fn node_accepts_item(cat: TcCatalog, kind: NodeKind, slot: u64, item_hash: u64) -> bool {
+    if item_hash == 0u64 { return false }
+    match kind {
+        .PartChest => cat.part_by_hash.contains(item_hash) || item_hash == tc_hash("pattern"),
+        .CastChest => cat.cast_items.contains(item_hash),
+        .Heater | .Duct => slot == 0u64,
+        .Skillet | .DryingRack | .MaterialBlock | .BattleSign | .ProxyTank => false,
+        .CastingTable | .CastingBasin | .CastingTank => slot == 0u64,
+        .PartBuilder => slot < 2u64,
+        _ => true,
+    }
+}
+
+/// Computes the 0..15 comparator output for `n`.
+@budget(max_heap_allocs: 0)
+pub fn node_comparator(n: TcNode) -> u8 {
+    match n.kind {
+        .MaterialBlock | .BattleSign => 0u8,
+        .ProxyTank => {
+            if n.tank.capacity == 0i64 { 0u8 }
+            else { std.num.max(1u8, comparator_from_ratio(n.tank.total_mb(), n.tank.capacity)) }
+        },
+        .Skillet => skillet_comparator(n),
+        .DryingRack => drying_comparator(n),
+        .Tank | .CastingTank | .Melter | .Alloyer | .Smeltery | .Foundry | .TinkerTank =>
+            comparator_from_ratio(n.tank.total_mb(), n.tank.capacity),
+        .CastingTable | .CastingBasin => casting_signal(n),
+        _ => {
+            if n.items.is_empty() { return 0u8 }
+            let filled: i64 = 0i64
+            let i: u64 = 0u64
+            while i < n.items.len() {
+                if !n.items[i].is_empty() { filled += 1i64 }
+                i += 1u64
+            }
+            comparator_from_ratio(filled, n.items.len().to_i64())
+        },
+    }
+}
+
+/// Authoritative container of all live `TcNode`s in the world.
+pub struct TcWorld {
+    /// A remote frame includes only connections allowed by the server's catalog.
+    pub projected: bool
+    /// Dense array of nodes.
+    pub nodes: Vec<TcNode>
+    /// Fast `BlockCoord -> nodes` index.
+    pub index: Map<BlockCoord, u32>
+    /// Transient index rebuilt through put() on load. Positions survive swap removal.
+    pub controllers: Vec<BlockCoord>
+    /// Current host membership. World saves contain positions, never leases.
+    pub columns: MachineColumns
+    /// Rebuilt from loaded block states. Contains no fluid or saved slots.
+    pub gauges: MountedGauges
+    pub block_seq: u64
+    pub chunk_seq: u64
+    pub scan_cursor: u64
+    pub recheck: bool
+    pub prepared_revision: u64
+    /// Changes only when a world-space finish is installed, replaced or removed.
+    pub finish_revision: u64
+    /// A tracked display page stores node indices only while this layout is current.
+    pub layout_revision: u64
+    /// Monotonic mutation revision for save tracking.
+    pub revision: u64
+    /// Players (UUID/ID hash) who already received their starting `materials_and_you` book.
+    pub book_given: Set<u64>
+    /// Deterministic PRNG state.
+    pub rng: u64
+    /// Persisted deferred drops retried when `drop_item_ex` fails (zero-void guarantee).
+    pub pending_drops: Vec<PendingDrop>
+    /// The canonical item patches owned by this world, including deferred drops.
+    pub components: InventoryComponents
+}
+
+/// Constructs an empty `TcWorld`.
+pub fn TcWorld.new() -> TcWorld {
+    TcWorld {
+        projected: false,
+        nodes: Vec.new<TcNode>(),
+        index: Map.new<BlockCoord, u32>(),
+        columns: empty_machine_columns(), gauges: empty_gauges(),
+        controllers: Vec.new<BlockCoord>(), block_seq: 0u64, chunk_seq: 0u64, scan_cursor: 0u64, recheck: false, prepared_revision: 0u64,
+        revision: 1u64, finish_revision: 1u64, layout_revision: 1u64,
+        book_given: Set.new<u64>(),
+        rng: 0x5449_4E4B_4552_3331u64,
+        pending_drops: Vec.new<PendingDrop>(),
+        components: InventoryComponents.new(),
+    }
+}
+
+/// Finds the node index at `pos` (zero heap allocs).
+@budget(max_heap_allocs: 0)
+pub fn TcWorld.find(w: TcWorld, pos: BlockCoord) -> Option<u64> {
+    if w.index.lookup(pos) is .Some(i) {
+        if i.to_u64() < w.nodes.len() { return .Some(i.to_u64()) }
+    }
+    .None
+}
+
+priv fn forget_controller(mut w: TcWorld, pos: BlockCoord) {
+    let i: u64 = 0u64
+    while i < w.controllers.len() {
+        if w.controllers[i] == pos {
+            let last: BlockCoord = try { w.controllers.pop()? } catch { NotFound { .. } => pos }
+            if i < w.controllers.len() { w.controllers[i] = last }
+            let retained: Set<BlockCoord> = Set.new<BlockCoord>()
+            release_servants(mut w, pos, retained)
+            return
+        }
+        i += 1u64
+    }
+}
+
+/// Inserts or replaces a `TcNode` at `node.pos`, returning its index.
+pub fn TcWorld.put(mut w: TcWorld, move node: TcNode) -> u64 {
+    let pos: BlockCoord = node.pos
+    w.layout_revision += 1u64
+    let controller: bool = vessel_controller(node.kind)
+    if w.find(pos) is .Some(i) {
+        if !w.nodes[i].retex_id.is_empty() || !node.retex_id.is_empty() { w.finish_revision += 1u64 }
+        let old: NodeKind = w.nodes[i].kind
+        unindex_device(mut w.columns, mut w.gauges, pos, old)
+        index_device(mut w.columns, mut w.gauges, pos, node.kind)
+        if vessel_controller(old) { forget_controller(mut w, pos) }
+        if controller { w.controllers.push(pos); w.recheck = true }
+        w.nodes[i] = move node
+        w.revision += 1u64
+        return i
+    }
+    if controller { w.controllers.push(pos); w.recheck = true }
+    if !node.retex_id.is_empty() { w.finish_revision += 1u64 }
+    index_device(mut w.columns, mut w.gauges, pos, node.kind)
+    let idx: u64 = w.nodes.len()
+    w.nodes.push(move node)
+    let _ = w.index.insert(pos, idx.to_u32())
+    w.revision += 1u64
+    idx
+}
+
+/// Removes and returns the `TcNode` at `pos` (swap-remove, keeps `index` exact).
+pub fn TcWorld.remove(mut w: TcWorld, pos: BlockCoord) -> Option<TcNode> {
+    let .Some(idx) = w.find(pos) else { return .None }
+    w.layout_revision += 1u64
+    if !w.nodes[idx].retex_id.is_empty() { w.finish_revision += 1u64 }
+    if vessel_controller(w.nodes[idx].kind) { forget_controller(mut w, pos) }
+    let kind = w.nodes[idx].kind
+    unindex_device(mut w.columns, mut w.gauges, pos, kind)
+    disconnect_channels(mut w, pos)
+    let _ = w.index.remove(pos)
+    let last: u64 = w.nodes.len() - 1u64
+    if idx == last {
+        let rem: Option<TcNode> = try { .Some(w.nodes.pop()?) } catch { NotFound { .. } => .None }
+        w.revision += 1u64
+        return rem
+    }
+    let .Some(tail) = (try { .Some(w.nodes.pop()?) } catch { NotFound { .. } => .None }) else { return .None }
+    let tail_pos: BlockCoord = tail.pos
+    let removed: TcNode = std.mem.replace(mut w.nodes[idx], move tail)
+    let _ = w.index.insert(tail_pos, idx.to_u32())
+    w.revision += 1u64
+    .Some(removed)
+}
+
+/// Resizes a Smeltery/Foundry node's melting slot count, returning any overflow items (never voided!).
+pub fn resize_melting_slots(mut n: TcNode, new_count: u32) -> Vec<TcStack> {
+    let target: u64 = std.num.min(new_count, heating_slot_limit(n.kind)).to_u64()
+    let ejected: Vec<TcStack> = Vec.new<TcStack>()
+    if n.melt_inputs.len() > target { n.melt_inputs.truncate(target) }
+    while n.items.len() > target {
+        let s: TcStack = try { n.items.pop()? } catch { NotFound { .. } => TcStack.empty() }
+        if !s.is_empty() { ejected.push(s) }
+    }
+    while n.melt_prog.len() > target {
+        let _ = try { n.melt_prog.pop()? } catch { NotFound { .. } => 0i32 }
+    }
+    while n.melt_need.len() > target {
+        let _ = try { n.melt_need.pop()? } catch { NotFound { .. } => 0i32 }
+    }
+    // Pre-size each parallel slot Vec once so the fill loops below never reallocate.
+    if n.items.len() < target {
+        n.items.reserve(target - n.items.len())
+        while n.items.len() < target { n.items.push(TcStack.empty()) }
+    }
+    if n.melt_prog.len() < target {
+        n.melt_prog.reserve(target - n.melt_prog.len())
+        while n.melt_prog.len() < target { n.melt_prog.push(0i32) }
+    }
+    if n.melt_need.len() < target {
+        n.melt_need.reserve(target - n.melt_need.len())
+        while n.melt_need.len() < target { n.melt_need.push(0i32) }
+    }
+    index_vessel(mut n)
+    ejected
+}
+
+/// Finds up to 8 orthogonally connected station/chest nodes (BFS) for top-tab switching.
+pub fn find_connected_stations(w: TcWorld, start: BlockCoord) -> Vec<(BlockCoord, u64, NodeKind)> {
+    let out: Vec<(BlockCoord, u64, NodeKind)> = Vec.new<(BlockCoord, u64, NodeKind)>()
+    let .Some(si) = w.find(start) else { return out }
+    if !node_is_station_tab(w.nodes[si].kind) { return out }
+    out.push((start, w.nodes[si].block_hash, w.nodes[si].kind))
+    let q: u64 = 0u64
+    while q < out.len() && out.len() < 8u64 {
+        let cur: BlockCoord = out[q].0
+        let d: u8 = 2u8
+        while d <= 5u8 && out.len() < 8u64 {
+            let np: BlockCoord = cur.step(d)
+            let dup: bool = false
+            let k: u64 = 0u64
+            while k < out.len() {
+                if out[k].0 == np { dup = true; break }
+                k += 1u64
+            }
+            if !dup {
+                if w.find(np) is .Some(ni) {
+                    if node_is_station_tab(w.nodes[ni].kind) {
+                        out.push((np, w.nodes[ni].block_hash, w.nodes[ni].kind))
+                    }
+                }
+            }
+            d += 1u8
+        }
+        q += 1u64
+    }
+    out
+}
+
+// A wall component serves one formed controller. A furnace has no fluid
+// inventory and a Tinker Tank has no heating inventory.
+@budget(max_heap_allocs: 0)
+priv fn port_controller(w: TcWorld, index: u64) -> Option<u64> {
+    if w.nodes[index].unloaded || !w.nodes[index].in_structure || !w.nodes[index].has_master { return .None }
+    let owner = w.find(w.nodes[index].master)?
+    let kind = w.nodes[owner].kind
+    if w.nodes[owner].unloaded || !w.nodes[owner].in_structure || !vessel_controller(kind) { return .None }
+    match w.nodes[index].kind {
+        .Drain | .Duct => if kind != .Furnace { .Some(owner) } else { .None },
+        .Chute => if kind != .TinkerTank { .Some(owner) } else { .None },
+        _ => .None,
+    }
+}
+
+// A port, faucet and hand interaction must all observe the same tank.
+@budget(max_heap_allocs: 0)
+priv fn tank_owner(w: TcWorld, index: u64) -> Option<u64> {
+    if w.nodes[index].unloaded { return .None }
+    match w.nodes[index].kind {
+        .Drain | .Duct => port_controller(w, index),
+        .Smeltery | .Foundry | .TinkerTank => if w.nodes[index].in_structure { .Some(index) } else { .None },
+        .Tank | .ProxyTank | .CastingTank | .Melter | .Alloyer | .Channel | .CastingTable | .CastingBasin =>
+            .Some(index),
+        _ => .None,
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn pour_quality(w: TcWorld, pos: BlockCoord) -> u8 {
+    let .Some(src) = w.find(pos) else { return 0u8 }
+    let .Some(ni) = tank_owner(w, src) else { return 0u8 }
+    let kind = w.nodes[ni].kind
+    if kind == .Smeltery || kind == .Foundry { w.nodes[ni].shape.quality } else { 0u8 }
+}
+
+/// Inserts fluid into the node at `pos` (handles Drain/Duct/ProxyTank/CastingTable/CastingBasin/Tank/Melter/Alloyer/Smeltery/Foundry/Channel).
+@budget(max_heap_allocs: 0)
+pub fn world_fluid_fill(mut w: TcWorld, cat: TcCatalog, pos: BlockCoord, fluid_hash: u64, amount: i64, simulate: bool) -> i64 {
+    fill_from_source(mut w, cat, pos, fluid_hash, amount, simulate, 0u8)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn fill_from_source(mut w: TcWorld, cat: TcCatalog, pos: BlockCoord, fluid_hash: u64, amount: i64, simulate: bool, grade: u8) -> i64 {
+    if fluid_hash == 0u64 || amount <= 0i64 { return 0i64 }
+    let .Some(port) = w.find(pos) else { return 0i64 }
+    if w.nodes[port].kind == .Duct && w.nodes[port].filter_fluid != fluid_hash { return 0i64 }
+    let .Some(ni) = tank_owner(w, port) else { return 0i64 }
+    let k = w.nodes[ni].kind
+    if k == .ProxyTank && !cat.fluid_by_hash.contains(fluid_hash) { return 0i64 }
+    let casting = casting_surface(k)
+    if casting {
+        if idle_surface(w.nodes[ni]) {
+            let .Some(stock) = pour_stock(w.nodes[ni]) else { return 0i64 }
+            let job = match_pour(cat, k == .CastingBasin, w.nodes[ni].is_scorched, stock,
+                w.nodes[ni].pending_cast_base_mat, fluid_hash, w.nodes[ni].cast_contents)
+            if job.kind == 0u8 || job.target_mb <= 0i64 { return 0i64 }
+            if simulate { return std.num.min(amount, job.target_mb) }
+            if (job.kind >= 2u8 && job.kind <= 4u8) || recasting(job.kind) { job.quality = grade }
+            begin_cast(mut w.nodes[ni], job)
+        } else if w.nodes[ni].items.len() != 2u64 || !w.nodes[ni].items[1u64].is_empty()
+            || !accepts_top_up(w.nodes[ni], cat, fluid_hash) { return 0i64 }
+    }
+    let empty = w.nodes[ni].tank.count == 0u8
+    let got = w.nodes[ni].tank.fill(fluid_hash, amount, simulate)
+    if got > 0i64 && !simulate {
+        if k == .Channel {
+            w.nodes[ni].pour_grade = if empty { grade } else { std.num.min(w.nodes[ni].pour_grade, grade) }
+        }
+        if casting { w.nodes[ni].cast.quality = std.num.min(w.nodes[ni].cast.quality, grade) }
+        w.nodes[ni].state_dirty = true
+        w.revision += 1u64
+    }
+    got
+}
+
+/// Drains fluid from the node at `pos` (`want_fluid == 0` drains bottom/active fluid).
+@budget(max_heap_allocs: 0)
+pub fn world_fluid_drain(mut w: TcWorld, pos: BlockCoord, want_fluid: u64, max_amount: i64, simulate: bool) -> FluidStack {
+    if max_amount <= 0i64 { return FluidStack.empty() }
+    let .Some(port) = w.find(pos) else { return FluidStack.empty() }
+    // Channels push their own contents. Ports and faucets cannot pull them out.
+    if w.nodes[port].kind == .Channel { return FluidStack.empty() }
+    let fluid = if w.nodes[port].kind == .Duct {
+        let filter = w.nodes[port].filter_fluid
+        if filter == 0u64 || (want_fluid != 0u64 && want_fluid != filter) { return FluidStack.empty() }
+        filter
+    } else { want_fluid }
+    let .Some(ni) = tank_owner(w, port) else { return FluidStack.empty() }
+    let casting = w.nodes[ni].kind == .CastingTable || w.nodes[ni].kind == .CastingBasin
+    if casting && (w.nodes[ni].cast.cool_ticks > 0i32
+        || (w.nodes[ni].cast.kind == TIP_CAST && w.nodes[ni].cast.fluid_hash == tc_hash("potion"))) { return FluidStack.empty() }
+    let got = w.nodes[ni].tank.drain(fluid, max_amount, simulate)
+    if !got.is_empty() && !simulate {
+        if casting && w.nodes[ni].tank.count == 0u8 { w.nodes[ni].cast = CastJob.empty() }
+        w.nodes[ni].state_dirty = true
+        w.revision += 1u64
+    }
+    got
+}
+
+/// Remove stale links following a breach, a resize or controller removal.
+pub fn release_servants(mut w: TcWorld, controller: BlockCoord, retained: Set<BlockCoord>) {
+    let i: u64 = 0u64
+    while i < w.nodes.len() {
+        if w.nodes[i].has_master && w.nodes[i].master == controller && !retained.contains(w.nodes[i].pos) {
+            w.nodes[i].has_master = false
+            w.nodes[i].in_structure = false
+            w.nodes[i].state_dirty = true
+            w.revision += 1u64
+        }
+        i += 1u64
+    }
+}
+
+/// Discard only derived catalog indices after an accepted data reload.
+/// Paid casting jobs keep their stable material keys and the original grade.
+pub fn rebind_metallurgy(mut w: TcWorld, cat: TcCatalog) needs { marrow.WorldRead } {
+    let i = 0u64
+    while i < w.nodes.len() {
+        let kind = w.nodes[i].kind
+        if vessel_controller(kind) {
+            w.nodes[i].shape.dirty = true
+            w.recheck = true
+        }
+        if kind == .Furnace || kind == .Skillet || kind == .DryingRack {
+            let slot = 0u64
+            while slot < w.nodes[i].melt_need.len() {
+                w.nodes[i].melt_need[slot] = 0i32
+                slot += 1u64
+            }
+        }
+        w.nodes[i].melt_inputs.clear()
+        w.nodes[i].heater_charge = .None
+        prepare_port_input(mut w.nodes[i], cat)
+        i += 1u64
+    }
+    w.prepared_revision = 0u64
+    let _ = prepare_melting_inputs(mut w, cat)
+}
