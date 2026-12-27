@@ -406,7 +406,24 @@ priv fn tick_inventory(mut st: TcLiveState, player: u64) needs { marrow.WorldRea
     update_inventory(mut st, player, true, 0u64, [MOSS_MISS; 41])
 }
 
-// Both schedules feed the same edit. A full visit handles its own tick.
+// Between regular visits a single mask wakes at the earliest deadline.
+// Every participating effect rechecks its own clock and exact revision.
+@derive(Copy)
+priv struct EquipmentDeadline {
+    slots: u64
+    next: u64
+}
+
+priv fn empty_deadline() -> EquipmentDeadline {
+    EquipmentDeadline { slots: 0u64, next: 0u64 }
+}
+
+priv fn schedule_equipment(mut queue: EquipmentDeadline, bit: u64, next: u64) {
+    if queue.slots == 0u64 || next < queue.next { queue.next = next }
+    queue.slots |= bit
+}
+
+// A full visit handles its own tick.
 priv fn tick_passive_equipment(mut st: TcLiveState) needs { marrow.WorldRead, marrow.WorldWrite, marrow.Data } {
     if st.save_blocked { return }
     let now = st.server_tick
@@ -420,7 +437,7 @@ priv fn tick_passive_equipment(mut st: TcLiveState) needs { marrow.WorldRead, ma
         let slots = st.players[player].moss_slots
         let worn = st.players[player].worn_slots
         let air = st.players[player].oxygen.is_some()
-        let queue = st.players[player].mending
+        let queue = st.players[player].deadline
         let due = if now >= queue.next { queue.slots } else { 0u64 }
         if (heat || slots != 0u64 || worn != 0u64 || air || due != 0u64) && !inventory_turn(now, st.players[player].pid) {
             let rolls = [MOSS_MISS; 41]
@@ -446,9 +463,9 @@ priv fn update_inventory(mut st: TcLiveState, player: u64, full: bool, mask: u64
     if st.save_blocked || player >= st.players.len() { return }
     let air = st.players[player].oxygen
     st.players[player].oxygen = .None
-    let queue = st.players[player].mending
-    let check_mending = full || (queue.slots != 0u64 && st.server_tick >= queue.next)
-    if check_mending { st.players[player].mending = empty_mending() }
+    let queue = st.players[player].deadline
+    let scheduled = full || (queue.slots != 0u64 && st.server_tick >= queue.next)
+    if scheduled { st.players[player].deadline = empty_deadline() }
     if full {
         st.players[player].burn_slots = [0u64; 6]
         st.players[player].moss_slots = 0u64
@@ -542,8 +559,8 @@ priv fn update_inventory(mut st: TcLiveState, player: u64, full: bool, mask: u64
         let growth = if full && !td.broken { ranks[0u64] } else { 0u8 }
         let rng = st.world.rng
         let changed = false
-        if mending && check_mending && moss > 0u8 && td.damage > 0i32 && !td.broken && (armor != 0u8 || index <= 8u16) {
-            changed = mend_equipment(st.cat, ti, mut td, pid, moss, bit, mut st.players[player].mending, st.server_tick)
+        if mending && scheduled && moss > 0u8 && td.damage > 0i32 && !td.broken && (armor != 0u8 || index <= 8u16) {
+            changed = mend_equipment(st.cat, ti, mut td, pid, moss, bit, mut st.players[player].deadline, st.server_tick)
         } else if eligible && (armor != 0u8 || idle) {
             let roll = if full { moss_roll(mut rng) } else { rolls[index.to_u64()] }
             if moss_grows(pid, moss, false, roll) { changed = repair_tool(st.cat, ti, mut td, 1i32) > 0i32 }
@@ -551,15 +568,27 @@ priv fn update_inventory(mut st: TcLiveState, player: u64, full: bool, mask: u64
         // Each piece draws hunger every tick while damaged. Charge a healing
         // tick only once the same equipment revision has accepted the repair.
         let charge = parasitic && v.food > 1u32 && td.damage > 0i32
-        if charge {
-            let joined = st.players[player].joined_tick
-            if st.server_tick > joined && (st.server_tick - joined) % 100u64 == 0u64 {
-                changed = repair_tool(st.cat, ti, mut td, 1i32) > 0i32 || changed
+        let joined = st.players[player].joined_tick
+        let age = st.server_tick - std.num.min(st.server_tick, joined)
+        let pulse = age > 0u64 && age % 100u64 == 0u64
+        if charge && pulse {
+            changed = repair_tool(st.cat, ti, mut td, 1i32) > 0i32 || changed
+        }
+        let gift: Option<BarkGift> = .None
+        if scheduled && index == 39u16 && v.game_mode != marrow.GAME_MODE_CREATIVE && soul_sight_active(st.cat, ti, td) {
+            let next = st.server_tick + (100u64 - age % 100u64)
+            schedule_equipment(mut st.players[player].deadline, bit, next)
+            if pulse {
+                let cost = modifier_wear(st.cat, st.cat.m_soul_sight, 1i32)
+                changed = reserve_action_wear(mut st, pid, index, ti, mut td, cost, mut gift, mut rng) || changed
             }
         }
         changed = regrow_coating(st.cat, ti, mut td, pid, growth, burn, ranks[2u64], mut rng) || changed
         let edited = if changed { intern_tool_meta(st.cat, ti, td) } else { stack.meta_id }
-        if edited == 0u32 || edited == META_INVALID { continue }
+        if edited == 0u32 || edited == META_INVALID {
+            restore_bark(mut st, pid, gift)
+            continue
+        }
         let (meta, grant) = if dose != 0i32 { oxygen_transfer(edited, dose) } else { (edited, 0i32) }
         if !changed && meta == stack.meta_id {
             if charge { let _ = marrow.WorldWrite.player_add_exhaustion(pid, 0.08f32) }
@@ -569,11 +598,13 @@ priv fn update_inventory(mut st: TcLiveState, player: u64, full: bool, mask: u64
         if commit_tool_edit(mut st, pid, index, stack, meta) {
             if grant > 0i32 && !marrow.WorldWrite.entity_set_air_supply(marrow.player_entity(pid), v.air + grant) {
                 let _ = try_write_slot(mut st, pid, index, stack)
+                restore_bark(mut st, pid, gift)
                 continue
             }
             if charge && !marrow.WorldWrite.player_add_exhaustion(pid, 0.08f32) {
                 if grant > 0i32 { let _ = marrow.WorldWrite.entity_set_air_supply(marrow.player_entity(pid), v.air) }
                 let _ = try_write_slot(mut st, pid, index, stack)
+                restore_bark(mut st, pid, gift)
                 continue
             }
             st.world.rng = rng
@@ -584,6 +615,6 @@ priv fn update_inventory(mut st: TcLiveState, player: u64, full: bool, mask: u64
             if st.players[player].seen[index.to_u64()] == revision {
                 st.players[player].seen[index.to_u64()] = base | meta.to_u64()
             }
-        }
+        } else { restore_bark(mut st, pid, gift) }
     }
 }
