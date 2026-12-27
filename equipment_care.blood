@@ -403,7 +403,7 @@ priv fn inventory_turn(now: u64, pid: u32) -> bool {
 }
 
 priv fn tick_inventory(mut st: TcLiveState, player: u64) needs { marrow.WorldRead, marrow.WorldWrite } {
-    update_inventory(mut st, player, 0u64, [MOSS_MISS; 41])
+    update_inventory(mut st, player, true, 0u64, [MOSS_MISS; 41])
 }
 
 // Both schedules feed the same edit. A full visit handles its own tick.
@@ -419,7 +419,8 @@ priv fn tick_passive_equipment(mut st: TcLiveState) needs { marrow.WorldRead, ma
         if st.players[player].reload is .Some(reload) { tick_reload(mut st, player, reload) }
         let slots = st.players[player].moss_slots
         let worn = st.players[player].worn_slots
-        if (heat || slots != 0u64 || worn != 0u64) && !inventory_turn(now, st.players[player].pid) {
+        let air = st.players[player].oxygen.is_some()
+        if (heat || slots != 0u64 || worn != 0u64 || air) && !inventory_turn(now, st.players[player].pid) {
             let rolls = [MOSS_MISS; 41]
             let limit = st.players[player].moss_limit
             let mask = worn | moss_candidates(slots, limit, mut rolls, mut st.world.rng)
@@ -431,17 +432,18 @@ priv fn tick_passive_equipment(mut st: TcLiveState) needs { marrow.WorldRead, ma
                     i += 1u64
                 }
             }
-            if mask != 0u64 { update_inventory(mut st, player, mask, rolls) }
+            if mask != 0u64 || air { update_inventory(mut st, player, false, mask, rolls) }
         }
         player += 1u64
     }
 }
 
-// A nonzero mask selects only active slots between visits. A different item or
+// Between visits only active slots and the indexed helmet need a read. A different item or
 // patch waits for the next regular visit, including its advancement check.
-priv fn update_inventory(mut st: TcLiveState, player: u64, mask: u64, rolls: [u16; 41]) needs { marrow.WorldRead, marrow.WorldWrite } {
+priv fn update_inventory(mut st: TcLiveState, player: u64, full: bool, mask: u64, rolls: [u16; 41]) needs { marrow.WorldRead, marrow.WorldWrite } {
     if st.save_blocked || player >= st.players.len() { return }
-    let full = mask == 0u64
+    let air = st.players[player].oxygen
+    st.players[player].oxygen = .None
     if full {
         st.players[player].burn_slots = [0u64; 6]
         st.players[player].moss_slots = 0u64
@@ -459,7 +461,7 @@ priv fn update_inventory(mut st: TcLiveState, player: u64, mask: u64, rolls: [u1
         let index = slot
         slot += 1u16
         let bit = 1u64 << index.to_u32()
-        if !full && (mask & bit) == 0u64 { continue }
+        if !full && (mask & bit) == 0u64 && (index != 39u16 || air.is_none()) { continue }
         let previous = st.players[player].seen[index.to_u64()]
         if full { st.players[player].seen[index.to_u64()] = 0u64 }
         let raw = marrow.WorldRead.player_slot_get(pid, index)
@@ -471,6 +473,14 @@ priv fn update_inventory(mut st: TcLiveState, player: u64, mask: u64, rolls: [u1
         if !full && revision != previous { continue }
         let stack = sh_to_stack(st.cat, raw)
         if !current_hand(st, pid, index, stack) { continue }
+        let dose = 0i32
+        if !full && index == 39u16 && air is .Some(prior) {
+            let window = prior
+            dose = sample_breath(mut window, v)
+            st.players[player].oxygen = .Some(window)
+            // Most observations stop here, without rebuilding tool data.
+            if dose == 0i32 && (mask & bit) == 0u64 { continue }
+        }
         if ammo != 0u64 {
             let .Some(bundle) = load_bundle(st.cat, stack) else { continue }
             if bundle.shots <= 0i32 || bundle.shots >= bundle.limit.shots { continue }
@@ -497,10 +507,21 @@ priv fn update_inventory(mut st: TcLiveState, player: u64, mask: u64, rolls: [u1
         if full && (revision == previous || equipment_criteria(st.cat, pid, stack, ti, td)) {
             st.players[player].seen[index.to_u64()] = revision
         }
-        let ranks = [0u8; 5]
+        let ranks = [0u8; 6]
         modifier_ranks(st.cat, ti, td,
-            [st.cat.m_overgrowth, st.cat.m_overburn, st.cat.m_overworked, st.cat.m_moss, st.cat.m_parasitic], mut ranks)
+            [st.cat.m_overgrowth, st.cat.m_overburn, st.cat.m_overworked, st.cat.m_moss, st.cat.m_parasitic, st.cat.m_amphibious], mut ranks)
         let armor = st.cat.tools[ti.to_u64()].armor_slot
+        if index == 39u16 {
+            if ranks[5u64] == 0u8 || !active_armor_piece(st.cat, ti, td, index) {
+                dose = 0i32
+                st.players[player].oxygen = .None
+            } else if full {
+                let window = AirWindow { wet: 0u8, dry: 0u8 }
+                if revision == previous && air is .Some(prior) { window = prior }
+                dose = sample_breath(mut window, v)
+                st.players[player].oxygen = .Some(window)
+            }
+        }
         let moss = ranks[3u64]
         let eligible = moss > 0u8 && td.damage > 0i32 && (armor == 0u8 || index == 40u16 - armor.to_u16())
         if full && eligible { index_moss(mut st.players[player], bit, moss, false) }
@@ -528,14 +549,22 @@ priv fn update_inventory(mut st: TcLiveState, player: u64, mask: u64, rolls: [u1
                 changed = repair_tool(st.cat, ti, mut td, 1i32) > 0i32 || changed
             }
         }
-        if !regrow_coating(st.cat, ti, mut td, pid, growth, burn, ranks[2u64], mut rng) && !changed {
+        changed = regrow_coating(st.cat, ti, mut td, pid, growth, burn, ranks[2u64], mut rng) || changed
+        let edited = if changed { intern_tool_meta(st.cat, ti, td) } else { stack.meta_id }
+        if edited == 0u32 || edited == META_INVALID { continue }
+        let (meta, grant) = if dose != 0i32 { oxygen_transfer(edited, dose) } else { (edited, 0i32) }
+        if !changed && meta == stack.meta_id {
             if charge { let _ = marrow.WorldWrite.player_add_exhaustion(pid, 0.08f32) }
             st.world.rng = rng
             continue
         }
-        let meta = intern_tool_meta(st.cat, ti, td)
         if commit_tool_edit(mut st, pid, index, stack, meta) {
+            if grant > 0i32 && !marrow.WorldWrite.entity_set_air_supply(marrow.player_entity(pid), v.air + grant) {
+                let _ = try_write_slot(mut st, pid, index, stack)
+                continue
+            }
             if charge && !marrow.WorldWrite.player_add_exhaustion(pid, 0.08f32) {
+                if grant > 0i32 { let _ = marrow.WorldWrite.entity_set_air_supply(marrow.player_entity(pid), v.air) }
                 let _ = try_write_slot(mut st, pid, index, stack)
                 continue
             }
