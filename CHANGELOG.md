@@ -8,6 +8,7 @@ All notable changes to `MarrowMC/BloodyConstruct` are documented here.
 
 - Fluids are counted correctly when they move between this mod and other mods. Before, amounts could be off by a factor of 81. ([#7](https://github.com/MarrowMC/BloodyConstruct/pull/7))
 - Faucets can also pour from tanks of other mods. ([#7](https://github.com/MarrowMC/BloodyConstruct/pull/7))
+- Fancy item frames show their own borders. ([#10](https://github.com/MarrowMC/BloodyConstruct/pull/10))
 
 **Full Changelog**: https://github.com/MarrowMC/BloodyConstruct/compare/v0.0.2...v0.0.3
 
