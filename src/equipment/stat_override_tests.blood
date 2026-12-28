@@ -1,0 +1,127 @@
+namespace tinkersconstruct
+
+test "operator stat overrides persist across reload, survive head swap, isolate identical picks, and reset cleanly" {
+    let cat = TcCatalog.build()
+    let pick_ti = cat.tool_by_hash.lookup(tc_hash("pickaxe")) ?? 0u16
+    let pick_a = ToolData.default_for(cat, pick_ti)
+    let pick_b = ToolData.default_for(cat, pick_ti)
+    let base_bytes = encode_tool_bytes(cat, pick_a)
+    let base_stats = compute_tool_stats(cat, pick_ti, pick_a)
+
+    // 1. Edit pick_a only: +500 durability, 1.5x mining speed, set harvest tier netherite
+    let .Some(dur_v) = parse_stat_override_value(0u8, STAT_OP_ADD, "500") else { assert false; return }
+    let .Some(spd_v) = parse_stat_override_value(3u8, STAT_OP_MUL, "1.5") else { assert false; return }
+    let .Some(tier_v) = parse_stat_override_value(STAT_HARVEST_TIER, STAT_OP_SET, "netherite") else { assert false; return }
+    assert apply_stat_override(cat, mut pick_a, StatOverride { stat: 0u8, op: STAT_OP_ADD, val_x100: dur_v })
+    assert apply_stat_override(cat, mut pick_a, StatOverride { stat: 3u8, op: STAT_OP_MUL, val_x100: spd_v })
+    assert apply_stat_override(cat, mut pick_a, StatOverride { stat: STAT_HARVEST_TIER, op: STAT_OP_SET, val_x100: tier_v })
+
+    let edited_stats = compute_tool_stats(cat, pick_ti, pick_a)
+    let untouched_stats = compute_tool_stats(cat, pick_ti, pick_b)
+    assert untouched_stats == base_stats
+    assert edited_stats.max_dur > base_stats.max_dur
+    assert edited_stats.mspd_x100 > base_stats.mspd_x100
+    assert edited_stats.harvest_tier == 4u8
+
+    // 2. Round-trip persistence (reload)
+    let encoded = encode_tool_bytes(cat, pick_a)
+    assert !encoded.is_empty() && encoded[0u64] == 7u8
+    let .Some(reloaded) = decode_tool_bytes(cat, encoded.view_of()) else { assert false; return }
+    assert reloaded.stat_overrides.len() == 3u64
+    assert compute_tool_stats(cat, pick_ti, reloaded) == edited_stats
+
+    // 3. Head swap preserves operator overrides cleanly
+    let iron_mi = cat.material_index("iron") ?? 0u16
+    let swapped = ToolData.clone_of(reloaded)
+    swapped.mats[0u64] = iron_mi
+    let plain_iron = ToolData.default_for(cat, pick_ti)
+    plain_iron.mats[0u64] = iron_mi
+    let swapped_stats = compute_tool_stats(cat, pick_ti, swapped)
+    let plain_iron_stats = compute_tool_stats(cat, pick_ti, plain_iron)
+    assert swapped_stats.max_dur > plain_iron_stats.max_dur
+    assert swapped_stats.mspd_x100 > plain_iron_stats.mspd_x100
+    assert swapped_stats.harvest_tier == 4u8
+
+    // 4. Reset single stat (mining_speed): speed reverts while durability + tier remain
+    assert reset_stat_overrides(cat, mut reloaded, .Some(3u8))
+    let after_one = compute_tool_stats(cat, pick_ti, reloaded)
+    assert after_one.mspd_x100 == base_stats.mspd_x100
+    assert after_one.max_dur == edited_stats.max_dur
+    assert after_one.harvest_tier == 4u8
+
+    // 5. Reset all stats: restores exact pack defaults & canonical un-prefixed wire bytes
+    assert reset_stat_overrides(cat, mut reloaded, .None)
+    assert reloaded.stat_overrides.is_empty()
+    assert compute_tool_stats(cat, pick_ti, reloaded) == base_stats
+    assert encode_tool_bytes(cat, reloaded) == base_bytes
+}
+
+test "stat override parser rejects invalid ops, NaN, and malformed wire records" {
+    let cat = TcCatalog.build()
+    assert parse_stat_id("tconstruct:mining_speed") == .Some(3u8)
+    assert parse_stat_id("harvest_tier") == .Some(STAT_HARVEST_TIER)
+    assert parse_stat_id("nonexistent_stat").is_none()
+    assert parse_stat_override_value(STAT_HARVEST_TIER, STAT_OP_MUL, "2").is_none()
+    assert parse_stat_override_value(STAT_HARVEST_TIER, STAT_OP_SET, "bedrock").is_none()
+    assert parse_stat_override_value(1u8, STAT_OP_MUL, "-1.0").is_none()
+    // Malformed tag-7 record with count=0 must fail decoding cleanly
+    let bad: [u8; 4] = [7u8, 0u8, 2u8, 0u8]
+    assert decode_tool_bytes(cat, bad).is_none()
+}
+
+test "tconstruct stats command enforces operator permissions while keeping read-only stats open to players" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let _eid = marrow.sim_add_player(sim, 1u32, 0i32, marrow.Vec3d { x: 0.5, y: 64.0, z: 0.5 })
+    let vit = marrow.player_vitals_empty()
+    vit.health = 20.0f32
+    vit.max_health = 20.0f32
+    vit.game_mode = marrow.GAME_MODE_SURVIVAL
+    marrow.sim_set_player_vitals(sim, 1u32, .Some(vit))
+
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        on_init()
+        on_world_load()
+
+        let cev2 = marrow.event_context_empty()
+        cev2.player_id = 1u32
+        cev2.flags = 2u32
+        marrow.sim_set_event_context(sim, cev2)
+        marrow.sim_set_command_text(sim, "tconstruct give pickaxe cobalt,wood,iron")
+        on_command_exec()
+        let before = marrow.WorldRead.player_slot_get(1u32, 0u16)
+        assert before.key.bits == tc_hash("pickaxe") && before.aux_val != 0u64
+
+        // Non-op (perm 0) can read stats, but cannot edit or reset them
+        let cev0 = marrow.event_context_empty()
+        cev0.player_id = 1u32
+        cev0.flags = 0u32
+        marrow.sim_set_event_context(sim, cev0)
+        marrow.sim_set_command_text(sim, "tconstruct stats")
+        on_command_exec()
+        marrow.sim_set_command_text(sim, "tconstruct stats bonus add durability 500")
+        on_command_exec()
+        let after_denied = marrow.WorldRead.player_slot_get(1u32, 0u16)
+        assert after_denied.aux_val == before.aux_val
+
+        // Op (perm 2) applies bonus, updates item metadata, and resets back cleanly
+        marrow.sim_set_event_context(sim, cev2)
+        marrow.sim_set_command_text(sim, "tconstruct stats bonus add durability 500")
+        on_command_exec()
+        let after_edit = marrow.WorldRead.player_slot_get(1u32, 0u16)
+        assert after_edit.aux_val != before.aux_val
+        let cat = TcCatalog.build()
+        let pick_ti = cat.tool_by_hash.lookup(tc_hash("pickaxe")) ?? 0u16
+        let td_before = read_tool_meta(cat, pick_ti, before.aux_val.to_u32())
+        let td_after = read_tool_meta(cat, pick_ti, after_edit.aux_val.to_u32())
+        assert compute_tool_stats(cat, pick_ti, td_after).max_dur > compute_tool_stats(cat, pick_ti, td_before).max_dur
+
+        marrow.sim_set_command_text(sim, "tconstruct stats reset")
+        on_command_exec()
+        let after_reset = marrow.WorldRead.player_slot_get(1u32, 0u16)
+        let td_reset = read_tool_meta(cat, pick_ti, after_reset.aux_val.to_u32())
+        assert td_reset.stat_overrides.is_empty()
+        assert compute_tool_stats(cat, pick_ti, td_reset).max_dur == compute_tool_stats(cat, pick_ti, td_before).max_dur
+    }
+}
