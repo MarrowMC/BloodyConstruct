@@ -2,14 +2,14 @@
 
 - **Upstream:** `SlimeKnights/TinkersConstruct` tag `v3.12.1.231` (MC `1.20.1`, commit `a5a0324954f71b7620f766fadea0a0adf2984ae0`, MIT)
 - **Target:** Standalone Marrow (`sdk: "^0.3.10"`, Blood `0.0.25`; `v0.0.2` parity snapshot `marrow 0.3.10` / `snap-ea87bda8`, `SDK_SCHEMA_HASH = 0xAB1CF759741AB108`) on unmodified vanilla Minecraft `26.4.1`
-- **Mod ID / Repo / Namespace:** `tinkersconstruct` / `MarrowMC/tinkersconstruct` / `tconstruct`
+- **Mod ID / Repo / Namespace:** `tinkersconstruct` / `MarrowMC/BloodyConstruct` / `tconstruct`
 - **Overall status:** `SHIPPED` (`v0.0.3` pre-release; `37/37` subsystem rows `done`, `0` `blocked`, `0` `todo`)
 
 ## Upstream Counts vs Ported
 
 | Surface | Upstream (`v3.12.1.231`) | Ported | Notes |
 |---|---:|---:|---|
-| Blocks (non-fluid) | 357 | 357 | Excludes 5 entity-only `*_frame` blockstates, 1 unregistered `nahuatl_fence_gate`, 2 removed 1.16 `blood_*` |
+| Blocks (non-fluid) | 357 | 357 (+5 frame-model) | Plus 5 itemless `*_frame` blocks (`gold`, `diamond`, `manyullyn`, `clear`, `netherite`) for `MarrowItemFrameRenderer` `frameBlockId`; excludes 1 unregistered `nahuatl_fence_gate` and 2 removed 1.16 `blood_*` |
 | Fluid `LiquidBlock`s | 70 | 70 | Paired `<id>_fluid` blocks via `MFLX.block_hash` (zero collision with `seared_stone`/`scorched_stone`/`sky_slime`/`ender_slime`); `ichor` and `molten_cinderslime` use `MFLX_INVERTED_FLOW` |
 | Items | 668 | 668 | Excludes 9 removed 1.16 leftover models; 100% translated in `en_us.json` |
 | Fluids | 72 | 72 | 70 placeable + 2 unplaceable (`powdered_snow`, `potion`); 71 buckets + `copper_can` |
@@ -22,7 +22,7 @@
 | Vanilla/crafting/brewing recipes | 367 + brewing | 431 | 354 vanilla crafting/smelting/stonecutting + 20 `marrow:custom_crafting` + 57 `26.4.1` `minecraft:brewing` (4 third-party/unloaded skipped) |
 | Tinkers' custom recipes | 2,694 raw | 2,099 compiled | Standalone-resolved (melting 524, mat_melt 33, alloy 21, fuel 3, entity_melt 35, cast_table 244, cast_basin 198, mat_cast 64, comp_cast 27, tool_cast 21, fill 14, molding 66, mat_item 300, mat_fluid 50, part_builder 24, item_part 104, mod 136, inc_mod 47, overslime 16, salvage 133, severing 39) |
 | Block loot tables | 344 | 357 | Migrated to exact `26.4.1` `condition`/`modifier`/`match_block` schema |
-| Display advancements | 41 | 41 | Migrated to `26.4.1`, zero orphan parents |
+| Display advancements | 41 | 41 | Migrated to `26.4.1`, zero orphan parents; 378 recipe-unlock and 9 internal advancements intentionally omitted (see notes below) |
 | Damage types | 32 | 32 | `data/tconstruct/damage_type/*.json` |
 | Tags (item/block/fluid) | 476+ | 1,271 fused | `tconstruct:*`, `minecraft:*`, and `320` `c:*` tags (remapped from `forge:*`, `include_c_tags: true`) |
 | Mob effects | 25 | 25 | 14 `TinkerEffects` + `carry` + 10 `TinkerModifiers` (incl. `EFF_FLAG_PREVENT_TELEPORT` on `enderference`) |
@@ -78,5 +78,7 @@
 
 ## Known 26.4.1 Host Notes
 
-- **Terracube cube model:** `terracube` uses `ENT_BASE_SLIME`'s 8x8x8 outer clay shell (with upstream's `LavaSlimeModel` eye pixels mapped onto the front face) over its water core rather than a segmented `LavaSlimeModel` accordion jump.
-- **Fancy item frame borders:** All 6 `*_item_frame` entities enforce their `MENX` behavior flags (`HIDE_WHEN_OCCUPIED`, `FULL_BRIGHT`, `ROTATIONS_16`, `REVERSE_ROTATION`, `EXPLOSION_IMMUNE`, `SHOW_NAME_ALWAYS`) on top of the vanilla item-frame border renderer.
+- **Terracube cube model (Marrow platform blocker):** `terracube` uses `ENT_BASE_SLIME`'s 8x8x8 outer clay shell (with upstream's `LavaSlimeModel` eye pixels mapped onto the front face) over its water core rather than a segmented `LavaSlimeModel` accordion jump. Marrow `v0.3.22` has no `ENT_BASE_MAGMA_CUBE` / `LavaSlimeModel` entity base (`ENT_BASE_MAX == 10`).
+- **Fancy item frame borders:** All 6 `*_item_frame` entities enforce their `MENX` behavior flags (`HIDE_WHEN_OCCUPIED`, `FULL_BRIGHT`, `ROTATIONS_16`, `REVERSE_ROTATION`, `EXPLOSION_IMMUNE`, matching upstream `FrameType.java`) and bind custom borders through `MENX` `texture` (`frameBlockId`) pointing to the 5 itemless `tconstruct:{gold,diamond,manyullyn,clear,netherite}_frame` blocks (`reversed_gold_item_frame` shares `tconstruct:gold_frame`). Because `MarrowItemFrameRenderer` resolves `frameBlockId` via `BuiltInRegistries.BLOCK` `defaultBlockState()` only, framed maps currently keep the standard frame model instead of `assets/tconstruct/models/block/frame/*_map.json`.
+- **Omitted non-display advancements:** Upstream's 378 `1.20.1` `recipes/` unlock advancements (optional recipe-book hints) and 9 `internal/` advancements are intentionally omitted. `internal/starting_book.json` is handled directly in `hooks.blood` (`book_given`); the remaining internal advancements rely on custom `tconstruct:tool_stack` / `mantle:*` predicates and `tconstruct:grant_advancement/*` functions that are not valid vanilla `26.4.1` advancement JSON.
+- **Upstream `1.20.1` pin:** `v3.12.1.231` (`a5a03249`) remains the latest tagged upstream release; unreleased `1.20.1` commits past it (81 commits through `0a252572`, mostly Mantle/JEI migrations, deprecations, and unreleased features/fixes) are deferred to the next tagged upstream release.
