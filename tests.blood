@@ -678,3 +678,116 @@ test "slime spawn surface predicates match slime_spawn tags" {
     assert !is_ender_slime_spawn_block(full_hash("minecraft:end_stone"))
     assert !is_ender_slime_spawn_block(0u64)
 }
+
+test "issue_6_portbus_fluid_units_meta_invalid_and_faucets" {
+    assert pb_mb_to_units(0i64) == 0i64
+    assert pb_mb_to_units(-5i64) == 0i64
+    assert pb_mb_to_units(1000i64) == 81_000i64
+    assert pb_mb_to_units(std.i64.MAX) == std.i64.MAX
+    assert pb_units_to_mb(80i64) == 0i64
+    assert pb_units_to_mb(81i64) == 1i64
+    assert pb_units_to_mb(161i64) == 1i64
+
+    let cat: TcCatalog = TcCatalog.build()
+    let w: TcWorld = TcWorld.new()
+    let tank_pos: BlockCoord = BlockCoord.new(0i32, 0i32, 64i32, 0i32)
+    let chest_pos: BlockCoord = BlockCoord.new(0i32, 2i32, 64i32, 0i32)
+    let _ = w.put(TcNode.new(tank_pos, tc_hash("seared_fuel_tank"), .Tank, 2u8, CAP_FUEL_TANK, false, true))
+    let _ = w.put(TcNode.new(chest_pos, tc_hash("tinkers_chest"), .TinkersChest, 2u8, 0i64, false, false))
+    let lava: u64 = full_hash("minecraft:lava")
+    let stone: u64 = full_hash("minecraft:stone")
+
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    provide { marrow.SimHost(sim) } {
+        let eps: Vec<TcPortEp> = Vec.new<TcPortEp>()
+        portbus_publish(mut eps, tank_pos, .Tank)
+        portbus_publish(mut eps, chest_pos, .TinkersChest)
+        assert eps.len() == 2u64
+
+        // Sub-mB (< 81) insert is rejected with 0 (no voiding).
+        let rq: marrow.PortIoRequest = marrow.port_io_request_empty()
+        rq.op = marrow.PORT_IO_OP_INSERT
+        rq.domain = marrow.PORT_DOMAIN_FLUID
+        rq.dim = 0i32; rq.x = 0i32; rq.y = 64i32; rq.z = 0i32
+        rq.resource_hash = lava
+        rq.amount = 80i64
+        marrow.sim_set_port_io_request(sim, .Some(rq))
+        assert !handle_port_io(rq, mut w, cat)
+        let .Some(rep0) = marrow.sim_take_port_io_reply(sim) else { assert false; return }
+        assert rep0.amount_or_total == 0i64
+
+        // 1000 mB + 50 droplets -> accepts exact 81_000 (1000 mB), leaves 50 droplets with caller.
+        rq.amount = 81_050i64
+        marrow.sim_set_port_io_request(sim, .Some(rq))
+        assert handle_port_io(rq, mut w, cat)
+        let .Some(rep1) = marrow.sim_take_port_io_reply(sim) else { assert false; return }
+        assert rep1.amount_or_total == 81_000i64
+        assert w.nodes[0u64].tank.total_mb() == 1000i64
+
+        // QUERY reports 81_000 / 324_000 units.
+        let qq: marrow.PortIoRequest = marrow.port_io_request_empty()
+        qq.op = marrow.PORT_IO_OP_QUERY
+        qq.domain = marrow.PORT_DOMAIN_FLUID
+        qq.dim = 0i32; qq.x = 0i32; qq.y = 64i32; qq.z = 0i32
+        qq.slot_start = 0u32; qq.amount = 8i64
+        marrow.sim_set_port_io_request(sim, .Some(qq))
+        assert !handle_port_io(qq, mut w, cat)
+        let .Some(repq) = marrow.sim_take_port_io_reply(sim) else { assert false; return }
+        assert repq.slots.len() == 1u64
+        assert repq.slots[0u64].amount == 81_000i64
+        assert repq.slots[0u64].capacity == CAP_FUEL_TANK * 81i64
+
+        // EXTRACT with remainder (810 + 40) extracts exact 810 (10 mB).
+        rq.op = marrow.PORT_IO_OP_EXTRACT
+        rq.amount = 850i64
+        marrow.sim_set_port_io_request(sim, .Some(rq))
+        assert handle_port_io(rq, mut w, cat)
+        let .Some(repe) = marrow.sim_take_port_io_reply(sim) else { assert false; return }
+        assert repe.amount_or_total == 810i64
+        assert w.nodes[0u64].tank.total_mb() == 990i64
+
+        // Overflow-safe INSERT with i64.MAX fills remaining 3010 mB.
+        rq.op = marrow.PORT_IO_OP_INSERT
+        rq.amount = std.i64.MAX
+        rq.simulate = true
+        marrow.sim_set_port_io_request(sim, .Some(rq))
+        assert !handle_port_io(rq, mut w, cat)
+        let .Some(repm) = marrow.sim_take_port_io_reply(sim) else { assert false; return }
+        assert repm.amount_or_total == 3010i64 * 81i64
+
+        // Item INSERT rejects META_INVALID instead of coercing to 0.
+        let iq: marrow.PortIoRequest = marrow.port_io_request_empty()
+        iq.op = marrow.PORT_IO_OP_INSERT
+        iq.domain = marrow.PORT_DOMAIN_ITEM
+        iq.dim = 0i32; iq.x = 2i32; iq.y = 64i32; iq.z = 0i32
+        iq.resource_hash = stone; iq.meta_id = META_INVALID; iq.amount = 4i64
+        marrow.sim_set_port_io_request(sim, .Some(iq))
+        assert !handle_port_io(iq, mut w, cat)
+        let .Some(repi) = marrow.sim_take_port_io_reply(sim) else { assert false; return }
+        assert repi.amount_or_total == 0i64
+
+        // Faucet outbound: internal tank (0,64,0) -> faucet (0,64,1, facing south=3) -> external port (0,63,1).
+        let fc_out_pos: BlockCoord = BlockCoord.new(0i32, 0i32, 64i32, 1i32)
+        let fc_out: TcNode = TcNode.new(fc_out_pos, tc_hash("seared_faucet"), .Faucet, 3u8, 0i64, false, false)
+        fc_out.pouring = true
+        let _ = w.put(move fc_out)
+        assert marrow.WorldWrite.port_register(0i32, 0i32, 63i32, 1i32, mesh.FACE_NONE, marrow.PORT_DOMAIN_FLUID, marrow.PORT_ACCESS_BOTH, 81_000i64)
+        tick_faucets_portbus(mut w, cat)
+        assert w.nodes[0u64].tank.total_mb() == 980i64
+        assert marrow.WorldWrite.port_extract(0i32, 0i32, 63i32, 1i32, mesh.FACE_NONE, marrow.PORT_DOMAIN_FLUID, lava, 0u32, 81_000i64, true) == 10i64 * 81i64
+
+        // Faucet inbound: external port (10,64,0) with 810+25 droplets -> faucet (10,64,1, facing south=3) -> internal tank (10,63,1).
+        assert marrow.WorldWrite.port_register(0i32, 10i32, 64i32, 0i32, mesh.FACE_NONE, marrow.PORT_DOMAIN_FLUID, marrow.PORT_ACCESS_BOTH, 81_000i64)
+        assert marrow.WorldWrite.port_insert(0i32, 10i32, 64i32, 0i32, mesh.FACE_NONE, marrow.PORT_DOMAIN_FLUID, lava, 0u32, 835i64, false) == 835i64
+        let dst_pos: BlockCoord = BlockCoord.new(0i32, 10i32, 63i32, 1i32)
+        let dst_idx: u64 = w.put(TcNode.new(dst_pos, tc_hash("seared_fuel_tank"), .Tank, 2u8, CAP_FUEL_TANK, false, true))
+        let fc_in: TcNode = TcNode.new(BlockCoord.new(0i32, 10i32, 64i32, 1i32), tc_hash("seared_faucet"), .Faucet, 3u8, 0i64, false, false)
+        fc_in.pouring = true
+        let _ = w.put(move fc_in)
+        tick_faucets_portbus(mut w, cat)
+        assert w.nodes[dst_idx].tank.total_mb() == 10i64
+        // Exact 25-droplet remainder preserved in external source!
+        assert marrow.WorldWrite.port_extract(0i32, 10i32, 64i32, 0i32, mesh.FACE_NONE, marrow.PORT_DOMAIN_FLUID, lava, 0u32, 81_000i64, true) == 25i64
+    }
+}
