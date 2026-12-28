@@ -1,6 +1,6 @@
 # Changelog
 
-All notable changes to `MarrowMC/tinkersconstruct` are documented here.
+All notable changes to `MarrowMC/BloodyConstruct` are documented here.
 
 ## 2026-12-28 v0.0.3
 
