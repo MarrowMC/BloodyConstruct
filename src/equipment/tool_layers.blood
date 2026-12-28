@@ -4,7 +4,7 @@ namespace tinkersconstruct
 priv fn mat_perm_key(mid: str) -> str {
     if mid.contains(":") {
         let parts: Vec<str> = mid.split(":")
-        let out: str = "".clone()
+        let out: str = ""
         let i: u64 = 0u64
         while i < parts.len() {
             if i > 0u64 { out.push("_") }
@@ -17,19 +17,60 @@ priv fn mat_perm_key(mid: str) -> str {
     "tconstruct_${mid}"
 }
 
+priv fn concat3(a: str, b: str, c: str) -> str {
+    let s: str = std.text.with_capacity(a.len() + b.len() + c.len())
+    s.push(a)
+    s.push(b)
+    s.push(c)
+    s
+}
+
+@budget(max_heap_allocs: 0)
+priv fn copy_slice_into(mut dst: [u8], mut at: u64, src: [u8]) -> u64 {
+    let n: u64 = src.len()
+    let i: u64 = 0u64
+    while i < n && at < dst.len() {
+        dst[at] = src[i]
+        at += 1u64
+        i += 1u64
+    }
+    at
+}
+
+priv fn armor_avail_hash(lt: str, pfx: str, mid: str) -> u64 {
+    let ltb: [u8] = lt
+    let pfxb: [u8] = pfx
+    let midb: [u8] = mid
+    let need: u64 = ltb.len() + 1u64 + pfxb.len() + 12u64 + midb.len()
+    if need <= 128u64 && !mid.contains(":") {
+        let buf: [u8; 128] = [0u8; 128]
+        let at: u64 = 0u64
+        at = copy_slice_into(mut buf, mut at, ltb)
+        buf[at] = 47u8
+        at += 1u64
+        at = copy_slice_into(mut buf, mut at, pfxb)
+        at = copy_slice_into(mut buf, mut at, "_tconstruct_")
+        at = copy_slice_into(mut buf, mut at, midb)
+        return std.hash.xxh64(buf[0u64..at], 0u64)
+    }
+    let pkey: str = mat_perm_key(mid)
+    std.hash.xxh64("${lt}/${pfx}_${pkey}", 0u64)
+}
+
 priv fn make_mat_item_layer(cat: TcCatalog, base_sp: str, mat_idx: u16, ox: f32, oy: f32, extra_lum: u8, variant: u16 = 0u16) -> marrow.ItemLayerSpec {
     if mat_idx.to_u64() < cat.materials.len() {
         let mu: u64 = mat_idx.to_u64()
-        let mid: str = cat.materials[mu].id.clone()
+        let mid: str = cat.materials[mu].id
         let lum: u8 = std.num.max(cat.material_lum(mat_idx), extra_lum)
         let fl: u32 = marrow.ITEM_LAYER_FLAG_SKIP_MISSING | (if lum >= 12u8 { marrow.ITEM_LAYER_FLAG_UNSHADED } else { 0u32 })
-        let pkey: str = mat_perm_key(mid)
-        let cand: str = "${base_sp}_${pkey}"
-        // Paletted embedded materials have a palette under `paletted_permutations`.
-        // Namespaced materials resolve only when a pack registered their key;
-        // otherwise the tint fallback below keeps JSON-only mods rendering cleanly.
-        // Palette-less abstract bases (see `has_material_palette`) take the same tint path.
-        if variant == 0u16 && cat.sprite_avail.contains(std.hash.xxh64(cand, 0u64)) {
+        // Paletted embedded materials resolve in O(1) via `pal_sprite_bases` without
+        // allocating a candidate string on the tint fallback path.
+        if variant == 0u16 && cat.has_paletted_sprite(base_sp, mid) {
+            let cand: str = if mid.contains(":") {
+                concat3(base_sp, "_", mat_perm_key(mid))
+            } else {
+                concat3(base_sp, "_tconstruct_", mid)
+            }
             return marrow.ItemLayerSpec {
                 sprite: cand, argb_tint: marrow.LAYER_TINT_WHITE,
                 luminosity: lum, offset_x: ox, offset_y: oy, flags: fl,
@@ -50,30 +91,32 @@ priv fn make_mat_item_layer(cat: TcCatalog, base_sp: str, mat_idx: u16, ox: f32,
 /// Builds dynamic `marrow:layered_item` sprite layers (small 16x16 or large 32x32) for a modular tool,
 /// including broken-state sprites, emissive material/modifier luminosity, and all applied modifiers.
 pub fn build_tool_item_layers(cat: TcCatalog, tool_idx: u16, td: ToolData, large: bool) -> Vec<marrow.ItemLayerSpec> {
-    let out: Vec<marrow.ItemLayerSpec> = Vec.new<marrow.ItemLayerSpec>()
-    let .Some(tmi) = cat.tool_models.lookup(tool_idx) else { return out }
+    let .Some(tmi) = cat.tool_models.lookup(tool_idx) else { return Vec.new<marrow.ItemLayerSpec>() }
     let tmu: u64 = tmi.to_u64()
-    if tmu >= cat.tool_model_list.len() { return out }
-    if large && !cat.tool_model_list[tmu].is_large { return out }
+    if tmu >= cat.tool_model_list.len() { return Vec.new<marrow.ItemLayerSpec>() }
+    if large && !cat.tool_model_list[tmu].is_large { return Vec.new<marrow.ItemLayerSpec>() }
+    let llen: u64 = cat.tool_model_list[tmu].layers.len()
+    let rlen: u64 = if large { cat.tool_model_list[tmu].lg_roots.len() } else { cat.tool_model_list[tmu].sm_roots.len() }
+    let cap: u64 = std.num.min(marrow.MAX_ITEM_LAYERS.to_u64(), llen + td.mod_count.to_u64() * rlen + 4u64)
+    let out: Vec<marrow.ItemLayerSpec> = Vec.with_capacity<marrow.ItemLayerSpec>(cap)
     let glow_lum: u8 = if tool_mod_level(cat, tool_idx, td, cat.m_glowing) > 0u8 { 12u8 } else { 0u8 }
     let is_dyed: bool = (td.dye_rgb & 0x0100_0000u32) != 0u32
     let dye_argb: u32 = 0xFF00_0000u32 | (td.dye_rgb & 0x00FF_FFFFu32)
 
     let li: u64 = 0u64
-    let llen: u64 = cat.tool_model_list[tmu].layers.len()
     while li < llen && out.len() < marrow.MAX_ITEM_LAYERS.to_u64() {
         let ms: i8 = cat.tool_model_list[tmu].layers[li].mat_slot
         let base_sp: str = if large && !cat.tool_model_list[tmu].layers[li].lg_base.is_empty() {
             if td.broken && !cat.tool_model_list[tmu].layers[li].lg_broken.is_empty() {
-                cat.tool_model_list[tmu].layers[li].lg_broken.clone()
+                cat.tool_model_list[tmu].layers[li].lg_broken
             } else {
-                cat.tool_model_list[tmu].layers[li].lg_base.clone()
+                cat.tool_model_list[tmu].layers[li].lg_base
             }
         } else {
             if td.broken && !cat.tool_model_list[tmu].layers[li].sm_broken.is_empty() {
-                cat.tool_model_list[tmu].layers[li].sm_broken.clone()
+                cat.tool_model_list[tmu].layers[li].sm_broken
             } else {
-                cat.tool_model_list[tmu].layers[li].sm_base.clone()
+                cat.tool_model_list[tmu].layers[li].sm_base
             }
         }
         if !base_sp.is_empty() {
@@ -99,7 +142,7 @@ pub fn build_tool_item_layers(cat: TcCatalog, tool_idx: u16, td: ToolData, large
         let piece = match cat.tools[tool_idx.to_u64()].armor_slot {
             1u8 => "helmet", 2u8 => "chestplate", 3u8 => "leggings", _ => "boots",
         }
-        let sprite = if cat.tools[tool_idx.to_u64()].behavior == "slime_wings" { "tconstruct:item/tool/armor/slime/wings/trim".clone() }
+        let sprite = if cat.tools[tool_idx.to_u64()].behavior == "slime_wings" { "tconstruct:item/tool/armor/slime/wings/trim" }
             else { "tconstruct:item/tool/armor/plate/${piece}/trim" }
         out.push(make_mat_item_layer(cat, sprite, trim, 0.0f32, 0.0f32, 0u8, td.variants[2u64]))
     }
@@ -107,7 +150,6 @@ pub fn build_tool_item_layers(cat: TcCatalog, tool_idx: u16, td: ToolData, large
     add_mark_layers(mut out, td.mark)
 
     // All applied modifiers (up to MAX_ITEM_LAYERS = 32, SKIP_MISSING cleanly ignores non-visual mods!)
-    let rlen: u64 = if large { cat.tool_model_list[tmu].lg_roots.len() } else { cat.tool_model_list[tmu].sm_roots.len() }
     if rlen > 0u64 {
         let mi: u64 = 0u64
         while mi < td.mod_count.to_u64() && mi < MAX_TOOL_MODS && out.len() < marrow.MAX_ITEM_LAYERS.to_u64() {
@@ -115,7 +157,8 @@ pub fn build_tool_item_layers(cat: TcCatalog, tool_idx: u16, td: ToolData, large
                 let mod_i: u16 = td.mods[mi].mod_idx
                 if mod_i.to_u64() < cat.modifiers.len() && td.mods[mi].level > 0u8 && !finish_modifier(cat, mod_i)
                     && mod_i != cat.m_concealed && mod_i != cat.m_travel_sneak && mod_i != cat.m_travel_slowfall {
-                    let mid = cat.modifiers[mod_i.to_u64()].id.clone()
+                    let mid: str = cat.modifiers[mod_i.to_u64()].id
+                    let suffix: str = ""
                     let tint = marrow.LAYER_TINT_WHITE
                     if mod_i == cat.m_embellishment {
                         let variant = td.mods[mi].flags
@@ -124,8 +167,7 @@ pub fn build_tool_item_layers(cat: TcCatalog, tool_idx: u16, td: ToolData, large
                             // A pack can opt a model without a staff overlay into finishes.
                             if !out.is_empty() && !finish.is_empty() { out[0u64].argb_tint = finish_tint(cat, finish) }
                         } else if variant <= 12u8 && !finish.is_empty() {
-                            mid.push("_tconstruct_")
-                            mid.push(finish)
+                            suffix = finish
                         } else { tint = finish_tint(cat, finish) }
                     }
                     let lum: u8 = mod_overlay_lum(cat, mod_i)
@@ -134,8 +176,14 @@ pub fn build_tool_item_layers(cat: TcCatalog, tool_idx: u16, td: ToolData, large
                         | (if mod_i == cat.m_overslime { marrow.ITEM_LAYER_FLAG_TRANSLUCENT } else { 0u32 })
                     let ri: u64 = 0u64
                     while ri < rlen && out.len() < marrow.MAX_ITEM_LAYERS.to_u64() {
-                        let rt: str = if large { cat.tool_model_list[tmu].lg_roots[ri].clone() } else { cat.tool_model_list[tmu].sm_roots[ri].clone() }
-                        let sp: str = "${rt}tconstruct_${mid}"
+                        let rt: str = if large { cat.tool_model_list[tmu].lg_roots[ri] } else { cat.tool_model_list[tmu].sm_roots[ri] }
+                        let sp: str = if suffix.is_empty() {
+                            concat3(rt, "tconstruct_", mid)
+                        } else {
+                            let s: str = std.text.with_capacity(rt.len() + 23u64 + mid.len() + suffix.len())
+                            s.push(rt); s.push("tconstruct_"); s.push(mid); s.push("_tconstruct_"); s.push(suffix)
+                            s
+                        }
                         out.push(marrow.ItemLayerSpec.tinted(sp, tint, lum, fl))
                         ri += 1u64
                     }
@@ -150,28 +198,36 @@ pub fn build_tool_item_layers(cat: TcCatalog, tool_idx: u16, td: ToolData, large
 priv fn make_armor_mat_layer(cat: TcCatalog, lt: str, pfx: str, mat_idx: u16, extra_flags: u32, extra_lum: u8, variant: u16 = 0u16) -> marrow.ArmorLayerSpec {
     if mat_idx.to_u64() < cat.materials.len() {
         let mu: u64 = mat_idx.to_u64()
-        let mid: str = cat.materials[mu].id.clone()
+        let mid: str = cat.materials[mu].id
         let lum: u8 = std.num.max(cat.material_lum(mat_idx), extra_lum)
         let fl: u32 = extra_flags | marrow.ARMOR_LAYER_FLAG_SKIP_MISSING | (if lum >= 14u8 { marrow.ARMOR_LAYER_FLAG_EMISSIVE } else { 0u32 })
-        let pkey: str = mat_perm_key(mid)
-        let key: str = "${lt}/${pfx}_${pkey}"
-        if variant == 0u16 && cat.armor_avail.contains(std.hash.xxh64(key, 0u64)) {
-            return marrow.ArmorLayerSpec.tinted(lt, "tconstruct:${pfx}_${pkey}", marrow.LAYER_TINT_WHITE, lum, fl)
+        if variant == 0u16 && cat.armor_avail.contains(armor_avail_hash(lt, pfx, mid)) {
+            let tex: str = if mid.contains(":") {
+                let pkey: str = mat_perm_key(mid)
+                let s: str = std.text.with_capacity(12u64 + pfx.len() + pkey.len())
+                s.push("tconstruct:"); s.push(pfx); s.push("_"); s.push(pkey)
+                s
+            } else {
+                let s: str = std.text.with_capacity(23u64 + pfx.len() + mid.len())
+                s.push("tconstruct:"); s.push(pfx); s.push("_tconstruct_"); s.push(mid)
+                s
+            }
+            return marrow.ArmorLayerSpec.tinted(lt, tex, marrow.LAYER_TINT_WHITE, lum, fl)
         }
         let argb: u32 = 0xFF00_0000u32 | (part_color(cat, mat_idx, variant) & 0x00FF_FFFFu32)
-        return marrow.ArmorLayerSpec.tinted(lt, "tconstruct:${pfx}", argb, lum, fl)
+        return marrow.ArmorLayerSpec.tinted(lt, concat3("tconstruct:", pfx, ""), argb, lum, fl)
     }
-    marrow.ArmorLayerSpec.tinted(lt, "tconstruct:${pfx}", marrow.LAYER_TINT_WHITE, extra_lum, extra_flags | marrow.ARMOR_LAYER_FLAG_SKIP_MISSING)
+    marrow.ArmorLayerSpec.tinted(lt, concat3("tconstruct:", pfx, ""), marrow.LAYER_TINT_WHITE, extra_lum, extra_flags | marrow.ARMOR_LAYER_FLAG_SKIP_MISSING)
 }
 
 /// Builds per-stack multi-layer 3D worn armor (`marrow:armor_layers`) for `wood_*`, `plate_*`, `travelers_*`,
 /// `slime_*`, `slimy_chestplate`, and `slime_wings` (independent plating + maille + dye + emissive + wings!).
 pub fn build_tool_armor_layers(cat: TcCatalog, tool_idx: u16, td: ToolData) -> Vec<marrow.ArmorLayerSpec> {
-    let out: Vec<marrow.ArmorLayerSpec> = Vec.new<marrow.ArmorLayerSpec>()
     let tu: u64 = tool_idx.to_u64()
-    if tu >= cat.tools.len() { return out }
+    if tu >= cat.tools.len() { return Vec.new<marrow.ArmorLayerSpec>() }
     let aslot: u8 = cat.tools[tu].armor_slot
-    if aslot < 1u8 || aslot > 4u8 { return out }
+    if aslot < 1u8 || aslot > 4u8 { return Vec.new<marrow.ArmorLayerSpec>() }
+    let out: Vec<marrow.ArmorLayerSpec> = Vec.with_capacity<marrow.ArmorLayerSpec>(4u64)
     let lt: str = if aslot == 3u8 { "humanoid_leggings" } else { "humanoid" }
     let ranks = [0u8; 5]
     modifier_ranks(cat, tool_idx, td, [cat.m_glowing, cat.m_fiery, cat.m_wings, cat.m_concealed, cat.m_travel_sneak], mut ranks)
@@ -182,7 +238,7 @@ pub fn build_tool_armor_layers(cat: TcCatalog, tool_idx: u16, td: ToolData) -> V
         if aslot == 2u8 { out.push(marrow.ArmorLayerSpec.new("wings", marrow.ARMOR_TEXTURE_NONE)) }
         return out
     }
-    let tid: str = cat.tools[tu].behavior.clone()
+    let tid: str = cat.tools[tu].behavior
     let m0: u16 = if td.mat_count >= 1u8 { td.mats[0u64] } else { IDX_NONE_U16 }
     let m1: u16 = if td.mat_count >= 2u8 { td.mats[1u64] } else { IDX_NONE_U16 }
     let glow_lum: u8 = if ranks[0u64] != 0u8 || ranks[1u64] != 0u8 { 15u8 } else { 0u8 }

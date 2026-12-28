@@ -13,37 +13,95 @@ priv fn empty_plating() -> PlatingStats {
     PlatingStats { dur: 0i32, armor_x100: 0i32, tough_x100: 0i32, kb_x100: 0i32 }
 }
 
+/// Parses comma-separated `i32`s from `s` into `dst` without heap allocation.
+/// Returns the number of parsed fields (up to `dst.len()`).
+@budget(max_heap_allocs: 0)
+priv fn parse_csv_i32s(s: str, mut dst: [i32]) -> u64 {
+    let b: [u8] = s
+    let n: u64 = b.len()
+    if n == 0u64 { return 0u64 }
+    let pos: u64 = 0u64
+    let cnt: u64 = 0u64
+    while cnt < dst.len() {
+        let sep: u64 = std.bytes.find_byte(b, pos, n, 44u8)
+        dst[cnt] = parse_i32_range(b, pos, sep, 0i32)
+        cnt += 1u64
+        if sep >= n { break }
+        pos = sep + 1u64
+    }
+    cnt
+}
+
+@budget(max_heap_allocs: 0)
 priv fn parse_plating4(s: str) -> PlatingStats {
-    let p: Vec<str> = s.split(",")
-    if p.len() < 4u64 { return empty_plating() }
+    if s.is_empty() || s == "0,0,0,0" { return empty_plating() }
+    let v: [i32; 4] = [0i32; 4]
+    if parse_csv_i32s(s, mut v) < 4u64 { return empty_plating() }
     PlatingStats {
-        dur: parse_i32_or(p[0u64], 0i32),
-        armor_x100: parse_i32_or(p[1u64], 0i32),
-        tough_x100: parse_i32_or(p[2u64], 0i32),
-        kb_x100: parse_i32_or(p[3u64], 0i32),
+        dur: v[0u64],
+        armor_x100: v[1u64],
+        tough_x100: v[2u64],
+        kb_x100: v[3u64],
     }
 }
 
+@budget(max_heap_allocs: 0)
 priv fn parse_traits4(s: str, mod_map: Map<u64, u16>) -> ([ModEntry; 4], u8) {
     let arr: [ModEntry; 4] = [empty_mod_entry(); 4]
-    if s.is_empty() { return (arr, 0u8) }
-    let ps: Vec<str> = s.split(",")
+    let b: [u8] = s
+    let n: u64 = b.len()
+    if n == 0u64 { return (arr, 0u8) }
     let cnt: u64 = 0u64
-    let i: u64 = 0u64
-    while i < ps.len() && cnt < 4u64 {
-        let kv: Vec<str> = ps[i].split(":")
-        if kv.len() >= 1u64 && !kv[0u64].is_empty() {
-            let h: u64 = std.hash.xxh64(kv[0u64], 0u64)
+    let pos: u64 = 0u64
+    while cnt < 4u64 {
+        let end: u64 = std.bytes.find_byte(b, pos, n, 44u8)
+        let col: u64 = std.bytes.find_byte(b, pos, end, 58u8)
+        if col > pos {
+            let h: u64 = std.hash.xxh64(b[pos..col], 0u64)
             if mod_map.lookup(h) is .Some(mi) {
-                let lv: i32 = if kv.len() >= 2u64 { parse_i32_or(kv[1u64], 1i32) } else { 1i32 }
+                let lv: i32 = if col + 1u64 < end { parse_i32_range(b, col + 1u64, end, 1i32) } else { 1i32 }
                 let lvu: u8 = std.num.clamp(lv, 1i32, 255i32).to_u8()
                 arr[cnt] = ModEntry { mod_idx: mi, level: lvu, flags: 0u8, progress: 0u16, needed: 0u16 }
                 cnt += 1u64
             }
         }
-        i += 1u64
+        if end >= n { break }
+        pos = end + 1u64
     }
     (arr, cnt.to_u8())
+}
+
+priv fn for_each_pipe_chunk(chunk: str, body: ([view str]) -> ()) {
+    let fields: Vec<view str> = Vec.with_capacity<view str>(24u64)
+    let b: [u8] = chunk
+    let n: u64 = b.len()
+    let at: u64 = 0u64
+    while at < n {
+        let start: u64 = at
+        let end: u64 = std.bytes.next_line(b, mut at)
+        if end > start {
+            fields.clear()
+            let pos: u64 = start
+            loop {
+                let sep: u64 = std.bytes.find_byte(b, pos, end, 124u8)
+                let seg: view str = chunk[pos..sep]
+                fields.push(move seg)
+                if sep >= end { break }
+                pos = sep + 1u64
+            }
+            body(fields.view_of())
+        }
+    }
+}
+
+/// Streams non-empty pipe-delimited rows across `chunks` using one reused `Vec<view str>`
+/// per chunk (zero per-line or per-row heap allocations).
+priv fn for_each_pipe_row(chunks: Vec<str>, body: ([view str]) -> ()) {
+    let ci: u64 = 0u64
+    while ci < chunks.len() {
+        for_each_pipe_chunk(chunks[ci], body)
+        ci += 1u64
+    }
 }
 
 priv fn find_mod_or_none(m: Map<u64, u16>, id: str) -> u16 {
@@ -83,7 +141,7 @@ priv fn pipe_rows_of(chunks: Vec<str>) -> Vec<Vec<str>> {
         let li: u64 = 0u64
         while li < ls.len() {
             if !ls[li].is_empty() {
-                rows.push(split_pipe_fields(ls[li].clone()))
+                rows.push(split_pipe_fields(ls[li]))
             }
             li += 1u64
         }
@@ -104,14 +162,14 @@ pub fn TcCatalog.build() -> TcCatalog {
 
 priv fn empty_catalog() -> TcCatalog {
     TcCatalog {
-        fluids: Vec.new<FluidSpec>(),
-        fluid_by_hash: Map.new<u64, u32>(),
+        fluids: Vec.with_capacity<FluidSpec>(96u64),
+        fluid_by_hash: Map.with_capacity<u64, u32>(128u64),
         fluid_by_brew: Map.new<u64, u64>(), brew_by_fluid: Map.new<u64, u64>(),
         brew_effects: Vec.new<BrewEffects>(), spill_names: Map.new<u64, str>(),
-        fluid_by_bucket: Map.new<u64, u32>(),
-        fluid_by_block: Map.new<u64, u32>(),
-        item_max_stack: Map.new<u64, u16>(),
-        item_id_by_hash: Map.new<u64, str>(),
+        fluid_by_bucket: Map.with_capacity<u64, u32>(96u64),
+        fluid_by_block: Map.with_capacity<u64, u32>(96u64),
+        item_max_stack: Map.with_capacity<u64, u16>(1024u64),
+        item_id_by_hash: Map.with_capacity<u64, str>(1024u64),
         workshop_patterns: Map.new<u64, WorkshopPattern>(),
         drying_outputs: Map.new<u64, u64>(),
         fire_immune_types: Set.new<u64>(),
@@ -126,63 +184,63 @@ priv fn empty_catalog() -> TcCatalog {
         petravidity_blocks: Set.new<u64>(),
         nether_spawns: .None,
         downfall: Map.new<u64, f32>(),
-        item_name_by_hash: Map.new<u64, str>(),
-        shell: Map.new<u64, ShellMember>(),
-        cast_items: Set.new<u64>(),
-        sand_blank: Map.new<u64, u64>(),
+        item_name_by_hash: Map.with_capacity<u64, str>(1024u64),
+        shell: Map.with_capacity<u64, ShellMember>(64u64),
+        cast_items: Set.with_capacity<u64>(128u64),
+        sand_blank: Map.with_capacity<u64, u64>(96u64),
         cast_aliases: Map.new<u64, u64>(),
         cast_fluids: Map.new<u64, u64>(),
-        materials: Vec.new<MaterialSpec>(),
-        mat_by_hash: Map.new<u64, u16>(),
+        materials: Vec.with_capacity<MaterialSpec>(128u64),
+        mat_by_hash: Map.with_capacity<u64, u16>(128u64),
         variants: Vec.new<MaterialVariant>(),
         variant_by_hash: Map.new<u64, u16>(),
         horn_instruments: Map.new<u64, u16>(),
         bindings: MaterialBindings.new(),
         metallurgy: MetallurgyPolicy.defaults(),
-        parts: Vec.new<PartSpec>(),
-        part_by_hash: Map.new<u64, u16>(),
-        tools: Vec.new<ToolSpec>(),
-        spawn_equipment: MobEquipment.empty(), tool_by_hash: Map.new<u64, u16>(), assembly: AssemblyIndex.empty(),
+        parts: Vec.with_capacity<PartSpec>(48u64),
+        part_by_hash: Map.with_capacity<u64, u16>(48u64),
+        tools: Vec.with_capacity<ToolSpec>(64u64),
+        spawn_equipment: MobEquipment.empty(), tool_by_hash: Map.with_capacity<u64, u16>(64u64), assembly: AssemblyIndex.empty(),
         slime_surfaces: Map.new<u64, SlimeSurface>(),
         crystal_nodes: crystal_index(),
         platforms: Map.new<u64, u32>(),
         harvest_plants: Map.new<u64, u32>(),
-        layouts: Vec.new<StationLayout>(),
-        modifiers: Vec.new<ModifierSpec>(),
-        mod_by_hash: Map.new<u64, u16>(),
-        stat_boosts: Vec.new<StatBoost>(),
-        melting: Vec.new<MeltingRecipe>(),
-        melting_by_item: Map.new<u64, u32>(),
+        layouts: Vec.with_capacity<StationLayout>(32u64),
+        modifiers: Vec.with_capacity<ModifierSpec>(384u64),
+        mod_by_hash: Map.with_capacity<u64, u16>(512u64),
+        stat_boosts: Vec.with_capacity<StatBoost>(256u64),
+        melting: Vec.with_capacity<MeltingRecipe>(1024u64),
+        melting_by_item: Map.with_capacity<u64, u32>(1024u64),
         foundry_residue: Map.new<u64, FluidStack>(),
-        mat_melting: Vec.new<MatMeltingRecipe>(),
-        alloys: Vec.new<AlloyRecipe>(),
-        fuels: Map.new<u64, FuelRecipe>(),
+        mat_melting: Vec.with_capacity<MatMeltingRecipe>(128u64),
+        alloys: Vec.with_capacity<AlloyRecipe>(64u64),
+        fuels: Map.with_capacity<u64, FuelRecipe>(32u64),
         entity_melting: Map.new<u64, EntityMeltingRecipe>(),
-        cast_table: Map.new<CastKey, CastJob>(),
-        cast_basin: Map.new<CastKey, CastJob>(),
+        cast_table: Map.with_capacity<CastKey, CastJob>(384u64),
+        cast_basin: Map.with_capacity<CastKey, CastJob>(256u64),
         servings: Map.new<u64, CastKey>(),
         container_fills: Map.new<u64, ContainerFill>(),
         proxy_excluded: Set.new<u64>(),
         tank_roles: Map.new<u64, u32>(),
         duct_containers: Set.new<u64>(),
-        mat_cast: Vec.new<MatCastRecipe>(),
-        comp_cast: Vec.new<CompCastRecipe>(),
-        tool_cast: Vec.new<ToolCastRecipe>(),
-        molding: Map.new<MoldKey, MoldingRecipe>(),
-        mat_items: Vec.new<MatItemRecipe>(),
-        mat_item_by_hash: Map.new<u64, u32>(),
-        mat_fluids: Vec.new<MatFluidRecipe>(),
-        part_builder: Vec.new<PartBuildRecipe>(),
+        mat_cast: Vec.with_capacity<MatCastRecipe>(96u64),
+        comp_cast: Vec.with_capacity<CompCastRecipe>(64u64),
+        tool_cast: Vec.with_capacity<ToolCastRecipe>(32u64),
+        molding: Map.with_capacity<MoldKey, MoldingRecipe>(128u64),
+        mat_items: Vec.with_capacity<MatItemRecipe>(512u64),
+        mat_item_by_hash: Map.with_capacity<u64, u32>(512u64),
+        mat_fluids: Vec.with_capacity<MatFluidRecipe>(128u64),
+        part_builder: Vec.with_capacity<PartBuildRecipe>(64u64),
         builder_groups: Map.new<u64, u64>(), builder_items: Vec.new<Vec<BuilderRecipe>>(),
         blank_patterns: Set.new<u64>(), reusable_patterns: Set.new<u64>(),
-        mod_recipes: Vec.new<ModifierRecipe>(), modifier_groups: Map.new<u64, Set<u64>>(),
-        inc_mod_recipes: Vec.new<IncModRecipe>(), payments_by_item: Map.new<u64, Vec<u16>>(),
-        guide_pattern: "tconstruct:pattern".clone(),
-        guide_lapis: "minecraft:lapis_lazuli".clone(), luck_target: NO_DESIGNS,
+        mod_recipes: Vec.with_capacity<ModifierRecipe>(256u64), modifier_groups: Map.new<u64, Set<u64>>(),
+        inc_mod_recipes: Vec.with_capacity<IncModRecipe>(128u64), payments_by_item: Map.new<u64, Vec<u16>>(),
+        guide_pattern: "tconstruct:pattern",
+        guide_lapis: "minecraft:lapis_lazuli", luck_target: NO_DESIGNS,
         overslime_target: modifier_target("durability"),
         overslime: Vec.new<OverslimeRecipe>(),
         severing: empty_severing(),
-        book_pages: Vec.new<BookPage>(),
+        book_pages: Vec.with_capacity<BookPage>(256u64),
         k_tool: component.component_key_hash(KEY_TC_TOOL),
         k_part: component.component_key_hash(KEY_TC_PART),
         k_fluid: component.component_key_hash(KEY_TC_FLUID),
@@ -280,12 +338,25 @@ priv fn empty_catalog() -> TcCatalog {
         m_leaping: IDX_NONE_U16, m_long_fall: IDX_NONE_U16,
         m_creeper_disguise: IDX_NONE_U16, m_enderman_disguise: IDX_NONE_U16,
         m_golden: IDX_NONE_U16,
-        part_models: Map.new<u16, u16>(),
-        part_model_list: Vec.new<PartModelSpec>(),
-        tool_models: Map.new<u16, u16>(),
-        tool_model_list: Vec.new<ToolModelSpec>(),
+        m_spilling: IDX_NONE_U16, m_spilling_rod: IDX_NONE_U16, m_tank: IDX_NONE_U16,
+        m_spitting: IDX_NONE_U16, m_splashing: IDX_NONE_U16, m_slurping: IDX_NONE_U16,
+        m_bucketing: IDX_NONE_U16, m_smashing: IDX_NONE_U16, m_smashing_ammo: IDX_NONE_U16,
+        m_tipped: IDX_NONE_U16, m_offhanded: IDX_NONE_U16, m_dual_wielding: IDX_NONE_U16,
+        m_ambidextrous: IDX_NONE_U16, m_swift_sneak: IDX_NONE_U16, m_soulspeed: IDX_NONE_U16,
+        m_sweeping_edge: IDX_NONE_U16, m_stat_override: IDX_NONE_U16, m_strong_bones: IDX_NONE_U16,
+        m_revenge: IDX_NONE_U16, m_feather_wings: IDX_NONE_U16, m_throwing: IDX_NONE_U16,
+        m_step_up: IDX_NONE_U16, m_fireborn: IDX_NONE_U16, m_skyfall: IDX_NONE_U16,
+        m_godspeed: IDX_NONE_U16, m_invigorating: IDX_NONE_U16, m_lead_boots: IDX_NONE_U16,
+        m_slimy_soles: IDX_NONE_U16, m_traveler_jump: IDX_NONE_U16, m_shulkerweight: IDX_NONE_U16,
+        m_speedy: IDX_NONE_U16, m_revitalizing: IDX_NONE_U16, m_strength: IDX_NONE_U16,
+        m_lure: IDX_NONE_U16, m_lure_rod: IDX_NONE_U16,
+        part_models: Map.with_capacity<u16, u16>(48u64),
+        part_model_list: Vec.with_capacity<PartModelSpec>(48u64),
+        tool_models: Map.with_capacity<u16, u16>(64u64),
+        tool_model_list: Vec.with_capacity<ToolModelSpec>(64u64),
+        pal_sprite_bases: Set.with_capacity<u64>(384u64),
         sprite_avail: Set.new<u64>(),
-        armor_avail: Set.new<u64>(),
+        armor_avail: Set.with_capacity<u64>(1024u64),
         mat_lum: Map.new<u16, u8>(),
     }
 }
@@ -322,6 +393,16 @@ priv fn base_catalog() -> TcCatalog {
     load_dynamic_models(mut cat)
     index_material_bindings(mut cat)
     cat
+}
+
+/// Returns true when `(base_sp, mid)` resolves to a registered `paletted_permutations`
+/// sprite (factored `pal_sprite_bases x has_material_palette`, plus explicit pack `.Sprites`).
+pub fn TcCatalog.has_paletted_sprite(cat: TcCatalog, base_sp: str, mid: str) -> bool {
+    if !mid.contains(":") && has_material_palette(mid) && cat.pal_sprite_bases.contains(full_hash(base_sp)) {
+        return true
+    }
+    if cat.sprite_avail.is_empty() { return false }
+    cat.sprite_avail.contains(full_hash("${base_sp}_${mat_perm_key(mid)}"))
 }
 
 /// Returns the `max_stack` for `item_hash` (defaults to `64` for unknown vanilla items, `1` for vanilla buckets).
