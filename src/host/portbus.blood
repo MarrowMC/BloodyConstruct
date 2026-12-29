@@ -27,7 +27,8 @@ priv fn pb_reg(mut eps: Vec<TcPortEp>, node: TcNode, domain: u64, filtered: bool
     if pb_has(eps, pos, domain) { return }
     let access = if node.kind == .Channel { marrow.PORT_ACCESS_INSERT } else { marrow.PORT_ACCESS_BOTH }
     let fl: u32 = marrow.PORT_FLAG_DYNAMIC | (if filtered { marrow.PORT_FLAG_FILTERED } else { 0u32 })
-    if marrow.WorldWrite.port_register(pos.dim, pos.x, pos.y, pos.z, mesh.FACE_NONE, domain, access, TC_I32_MAX) {
+    let cap: i64 = if domain == marrow.PORT_DOMAIN_FLUID { pb_mb_to_units(TC_I32_MAX) } else { TC_I32_MAX }
+    if marrow.WorldWrite.port_register(pos.dim, pos.x, pos.y, pos.z, mesh.FACE_NONE, domain, access, cap) {
         let _ = marrow.WorldWrite.port_set_flags(pos.dim, pos.x, pos.y, pos.z, mesh.FACE_NONE, domain, fl)
         eps.push(TcPortEp { pos, domain })
     }
@@ -99,6 +100,18 @@ pub fn portbus_register_all(mut eps: Vec<TcPortEp>, w: TcWorld) needs { marrow.W
         portbus_publish(mut eps, w.nodes[i])
         i += 1u64
     }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn pb_mb_to_units(mb: i64) -> i64 {
+    if mb <= 0i64 { return 0i64 }
+    let max_mb: i64 = std.i64.MAX / resource.FLUID_UNITS_PER_MB
+    if mb >= max_mb { std.i64.MAX } else { mb * resource.FLUID_UNITS_PER_MB }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn pb_units_to_mb(units: i64) -> i64 {
+    if units <= 0i64 { 0i64 } else { units / resource.FLUID_UNITS_PER_MB }
 }
 
 priv fn pb_page_cap(req_amt: i64) -> u64 {
@@ -174,25 +187,35 @@ pub fn handle_port_io(req: marrow.PortIoRequest, mut w: TcWorld, cat: TcCatalog)
             let i: u64 = start
             while i < total && page.len() < want {
                 let fs = if i < layers { tk.layers[first + i] } else { FluidStack.empty() }
-                page.push(marrow.PortSlotView { resource_hash: fs.fluid_hash, amount: fs.amount, capacity: fs.amount + free, meta_id: 0u32, flags: 0u32 })
+                page.push(marrow.PortSlotView {
+                    resource_hash: fs.fluid_hash,
+                    amount: pb_mb_to_units(fs.amount),
+                    capacity: pb_mb_to_units(fs.amount + free),
+                    meta_id: 0u32,
+                    flags: 0u32,
+                })
                 i += 1u64
             }
             let _ = marrow.port_io_reply_slots(total.to_u32(), page.view_of())
             return false
         }
         if req.op == marrow.PORT_IO_OP_INSERT {
-            let got: i64 = world_fluid_fill(mut w, cat, pos, req.resource_hash, req.amount, req.simulate)
-            if got > 0i64 && !req.simulate {
-                if w.nodes[ni].kind == .Channel { w.nodes[ni].ch_fresh += got }
+            let req_mb: i64 = pb_units_to_mb(req.amount)
+            if req_mb <= 0i64 { let _ = marrow.port_io_reply_amount(0i64); return false }
+            let got_mb: i64 = world_fluid_fill(mut w, cat, pos, req.resource_hash, req_mb, req.simulate)
+            if got_mb > 0i64 && !req.simulate {
+                if w.nodes[ni].kind == .Channel { w.nodes[ni].ch_fresh += got_mb }
                 else { process_tray(mut w, cat, ni) }
             }
-            let _ = marrow.port_io_reply_amount(got)
-            return got > 0i64 && !req.simulate
+            let _ = marrow.port_io_reply_amount(pb_mb_to_units(got_mb))
+            return got_mb > 0i64 && !req.simulate
         }
         if req.op == marrow.PORT_IO_OP_EXTRACT {
-            let got: FluidStack = world_fluid_drain(mut w, pos, req.resource_hash, req.amount, req.simulate)
+            let req_mb: i64 = pb_units_to_mb(req.amount)
+            if req_mb <= 0i64 { let _ = marrow.port_io_reply_amount(0i64); return false }
+            let got: FluidStack = world_fluid_drain(mut w, pos, req.resource_hash, req_mb, req.simulate)
             if got.amount > 0i64 && !req.simulate && w.find(pos) is .Some(ni) { process_tray(mut w, cat, ni) }
-            let _ = marrow.port_io_reply_amount(got.amount)
+            let _ = marrow.port_io_reply_amount(pb_mb_to_units(got.amount))
             return got.amount > 0i64 && !req.simulate
         }
         pb_reply_empty(req.op)
@@ -235,7 +258,7 @@ pub fn handle_port_io(req: marrow.PortIoRequest, mut w: TcWorld, cat: TcCatalog)
     }
 
     if req.op == marrow.PORT_IO_OP_INSERT {
-        if req.resource_hash == 0u64 || req.amount <= 0i64 {
+        if req.resource_hash == 0u64 || req.amount <= 0i64 || req.meta_id == META_INVALID {
             let _ = marrow.port_io_reply_amount(0i64); return false
         }
         let ms: u16 = cat.max_stack_of(req.resource_hash)
@@ -363,16 +386,21 @@ pub fn handle_port_io(req: marrow.PortIoRequest, mut w: TcWorld, cat: TcCatalog)
     false
 }
 
-/// PortBus fluid quantities in this integration are mB. Use the endpoint
-/// resolved by the host, including a sided refusal. The local world is
-/// exclusively borrowed for the entire synchronous transfer.
-priv fn insert_port_fluid(pos: BlockCoord, side: u8, fluid: u64, amount: i64) -> i64
+/// Converts internal millibuckets to canonical `PortBus` fluid units
+/// (`resource.FLUID_UNITS_PER_MB = 81`) when writing to an external neighbor.
+/// Uses the endpoint resolved by the host, including a sided refusal.
+priv fn insert_port_fluid(pos: BlockCoord, side: u8, fluid: u64, amount_mb: i64) -> i64
     needs { marrow.WorldRead, marrow.WorldWrite } {
+    if amount_mb <= 0i64 { return 0i64 }
     let port = marrow.WorldRead.port_query_neighbor(pos.dim, pos.x, pos.y, pos.z, side, marrow.PORT_DOMAIN_FLUID)
     if !port.present || (port.flags & marrow.PORT_FLAG_LOCKED) != 0u32 || (port.access & marrow.PORT_ACCESS_INSERT) == 0u8 { return 0i64 }
     let dst = pos.step(side)
-    let put = marrow.WorldWrite.port_insert(dst.dim, dst.x, dst.y, dst.z, port.face, marrow.PORT_DOMAIN_FLUID, fluid, 0u32, amount, false)
-    std.num.clamp(put, 0i64, amount)
+    let want_u = pb_mb_to_units(amount_mb)
+    let can_u = marrow.WorldWrite.port_insert(dst.dim, dst.x, dst.y, dst.z, port.face, marrow.PORT_DOMAIN_FLUID, fluid, 0u32, want_u, true)
+    let can_mb = std.num.min(amount_mb, pb_units_to_mb(can_u))
+    if can_mb <= 0i64 { return 0i64 }
+    let put_u = marrow.WorldWrite.port_insert(dst.dim, dst.x, dst.y, dst.z, port.face, marrow.PORT_DOMAIN_FLUID, fluid, 0u32, pb_mb_to_units(can_mb), false)
+    std.num.clamp(pb_units_to_mb(put_u), 0i64, can_mb)
 }
 
 priv fn pour_to_port(mut w: TcWorld, pos: BlockCoord, src: BlockCoord) -> u64 needs { marrow.WorldRead, marrow.WorldWrite } {
@@ -418,19 +446,25 @@ priv fn route_channel_ports(mut w: TcWorld, cat: TcCatalog, ni: u64) needs { mar
 
 priv fn pull_fluid(
     mut w: TcWorld, cat: TcCatalog, src: BlockCoord, dst: BlockCoord,
-    face: u8, fluid: u64, amount: i64,
+    face: u8, fluid: u64, amount_u: i64,
 ) -> u64 needs { marrow.WorldWrite } {
-    if amount <= 0i64 || fluid == 0u64 { return 0u64 }
-    let offer = std.num.min(amount, FAUCET_MB_PER_TICK)
+    if fluid == 0u64 { return 0u64 }
+    let offer_mb = std.num.min(pb_units_to_mb(amount_u), FAUCET_MB_PER_TICK)
+    if offer_mb <= 0i64 { return 0u64 }
     // The destination is local and cannot change between its admission
-    // check and the matching write. A short extraction credits only the
-    // returned amount, including the final fraction of a cast.
-    let room = world_fluid_fill(mut w, cat, dst, fluid, offer, true)
-    if room <= 0i64 { return 0u64 }
-    let received = marrow.WorldWrite.port_extract(src.dim, src.x, src.y, src.z, face, marrow.PORT_DOMAIN_FLUID, fluid, 0u32, room, false)
-    if received <= 0i64 { return 0u64 }
-    let delivered = world_fluid_fill(mut w, cat, dst, fluid, std.num.min(room, received), false)
-    if w.find(dst) is .Some(i) && w.nodes[i].kind == .Channel { w.nodes[i].ch_fresh += delivered }
+    // check and the matching write. A short extraction credits only whole mB
+    // and refunds any sub-mB remainder so no droplets are voided.
+    let room_mb = world_fluid_fill(mut w, cat, dst, fluid, offer_mb, true)
+    if room_mb <= 0i64 { return 0u64 }
+    let got_u = marrow.WorldWrite.port_extract(src.dim, src.x, src.y, src.z, face, marrow.PORT_DOMAIN_FLUID, fluid, 0u32, pb_mb_to_units(room_mb), false)
+    let got_mb = std.num.min(room_mb, pb_units_to_mb(got_u))
+    let delivered_mb = if got_mb > 0i64 { world_fluid_fill(mut w, cat, dst, fluid, got_mb, false) } else { 0i64 }
+    let used_u = pb_mb_to_units(delivered_mb)
+    if got_u > used_u {
+        let _ = marrow.WorldWrite.port_insert(src.dim, src.x, src.y, src.z, face, marrow.PORT_DOMAIN_FLUID, fluid, 0u32, got_u - used_u, false)
+    }
+    if delivered_mb <= 0i64 { return 0u64 }
+    if w.find(dst) is .Some(i) && w.nodes[i].kind == .Channel { w.nodes[i].ch_fresh += delivered_mb }
     fluid
 }
 
@@ -447,7 +481,7 @@ priv fn pour_from_port(
         if !to.present || (to.flags & marrow.PORT_FLAG_DYNAMIC) != 0u32 { return 0u64 }
         let moved = marrow.WorldWrite.port_transfer(
             src.dim, src.x, src.y, src.z, port.face, dst.dim, dst.x, dst.y, dst.z, to.face,
-            marrow.PORT_DOMAIN_FLUID, port.resource_hash, 0u32, FAUCET_MB_PER_TICK,
+            marrow.PORT_DOMAIN_FLUID, port.resource_hash, 0u32, pb_mb_to_units(FAUCET_MB_PER_TICK),
         )
         if moved > 0i64 { return port.resource_hash }
         return 0u64
@@ -463,7 +497,7 @@ priv fn pour_from_port(
     let i = 0u64
     while i < count.to_u64() && i < slots.len() {
         let entry = slots[i]
-        if entry.amount > 0i64 && entry.resource_hash != 0u64 && entry.meta_id == 0u32 && (entry.flags & marrow.PORT_FLAG_LOCKED) == 0u32 {
+        if entry.amount >= resource.FLUID_UNITS_PER_MB && entry.resource_hash != 0u64 && entry.meta_id == 0u32 && (entry.flags & marrow.PORT_FLAG_LOCKED) == 0u32 {
             let moved = pull_fluid(mut w, cat, src, dst, port.face, entry.resource_hash, entry.amount)
             if moved != 0u64 { return moved }
         }

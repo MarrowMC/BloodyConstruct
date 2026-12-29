@@ -1,6 +1,6 @@
 # Third-Party Notices and Asset Provenance
 
-`MarrowMC/bloodyconstruct` is an **unofficial Marrow port** of Tinkers' Construct.
+`MarrowMC/BloodyConstruct` is an **unofficial Marrow port** of Tinkers' Construct.
 It is not made by, endorsed by, or affiliated with SlimeKnights, Mojang, or Microsoft.
 All Blood source code (`.blood`) in this repository is written clean-room for standalone Marrow on Minecraft `26.4.1`.
 
