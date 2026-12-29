@@ -1,0 +1,142 @@
+namespace bloodyconstruct
+
+test "Impact XP rounds confirmed health loss once and uses the weapon's level price" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        marrow.Save.cfg_set("bloodyconstruct.damage_xp", "true")
+        on_init()
+        defer reset_live_state()
+        let cat = TcCatalog.build()
+        let ti = mining_equip(cat, "longsword", 0i32)
+        let .Some(lease) = hk_claim() else { assert false; return }
+        let live = std.Box.view_of_mut<TcLiveState>(mut lease.value)
+        live[0u64].cat.tools[ti.to_u64()].level_base_xp = .Fixed { xp: 3u32 }
+        marrow.state_release<std.Box<TcLiveState>>(move lease)
+        let initial = marrow.WorldRead.player_slot_get(1u32, 0u16)
+        // A full-health Manyullyn wielder adds Ambush. XP still follows
+        // the confirmed loss below, even when the attempted hit is larger.
+        assert hit_creature(sim, "minecraft:cow", marrow.COMBAT_FLAG_DIRECT) == 6.15f32
+        let rejected = melee_loss()
+        rejected.damage_type_hash = full_hash("minecraft:thorns")
+        on_living_damaged(rejected)
+        assert marrow.WorldRead.player_slot_get(1u32, 0u16) == initial
+        let _ = hit_creature(sim, "minecraft:cow", marrow.COMBAT_FLAG_DIRECT)
+        let loss = melee_loss()
+        loss.damage = 2.5f32
+        loss.post_mitigation = 4.0f32
+        loss.health_before = 2.5f32
+        on_living_damaged(loss)
+        on_living_damaged(loss)
+        let paid = read_tool_meta(cat, ti, marrow.WorldRead.player_slot_get(1u32, 0u16).aux_val.to_u32())
+        assert paid.xp == 0u32 && paid.level == 1u16 && paid.damage == 1i32
+        let _ = hit_creature(sim, "minecraft:cow", marrow.COMBAT_FLAG_DIRECT)
+        let graze = melee_loss()
+        graze.damage = 0.49f32
+        on_living_damaged(graze)
+        let worn = read_tool_meta(cat, ti, marrow.WorldRead.player_slot_get(1u32, 0u16).aux_val.to_u32())
+        assert worn.xp == 0u32 && worn.level == 1u16 && worn.damage == 2i32
+    }
+}
+
+test "Impact XP charges the fired bow on release and awards its draw time after a confirmed hit" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    let pos = marrow.Vec3d { x: 8.5, y: 64.0, z: 7.0 }
+    let target = marrow.sim_add_entity(sim, "minecraft:cow", 0i32, pos, 0.5f32, 1.8f32, 20.0f32)
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        marrow.Save.cfg_set("bloodyconstruct.damage_xp", "true")
+        on_init()
+        defer reset_live_state()
+        let cat = TcCatalog.build()
+        let ev = armed_use(sim, cat, "shortbow")
+        let .Some(ti) = cat.tool_by_hash.lookup(ev.item_hash) else { assert false; return }
+        let stock = launch_supply(cat, "arrow", 2i32)
+        assert marrow.WorldWrite.set_player_slot(1u32, 2u16, stack_to_sh(stock))
+        assert release_bow(sim, ev, 40u32)
+        let after = marrow.WorldRead.player_slot_get(1u32, 0u16)
+        let worn = read_tool_meta(cat, ti, after.aux_val.to_u32())
+        assert worn.damage == 1i32 && worn.xp == 0u32
+        let spec = std.sync.Shared.with_mutex<marrow.SimState, marrow.ProjectileSpawnSpec>(sim,
+            |mut host: marrow.SimState| -> marrow.ProjectileSpawnSpec {
+                assert host.entity_combat.projectiles.len() == 1u64
+                host.entity_combat.projectiles[0u64].spec
+            })
+        let probe = [0u8; 6]
+        assert marrow.WorldRead.component_read(spec.meta_id, component.component_key_hash(DRAW_XP), mut probe) == -1i64
+        assert marrow.WorldRead.component_read(after.aux_val.to_u32(), component.component_key_hash(DRAW_XP), mut probe) == -1i64
+        assert marrow.WorldRead.component_read(spec.weapon_meta_id, component.component_key_hash(DRAW_XP), mut probe) == 6i64
+        // Swap the bow into the offhand before the arrow reaches its target.
+        assert marrow.WorldWrite.set_player_slot(1u32, HK_OFFHAND_SLOT, after)
+        assert marrow.WorldWrite.set_player_slot(1u32, 0u16, marrow.stack_handle_empty())
+        let hit = shot_hit(spec, target, pos)
+        on_projectile_event(hit)
+        assert marrow.WorldRead.player_slot_get(1u32, HK_OFFHAND_SLOT) == after
+        let actual = shot_damage(hit)
+        actual.health_before = 20.0f32
+        on_living_damaged(actual)
+        on_living_damaged(actual)
+        let result = marrow.WorldRead.player_slot_get(1u32, HK_OFFHAND_SLOT)
+        let earned = read_tool_meta(cat, ti, result.aux_val.to_u32())
+        let ticks = bow_ticks("shortbow", compute_tool_stats(cat, ti, worn).draw_x100)
+        assert earned.xp == (ticks + 3u32) / 4u32 && earned.damage == 1i32
+        assert marrow.WorldRead.component_read(result.aux_val.to_u32(), component.component_key_hash(DRAW_XP), mut probe) == -1i64
+    }
+}
+
+test "Impact XP rejects slow, ambiguous, blocked and edited launchers" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    let pos = marrow.Vec3d { x: 8.5, y: 64.0, z: 7.0 }
+    let target = marrow.sim_add_entity(sim, "minecraft:cow", 0i32, pos, 0.5f32, 1.8f32, 20.0f32)
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        marrow.Save.cfg_set("bloodyconstruct.damage_xp", "true")
+        on_init()
+        defer reset_live_state()
+        let cat = TcCatalog.build()
+        let ev = armed_use(sim, cat, "crossbow")
+        let .Some(ti) = cat.tool_by_hash.lookup(ev.item_hash) else { assert false; return }
+        let original = marrow.WorldRead.player_slot_get(1u32, 0u16)
+        let spec = marrow.projectile_spawn_spec_default()
+        spec.owner_eid = marrow.player_entity(1u32).bits
+        spec.item_hash = tc_hash("bolt")
+        spec.entity_type_hash = tc_hash("bolt")
+        spec.weapon_hash = ev.item_hash
+        spec.vel.z = 0.4f64
+        assert record_draw(mut spec, ev.meta_id, 1u32, 25u32, false, 0u8)
+        let slow = shot_hit(spec, target, pos)
+        on_projectile_event(slow)
+        on_living_damaged(shot_damage(slow))
+        assert marrow.WorldRead.player_slot_get(1u32, 0u16) == original
+        spec.vel.z = 0.41f64
+        assert record_draw(mut spec, ev.meta_id, 1u32, 25u32, false, 0u8)
+        assert marrow.WorldWrite.set_player_slot(1u32, 8u16, original)
+        let twins = shot_hit(spec, target, pos)
+        on_projectile_event(twins)
+        on_living_damaged(shot_damage(twins))
+        assert marrow.WorldRead.player_slot_get(1u32, 0u16) == original
+        assert marrow.WorldRead.player_slot_get(1u32, 8u16) == original
+        assert marrow.WorldWrite.set_player_slot(1u32, 8u16, marrow.stack_handle_empty())
+        let blocked = shot_hit(spec, target, pos)
+        on_projectile_event(blocked)
+        let post = blocked
+        post.kind = marrow.PROJ_EV_POST_HURT
+        on_projectile_event(post)
+        on_living_damaged(shot_damage(blocked))
+        assert marrow.WorldRead.player_slot_get(1u32, 0u16) == original
+        let changed = read_tool_meta(cat, ti, ev.meta_id)
+        changed.custom_name = "Replacement"
+        let replacement = TcStack.new(ev.item_hash, intern_tool_meta(cat, ti, changed), 1u16, 1i32)
+        assert marrow.WorldWrite.set_player_slot(1u32, 0u16, stack_to_sh(replacement))
+        let other = shot_hit(spec, target, pos)
+        on_projectile_event(other)
+        on_living_damaged(shot_damage(other))
+        assert marrow.WorldRead.player_slot_get(1u32, 0u16) == stack_to_sh(replacement)
+    }
+}

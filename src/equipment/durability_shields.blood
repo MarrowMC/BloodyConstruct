@@ -1,0 +1,211 @@
+namespace bloodyconstruct
+
+/// Independent durability layers. Only charged equipment writes an extended record.
+@derive(Copy, Eq)
+pub struct ToolShields {
+    /// Bark shared by another tool.
+    pub bark: i32
+    /// Mined stone.
+    pub stone: i32
+    /// Absorbed cold damage.
+    pub frost: i32
+}
+
+@budget(max_heap_allocs: 0)
+priv fn empty_shields() -> ToolShields {
+    ToolShields { bark: 0i32, stone: 0i32, frost: 0i32 }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn valid_shields(s: ToolShields) -> bool {
+    s.bark >= 0i32 && s.bark <= 1_000_000i32 && s.stone >= 0i32 && s.stone <= 1_000_000i32
+        && s.frost >= 0i32 && s.frost <= 1_000_000i32
+}
+
+@budget(max_heap_allocs: 0)
+priv fn shield_limits(stone: i32, frost: i32, durability_x100: i64) -> ToolShields {
+    let unit = std.num.clamp(durability_x100, 0i64, 1_000_000i64)
+    ToolShields {
+        bark: unit.to_i32(),
+        stone: std.num.min(1_000_000i64, unit * stone.to_i64()).to_i32(),
+        frost: std.num.min(1_000_000i64, unit * frost.to_i64()).to_i32(),
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn fitted_shields(s: ToolShields, cap: ToolShields) -> ToolShields {
+    ToolShields {
+        bark: std.num.min(s.bark, cap.bark),
+        stone: std.num.min(s.stone, cap.stone),
+        frost: std.num.min(s.frost, cap.frost),
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn available_shields(s: ToolShields, cap: ToolShields) -> i32 {
+    let fitted = fitted_shields(s, cap)
+    fitted.bark + fitted.stone + fitted.frost
+}
+
+@budget(max_heap_allocs: 0)
+priv fn absorb_layers(mut s: ToolShields, cap: ToolShields, amount: i32, use_frost: bool) -> i32 {
+    if amount == 0i32 || s == empty_shields() { return 0i32 }
+    s = fitted_shields(s, cap)
+    let bark = std.num.min(s.bark, amount)
+    let stone = std.num.min(s.stone, amount - bark)
+    let frost = if use_frost { std.num.min(s.frost, amount - bark - stone) } else { 0i32 }
+    s.bark -= bark
+    s.stone -= stone
+    s.frost -= frost
+    bark + stone + frost
+}
+
+priv const BARK_RGB: u32 = 0xB9B3ACu32
+priv const STONE_RGB: u32 = 0xAAAAAAu32
+priv const FROST_RGB: u32 = 0xAAFFFFu32
+
+@budget(max_heap_allocs: 0)
+priv fn shield_bar(td: ToolData, stats: ToolStats) -> (i32, i32, u32) {
+    let cap = stats.shield_capacity
+    let active = fitted_shields(td.shields, cap)
+    if active.bark > 0i32 { return (active.bark, cap.bark, BARK_RGB) }
+    if active.stone > 0i32 { return (active.stone, cap.stone, STONE_RGB) }
+    if active.frost > 0i32 { return (active.frost, cap.frost, FROST_RGB) }
+    if td.overslime > 0i32 && stats.overslime_cap > 0i32 {
+        return (std.num.min(td.overslime, stats.overslime_cap), stats.overslime_cap, OVERSLIME_BAR_RGB)
+    }
+    (0i32, 0i32, 0u32)
+}
+
+priv fn shield_lines(mut out: Vec<(str, u32)>, s: ToolShields, cap: ToolShields) {
+    let active = fitted_shields(s, cap)
+    if active.bark > 0i32 { out.push(("Barkskin ${active.bark}/${cap.bark}", rgb_to_rgba(BARK_RGB))) }
+    if active.stone > 0i32 { out.push(("Stoneshield ${active.stone}/${cap.stone}", rgb_to_rgba(STONE_RGB))) }
+    if active.frost > 0i32 { out.push(("Frostshield ${active.frost}/${cap.frost}", rgb_to_rgba(FROST_RGB))) }
+}
+
+// The damage hook has already checked the source and the wearer's mode.
+// Only the part of the hit actually stored on equipment can be prevented.
+priv fn frost_absorb(mut st: TcLiveState, pid: u32, ci: marrow.CombatEventInfo, damage: f32)
+    -> f32 needs { marrow.WorldRead, marrow.WorldWrite } {
+    if st.save_blocked || ci.target_id != marrow.player_entity(pid).bits || damage <= 0.0f32
+        || !std.f32.is_finite(damage) { return damage }
+    let left = damage
+    for slot in [36u16, 37u16, 38u16, 39u16] {
+        let held = sh_to_stack(st.cat, marrow.WorldRead.player_slot_get(pid, slot))
+        if held.count != 1i32 || !current_hand(st, pid, slot, held) { continue }
+        let .Some(ti) = st.cat.tool_by_hash.lookup(held.item_hash) else { continue }
+        let td = read_tool_meta(st.cat, ti, held.meta_id)
+        if !active_armor_piece(st.cat, ti, td, slot) || tool_mod_level(st.cat, ti, td, st.cat.m_frostshield) == 0u8 { continue }
+        let room = compute_tool_stats(st.cat, ti, td).shield_capacity.frost - td.shields.frost
+        if room <= 0i32 { continue }
+        let cost = std.num.min(left, room.to_f32())
+        let points = cost.to_i32() + (if cost > cost.to_i32().to_f32() { 1i32 } else { 0i32 })
+        td.shields.frost += points
+        let meta = intern_tool_meta(st.cat, ti, td)
+        if commit_tool_edit(mut st, pid, slot, held, meta) {
+            if cost >= left { return 0.0f32 }
+            left -= cost
+        }
+    }
+    left
+}
+
+priv fn stone_payment(loot: [marrow.LootStack], item: u64, rank: u8, room: i32, mut rng: u64) -> u32 {
+    let count = plain_drop_count(loot, item)
+    let limit = ((room + 2i32) / 3i32).to_u32()
+    if rank >= 5u8 { return std.num.min(count, limit) }
+    let used = 0u32
+    while count > 0u32 && used < limit {
+        count -= 1u32
+        if rng_next(mut rng) % 5u64 < rank.to_u64() { used += 1u32 }
+    }
+    used
+}
+
+priv fn gather_stone(mut st: TcLiveState, pid: u32, slot: u16, mut held: TcStack, ti: u16, mut td: ToolData,
+    rank: u8, mut loot: [marrow.LootStack]) needs { marrow.WorldRead, marrow.WorldWrite, marrow.Data } {
+    let cap = compute_tool_stats(st.cat, ti, td).shield_capacity.stone
+    let i = 0u64
+    while i < loot.len() && td.shields.stone < cap {
+        let item = loot[i].item_hash
+        let first = i
+        i += 1u64
+        if item == 0u64 || !marrow.Data.tag_has(tc_hash("stoneshields"), resource.key_from_bits(item)) { continue }
+        let j = 0u64
+        while j < first && loot[j].item_hash != item { j += 1u64 }
+        if j < first { continue }
+        let rng = st.world.rng
+        let cost = stone_payment(loot, item, rank, cap - td.shields.stone, mut rng)
+        if cost == 0u32 { st.world.rng = rng; continue }
+        let before = td.shields.stone
+        td.shields.stone = std.num.min(cap, before + cost.to_i32() * 3i32)
+        let meta = intern_tool_meta(st.cat, ti, td)
+        if !pay_with_drops(mut st, pid, slot, mut held, meta, item, cost, mut loot) {
+            td.shields.stone = before
+            return
+        }
+        td.source_meta = meta
+        st.world.rng = rng
+    }
+}
+
+// A second slot participates in the original action. Keep its previous stack
+// until the item payment and any host operation both succeed.
+@derive(Copy)
+priv struct BarkGift {
+    slot: u16
+    before: TcStack
+}
+
+priv fn restore_bark(mut st: TcLiveState, pid: u32, gift: Option<BarkGift>) needs { marrow.WorldWrite } {
+    if gift is .Some(g) && !try_write_slot(mut st, pid, g.slot, g.before) {
+        msg_player(pid, "Could not restore Barkskin. Check your equipment.", true)
+    }
+}
+
+priv fn reserve_bark(mut st: TcLiveState, pid: u32, slot: u16, ti: u16, mut td: ToolData,
+    amount: i32, mut rng: u64) -> Option<BarkGift> needs { marrow.WorldRead, marrow.WorldWrite } {
+    if amount <= 0i32 || td.broken || st.save_blocked { return .None }
+    let rank = tool_mod_level(st.cat, ti, td, st.cat.m_deciduous)
+    if rank == 0u8 { return .None }
+    if pending_slot(st, pid, slot) is .Some(paid) && paid.meta_id != td.source_meta { return .None }
+    let donor = compute_tool_stats(st.cat, ti, td)
+    if donor.unbreakable || td.damage >= donor.max_dur { return .None }
+    let worn = slot >= 36u16 && slot <= 39u16
+    // Draw without replacement so we only decode peers until one can accept
+    // the charge. No scan of the backpack or other players is needed.
+    let slots = [0u16, 1u16, 2u16, 3u16, 4u16, 5u16, 6u16, 7u16, 8u16, HK_OFFHAND_SLOT]
+    let left = slots.len()
+    if worn {
+        left = 4u64
+        for i in [0u64, 1u64, 2u64, 3u64] { slots[i] = 36u16 + i.to_u16() }
+    }
+    let seed = rng
+    while left > 0u64 {
+        let i = rng_next(mut seed) % left
+        let peer = slots[i]
+        left -= 1u64
+        slots[i] = slots[left]
+        if peer == slot { continue }
+        let stack = sh_to_stack(st.cat, marrow.WorldRead.player_slot_get(pid, peer))
+        if stack.count != 1i32 || !current_hand(st, pid, peer, stack) { continue }
+        let .Some(index) = st.cat.tool_by_hash.lookup(stack.item_hash) else { continue }
+        if (st.cat.tools[index.to_u64()].flags & 64u32) != 0u32 { continue }
+        let other = read_tool_meta(st.cat, index, stack.meta_id)
+        if other.broken || other.unreadable || tool_has_missing_ids(other)
+            || worn && !active_armor_piece(st.cat, index, other, peer) { continue }
+        let stats = compute_tool_stats(st.cat, index, other)
+        let room = stats.shield_capacity.bark - other.shields.bark
+        if stats.unbreakable || room <= 0i32 { continue }
+        let grant = amount.to_i64() * (1i64 + rank.to_i64())
+        other.shields.bark += std.num.min(room.to_i64(), grant).to_i32()
+        let mid = intern_tool_meta(st.cat, index, other)
+        if !commit_tool_edit(mut st, pid, peer, stack, mid) { return .None }
+        rng = seed
+        // The extra debit is direct. It cannot consume a shield or recursively share.
+        let _ = direct_wear(mut td, amount, donor.max_dur)
+        return .Some(BarkGift { slot: peer, before: stack })
+    }
+    .None
+}

@@ -1,0 +1,207 @@
+namespace bloodyconstruct
+
+test "Helmet storage requires a helmet and charges one upgrade for every three display or map cells" {
+    let cat = TcCatalog.build()
+    let cfg = TcConfig.defaults()
+    let helmet = tc_hash("plate_helmet")
+    let .Some(head) = cat.tool_by_hash.lookup(helmet) else { assert false; return }
+    let .Some(legs) = cat.tool_by_hash.lookup(tc_hash("plate_leggings")) else { assert false; return }
+    let plain = ToolData.default_for(cat, head)
+    let blank = [IDX_NONE_U16; 6]
+    let input = [TcStack.empty(); 6]
+    input[0u64] = TcStack.new(helmet, 1u32, 1u16, 1i32)
+    for frame in ["gold_item_frame", "reversed_gold_item_frame", "diamond_item_frame", "manyullyn_item_frame", "netherite_item_frame"] {
+        input[1u64] = TcStack.new(tc_hash(frame), 0u32, 64u16, 1i32)
+        let quote = eval_tinker_station(cat, cfg, false, input, plain, blank, blank, "")
+        assert quote.ok && quote.tool_data.used_upg == 1i16 && gear_storage(cat, head, quote.tool_data).main == 3u64
+    }
+    input[1u64] = TcStack.new(tc_hash("clear_item_frame"), 0u32, 64u16, 1i32)
+    assert !eval_tinker_station(cat, cfg, false, input, plain, blank, blank, "").ok
+    input[1u64] = TcStack.new(full_hash("minecraft:compass"), 0u32, 64u16, 1i32)
+    input[3u64] = TcStack.new(full_hash("minecraft:paper"), 0u32, 64u16, 1i32)
+    for slime in ["minecraft:slime_ball", "bconstruct:ichor_slime_ball", "bconstruct:sky_slime_ball", "bconstruct:ender_slime_ball"] {
+        input[2u64] = TcStack.new(full_hash(slime), 0u32, 64u16, 1i32)
+        let quote = eval_tinker_station(cat, cfg, false, input, plain, blank, blank, "")
+        assert quote.ok && quote.tool_data.used_upg == 1i16 && gear_storage(cat, head, quote.tool_data).reserve == 3u64
+    }
+    let wrong = ToolData.default_for(cat, legs)
+    input[0u64] = TcStack.new(tc_hash("plate_leggings"), 1u32, 1u16, 1i32)
+    assert !eval_tinker_station(cat, cfg, false, input, wrong, blank, blank, "").ok
+    for id in ["minimap", "item_frame"] {
+        let mi = find_mod_or_none(cat.mod_by_hash, id)
+        assert crystal_cost(cat, cfg.progression, legs, wrong, mi).is_none()
+        assert crystal_cost(cat, cfg.progression, head, plain, mi).is_some()
+    }
+}
+
+priv fn filled_map_fixture(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, meta: u32) {
+    empty_gear_inventory(sim, meta)
+    bag_fixture(sim, full_hash("minecraft:filled_map"), meta, 64u32, 0u32)
+    marrow.sim_set_component_bytes(sim, meta, full_hash("minecraft:map_id"), [meta.to_u8()])
+}
+
+test "Helmet storage keeps display items and maps in their own cells through rank changes and withdrawal" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        on_init()
+        defer reset_live_state()
+        let cat = TcCatalog.build()
+        let helm = tc_hash("travelers_helmet")
+        let .Some(ti) = cat.tool_by_hash.lookup(helm) else { assert false; return }
+        let frames = find_mod_or_none(cat.mod_by_hash, "item_frame")
+        let maps = find_mod_or_none(cat.mod_by_hash, "minimap")
+        let td = ToolData.default_for(cat, ti)
+        assert tool_add_mod(mut td, frames, 1u8) && tool_add_mod(mut td, maps, 1u8)
+        let meta = intern_tool_meta(cat, ti, td)
+        empty_gear_inventory(sim, meta)
+        let clock = full_hash("minecraft:clock")
+        let map = full_hash("minecraft:filled_map")
+        bag_fixture(sim, clock, 0u32, 64u32, 0u32)
+        bag_fixture(sim, map, 0u32, 64u32, 0u32)
+        assert bag_action(sim, gear_click(helm, meta, clock, 2u32)).is_none()
+        assert bag_action(sim, gear_click(helm, meta, map, 1u32)).is_none()
+        let request = gear_click(helm, meta, map, 1u32)
+        for id in [73u32, 74u32, 75u32] {
+            filled_map_fixture(sim, id)
+            request.other_meta_id = id
+            request.self_meta_id = meta
+            let .Some(result) = bag_action(sim, request) else { assert false; return }
+            meta = result.self_meta_id
+        }
+        request.self_meta_id = meta
+        assert bag_action(sim, request).is_none()
+        let .Some(with_clock) = bag_action(sim, gear_click(helm, meta, clock, 1u32)) else { assert false; return }
+        let full = read_tool_meta(cat, ti, with_clock.self_meta_id)
+        let rows = [marrow.container_slot_empty(); 30]
+        let layout = gear_storage(cat, ti, full)
+        assert storage_read(full.source_meta, layout, mut rows) == .Some(4u64)
+        assert rows[0u64].slot == 0u16 && rows[0u64].item_hash == clock
+        assert rows[1u64].slot.to_u64() == reserve_start(layout) && rows[1u64].meta_id == 73u32
+        assert !detach_modifier(cat, ti, mut full, maps, true)
+        assert !detach_modifier(cat, ti, mut full, frames, true)
+        assert tool_add_mod(mut full, frames, 1u8)
+        assert storage_read(full.source_meta, gear_storage(cat, ti, full), mut rows) == .Some(4u64)
+        assert detach_modifier(cat, ti, mut full, frames, false)
+        let .Some(taken) = bag_action(sim, gear_click(helm, full.source_meta, 0u64, 0u32)) else { assert false; return }
+        assert taken.other_item_hash == map && taken.other_meta_id == 75u32 && taken.other_count == 1u32
+    }
+}
+
+test "Helmet storage cycles maps through the offhand without displacing equipment or toggling Night Vision" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    provide { marrow.SimHost(sim) } {
+        let state = TcLiveState.new_boxed()
+        let st = std.Box.view_of_mut<TcLiveState>(mut state)
+        st[0u64].save_blocked = false
+        let helm = tc_hash("plate_helmet")
+        let .Some(ti) = st[0u64].cat.tool_by_hash.lookup(helm) else { assert false; return }
+        let td = ToolData.default_for(st[0u64].cat, ti)
+        for id in ["item_frame", "minimap", "night_vision"] {
+            assert tool_add_mod(mut td, find_mod_or_none(st[0u64].cat.mod_by_hash, id), 1u8)
+        }
+        let display = marrow.container_slot_empty()
+        display.item_hash = full_hash("minecraft:clock")
+        display.count = 1u32
+        let first = display
+        first.item_hash = full_hash("minecraft:filled_map")
+        first.slot = reserve_start(gear_storage(st[0u64].cat, ti, td)).to_u16()
+        first.meta_id = 73u32
+        let next = first
+        next.slot += 1u16
+        next.meta_id = 74u32
+        filled_map_fixture(sim, first.meta_id)
+        filled_map_fixture(sim, next.meta_id)
+        let mid = marrow.WorldWrite.component_set_container(intern_tool_meta(st[0u64].cat, ti, td), [display, first, next])
+        let head = stack_to_sh(TcStack.new(helm, mid, 1u16, 1i32))
+        assert marrow.WorldWrite.set_player_slot(1u32, 39u16, head)
+        let .Some(v) = marrow.WorldRead.player_vitals(1u32) else { assert false; return }
+        v.flags = marrow.PLAYER_FLAG_SNEAKING
+        marrow.sim_set_player_vitals(sim, 1u32, .Some(v))
+        let shield = stack_to_sh(TcStack.new(full_hash("minecraft:shield"), 0u32, 1u16, 1i32))
+        assert marrow.WorldWrite.set_player_slot(1u32, HK_OFFHAND_SLOT, shield)
+        interact_helmet(mut st[0u64], 1u32)
+        assert marrow.WorldRead.player_slot_get(1u32, HK_OFFHAND_SLOT) == shield
+        assert marrow.WorldWrite.set_player_slot(1u32, HK_OFFHAND_SLOT, marrow.stack_handle_empty())
+        for fail in [0u16, 1u16] {
+            marrow.sim_set_faults(sim, marrow.SimFaultConfig.fail_after(marrow.SIM_FAULT_SET_PLAYER_SLOT, fail, 1u16))
+            interact_helmet(mut st[0u64], 1u32)
+            assert marrow.WorldRead.player_slot_get(1u32, 39u16) == head
+            assert marrow.WorldRead.player_slot_get(1u32, HK_OFFHAND_SLOT).amount == 0i64
+            assert marrow.sim_dropped_items_ex(sim).is_empty()
+        }
+        for meta in [73u64, 0u64, 74u64, 0u64] {
+            interact_helmet(mut st[0u64], 1u32)
+            let hand = marrow.WorldRead.player_slot_get(1u32, HK_OFFHAND_SLOT)
+            assert hand.aux_val == meta
+            if meta != 0u64 { assert hand.key.bits == first.item_hash && hand.amount == 1i64 }
+            else { assert hand.amount == 0i64 }
+        }
+        let after = marrow.WorldRead.player_slot_get(1u32, 39u16).aux_val.to_u32()
+        let rows = [marrow.container_slot_empty(); 30]
+        assert storage_read(after, gear_storage(st[0u64].cat, ti, td), mut rows) == .Some(3u64)
+        assert rows[0u64].item_hash == display.item_hash && rows[1u64].meta_id == 73u32 && rows[2u64].meta_id == 74u32
+        assert read_tool_meta(st[0u64].cat, ti, after).disabled_mask == 0u32
+    }
+}
+
+test "Helmet storage draws only active frame items and drops stale handles on replacement" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    provide { marrow.SimHost(sim) } {
+        let state = TcLiveState.new_boxed()
+        let st = std.Box.view_of_mut<TcLiveState>(mut state)
+        st[0u64].local_pid = 1u32
+        let helm = tc_hash("plate_helmet")
+        let .Some(ti) = st[0u64].cat.tool_by_hash.lookup(helm) else { assert false; return }
+        let td = ToolData.default_for(st[0u64].cat, ti)
+        for id in ["item_frame", "minimap", "zoom"] {
+            assert tool_add_mod(mut td, find_mod_or_none(st[0u64].cat.mod_by_hash, id), 1u8)
+        }
+        let clock = marrow.container_slot_empty()
+        clock.item_hash = full_hash("minecraft:clock")
+        clock.count = 1u32
+        let compass = clock
+        compass.item_hash = full_hash("minecraft:compass")
+        compass.slot = 2u16
+        compass.meta_id = 51u32
+        let map = clock
+        map.item_hash = full_hash("minecraft:filled_map")
+        map.slot = reserve_start(gear_storage(st[0u64].cat, ti, td)).to_u16()
+        map.meta_id = 73u32
+        filled_map_fixture(sim, map.meta_id)
+        let cells = [clock, compass, map]
+        let mid = marrow.WorldWrite.component_set_container(intern_tool_meta(st[0u64].cat, ti, td), cells)
+        assert marrow.WorldWrite.set_player_slot(1u32, 39u16, stack_to_sh(TcStack.new(helm, mid, 1u16, 1i32)))
+        let idle = marrow.player_use_state_empty()
+        assert sight_frame(mut st[0u64], idle, true, false).0 == 0.1f32
+        draw_equipment_hud(st[0u64])
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut host: marrow.SimState| {
+            assert host.item_draws.len() == 2u64
+            assert host.item_draws[0u64].stack.key == clock.item_hash
+            assert host.item_draws[1u64].stack.nbt_hash == 51u64
+            assert host.item_draws[0u64].bounds.x + 16.0f32 <= host.item_draws[1u64].bounds.x
+            host.item_draws.clear()
+        })
+        let .Some(v) = marrow.WorldRead.player_vitals(1u32) else { assert false; return }
+        v.flags = marrow.PLAYER_FLAG_SNEAKING
+        marrow.sim_set_player_vitals(sim, 1u32, .Some(v))
+        assert sight_frame(mut st[0u64], idle, true, false).0 == 1.0f32
+        td.disabled_mask = 1u32
+        let off = marrow.WorldWrite.component_set_container(intern_tool_meta(st[0u64].cat, ti, td), cells)
+        assert marrow.WorldWrite.set_player_slot(1u32, 39u16, stack_to_sh(TcStack.new(helm, off, 1u16, 1i32)))
+        draw_equipment_hud(st[0u64])
+        update_sights(mut st[0u64])
+        draw_equipment_hud(st[0u64])
+        assert marrow.WorldWrite.set_player_slot(1u32, 39u16, marrow.stack_handle_empty())
+        update_sights(mut st[0u64])
+        draw_equipment_hud(st[0u64])
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut host: marrow.SimState| {
+            assert host.item_draws.is_empty()
+        })
+    }
+}

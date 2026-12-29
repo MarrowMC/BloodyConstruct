@@ -1,0 +1,135 @@
+namespace bloodyconstruct
+
+test "Historical molds retain the model and repay the brass after use and reload" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    provide { marrow.SimHost(sim) } {
+        let cat = TcCatalog.build()
+        let cfg = TcConfig.defaults()
+        let brass = tc_hash("molten_duralumin")
+        let iron = tc_hash("molten_iron")
+        let model = TcStack.new(full_hash("minecraft:iron_ingot"), 0u32, 64u16, 1i32)
+        let w = TcWorld.new()
+        let at = BlockCoord.new(0i32, 2i32, 64i32, 3i32)
+        let table = w.put(TcNode.new(at, tc_hash("seared_table"), .CastingTable, 2u8, 0i64, false, false))
+        w.nodes[table].items[0u64] = model
+        assert world_fluid_fill(mut w, cat, at, brass, 200i64, true) == MB_INGOT
+        assert w.nodes[table].cast.kind == 0u8
+        assert world_fluid_fill(mut w, cat, at, brass, 200i64, false) == MB_INGOT
+        let job = w.nodes[table].cast
+        assert job.cool_total == 50i32 && !job.switch_slots && !job.consume_cast
+        w.nodes[table].cast.cool_ticks = 49i32
+        w.components.bytes = TC_SAVE_MAX_BYTES
+        let rejected = tick_smeltery_world(mut w, cat, cfg, 1u64)
+        complete_casts(mut w, cat, mut rejected)
+        assert w.nodes[table].items[0u64] == model && w.nodes[table].items[1u64].is_empty()
+        assert w.nodes[table].tank.total_mb() == MB_INGOT
+        w.components.bytes = 0u64
+        let retry = tick_smeltery_world(mut w, cat, cfg, 2u64)
+        complete_casts(mut w, cat, mut retry)
+        let cast = w.nodes[table].items[1u64]
+        assert cast.item_hash == tc_hash("ingot_cast") && cast.meta_id != 0u32 && cast.count == 1i32
+        assert w.nodes[table].items[0u64] == model && w.nodes[table].tank.total_mb() == 0i64
+        assert checked_item_fluid(cat, cast.meta_id) == .Some(FluidStack.empty())
+        w.nodes[table].items[0u64] = cast
+        w.nodes[table].items[1u64] = TcStack.empty()
+        assert world_fluid_fill(mut w, cat, at, iron, 200i64, false) == MB_INGOT
+        w.nodes[table].cast.cool_ticks = 59i32
+        let _ = tick_smeltery_world(mut w, cat, cfg, 3u64)
+        assert w.nodes[table].items[0u64] == cast && w.nodes[table].items[1u64] == model
+
+        let melter = w.put(TcNode.new(at.step(3u8), tc_hash("seared_melter"), .Melter, 2u8, 1000i64, false, false))
+        w.nodes[table].items[0u64] = TcStack.empty()
+        w.nodes[melter].items[0u64] = cast
+        let metas = Vec.new<(u32, Vec<u8>)>()
+        let .Some(raw) = export_component(cast.meta_id, 0u64, 0u64) else { assert false; return }
+        metas.push((cast.meta_id, move raw))
+        let saved = encode_world_save(w, metas)
+        let .Some(restored) = decode_world_save(saved.view_of()) else { assert false; return }
+        assert restore_inventory(cat, mut restored)
+        rebind_metallurgy(mut restored.world, cat)
+        let .Some(repaid) = melt_recipe(restored.world.nodes[melter], cat, 0u64) else { assert false; return }
+        assert repaid.fluid_hash == brass && repaid.amount == MB_INGOT && repaid.temp_c == 625i32
+        assert prepare_melting_inputs(mut restored.world, cat) == 0u64
+        let _ = cat.fluid_by_hash.remove(brass)
+        rebind_metallurgy(mut restored.world, cat)
+        assert melt_recipe(restored.world.nodes[melter], cat, 0u64).is_none()
+        assert restored.world.nodes[melter].items[0u64].count == 1i32
+    }
+}
+
+test "Historical molds follow pack prices without repricing completed or partial pours" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    marrow.sim_push_data_resource(sim, marrow.DATA_DOMAIN_SERVER, "arc:bloodyconstruct/metallurgy/iron.json",
+        "{\"type\":\"cast_metal\",\"id\":\"bconstruct:molten_iron\",\"amount\":180,\"cooling\":34,\"consume_pattern\":true}")
+    marrow.sim_push_data_resource(sim, marrow.DATA_DOMAIN_SERVER, "arc:bloodyconstruct/metallurgy/gold.json",
+        "{\"type\":\"cast_metal\",\"id\":\"bconstruct:molten_gold\",\"amount\":0}")
+    provide { marrow.SimHost(sim) } {
+        let .Ok(cat) = load_material_catalog() else { assert false; return }
+        let gold = tc_hash("molten_gold")
+        let iron = tc_hash("molten_iron")
+        let arrow = TcStack.new(full_hash("minecraft:arrow"), 0u32, 64u16, 1i32)
+        assert match_casting_job(cat, false, false, arrow, IDX_NONE_U16, gold).kind == 0u8
+        let arrow_job = match_casting_job(cat, false, false, arrow, IDX_NONE_U16, iron)
+        assert arrow_job.result_hash == tc_hash("arrow_cast") && arrow_job.consume_cast && !arrow_job.switch_slots
+        let model = TcStack.new(full_hash("minecraft:iron_ingot"), 0u32, 64u16, 1i32)
+        let w = TcWorld.new()
+        let at = BlockCoord.new(0i32, 2i32, 64i32, 3i32)
+        let table = w.put(TcNode.new(at, tc_hash("seared_table"), .CastingTable, 2u8, 0i64, false, false))
+        w.nodes[table].items[0u64] = model
+        assert world_fluid_fill(mut w, cat, at, gold, 500i64, true) == 0i64
+        assert world_fluid_fill(mut w, cat, at, iron, 75i64, false) == 75i64
+        let job = w.nodes[table].cast
+        assert job.target_mb == 180i64 && job.cool_total == 34i32 && job.switch_slots && job.consume_cast
+        let .Some(price) = cat.metallurgy.cast_metals.lookup(iron) else { assert false; return }
+        let other = CastMetal { amount: 10i64, cooling: 5i32, consume_pattern: true }
+        cat.metallurgy.cast_metals.insert(iron, other)
+        assert world_fluid_fill(mut w, cat, at, iron, 105i64, false) == 0i64
+        assert world_fluid_drain(mut w, at, iron, 75i64, true) == FluidStack.new(iron, 75i64)
+        cat.metallurgy.cast_metals.insert(iron, price)
+        assert world_fluid_fill(mut w, cat, at, iron, 105i64, false) == 105i64
+        w.nodes[table].cast.cool_ticks = 33i32
+        let _ = cat.metallurgy.cast_metals.remove(iron)
+        let _ = tick_smeltery_world(mut w, cat, TcConfig.defaults(), 1u64)
+        assert w.nodes[table].items[0u64] == model && w.nodes[table].tank.total_mb() == 180i64
+        cat.metallurgy.cast_metals.insert(iron, price)
+        let ev = tick_smeltery_world(mut w, cat, TcConfig.defaults(), 2u64)
+        complete_casts(mut w, cat, mut ev)
+        let mold = w.nodes[table].items[0u64]
+        assert mold.item_hash == tc_hash("ingot_cast") && mold.meta_id != 0u32
+        assert w.nodes[table].items[1u64].is_empty() && w.nodes[table].tank.total_mb() == 0i64
+        assert world_fluid_fill(mut w, cat, at, gold, 500i64, true) == MB_INGOT
+        cat.metallurgy.cast_metals.insert(iron, other)
+        let melter = w.put(TcNode.new(at.step(3u8), tc_hash("seared_melter"), .Melter, 2u8, 1000i64, false, false))
+        w.nodes[melter].items[0u64] = mold
+        w.nodes[melter].items[1u64] = TcStack.new(tc_hash("pick_head_cast"), mold.meta_id, 64u16, 1i32)
+        rebind_metallurgy(mut w, cat)
+        let .Some(repaid) = melt_recipe(w.nodes[melter], cat, 0u64) else { assert false; return }
+        assert repaid.fluid_hash == iron && repaid.amount == 180i64
+        assert melt_recipe(w.nodes[melter], cat, 1u64).is_none()
+    }
+}
+
+test "Historical molds price only reusable patterns and cannot be copied as templates" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    marrow.sim_set_registry_ids(sim, full_hash("minecraft:item"), ["minecraft:diamond"])
+    marrow.sim_add_named_tag(sim, marrow.TAG_KIND_ITEM, "c:gems", [full_hash("minecraft:diamond")])
+    marrow.sim_add_named_tag(sim, marrow.TAG_KIND_ITEM, "minecraft:trim_templates", [tc_hash("ingot_cast")])
+    provide { marrow.SimHost(sim) } {
+        let .Ok(cat) = load_material_catalog() else { assert false; return }
+        let gold = tc_hash("molten_gold")
+        let brass = tc_hash("molten_duralumin")
+        let gem = TcStack.new(full_hash("minecraft:diamond"), 0u32, 64u16, 1i32)
+        let original = match_casting_job(cat, false, false, gem, IDX_NONE_U16, gold)
+        assert original.target_mb == MB_INGOT && original.consume_cast && original.switch_slots
+        let copy = match_casting_job(cat, false, false, gem, IDX_NONE_U16, brass)
+        assert copy.result_hash == tc_hash("gem_cast") && copy.cool_total == 80i32 && !copy.consume_cast
+        assert match_casting_job(cat, true, false, gem, IDX_NONE_U16, brass).kind == 0u8
+        let mold = TcStack.new(tc_hash("ingot_cast"), 0u32, 64u16, 1i32)
+        assert match_casting_job(cat, false, false, mold, IDX_NONE_U16, tc_hash("molten_diamond")).kind == 0u8
+        let stack = TcStack.new(gem.item_hash, 0u32, 64u16, 2i32)
+        assert match_casting_job(cat, false, false, stack, IDX_NONE_U16, brass).kind == 0u8
+    }
+}

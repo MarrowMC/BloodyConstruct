@@ -1,0 +1,195 @@
+namespace bloodyconstruct
+
+priv const GUIDE_STEPS: u8 = 11u8
+
+@derive(Copy)
+priv struct LessonCut {
+    pattern: u64
+    item: u64
+    job: PartBuilderEval
+}
+
+// A stored stencil, a matching cast and a pack's blank all quote the same
+// cut. Show a concrete pattern first when the current world offers one.
+@budget(max_heap_allocs: 0)
+priv fn lesson_cut(cat: TcCatalog, pi: u16, mi: u16) -> Option<LessonCut> {
+    let part = cat.parts[pi.to_u64()].item_hash
+    let shape = builder_shape(cat, part)?.to_u64()
+    let pattern = if cat.guide_pattern.is_empty() { cat.part_builder[shape].cast_hash } else { full_hash(cat.guide_pattern) }
+    let keep = pattern == 0u64 || cat.reusable_patterns.contains(pattern)
+    let planks = full_hash("minecraft:oak_planks")
+    let other: Option<LessonCut> = .None
+    for stock in cat.mat_items {
+        if stock.mat_idx != mi { continue }
+        if other is .Some(found) && stock.item_hash != planks && stock.item_hash >= found.item { continue }
+        let limit = cat.max_stack_of(stock.item_hash)
+        let stack = TcStack.new(stock.item_hash, 0u32, limit, limit.to_i32())
+        let job = builder_payment(cat, .Cut { index: shape }, stack, keep)
+        if job.ok && job.output.detail is .Part { material, .. } && material == mi {
+            other = .Some(LessonCut { pattern, item: stock.item_hash, job })
+            if stock.item_hash == planks { break }
+        }
+    }
+    other
+}
+
+priv fn lesson_pattern(cat: TcCatalog, cut: LessonCut) -> str {
+    if cut.pattern == 0u64 { return "Use a matching stencil." }
+    let name = if cut.pattern == tc_hash("pattern") { "blank pattern" }
+        else if !cat.guide_pattern.is_empty() { cat.guide_pattern.clone() }
+        else { cat.item_name_by_hash.get_cloned(cut.pattern) ?? cat.item_id_of(cut.pattern) }
+    if cut.job.cons_pattern == 0i32 { "Keep the ${name}." }
+    else { "Spend one ${name} or use a matching stencil." }
+}
+
+// Casting previews go through the same mold priority, fluid binding and
+// quantity calculation as a pour. A model part carries a nonzero marker
+// because the matcher checks for a component but never reads or interns it.
+@budget(max_heap_allocs: 0)
+priv fn lesson_pour(cat: TcCatalog, pi: u16, mi: u16) -> Option<(CastJob, u64, u16)> {
+    let part = cat.parts[pi.to_u64()].item_hash
+    for mf in cat.mat_fluids {
+        if mf.output_mat != mi || mf.input_mat == mi || !active_mat_fluid(cat, mf) { continue }
+        let key = part_key(cat, mi, mf.output_variant)
+        if mf.input_mat != IDX_NONE_U16 {
+            let model = TcStack.new(part, 1u32, cat.max_stack_of(part), 1i32)
+            let job = match_casting_job(cat, false, false, model, mf.input_mat, mf.fluid_hash, mf.input_variant)
+            if job.kind == 3u8 && job.result_key == key && job.result_hash == part {
+                return .Some((job, part, mf.input_mat))
+            }
+        } else {
+            for mold in cat.mat_cast {
+                if mold.result_hash != part || mold.is_basin { continue }
+                let cast = TcStack.new(mold.cast_hash, 0u32, cat.max_stack_of(mold.cast_hash), 1i32)
+                let job = match_casting_job(cat, false, false, cast, IDX_NONE_U16, mf.fluid_hash)
+                if job.kind == 2u8 && job.result_key == key && job.result_hash == part {
+                    return .Some((job, mold.cast_hash, IDX_NONE_U16))
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn lesson_part(cat: TcCatalog, pi: u16, mi: u16) -> str {
+    let part = cat.parts[pi.to_u64()]
+    let material = cat.materials[mi.to_u64()].name
+    if part.item_hash == tc_hash("bolt_core") {
+        return "Place a compatible arrow shaft on the Casting Table. Pour the ${material} head over it. Keep the shaft in the finished core."
+    }
+    if lesson_cut(cat, pi, mi) is .Some(cut) {
+        let item = cut.item
+        let count = cut.job.cons_mat
+        let name = if item == full_hash("minecraft:oak_planks") { "Oak Planks" }
+            else { cat.item_name_by_hash.get_cloned(item) ?? cat.item_id_of(item) }
+        let price = if name.is_empty() { "${guide_units(part.cost.to_u32())} of ${material}" } else { "${count} x ${name}" }
+        let batch = if cut.job.output.count > 1i32 { " Makes ${cut.job.output.count}." } else { "" }
+        let change = cut.job.leftover
+        let returned = if change.count > 0i32 { " Returns ${change.count} x ${cat.item_id_of(change.item_hash)}." } else { "" }
+        return "Select ${part.name} in the Part Builder. Add ${price}. ${lesson_pattern(cat, cut)}${batch}${returned}"
+    }
+    if lesson_pour(cat, pi, mi) is .Some((job, item, base)) {
+        let model = if base == IDX_NONE_U16 { cat.item_name_by_hash.get_cloned(item) ?? cat.item_id_of(item) }
+            else {
+                let source = resolve_part_material(cat, job.base_key, 0u8)
+                "${part_material_name(cat, base, source.variant)} ${part.name}"
+            }
+        let after = if job.consume_cast { "The input becomes part of the result." } else { "Keep the cast." }
+        return "Put ${model} on the Casting Table. Pour ${job.target_mb} mB of ${cat.fluid_name(job.fluid_hash)}. ${after}"
+    }
+    "Bring a finished ${material} ${part.name}. Check this pack's part recipes or the stock in your workshop."
+}
+
+priv fn add_instruction(mut lesson: echo.Lesson, id: str, visual: str, move caption: str) {
+    lesson.frames.push(echo.Frame { id: id.clone(), visual: visual.clone(), duration_ms: 8000u32 })
+    lesson.editions[0u64].captions.insert(id.clone(), move caption)
+}
+
+priv fn assembly_lesson(cat: TcCatalog, ti: u16, mats: [u16; 5], plan: echo.Plan, move offers: echo.Snapshot) -> Result<echo.Reader, str> {
+    let tool = cat.tools[ti.to_u64()]
+    let station = if (tool.flags & 1u32) != 0u32 { "Tinker's Anvil" } else { "Tinker Station" }
+    let intro = "Assemble ${tool.name} at the ${station}."
+    let lesson = echo.Lesson {
+        anchor: plan.anchor.clone(), frames: Vec.new<echo.Frame>(),
+        editions: [echo.Edition {
+            locale: "en_us", title: tool.name.clone(), summary: intro.clone(),
+            keywords: Vec.new<str>(), captions: Map.new<str, str>(),
+        }],
+    }
+    let i = 0u64
+    while i < tool.part_count.to_u64() {
+        let pi = tool.parts[i]
+        let id = cat.item_id_of(cat.parts[pi.to_u64()].item_hash)
+        add_instruction(mut lesson, "part/${i}", id, lesson_part(cat, pi, mats[i]))
+        i += 1u64
+    }
+    let note = if plan.note.is_empty() { "" } else { " ${plan.note}" }
+    add_instruction(mut lesson, "assemble", plan.anchor.id, "${intro} Leave the center empty. Place one finished part in each marked slot and take the result.${note}")
+    if plan.row(i) is .Some(payment) {
+        add_instruction(mut lesson, "luck", cat.guide_lapis, "Put ${tool.name} in the center. Add ${payment.quantity} lapis for Luck I. Take each result before adding another stack.")
+    }
+    let pages = Vec.new<echo.Lesson>()
+    pages.push(move lesson)
+    let reader = match echo.Reader.new(move offers, move pages, "en_us") {
+        .Ok(r) => move r,
+        .Err(issue) => { return .Err(issue.describe()) },
+    }
+    if !reader.enter(0u64) { return .Err("Assembly lesson unavailable") }
+    .Ok(move reader)
+}
+
+// Mirror the station's slot positions. The result uses the exact layers of
+// the design and each colored strip identifies its chosen part material.
+priv fn step_slots(cat: TcCatalog, q: GuideQuote, pos: u64, x: f32, y: f32) needs { marrow.Ui } {
+    let tool = cat.tools[q.tool.to_u64()]
+    let count = tool.part_count.to_u64()
+    let upgrading = pos > count
+    let center = marrow.rect(x + 35.0f32, y + 43.0f32, 18.0f32, 18.0f32)
+    g_fill(center, GUIDE_ACCENT)
+    if upgrading { draw_guide_tool(cat, q, center) }
+    let i = 0u64
+    while i < (if upgrading { 1u64 } else { count }) {
+        let (ox, oy) = STATION_INPUTS[i]
+        let slot = marrow.rect(x + ox, y + oy, 18.0f32, 18.0f32)
+        g_fill(slot, if i == pos || pos >= count { GUIDE_INK } else { 0xAA91_6CFFu32 })
+        let item = if upgrading { full_hash(cat.guide_lapis) } else { cat.parts[tool.parts[i].to_u64()].item_hash }
+        marrow.Ui.item("tc.echo.step.slot.${i}", g_icon_view(item, cat), slot)
+        if !upgrading {
+            let tint = rgb_to_rgba(cat.materials[q.materials[i].to_u64()].color_rgb)
+            g_fill(marrow.rect(slot.x, slot.y + 18.0f32, 18.0f32, 2.0f32), tint)
+        }
+        i += 1u64
+    }
+    g_draw_arrow(x + 103.0f32, y + 51.0f32)
+    draw_guide_tool(cat, q, marrow.rect(x + 128.0f32, y + 49.0f32, 20.0f32, 20.0f32))
+}
+
+priv fn draw_guide_steps(mut desk: GuideDesk, cat: TcCatalog, x: f32, y: f32) needs { marrow.Ui } {
+    let pos = desk.previews[0u64].steps.position()
+    let total = desk.previews[0u64].plan.row_count() + 1u64
+    if g_btn("tc.echo.step.previous", "Previous", marrow.rect(x, y + 130.0f32, 70.0f32, 17.0f32), pos > 0u64) {
+        let _ = desk.previews[0u64].steps.previous()
+    }
+    if g_btn("tc.echo.step.next", "Next", marrow.rect(x + 76.0f32, y + 130.0f32, 70.0f32, 17.0f32), pos + 1u64 < total) {
+        let _ = desk.previews[0u64].steps.next()
+    }
+    let q = desk.previews[0u64]
+    pos = q.steps.position()
+    let .Some(frame) = q.steps.frame() else { return }
+    let tool = cat.tools[q.tool.to_u64()]
+    let count = tool.part_count.to_u64()
+    guide_label("tc.echo.step.name", tool.name, x, y + 4.0f32, 146.0f32, GUIDE_ACCENT)
+    g_text("tc.echo.step.page", "Step ${pos + 1u64} of ${total}", x, y + 18.0f32, GUIDE_INK, false)
+    step_slots(cat, q, pos, x - 4.0f32, y + 2.0f32)
+    let bench = if q.anvil { "Anvil" } else { "Tinker Station" }
+    guide_label("tc.echo.step.bench", bench, x, y + 99.0f32, 146.0f32, GUIDE_INK)
+    let right = x + 166.0f32
+    if pos < count && q.plan.row(pos) is .Some(row) {
+        marrow.Ui.item("tc.echo.step.icon", g_icon_view(full_hash(frame.visual), cat), marrow.rect(right, y, 22.0f32, 22.0f32))
+        g_draw_wrapped("tc.echo.step.part", row.name, right + 26.0f32, y + 2.0f32, 119.0f32, 3u32, GUIDE_ACCENT)
+    } else {
+        let action = if pos == count { "Assemble" } else { "Add Luck" }
+        g_text("tc.echo.step.action", action, right, y + 4.0f32, GUIDE_ACCENT, false)
+    }
+    g_draw_wrapped("tc.echo.step.how", q.steps.caption(), right, y + 36.0f32, 146.0f32, 11u32, GUIDE_INK)
+}

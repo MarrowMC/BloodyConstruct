@@ -1,0 +1,289 @@
+namespace bloodyconstruct
+
+test "Armor traits emit attacker conditions once per intact piece and combine matching material levels" {
+    let cat = TcCatalog.build()
+    let .Some(helmet) = cat.tool_by_hash.lookup(tc_hash("plate_helmet")) else { assert false; return }
+    let .Some(vest) = cat.tool_by_hash.lookup(tc_hash("travelers_chestplate")) else { assert false; return }
+    let .Some(silver) = cat.material_index("silver") else { assert false; return }
+    let .Some(steel) = cat.material_index("knightmetal") else { assert false; return }
+    let .Some(fiery) = cat.material_index("fiery") else { assert false; return }
+    let .Some(skin) = cat.material_index("skyslimeskin") else { assert false; return }
+    let helm = ToolData.default_for(cat, helmet)
+    helm.mats[0u64] = steel
+    helm.mats[1u64] = silver
+    assert tool_add_mod(mut helm, cat.m_consecrated, 1u8)
+    let item = build_tool_snbt(cat, helmet, helm, compute_tool_stats(cat, helmet, helm))
+    assert item.contains("\"bconstruct:stalwart\":1") && item.contains("\"bconstruct:consecrated\":2")
+    helm.disabled_mask = 1u32
+    let off = build_tool_snbt(cat, helmet, helm, compute_tool_stats(cat, helmet, helm))
+    assert off.contains("\"bconstruct:consecrated\":1") && !off.contains("\"bconstruct:consecrated\":2")
+    let hide = ToolData.default_for(cat, vest)
+    hide.mats[0u64] = skin
+    hide.mats[1u64] = fiery
+    let body = build_tool_snbt(cat, vest, hide, compute_tool_stats(cat, vest, hide))
+    assert body.contains("\"bconstruct:airborn\":1") && body.contains("\"bconstruct:tempered_protection\":1")
+    hide.broken = true
+    let broken = build_tool_snbt(cat, vest, hide, compute_tool_stats(cat, vest, hide))
+    assert !broken.contains("bconstruct:airborn") && !broken.contains("bconstruct:tempered_protection")
+}
+
+priv fn incoming_hit(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, ci: marrow.CombatEventInfo)
+    -> f32 needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Data } {
+    marrow.sim_set_combat_info(sim, ci)
+    marrow.sim_set_damage_out(sim, ci.damage_in)
+    on_combat_damage()
+    marrow.sim_damage_out(sim)
+}
+
+test "Armor traits Warded floors a full-health hit while Vital and Scorch use current health and registered attackers" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    marrow.sim_set_registry_ids(sim, full_hash("minecraft:entity_type"), ["arc:ember", "arc:plain"])
+    marrow.sim_set_entity_type_categories(sim, [marrow.ENT_CAT_FLAG_FIRE_IMMUNE, 0u8])
+    marrow.sim_add_tag(sim, full_hash("minecraft:bypasses_enchantments"), resource.key_from_bits(full_hash("arc:unstoppable")))
+    let pos = marrow.Vec3d { x: 7.5, y: 64.0, z: 5.0 }
+    let mob = marrow.sim_add_entity(sim, "arc:ember", 0i32, pos, 0.5f32, 1.8f32, 20.0f32)
+    marrow.sim_set_entity_flags(sim, mob, marrow.ENTITY_FLAG_LIVING | marrow.ENTITY_FLAG_MOB)
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        on_init()
+        on_world_load()
+        defer reset_live_state()
+        let cat = TcCatalog.build()
+        let .Some(ti) = cat.tool_by_hash.lookup(tc_hash("plate_helmet")) else { assert false; return }
+        let .Some(metal) = cat.material_index("manyullyn") else { assert false; return }
+        let .Some(pewter) = cat.material_index("pewter") else { assert false; return }
+        let .Some(scorched) = cat.material_index("scorched_stone") else { assert false; return }
+        let td = ToolData.default_for(cat, ti)
+        td.mats[0u64] = metal
+        armor_trait_slot(cat, ti, td, 39u16)
+        let ci = marrow.combat_event_info_empty()
+        ci.target_id = marrow.player_entity(1u32).bits
+        ci.flags = marrow.COMBAT_FLAG_IS_FALL | marrow.COMBAT_FLAG_BYPASSES_ARMOR
+        ci.damage_in = 8.0f32
+        assert incoming_hit(sim, ci) == 7.0f32
+        ci.damage_in = 1.5f32
+        assert incoming_hit(sim, ci) == 1.0f32
+        ci.damage_in = 0.5f32
+        assert incoming_hit(sim, ci) == 0.5f32
+        let .Some(v) = marrow.WorldRead.player_vitals(1u32) else { assert false; return }
+        v.health = 6.0f32
+        marrow.sim_set_player_vitals(sim, 1u32, .Some(v))
+        ci.damage_in = 10.0f32
+        assert incoming_hit(sim, ci) == 10.0f32
+        td.mats[0u64] = scorched
+        td.mats[1u64] = pewter
+        let armor = build_tool_snbt(cat, ti, td, compute_tool_stats(cat, ti, td))
+        assert armor.contains("minecraft:burning_time") && armor.contains("amount:-0.150d")
+        assert !armor.contains("minecraft:fire_protection")
+        armor_trait_slot(cat, ti, td, 39u16)
+        assert incoming_hit(sim, ci) == 9.5f32
+        ci.flags = marrow.COMBAT_FLAG_PROJECTILE
+        ci.attacker_id = mob.bits
+        assert incoming_hit(sim, ci) == 9.0f32
+        v.health = 1.0f32
+        marrow.sim_set_player_vitals(sim, 1u32, .Some(v))
+        assert incoming_hit(sim, ci) == 8.5f32
+        marrow.sim_set_combat_damage_extra(sim, .Some(marrow.CombatDamageExtra {
+            damage_type_hash: full_hash("arc:unstoppable"), direct_entity: mob,
+        }))
+        assert incoming_hit(sim, ci) == 10.0f32
+        ci.flags = marrow.COMBAT_FLAG_BYPASSES_INVULN
+        assert incoming_hit(sim, ci) == 10.0f32
+    }
+}
+
+test "Armor traits Flame Barrier combines held and worn ranks and respects fire and enchantment bypass" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    let heat = full_hash("arc:heat")
+    marrow.sim_add_tag(sim, damage_tag_key(full_hash("minecraft:is_fire")), resource.key_from_bits(heat))
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        on_init()
+        defer reset_live_state()
+        let cat = TcCatalog.build()
+        let .Some(ti) = cat.tool_by_hash.lookup(tc_hash("plate_helmet")) else { assert false; return }
+        let .Some(si) = cat.tool_by_hash.lookup(tc_hash("plate_shield")) else { assert false; return }
+        let barrier = find_mod_or_none(cat.mod_by_hash, "flame_barrier")
+        let td = ToolData.default_for(cat, ti)
+        let shield = ToolData.default_for(cat, si)
+        assert tool_add_mod(mut td, barrier, 1u8) && tool_add_mod(mut shield, barrier, 1u8)
+        armor_trait_slot(cat, ti, td, 39u16)
+        let player = marrow.player_entity(1u32)
+        let ci = marrow.combat_event_info_empty()
+        ci.target_id = player.bits
+        ci.damage_in = 20.0f32
+        ci.weapon_hash = full_hash("minecraft:mob_attack")
+        assert incoming_hit(sim, ci) == 20.0f32
+        marrow.sim_set_entity_flags(sim, player, marrow.ENTITY_FLAG_LIVING | marrow.ENTITY_FLAG_ON_FIRE)
+        assert incoming_hit(sim, ci) == 18.5f32
+        armor_trait_slot(cat, si, shield, HK_OFFHAND_SLOT)
+        assert incoming_hit(sim, ci) == 17.0f32
+        marrow.sim_set_player_effects(sim, 1u32, [marrow.ActiveEffect {
+            effect_hash: full_hash("minecraft:fire_resistance"), amplifier: 0u32, duration_ticks: 7i32,
+        }])
+        assert incoming_hit(sim, ci) == 18.5f32
+        ci.flags = marrow.COMBAT_FLAG_IS_FIRE
+        assert incoming_hit(sim, ci) == 20.0f32
+        ci.flags = 0u32
+        ci.weapon_hash = heat
+        assert incoming_hit(sim, ci) == 20.0f32
+        ci.weapon_hash = full_hash("minecraft:sonic_boom")
+        assert incoming_hit(sim, ci) == 20.0f32
+    }
+}
+
+test "Armor traits Overshield prices partial coating before wear and skips denied or bypassing hits" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        on_init()
+        defer reset_live_state()
+        let cat = TcCatalog.build()
+        let .Some(ti) = cat.tool_by_hash.lookup(tc_hash("plate_helmet")) else { assert false; return }
+        let .Some(gel) = cat.material_index("knightslime") else { assert false; return }
+        let td = ToolData.default_for(cat, ti)
+        td.mats[0u64] = gel
+        td.overslime = 5i32
+        let item = build_tool_snbt(cat, ti, td, compute_tool_stats(cat, ti, td))
+        assert item.contains("\"bconstruct:overshield\":2")
+        armor_trait_slot(cat, ti, td, 39u16)
+        let original = marrow.WorldRead.player_slot_get(1u32, 39u16)
+        let hit = armor_hit()
+        hit.flags = marrow.COMBAT_FLAG_BYPASSES_ARMOR
+        hit.damage_type_hash = full_hash("minecraft:sonic_boom")
+        on_living_damaged(hit)
+        assert marrow.WorldRead.player_slot_get(1u32, 39u16) == original
+        hit = armor_hit()
+        marrow.sim_set_faults(sim, marrow.SimFaultConfig.fail_next(marrow.SIM_FAULT_SET_PLAYER_SLOT, 1u16))
+        on_living_damaged(hit)
+        assert marrow.WorldRead.player_slot_get(1u32, 39u16) == original
+        on_living_damaged(hit)
+        let after = read_tool_meta(cat, ti, marrow.WorldRead.player_slot_get(1u32, 39u16).aux_val.to_u32())
+        assert after.overslime == 1i32 && after.damage == 0i32 && after.xp == 1u32
+        assert build_tool_snbt(cat, ti, after, compute_tool_stats(cat, ti, after)).contains("\"bconstruct:overshield\":1")
+        on_living_damaged(hit)
+        let done = read_tool_meta(cat, ti, marrow.WorldRead.player_slot_get(1u32, 39u16).aux_val.to_u32())
+        assert done.overslime == 0i32 && done.damage == 2i32 && done.xp == 2u32
+        let depleted = build_tool_snbt(cat, ti, done, compute_tool_stats(cat, ti, done))
+        assert !depleted.contains("bconstruct:overshield")
+        done.broken = true
+        assert build_tool_snbt(cat, ti, done, compute_tool_stats(cat, ti, done)).contains("\"minecraft:enchantments\":{}")
+    }
+}
+
+test "Armor traits scale copper by the wearer's height and leave the middle band unchanged" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        on_init()
+        defer reset_live_state()
+        let cat = TcCatalog.build()
+        let .Some(ti) = cat.tool_by_hash.lookup(tc_hash("travelers_chestplate")) else { assert false; return }
+        let td = ToolData.default_for(cat, ti)
+        assert tool_mod_level(cat, ti, td, cat.m_depth_protection) == 1u8
+        armor_trait_slot(cat, ti, td, 38u16)
+        let ci = marrow.combat_event_info_empty()
+        ci.target_id = marrow.player_entity(1u32).bits
+        ci.damage_in = 20.0f32
+        let .Some(v) = marrow.WorldRead.player_vitals(1u32) else { assert false; return }
+        v.health = 12.0f32
+        marrow.sim_set_player_vitals(sim, 1u32, .Some(v))
+        let heights = [-96.0f64, -64.0f64, 0.0f64, 32.0f64, 64.0f64, 96.0f64, 128.0f64, 160.0f64, 224.0f64]
+        let amounts = [18.0f32, 18.0f32, 19.0f32, 19.5f32, 20.0f32, 20.0f32, 20.5f32, 21.0f32, 21.0f32]
+        let i = 0u64
+        while i < heights.len() {
+            let pos = marrow.Vec3d { x: 8.5, y: heights[i], z: 5.0 }
+            assert marrow.WorldWrite.player_teleport(1u32, 0i32, pos, 0.0f32, 0.0f32)
+            assert incoming_hit(sim, ci) == amounts[i]
+            i += 1u64
+        }
+        let pierce = full_hash("arc:unprotected")
+        marrow.sim_add_tag(sim, damage_tag_key(full_hash("minecraft:bypasses_effects")), resource.key_from_bits(pierce))
+        ci.weapon_hash = pierce
+        assert incoming_hit(sim, ci) == 20.0f32
+    }
+}
+
+test "Armor traits preserve the protection and Warded adjustment across each ordinary armor band" {
+    // Twenty armor and eight toughness turn ten damage into three. A single
+    // Warded rank leaves two when the host applies armor to our returned hit.
+    let x = armor_damage_input(10.0f32, 20u32, 8.0f64, 0.0f32, 1u16, 0u8, 0u8, 0.0f32)
+    assert x > 7.3204f32 && x < 7.3206f32
+    assert armor_damage_input(10.0f32, 30u32, 8.0f64, 0.0f32, 1u16, 0u8, 0u8, 0.0f32) == 5.0f32
+    assert armor_damage_input(100.0f32, 10u32, 0.0f64, 2.5f32, 0u16, 0u8, 0u8, 0.0f32) == 90.0f32
+    assert armor_damage_input(4.0f32, 30u32, 20.0f64, 0.0f32, 5u16, 0u8, 0u8, 0.0f32) == 4.0f32
+    assert armor_damage_input(10.0f32, 0u32, 0.0f64, -40.0f32, 0u16, 0u8, 0u8, 0.0f32) == 18.0f32
+    assert armor_damage_input(10.0f32, 0u32, 0.0f64, 40.0f32, 0u16, 0u8, 0u8, 0.0f32) == 2.0f32
+}
+
+priv fn published_snow_traits(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, player: ai.EntityId)
+    -> u32 needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Data, marrow.Save } {
+    let _ = simulated_equipment_scalar(sim, player, marrow.TRAIT_STAT_JUMP_COUNT)
+    std.sync.Shared.with_mutex<marrow.SimState, u32>(sim, |mut s: marrow.SimState| -> u32 {
+        let i = 0u64
+        while i < s.wearables.traits.len() {
+            let row = s.wearables.traits[i]
+            if row.entity_bits == player.bits { return row.mask & (marrow.TRAIT_WALK_ON_SNOW | marrow.TRAIT_NO_FREEZE) }
+            i += 1u64
+        }
+        0u32
+    })
+}
+
+test "Armor traits Rugged and Snow Step walk on powder snow without granting freeze immunity" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let player = marrow.sim_add_player(sim, 1u32, 0i32, marrow.Vec3d { x: 0.5, y: 64.0, z: 0.5 })
+    let vit = marrow.player_vitals_empty()
+    vit.health = 20.0f32
+    vit.game_mode = marrow.GAME_MODE_SURVIVAL
+    marrow.sim_set_player_vitals(sim, 1u32, .Some(vit))
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        on_init()
+        defer reset_live_state()
+        let cat = TcCatalog.build()
+        let .Some(travel) = cat.tool_by_hash.lookup(tc_hash("travelers_boots")) else { assert false; return }
+        let .Some(boots) = cat.tool_by_hash.lookup(tc_hash("slime_boots")) else { assert false; return }
+        let .Some(wood) = cat.material_index("wood") else { assert false; return }
+        let ordinary = ToolData.default_for(cat, travel)
+        assert compute_tool_stats(cat, travel, ordinary).wear.tanned
+        assert tool_mod_level(cat, travel, ordinary, cat.m_rugged) == 0u8
+        armor_trait_slot(cat, travel, ordinary, 36u16)
+        assert published_snow_traits(sim, player) == marrow.TRAIT_WALK_ON_SNOW
+        assert marrow.WorldWrite.set_player_slot(1u32, 36u16, marrow.stack_handle_empty())
+        assert published_snow_traits(sim, player) == 0u32
+        let td = ToolData.default_for(cat, boots)
+        let stats = compute_tool_stats(cat, boots, td)
+        assert !stats.wear.tanned && build_tool_snbt(cat, boots, td, stats).contains("\"bconstruct:rugged\":1")
+        let trim = fit_suit_part(cat, boots, td, "armor_trim", wood, 0u8)
+        assert trim.ok
+        let pair = trim.tool_data
+        assert build_tool_snbt(cat, boots, pair, compute_tool_stats(cat, boots, pair)).contains("\"bconstruct:rugged\":2")
+        armor_trait_slot(cat, boots, pair, 36u16)
+        assert published_snow_traits(sim, player) == marrow.TRAIT_WALK_ON_SNOW
+        pair.broken = true
+        armor_trait_slot(cat, boots, pair, 36u16)
+        assert published_snow_traits(sim, player) == 0u32
+        let .Some(thread) = cat.material_index("darkthread") else { assert false; return }
+        pair.broken = false
+        pair.mats[0u64] = thread
+        armor_trait_slot(cat, boots, pair, 36u16)
+        assert simulated_equipment_scalar(sim, player, marrow.TRAIT_STAT_XP_DROP_MULT) == 1.25f32
+        assert armor_loot_bonuses(sim, player) == (0i16, 1i16)
+        let .Some(vine) = cat.material_index("weeping_vine") else { assert false; return }
+        pair.mats[0u64] = vine
+        armor_trait_slot(cat, boots, pair, 36u16)
+        assert simulated_equipment_scalar(sim, player, marrow.TRAIT_STAT_XP_DROP_MULT) == 1.0f32
+        assert armor_loot_bonuses(sim, player) == (0i16, 0i16)
+        assert build_tool_snbt(cat, boots, pair, compute_tool_stats(cat, boots, pair)).contains("\"minecraft:soul_speed\":2")
+    }
+}

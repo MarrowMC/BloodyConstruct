@@ -1,0 +1,235 @@
+namespace bloodyconstruct
+
+@derive(Copy, Eq)
+priv struct CannonProfile {
+    capacity: i64
+    power_x2: i64
+    speed: f64
+    spread: f32
+}
+
+@budget(max_heap_allocs: 0)
+priv fn cannon_profile(item: u64) -> Option<CannonProfile> {
+    if item == tc_hash("seared_fluid_cannon") {
+        return .Some(CannonProfile { capacity: CAP_FLUID_CANNON, power_x2: 2i64, speed: 1.1f64, spread: 4.5f32 })
+    }
+    if item == tc_hash("scorched_fluid_cannon") {
+        return .Some(CannonProfile { capacity: CAP_FLUID_CANNON, power_x2: 4i64, speed: 1.5f64, spread: 6.0f32 })
+    }
+    if item == tc_hash("end_fluid_cannon") {
+        return .Some(CannonProfile { capacity: CAP_END_FLUID_CANNON, power_x2: 3i64, speed: 3.0f64, spread: 3.0f32 })
+    }
+    .None
+}
+
+// On an upward barrel, the central square of the top face exposes the
+// stock slot as well as the lower half of the block.
+priv fn cannon_stock_hit(facing: u8, face: u8) -> bool needs { marrow.Core } {
+    let .Some(hit) = marrow.Core.event_hit() else { return face == 0u8 }
+    if hit.valid != 1u8 { return face == 0u8 }
+    hit.hit_y <= 0.5f32 || (facing == 1u8 && face == 1u8
+        && hit.hit_x >= 0.25f32 && hit.hit_x <= 0.75f32 && hit.hit_z >= 0.25f32 && hit.hit_z <= 0.75f32)
+}
+
+// Interact needs a stack at its source. The synthetic actor can use
+// cannon stock, but cannot substitute for either of a real player's hands.
+@budget(max_heap_allocs: 0)
+priv fn cannon_unit(kind: FluidReaction) -> i64 {
+    match kind {
+        .Interact => SPILL_UNIT,
+        .Blast { .. } => 0i64,
+        .Concrete { .. } => 0i64,
+        _ => reaction_unit(kind, false),
+    }
+}
+
+@derive(Copy, Eq)
+priv enum CannonUse { Place, Transform }
+
+priv fn cannon_use(cat: TcCatalog, stock: TcStack, interact: bool) -> Option<CannonUse> needs { marrow.WorldRead } {
+    if stock.is_empty() || stock.meta_id == META_INVALID || stock.count > 99i32
+        || classify_node_block(stock.item_hash).is_some() { return .None }
+    if marrow.WorldRead.item_to_block(stock.item_hash) is .Some(sid) {
+        if single_cell(state_name_of(sid)) { return .Some(.Place) }
+        return .None
+    }
+    if !interact || cat.tool_by_hash.contains(stock.item_hash) { return .None }
+    let info = marrow.WorldRead.item_details_for(stock.item_hash, stock.meta_id)?
+    let transforms = marrow.ITEM_FLAG_TRANSFORMER_SHOVEL | marrow.ITEM_FLAG_TRANSFORMER_AXE
+        | marrow.ITEM_FLAG_TRANSFORMER_HOE | marrow.ITEM_FLAG_TRANSFORMER_HONEYCOMB
+    if (info.flags & transforms) == 0u32 || stock.count.to_u32() > info.max_stack { return .None }
+    .Some(.Transform)
+}
+
+priv fn fire_cannon(mut w: TcWorld, cat: TcCatalog, ni: u64) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    let item = w.nodes[ni].block_hash
+    let .Some(profile) = cannon_profile(item) else { return false }
+    let fluid = w.nodes[ni].tank.bottom()
+    let kind = reaction(cat, fluid.fluid_hash)
+    let unit = cannon_unit(kind)
+    if fluid.is_empty() || unit == 0i64 { return false }
+    let pos = w.nodes[ni].pos
+    let facing = w.nodes[ni].facing
+    if facing > 5u8 { return false }
+    let target = pos.step(facing)
+    if !mining_loaded(target) { return false }
+    let sid = marrow.WorldRead.get_block(target.dim, target.x, target.y, target.z)
+    if sid == marrow.BLOCK_UNLOADED { return false }
+    let transform = false
+    if kind is .Interact {
+        if w.nodes[ni].items.len() != 1u64 || !mining_loaded(pos)
+            || state_block_hash(marrow.WorldRead.get_block(pos.dim, pos.x, pos.y, pos.z)) != item { return false }
+        let .Some(action) = cannon_use(cat, w.nodes[ni].items[0u64], true) else { return false }
+        transform = action == .Transform
+    }
+    if sid != 0u32 {
+        let facts = [marrow.block_facts_empty()]
+        if marrow.WorldRead.block_facts([sid], mut facts) != 1u32 { return false }
+        let face = dir_opposite(facing)
+        let flags = facts[0u64].flags
+        if (flags & marrow.BLOCK_KNOWN) == 0u32 { return false }
+        // A transformer acts on the front block before a projectile is
+        // considered. Only a successful use spends the recipe's one dose.
+        if transform && (facts[0u64].box_count > 0u32 || (flags & marrow.BLOCK_FULL_CUBE) != 0u32) {
+            let point = marrow.Vec3d {
+                x: (target.x + pos.x + 1i32).to_f64() * 0.5,
+                y: (target.y + pos.y + 1i32).to_f64() * 0.5,
+                z: (target.z + pos.z + 1i32).to_f64() * 0.5,
+            }
+            if transform_with_stock(mut w, cat, ni, target, face, point) {
+                let _ = w.nodes[ni].tank.drain(fluid.fluid_hash, std.num.min(unit, fluid.amount), false)
+                w.nodes[ni].state_dirty = true
+                w.revision += 1u64
+                return true
+            }
+        }
+        if (flags & marrow.BLOCK_FULL_CUBE) != 0u32 || marrow.block_face_sturdy(flags, face) { return false }
+    }
+    let dose = FluidStack.new(fluid.fluid_hash, std.num.min(fluid.amount, unit * profile.power_x2 / 2i64))
+    let mid = intern_fluid_item_meta(cat, dose, dose.amount, false)
+    if mid == 0u32 || mid == META_INVALID { return false }
+    let x = (target.x - pos.x).to_f64()
+    let y = (target.y - pos.y).to_f64()
+    let z = (target.z - pos.z).to_f64()
+    // The host takes speed from the vector's magnitude. Normalize the
+    // dispenser's upward bias before asking the host to apply its spread.
+    let up = y + 0.1f64
+    let scale = profile.speed / std.f64.sqrt(x * x + up * up + z * z)
+    let spec = marrow.projectile_spawn_spec_default()
+    spec.dim = pos.dim
+    spec.entity_type_hash = tc_hash("fluid_spit")
+    spec.weapon_hash = item
+    if (kind is .Interact) || ((kind is .Ichor) && dose.amount >= unit) {
+        let mid_source = cannon_source_meta(pos)
+        if mid_source == 0u32 || mid_source == META_INVALID { return false }
+        spec.weapon_meta_id = mid_source
+    }
+    spec.item_hash = tc_hash("glow_ball")
+    spec.meta_id = mid
+    spec.flags = 0u8
+    spec.pickup_mode = marrow.PROJ_PICKUP_DISALLOWED
+    spec.pos = marrow.Vec3d { x: pos.x.to_f64() + 0.5f64 + x * 0.7f64,
+        y: pos.y.to_f64() + 0.5f64 + y * 0.7f64, z: pos.z.to_f64() + 0.5f64 + z * 0.7f64 }
+    spec.vel = marrow.Vec3d { x: x * scale, y: up * scale, z: z * scale }
+    spec.inaccuracy = profile.spread
+    if marrow.WorldWrite.spawn_projectile_ex(spec) == 0u64 { return false }
+    let _ = w.nodes[ni].tank.drain(dose.fluid_hash, dose.amount, false)
+    w.nodes[ni].state_dirty = true
+    w.revision += 1u64
+    play_snd(pos, "minecraft:entity.llama.spit", 1.0f32, 1.2f32)
+    true
+}
+
+// A shot carries the position, never a copy of the stock. Resolve the
+// currently installed stack at impact, including changes made by ports.
+priv const CANNON_KEY: str = "bconstruct:cannon"
+
+priv fn cannon_source_meta(pos: BlockCoord) -> u32 needs { marrow.WorldWrite } {
+    let bytes = std.bytes.Bytes.with_capacity(16u64)
+    put_coord(mut bytes, pos)
+    let raw = std.bytes.Bytes.into_vec(move bytes)
+    let patch = component.ComponentPatch.new()
+    patch.set_key(CANNON_KEY, raw.view_of())
+    let encoded = component.encode_patch(patch)
+    marrow.WorldWrite.component_merge(0u32, encoded.view_of())
+}
+
+priv fn use_cannon_stock(mut st: TcLiveState, ev: marrow.ProjectileEvent, interact: bool) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let raw = [0u8; 16]
+    if marrow.WorldRead.component_read(ev.weapon_meta_id, component.component_key_hash(CANNON_KEY), mut raw) != 16i64 { return }
+    let pos = get_coord(raw, 0u64)
+    let .Some(ni) = st.world.find(pos) else { return }
+    if pos.dim != ev.dim || !mining_loaded(pos) || st.world.nodes[ni].block_hash != ev.weapon_hash
+        || st.world.nodes[ni].items.len() != 1u64
+        || state_block_hash(marrow.WorldRead.get_block(pos.dim, pos.x, pos.y, pos.z)) != ev.weapon_hash { return }
+    let stock = st.world.nodes[ni].items[0u64]
+    let .Some(action) = cannon_use(st.cat, stock, interact) else { return }
+    let .Some((hit, to)) = current_spill_face(ev) else { return }
+    if action == .Transform {
+        if transform_with_stock(mut st.world, st.cat, ni, hit, ev.face, ev.pos) {
+            st.world.nodes[ni].state_dirty = true
+            st.world.revision += 1u64
+        }
+        return
+    }
+    let offered = stock.with_count(1i32)
+    let .Some(reply) = cannon_placement(mut st, ev, hit, to, pos, offered) else { return }
+    if reply == stack_to_sh(offered) { return }
+    let rest = stock.with_count(stock.count - 1i32)
+    let returned = sh_to_stack(st.cat, reply)
+    st.world.nodes[ni].items[0u64] = if rest.is_empty() { returned } else { rest }
+    st.world.nodes[ni].state_dirty = true
+    st.world.revision += 1u64
+    if !rest.is_empty() { drop_or_queue(mut st, pos, returned) }
+}
+
+priv fn transform_with_stock(mut w: TcWorld, cat: TcCatalog, ni: u64, hit: BlockCoord, face: u8, point: marrow.Vec3d)
+    -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    if w.find(hit).is_some() { return false }
+    let sid = marrow.WorldRead.get_block(hit.dim, hit.x, hit.y, hit.z)
+    let facts = [marrow.block_facts_empty()]
+    if sid == 0u32 || sid == marrow.BLOCK_UNLOADED || marrow.WorldRead.block_facts([sid], mut facts) != 1u32
+        || (facts[0u64].flags & (marrow.BLOCK_KNOWN | marrow.BLOCK_ENTITY)) != marrow.BLOCK_KNOWN
+        || !single_cell(state_name_of(sid)) { return false }
+    // A nonempty, sneaking use skips the clicked block's own handler.
+    // The host owns the transformation, tool damage and returned stack.
+    let stock = w.nodes[ni].items[0u64]
+    let .Some(reply) = cannon_action(hit, face, point, w.nodes[ni].pos, stock, marrow.SYNTH_FLAG_SNEAKING) else { return false }
+    if reply != stack_to_sh(stock) {
+        let after = sh_to_stack(cat, reply)
+        w.nodes[ni].items[0u64] = if after.item_hash == stock.item_hash {
+            TcStack.new(stock.item_hash, after.meta_id, stock.max_stack, after.count)
+        } else { after }
+    }
+    invalidate_vessels(mut w, hit)
+    true
+}
+
+priv fn cannon_placement(mut st: TcLiveState, ev: marrow.ProjectileEvent, hit: BlockCoord, to: BlockCoord,
+    pos: BlockCoord, offered: TcStack) -> Option<marrow.StackHandle> needs { marrow.WorldWrite } {
+    if st.world.find(hit).is_some() || st.world.find(to).is_some() { return .None }
+    let reply = cannon_action(hit, ev.face, ev.pos, pos, offered, marrow.SYNTH_FLAG_BLOCK_ITEM_ONLY)?
+    invalidate_vessels(mut st.world, hit)
+    invalidate_vessels(mut st.world, to)
+    .Some(reply)
+}
+
+// The host checks the loaded dimension, border, spawn protection,
+// interaction permissions and operator-only restrictions.
+priv fn cannon_action(hit: BlockCoord, face: u8, point: marrow.Vec3d, pos: BlockCoord, offered: TcStack, flags: u32)
+    -> Option<marrow.StackHandle> needs { marrow.WorldWrite } {
+    let req = marrow.synthetic_act_req_empty()
+    req.flags = flags
+    req.dim = pos.dim
+    req.actor_pos = marrow.Vec3d { x: pos.x.to_f64() + 0.5f64, y: pos.y.to_f64(), z: pos.z.to_f64() + 0.5f64 }
+    req.held = stack_to_sh(offered)
+    req.hit_x = hit.x
+    req.hit_y = hit.y
+    req.hit_z = hit.z
+    req.hit_face = face
+    req.hit_pos = point
+    let overflow: [marrow.StackHandle; 0] = []
+    let result = marrow.WorldWrite.synthetic_player_act(req, mut overflow)
+    if result.status != marrow.SYNTH_STATUS_CONSUMED { return .None }
+    .Some(result.main_hand)
+}

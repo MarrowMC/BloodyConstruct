@@ -1,0 +1,143 @@
+namespace bloodyconstruct
+
+// One action per click. A waxed, weathered block takes two strokes to scrape.
+@derive(Copy, Eq)
+priv enum FieldAction {
+    Harvest
+    Till
+    Path
+    Douse
+    Strip
+    Scrape
+    Unwax
+}
+
+priv fn axe_action(id: str) -> Option<FieldAction> {
+    if id.ends_with("_log") || id.ends_with("_wood") || id.ends_with("_stem")
+        || id.ends_with("_hyphae") || id.ends_with(":bamboo_block") {
+        if !id.contains(":stripped_") { return .Some(.Strip) }
+    }
+    if !id.contains("copper") { return .None }
+    if id.contains(":waxed_") { return .Some(.Unwax) }
+    if id.contains(":oxidized_") || id.contains(":weathered_") || id.contains(":exposed_") { return .Some(.Scrape) }
+    .None
+}
+
+@budget(max_heap_allocs: 0)
+priv fn soil_actions(id: str) -> u16 {
+    match id {
+        "minecraft:dirt" | "minecraft:grass_block" | "minecraft:coarse_dirt" => USE_TILL | USE_PATH,
+        "minecraft:dirt_path" => USE_TILL,
+        "minecraft:podzol" | "minecraft:mycelium" | "minecraft:rooted_dirt" => USE_PATH,
+        _ => 0u16,
+    }
+}
+
+priv fn field_action(cat: TcCatalog, ti: u16, td: ToolData, id: str, buttons: u16) -> Option<FieldAction> {
+    if (buttons & USE_STRIP) != 0u16 && tool_mod_level(cat, ti, td, cat.m_stripping) > 0u8 {
+        if axe_action(id) is .Some(action) { return .Some(action) }
+    }
+    let soil = buttons & soil_actions(id)
+    if (soil & USE_TILL) != 0u16 && tool_mod_level(cat, ti, td, cat.m_tilling) > 0u8 {
+        return .Some(.Till)
+    }
+    if (buttons & USE_PATH) != 0u16 && tool_mod_level(cat, ti, td, cat.m_pathing) > 0u8 {
+        if id == "minecraft:campfire" || id == "minecraft:soul_campfire" { return .Some(.Douse) }
+        if (soil & USE_PATH) != 0u16 { return .Some(.Path) }
+    }
+    if (buttons & USE_HARVEST) != 0u16 && tool_mod_level(cat, ti, td, find_mod_or_none(cat.mod_by_hash, "harvest")) > 0u8 { return .Some(.Harvest) }
+    .None
+}
+
+// Resolve the complete target through the loaded registry. Keep all properties,
+// including modded wood axes, slab halves and stair waterlogging.
+priv fn axe_target(name: str, id: str, action: FieldAction) -> Option<str> {
+    if axe_action(id) != .Some(action) { return .None }
+    let sep = try { id.find(":")? } catch { NotFound { .. } => return .None }
+    let ns = name[0u64..sep + 1u64]
+    let path = name[sep + 1u64..name.len()]
+    if action == .Strip { return .Some("${ns}stripped_${path}") }
+    if action == .Unwax { return .Some("${ns}${path[6u64..path.len()]}") }
+    if path.starts_with("oxidized_") { return .Some("${ns}weathered_${path[9u64..path.len()]}") }
+    if path.starts_with("weathered_") { return .Some("${ns}exposed_${path[10u64..path.len()]}") }
+    if id == "minecraft:exposed_copper" { return .Some("minecraft:copper_block") }
+    .Some("${ns}${path[8u64..path.len()]}")
+}
+
+priv fn field_target(action: FieldAction, name: str) -> Option<u32> needs { marrow.WorldRead } {
+    let id = state_block_id(name)
+    let to: str = match action {
+        .Harvest => return .None,
+        .Till => {
+            if (soil_actions(id) & USE_TILL) == 0u16 { return .None }
+            if id == "minecraft:coarse_dirt" { "minecraft:dirt" } else { "minecraft:farmland[moisture=0]" }
+        },
+        .Path => {
+            if (soil_actions(id) & USE_PATH) == 0u16 { return .None }
+            "minecraft:dirt_path"
+        },
+        .Douse => {
+            if id != "minecraft:campfire" && id != "minecraft:soul_campfire" { return .None }
+            let i = try { name.find("lit=true")? } catch { NotFound { .. } => return .None }
+            "${name[0u64..i]}lit=false${name[i + 8u64..name.len()]}"
+        },
+        _ => axe_target(name, id, action)?,
+    }
+    marrow.WorldRead.block_state_id(to)
+}
+
+priv fn field_effect(pos: BlockCoord, action: FieldAction) needs { marrow.WorldWrite } {
+    let sound = match action {
+        .Till => "minecraft:item.hoe.till",
+        .Path => "minecraft:item.shovel.flatten",
+        .Douse => "minecraft:block.fire.extinguish",
+        .Strip => "minecraft:item.axe.strip",
+        .Scrape => "minecraft:item.axe.scrape",
+        .Unwax => "minecraft:item.axe.wax_off",
+        .Harvest => "minecraft:entity.player.attack.sweep",
+    }
+    play_snd(pos, sound, 1.0f32, 1.0f32)
+    if action == .Scrape || action == .Unwax {
+        let event = if action == .Scrape { 3005u32 } else { 3004u32 }
+        let _ = marrow.WorldWrite.level_event(pos.dim, event, pos.x, pos.y, pos.z, 0u32)
+    }
+}
+
+// The entire state except the half must agree. Only the lower state
+// can test its new support before the block below the upper half changes.
+priv fn scrape_door(st: TcLiveState, p: BlockCoord, pid: u32, action: FieldAction, name: str, state: u32)
+    -> Option<FieldChange> needs { marrow.WorldRead } {
+    let i = try { name.find("half=")? } catch { NotFound { .. } => return .None }
+    if i == 0u64 || i + 10u64 >= name.len() { return .None }
+    let half = name[i + 5u64..i + 10u64]
+    if half != "lower" && half != "upper" { return .None }
+    let lower = half == "lower"
+    let other = if lower { "upper" } else { "lower" }
+    let mate = "${name[0u64..i + 5u64]}${other}${name[i + 10u64..name.len()]}"
+    let q = p.step(if lower { 1u8 } else { 0u8 })
+    if st.world.find(q).is_some() || !marrow.WorldRead.player_may_interact(pid, p.dim, p.x, p.y, p.z)
+        || !marrow.WorldRead.player_may_interact(pid, q.dim, q.x, q.y, q.z) { return .None }
+    let partner = marrow.WorldRead.get_block(q.dim, q.x, q.y, q.z)
+    if partner == 0u32 || partner == marrow.BLOCK_UNLOADED || partner != marrow.WorldRead.block_state_id(mate)? { return .None }
+    let hit = FieldEdit { pos: p, before: state, after: field_target(action, name)? }
+    let pair = FieldEdit { pos: q, before: partner, after: field_target(action, mate)? }
+    let cell = if lower { hit } else { pair }
+    let top = if lower { pair } else { hit }
+    if cell.after == cell.before || top.after == top.before || top.after == 0u32 || top.after == marrow.BLOCK_UNLOADED
+        || !supported_placement(cell.pos, cell.after) || !supported_placement(top.pos, top.before)
+        || mining_storage(p, pid) || mining_storage(q, pid) { return .None }
+    .Some(FieldChange { cell, above: .Some(top), delivery: .None })
+}
+
+// Vertical sweeps visit lower rows first. Count an upper half only if
+// the lower half lies outside the selected face.
+@budget(max_heap_allocs: 0)
+priv fn lower_in_sweep(center: BlockCoord, face: u8, rows: [i32; 4], lower: BlockCoord) -> bool {
+    if face <= 1u8 { return false }
+    let dy = lower.y - center.y
+    let row = if dy < 0i32 { -dy } else { dy }
+    if row > rows[0u64] { return false }
+    let width = rows[row.to_u64()]
+    let a = if face <= 3u8 { lower.x - center.x } else { lower.z - center.z }
+    a >= -width && a <= width
+}

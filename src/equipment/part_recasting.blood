@@ -1,0 +1,106 @@
+namespace bloodyconstruct
+
+// The low bit selects the slot. Keep the payment mode on the saved pour
+// so a composite cannot acquire a repair when a pack changes its recipes.
+priv const RECAST_DIRECT: u8 = 8u8
+priv const RECAST_COMPOSITE: u8 = 10u8
+priv const RECAST_LAST: u8 = 11u8
+
+@budget(max_heap_allocs: 0)
+priv fn recasting(kind: u8) -> bool {
+    kind >= RECAST_DIRECT && kind <= RECAST_LAST
+}
+
+// Plate uses the installed pattern. Traveler uses its crafting layout,
+// including the shield's two lining units. Only the skull takes a basin.
+priv fn recast_units(cat: TcCatalog, ti: u64, slot: u64, mat: u16) -> i32 {
+    if mat.to_u64() >= cat.materials.len() { return 0i32 }
+    let family = cat.tools[ti].behavior
+    let mask = cat.materials[mat.to_u64()].stat_mask
+    if family == "slime_helmet" {
+        if slot == 1u64 && (mask & SLIME_ROLE) != 0u32 && cat.materials[mat.to_u64()].suit.slime > 0i32 { return 5i32 }
+    } else if has_armory_slots(cat, ti) {
+        let part = cat.tools[ti].parts[0u64]
+        if slot == 0u64 && accepts_installation(cat, ti, mat, part) && cat.parts[part.to_u64()].stat_bit == 64u32 {
+            return cat.parts[part.to_u64()].cost
+        }
+    } else if (family != "travelers_shield" || slot != 0u64) && (mask & traveler_role(family, slot)) != 0u32 {
+        return traveler_units(family, slot)
+    }
+    0i32
+}
+
+// Compile once while the equipment is in hand. Port simulation, faucets
+// and channels can all quote the same slot without reading host components.
+priv fn prepare_recasting(cat: TcCatalog, ti: u16, basin: bool, input: TcStack) -> CastingInput needs { marrow.WorldRead } {
+    let t = ti.to_u64()
+    let family = cat.tools[t].behavior
+    if input.count != 1i32 || basin != (family == "slime_helmet")
+        || (!basin && !has_armory_slots(cat, t) && traveler_pattern(family).is_empty()) { return .None }
+    let td = read_tool_meta(cat, ti, input.meta_id)
+    if td.unreadable || tool_has_missing_ids(td) || td.mat_count < 2u8
+        || td.mats[0u64].to_u64() >= cat.materials.len() || td.mats[1u64].to_u64() >= cat.materials.len()
+        || (basin && (cat.materials[td.mats[0u64].to_u64()].stat_mask & SKULL_ROLE) == 0u32) { return .None }
+
+    let offers = Map.new<u64, CastJob>()
+    let stored = checked_item_fluid(cat, input.meta_id)
+    let next = ToolData.clone_of(td)
+    for slot in [0u64, 1u64] {
+        let old = td.mats[slot]
+        let units = recast_units(cat, t, slot, old)
+        if units <= 0i32 { continue }
+        for mf in cat.mat_fluids {
+            if !transforms_material(mf, old, td.variants[slot])
+                || recast_units(cat, t, slot, mf.output_mat) <= 0i32
+                || !installed_mat_fluid(cat, mf) { continue }
+            // A usable direct replacement takes precedence over a
+            // composite for the same liquid, regardless of catalog order.
+            if mf.input_mat == old && cat.find_mat_fluid(mf.fluid_hash, IDX_NONE_U16) is .Some(direct)
+                && transforms_material(direct, old, td.variants[slot]) && recast_units(cat, t, slot, direct.output_mat) > 0i32 { continue }
+            let kind = if mf.input_mat == old { RECAST_COMPOSITE } else { RECAST_DIRECT }
+            if offers.lookup(mf.fluid_hash) is .Some(prior) && prior.kind <= kind + slot.to_u8() { continue }
+            fit_equipment_material(mut next, slot, mf.output_mat, 0u8, mf.output_variant)
+            if !replacement_slots_fit(compute_tool_stats(cat, ti, next)) || validate_equipment_edit(cat, ti, td, next, stored).is_some() { continue }
+            let offer = material_pour(cat, mf, units, kind + slot.to_u8(), true, input.item_hash, old, td.variants[slot])
+            if offer.kind != 0u8 { offers.insert(mf.fluid_hash, offer) }
+        }
+        fit_equipment_material(mut next, slot, old, td.qualities[slot], td.variants[slot])
+    }
+    .Equipment { source: input, offers: move offers }
+}
+
+// A reload can change the volume for future jobs. Require the original
+// material pair and operation, retaining the paid job's price and grade.
+@budget(max_heap_allocs: 0)
+priv fn recast_matches(n: TcNode, cat: TcCatalog) -> bool {
+    let job = n.cast
+    let key = cat.cast_fluids.lookup(job.fluid_hash) ?? job.fluid_hash
+    if n.cast_contents is .Equipment { source, offers } && source == n.items[0u64]
+        && offers.lookup(key) is .Some(offer) {
+        return offer.kind == job.kind && offer.result_hash == job.result_hash
+            && offer.base_key == job.base_key && offer.result_key == job.result_key
+            && job.consume_cast && !job.switch_slots && job.result_count == 1i32
+    }
+    false
+}
+
+priv fn finish_recast(n: TcNode, cat: TcCatalog) -> u32 needs { marrow.WorldRead, marrow.WorldWrite } {
+    let .Some(ti) = cat.tool_by_hash.lookup(n.cast.result_hash) else { return 0u32 }
+    let t = ti.to_u64()
+    let slot = (n.cast.kind & 1u8).to_u64()
+    let mat = n.pending_cast_mat
+    let units = recast_units(cat, t, slot, mat)
+    let td = read_tool_meta(cat, ti, n.items[0u64].meta_id)
+    if td.unreadable || tool_has_missing_ids(td) || td.mat_count < 2u8
+        || td.mats[slot] != n.pending_cast_base_mat || units <= 0i32 { return 0u32 }
+    let result = resolve_part_material(cat, n.cast.result_key, n.cast.quality)
+    if result.material != mat || part_key(cat, td.mats[slot], td.variants[slot]) != n.cast.base_key { return 0u32 }
+    fit_equipment_material(mut td, slot, mat, result.quality, result.variant)
+    let stats = compute_tool_stats(cat, ti, td)
+    if !replacement_slots_fit(stats) { return 0u32 }
+    adjust_saved_wear(mut td, stats.max_dur)
+    if n.cast.kind < RECAST_COMPOSITE && td.damage > 0i32 {
+        let _ = repair_fitted_armor(cat, ti, mut td, slot, stats.max_dur, units)
+    }
+    intern_tool_meta(cat, ti, td)
+}

@@ -1,0 +1,180 @@
+namespace bloodyconstruct
+
+priv const ALLOY_TOPIC: str = "bloodyconstruct:alloy"
+priv const GUIDE_BATCH_LIMIT: u32 = 64u32
+
+@derive(Copy, Eq)
+pub struct MixOrder {
+    pub index: u64
+    pub batches: u32
+}
+
+pub struct GuideMix {
+    pub order: MixOrder
+    pub recipe: AlloyRecipe
+    pub plan: echo.Plan
+    pub offers: echo.Snapshot
+}
+
+// Keep the subject stable across repricing. An authored recipe may even
+// change its inputs. Native alternatives differ by their liquid identities.
+@budget(max_heap_allocs: 0)
+priv fn guide_mix_key(r: AlloyRecipe) -> u64 {
+    if r.authored_id != 0u64 { return r.authored_id }
+    let raw = [0u8; 32]
+    let i = 0u64
+    while i < r.input_count.to_u64() {
+        wire.put_u64_le(mut raw, i * 8u64, r.inputs[i].fluid_hash)
+        i += 1u64
+    }
+    std.hash.xxh64(raw, r.out_fluid)
+}
+
+priv fn guide_mix_anchor(r: AlloyRecipe) -> echo.Ref {
+    guide_ref("${ALLOY_TOPIC}/${guide_mix_key(r)}", ALLOY_TOPIC)
+}
+
+priv fn guide_mix_index(cat: TcCatalog, anchor: echo.Ref) -> Option<u64> {
+    if anchor.kind != ALLOY_TOPIC || anchor.version != 1u32 { return .None }
+    let parts = anchor.id.split("/")
+    if parts.len() != 2u64 || parts[0u64] != ALLOY_TOPIC { return .None }
+    let key = try { std.num.parse_u64(parts[1u64])? } catch {
+        std.Malformed { .. } => return .None,
+        std.Overflow { .. } => return .None,
+    }
+    let i = 0u64
+    while i < cat.alloys.len() {
+        if guide_mix_key(cat.alloys[i]) == key { return .Some(i) }
+        i += 1u64
+    }
+    .None
+}
+
+// The recipe key captures the result and conditions. Echo compares the
+// quantitative rows separately. Count is saved so review can rebuild a quote.
+priv fn mix_offer_key(r: AlloyRecipe, batches: u32) -> echo.Ref {
+    guide_ref("bloodyconstruct:batch/${batches}/${r.out_fluid}/${r.out_amount}/${r.temp_c}/${r.catalysts}/${r.tagged}", "bloodyconstruct:batch")
+}
+
+@budget(max_heap_allocs: 0)
+priv fn mix_charge(r: AlloyRecipe, i: u64, batches: u32) -> i32 {
+    let count = if alloy_catalyst(r, i) { 1i64 } else { batches.to_i64() }
+    (r.inputs[i].amount * count).to_i32()
+}
+
+priv fn mix_role(r: AlloyRecipe, i: u64) -> str {
+    if alloy_catalyst(r, i) { "bloodyconstruct:catalyst" } else { "bloodyconstruct:fluid" }
+}
+
+priv fn quote_guide_mix(cat: TcCatalog, order: MixOrder) -> Option<GuideMix> {
+    if order.index >= cat.alloys.len() || order.batches == 0u32 || order.batches > GUIDE_BATCH_LIMIT { return .None }
+    let r = cat.alloys[order.index]
+    let rows = Vec.new<echo.Material>()
+    let i = 0u64
+    while i < r.input_count.to_u64() {
+        let .Some(fi) = cat.fluid_by_hash.lookup(r.inputs[i].fluid_hash) else { return .None }
+        let fluid = cat.fluids[fi.to_u64()]
+        let fluid_ref = guide_ref(fluid.id, mix_role(r, i))
+        let name = if alloy_catalyst(r, i) { "Keep ${fluid.name}" } else { fluid.name.clone() }
+        if name.len() > echo.NAME_LIMIT { name = "Liquid ${i + 1u64}" }
+        rows.push(echo.Material { item: .Some(move fluid_ref), name, quantity: mix_charge(r, i, order.batches).to_u32() })
+        i += 1u64
+    }
+    let name = cat.fluid_name(r.out_fluid)
+    if name.len() > echo.NAME_LIMIT { name = "Alloy" }
+    let note = "Make ${r.out_amount * order.batches.to_i64()} mB at ${r.temp_c} C. Count liquids in carried containers."
+    let key = mix_offer_key(r, order.batches)
+    let .Ok((plan, offers)) = guide_offer(guide_mix_anchor(r), key, move name, move rows, move note) else { return .None }
+    .Some(GuideMix { order, recipe: r, plan: move plan, offers: move offers })
+}
+
+priv fn carried_fluid(cat: TcCatalog, item: TcStack) -> FluidStack needs { marrow.WorldRead } {
+    if item.is_empty() || item.count > item.max_stack.to_i32() { return FluidStack.empty() }
+    if cat.tool_by_hash.contains(item.item_hash) {
+        if item_tank(cat, item) is .Some(tank) { return tank.bottom() }
+    } else if measured_item(cat, item.item_hash) {
+        let .Some(stored) = resolved_container_fluid(cat, item.meta_id) else { return FluidStack.empty() }
+        if stored_measure(cat, item, stored) is .Some(measure) {
+            return FluidStack.new(measure.current.fluid_hash, measure.current.amount * item.count.to_i64())
+        }
+    }
+    FluidStack.empty()
+}
+
+// A tank may use either of two tagged equivalents, but never half a dose
+// from each. Pool containers of the same liquid before counting whole doses.
+priv fn count_mix_stock(mut out: GuideCheck, cat: TcCatalog, r: AlloyRecipe, inv: [TcStack; 36]) needs { marrow.WorldRead } {
+    let liquids = [FluidStack.empty(); 36]
+    let count = 0u64
+    for item in inv {
+        let f = carried_fluid(cat, item)
+        if f.is_empty() { continue }
+        let i = 0u64
+        while i < count && liquids[i].fluid_hash != f.fluid_hash { i += 1u64 }
+        if i == count { liquids[i] = f; count += 1u64 } else { liquids[i].amount += f.amount }
+    }
+    let extra = [0i64; 4]
+    let i = 0u64
+    while i < count {
+        let layer = liquids[i]
+        let family = cat.cast_fluids.lookup(layer.fluid_hash) ?? 0u64
+        let j = 0u64
+        while j < r.input_count.to_u64() {
+            if accepts_alloy_fluid(r, j, layer.fluid_hash, family) {
+                let dose = r.inputs[j].amount
+                let whole = layer.amount - (layer.amount % dose)
+                let remaining = out.required[j] - out.held[j]
+                out.held[j] += std.num.min(whole, remaining.to_i64()).to_i32()
+                extra[j] = std.num.max(extra[j], layer.amount - whole)
+                break
+            }
+            j += 1u64
+        }
+        i += 1u64
+    }
+    let j = 0u64
+    while j < r.input_count.to_u64() {
+        if out.held[j] >= out.required[j] { out.ready += 1u64 }
+        else { out.held[j] += extra[j].to_i32() }
+        j += 1u64
+    }
+}
+
+// A live preview already holds the validated recipe and quantity. Only a
+// restored pin has to resolve the anchor and verify the saved material rows.
+@budget(max_heap_allocs: 0)
+priv fn mix_requirements(plan: echo.Plan, r: AlloyRecipe, order: MixOrder) -> GuideCheck {
+    let out = empty_guide_check(plan)
+    out.target = .Alloy { order }
+    let i = 0u64
+    while i < r.input_count.to_u64() {
+        out.required[i] = mix_charge(r, i, order.batches)
+        i += 1u64
+    }
+    out
+}
+
+priv fn check_guide_mix(cat: TcCatalog, plan: echo.Plan, inv: [TcStack; 36]) -> GuideCheck needs { marrow.WorldRead } {
+    let out = empty_guide_check(plan)
+    let .Some(index) = guide_mix_index(cat, plan.anchor) else { return out }
+    let .Some(recipe) = plan.recipe else { return out }
+    if recipe.key.kind != "bloodyconstruct:batch" || !plan.materials.is_empty() { return out }
+    let spec = recipe.key.id.split("/")
+    if spec.len() != 7u64 || spec[0u64] != "bloodyconstruct:batch" || spec[1u64].len() > 2u64 { return out }
+    let n = parse_i32_or(spec[1u64], 0i32)
+    if n < 1i32 || n > GUIDE_BATCH_LIMIT.to_i32() { return out }
+    let batches = n.to_u32()
+    let r = cat.alloys[index]
+    out = mix_requirements(plan, r, MixOrder { index, batches })
+    out.changed = recipe.key != mix_offer_key(r, batches) || out.total != r.input_count.to_u64()
+    let i = 0u64
+    while i < r.input_count.to_u64() {
+        let .Some(row) = plan.row(i) else { out.changed = true; return out }
+        let .Some(item) = row.item else { out.changed = true; return out }
+        if item.kind != mix_role(r, i) || full_hash(item.id) != r.inputs[i].fluid_hash { out.changed = true; return out }
+        if row.quantity != out.required[i].to_u32() { out.changed = true }
+        i += 1u64
+    }
+    count_mix_stock(mut out, cat, r, inv)
+    out
+}

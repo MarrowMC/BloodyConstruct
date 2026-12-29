@@ -1,0 +1,210 @@
+namespace bloodyconstruct
+
+priv fn loaded_ability(cat: TcCatalog, family: str, name: str, rank: u8, fs: FluidStack, slot: u16)
+    -> marrow.StackHandle needs { marrow.WorldWrite } {
+    let .Some(ti) = cat.tool_by_hash.lookup(tc_hash(family)) else { assert false; return stack_to_sh(TcStack.empty()) }
+    let .Some(mi) = cat.mod_by_hash.lookup(full_hash(name)) else { assert false; return stack_to_sh(TcStack.empty()) }
+    let td = ToolData.default_for(cat, ti)
+    td.mark = MakerMark.flat(7u64)
+    assert tool_add_mod(mut td, mi, rank)
+    let base = intern_tool_meta(cat, ti, td)
+    let mid = if fs.is_empty() { base } else { with_tool_fluid(cat, base, fs) }
+    assert mid != 0u32 && mid != META_INVALID
+    let stack = stack_to_sh(TcStack.new(tc_hash(family), mid, 1u16, 1i32))
+    assert marrow.WorldWrite.set_player_slot(1u32, slot, stack)
+    stack
+}
+
+test "Tank action Slurping completes at tick 21 and denies a missed payment or an early release" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        on_init()
+        on_world_load()
+        defer reset_live_state()
+        let cat = TcCatalog.build()
+        let ev = armed_use(sim, cat, "pickaxe")
+        let fs = FluidStack.new(tc_hash("meat_soup"), 150i64)
+        let hand = loaded_ability(cat, "pickaxe", "slurping", 2u8, fs, 0u16)
+        ev.meta_id = hand.aux_val.to_u32()
+        let .Some(v) = marrow.WorldRead.player_vitals(1u32) else { assert false; return }
+        v.food = 20u32
+        marrow.sim_set_player_vitals(sim, 1u32, .Some(v))
+        assert !press_bow(sim, ev)
+        v.food = 8u32
+        marrow.sim_set_player_vitals(sim, 1u32, .Some(v))
+        assert press_bow(sim, ev)
+        assert release_bow(sim, ev, 20u32)
+        assert marrow.WorldRead.player_slot_get(1u32, 0u16) == hand
+        assert press_bow(sim, ev)
+        marrow.sim_set_faults(sim, marrow.SimFaultConfig.fail_next(marrow.SIM_FAULT_SET_PLAYER_SLOT, 1u16))
+        let draw = ev
+        hold_weapon(sim, mut draw, 21u32)
+        let .Some(unpaid) = marrow.WorldRead.player_vitals(1u32) else { assert false; return }
+        assert unpaid.food == 8u32 && marrow.WorldRead.player_slot_get(1u32, 0u16) == hand
+        assert press_bow(sim, ev)
+        draw = ev
+        hold_weapon(sim, mut draw, 21u32)
+        let .Some(paid) = marrow.WorldRead.player_vitals(1u32) else { assert false; return }
+        assert paid.food == 12u32
+        let mid = marrow.WorldRead.player_slot_get(1u32, 0u16).aux_val.to_u32()
+        assert read_fluid_item_meta(cat, mid) == FluidStack.new(fs.fluid_hash, 50i64)
+        let .Some(ti) = cat.tool_by_hash.lookup(ev.item_hash) else { assert false; return }
+        let td = read_tool_meta(cat, ti, mid)
+        assert td.damage == 0i32 && td.xp == 0u32 && td.mark == MakerMark.flat(7u64)
+    }
+}
+
+test "Tank action helmet Slurping requires a held signal and drinks once per press" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        on_init()
+        on_world_load()
+        defer reset_live_state()
+        let cat = TcCatalog.build()
+        let fs = FluidStack.new(tc_hash("honey"), 100i64)
+        let head = loaded_ability(cat, "plate_helmet", "slurping", 1u8, fs, 39u16)
+        let .Some(v) = marrow.WorldRead.player_vitals(1u32) else { assert false; return }
+        v.food = 12u32
+        marrow.sim_set_player_vitals(sim, 1u32, .Some(v))
+        helmet_packet(sim, 0u8)
+        seed_contact(10u64, 20u64)
+        helmet_packet(sim, HELMET_HELD)
+        helmet_packet(sim, HELMET_CANCEL)
+        seed_contact(10u64, 5u64)
+        helmet_packet(sim, HELMET_HELD)
+        assert marrow.WorldRead.player_slot_get(1u32, 39u16) == head
+        helmet_packet(sim, 0u8)
+        seed_contact(10u64, 22u64)
+        helmet_packet(sim, HELMET_HELD)
+        helmet_packet(sim, HELMET_HELD)
+        helmet_packet(sim, HELMET_RELEASE)
+        let .Some(fed) = marrow.WorldRead.player_vitals(1u32) else { assert false; return }
+        assert fed.food == 13u32
+        let mid = marrow.WorldRead.player_slot_get(1u32, 39u16).aux_val.to_u32()
+        assert read_fluid_item_meta(cat, mid) == FluidStack.new(fs.fluid_hash, 50i64)
+    }
+}
+
+test "Tank action Splashing pays each accepted target inside the radius and skips protected cells" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    marrow.sim_set_player_eye_height(sim, 1u32, .Some(1.0f32))
+    let center = shearable_sheep(sim, 8.5f64, 64.0f64)
+    let _ = shearable_sheep(sim, 7.75f64, 64.0f64)
+    let _ = shearable_sheep(sim, 7.5f64, 64.0f64)
+    let _ = shearable_sheep(sim, 9.2f64, 64.0f64)
+    marrow.sim_set_player_may_interact(sim, 1u32, 0i32, 9i32, 64i32, 6i32, false)
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        on_init()
+        on_world_load()
+        defer reset_live_state()
+        let cat = TcCatalog.build()
+        let fs = FluidStack.new(tc_hash("venom"), 315i64)
+        let raw = loaded_ability(cat, "pickaxe", "splashing", 2u8, fs, HK_OFFHAND_SLOT)
+        assert try_offhand_use(sim, shear_event(center, HK_OFFHAND_SLOT))
+        let mid = marrow.WorldRead.player_slot_get(1u32, HK_OFFHAND_SLOT).aux_val.to_u32()
+        assert read_fluid_item_meta(cat, mid) == FluidStack.new(fs.fluid_hash, 115i64)
+        let .Some(ti) = cat.tool_by_hash.lookup(raw.key.bits) else { assert false; return }
+        let paid = read_tool_meta(cat, ti, mid)
+        assert paid.damage == 4i32 && paid.mark == MakerMark.flat(7u64)
+        assert marrow.WorldRead.player_item_cooldown(1u32, raw.key.bits) > 0.0f32
+        assert try_offhand_use(sim, shear_event(center, HK_OFFHAND_SLOT))
+        assert marrow.WorldRead.player_slot_get(1u32, HK_OFFHAND_SLOT).aux_val == mid.to_u64()
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut host: marrow.SimState| {
+            assert host.entity_combat.entity_effects_ex.len() == 4u64
+        })
+    }
+}
+
+test "Tank action Splashing refuses a stale tool and never applies a dose after a refused payment" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    marrow.sim_set_player_eye_height(sim, 1u32, .Some(1.0f32))
+    let center = shearable_sheep(sim, 8.5f64, 64.0f64)
+    let _ = shearable_sheep(sim, 7.75f64, 64.0f64)
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        on_init()
+        on_world_load()
+        defer reset_live_state()
+        let cat = TcCatalog.build()
+        let fs = FluidStack.new(tc_hash("ichor"), 150i64)
+        let raw = loaded_ability(cat, "pickaxe", "splashing", 1u8, fs, 0u16)
+        let stale = shear_event(center, 0u16)
+        stale.item_meta_id = 0u32
+        assert !try_offhand_use(sim, stale)
+        marrow.sim_set_faults(sim, marrow.SimFaultConfig.fail_next(marrow.SIM_FAULT_SET_PLAYER_SLOT, 1u16))
+        assert try_offhand_use(sim, shear_event(center, 0u16))
+        assert marrow.WorldRead.player_slot_get(1u32, 0u16) == raw
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut host: marrow.SimState| {
+            assert host.entity_combat.entity_effects_ex.is_empty()
+        })
+    }
+}
+
+test "Tank action Bucketing raycasts a source then pours one bucket after both edits are allowed" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    let water = full_hash("minecraft:water")
+    let boxes: [f32; 0] = []
+    marrow.sim_register_block_state(sim, 612u32, "minecraft:water", true,
+        marrow.BLOCK_FLUID_WATER | marrow.BLOCK_FLUID_SOURCE, 100.0f32, boxes)
+    marrow.sim_set_block_outline_boxes(sim, 600u32, [0.0f32, 0.0f32, 0.0f32, 1.0f32, 1.0f32, 1.0f32])
+    marrow.sim_set_fluid_block(sim, water, 612u32, full_hash("minecraft:water_bucket"))
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        on_init()
+        on_world_load()
+        defer reset_live_state()
+        let cat = TcCatalog.build()
+        let hand = loaded_ability(cat, "pickaxe", "bucketing", 1u8, FluidStack.empty(), 0u16)
+        let pos = BlockCoord.new(0i32, 8i32, 64i32, 8i32)
+        let ev = container_use(pos, sh_to_stack(cat, hand), false)
+        marrow.WorldWrite.set_block(0i32, 8i32, 65i32, 7i32, 612u32)
+        marrow.WorldWrite.set_block(0i32, 8i32, 65i32, 6i32, 600u32)
+        assert !press_bow(sim, ev)
+        marrow.WorldWrite.set_block(0i32, 8i32, 65i32, 6i32, 0u32)
+        marrow.sim_set_player_may_interact(sim, 1u32, 0i32, 8i32, 65i32, 7i32, false)
+        let _ = press_bow(sim, ev)
+        assert marrow.WorldRead.player_slot_get(1u32, 0u16) == hand
+        marrow.sim_set_player_may_interact(sim, 1u32, 0i32, 8i32, 65i32, 7i32, true)
+        marrow.sim_set_faults(sim, marrow.SimFaultConfig.fail_next(marrow.SIM_FAULT_SET_PLAYER_SLOT, 1u16))
+        assert press_bow(sim, ev)
+        assert marrow.WorldRead.player_slot_get(1u32, 0u16) == hand
+        assert marrow.WorldRead.get_block(0i32, 8i32, 65i32, 7i32) == 612u32
+        assert press_bow(sim, ev)
+        let full = marrow.WorldRead.player_slot_get(1u32, 0u16)
+        assert read_fluid_item_meta(cat, full.aux_val.to_u32()) == FluidStack.new(water, MB_BUCKET)
+        assert marrow.WorldRead.get_block(0i32, 8i32, 65i32, 7i32) == 0u32
+        marrow.WorldWrite.set_block(0i32, 8i32, 64i32, 8i32, 600u32)
+        let pour = container_use(pos, sh_to_stack(cat, full), false)
+        pour.face = 1u8
+        pour.flags |= HK_SNEAK
+        marrow.sim_set_event_context(sim, pour)
+        marrow.sim_set_player_may_interact(sim, 1u32, 0i32, 8i32, 65i32, 8i32, false)
+        on_block_interact()
+        assert marrow.WorldRead.player_slot_get(1u32, 0u16) == full
+        marrow.sim_set_player_may_interact(sim, 1u32, 0i32, 8i32, 65i32, 8i32, true)
+        marrow.sim_set_faults(sim, marrow.SimFaultConfig.fail_next(marrow.SIM_FAULT_SET_PLAYER_SLOT, 1u16))
+        on_block_interact()
+        assert marrow.WorldRead.get_block(0i32, 8i32, 65i32, 8i32) == 0u32
+        assert marrow.WorldRead.player_slot_get(1u32, 0u16) == full
+        on_block_interact()
+        assert marrow.WorldRead.get_block(0i32, 8i32, 65i32, 8i32) == 612u32
+        let empty = marrow.WorldRead.player_slot_get(1u32, 0u16).aux_val.to_u32()
+        assert read_fluid_item_meta(cat, empty).is_empty()
+        let .Some(ti) = cat.tool_by_hash.lookup(hand.key.bits) else { assert false; return }
+        let td = read_tool_meta(cat, ti, empty)
+        assert td.mark == MakerMark.flat(7u64) && td.damage == 0i32 && td.xp == 0u32
+    }
+}

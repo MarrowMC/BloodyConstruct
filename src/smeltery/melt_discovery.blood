@@ -1,0 +1,145 @@
+namespace bloodyconstruct
+
+// Only an explicit temperature override can displace the authored recipe.
+// Some provider fluids also have an older workshop formulation.
+priv fn melting_profile(cat: TcCatalog, fields: Vec<str>, item: u64) -> MeltingRecipe {
+    let recipe = melting_fields(fields, item)
+    if cat.find_mat_fluid(recipe.fluid_hash, IDX_NONE_U16) is .Some(metal)
+        && cat.bindings.sources.contains("${cat.material_key(metal.output_mat)}#temperature") {
+        recipe.temp_c = metal.temp_c
+    }
+    recipe
+}
+
+priv fn publish_melt(mut cat: TcCatalog, recipe: MeltingRecipe, id: str, source: str) {
+    let item = recipe.item_hash
+    if cat.bindings.excluded.contains(item) || cat.mat_item_by_hash.contains(item)
+        || cat.part_by_hash.contains(item) || cat.tool_by_hash.contains(item) { return }
+    if !cat.fluid_by_hash.contains(recipe.fluid_hash)
+        || (recipe.bp_fluid != 0u64 && !cat.fluid_by_hash.contains(recipe.bp_fluid)) { return }
+    if cat.melting_by_item.lookup(item) is .Some(index) {
+        // The optional rock prices can replace only an ore of the same
+        // material. Dedicated Nether gold recipes keep their copper return.
+        let old = cat.melting[index.to_u64()]
+        if !cat.metallurgy.modern_ore_yields || old.rate == 0u8 || recipe.rate != old.rate
+            || old.fluid_hash != recipe.fluid_hash || id == "minecraft:nether_gold_ore"
+            || id == "minecraft:gilded_blackstone" { return }
+        cat.melting[index.to_u64()] = recipe
+    } else { index_melting(mut cat, recipe) }
+    cat.item_id_by_hash.insert(item, id.clone())
+    cat.bindings.origins.insert(item, source.clone())
+}
+
+priv struct MeltClaim {
+    form: SolidForm
+    recipe: MeltingRecipe
+    source: str
+    conflict: bool
+}
+
+priv struct MeltClaims {
+    dawnstone: u64
+    creosote: u64
+    candidates: Vec<MeltClaim>
+    by_item: Map<u64, u64>
+    sparse: Set<u64>
+    dense: Set<u64>
+    excluded: Set<u64>
+}
+
+priv fn melt_tags(tag: str) -> Vec<str> {
+    let tags = Vec.new<str>()
+    if tag.starts_with("forge:") {
+        let suffix = tag[6u64..tag.len()]
+        tags.push("c:${suffix}")
+    }
+    tags.push(tag.clone())
+    tags
+}
+
+// Berries have historically doubled as nugget ingredients. This does not
+// make them a valid casting result, even when a provider publishes both tags.
+priv fn claim_melt_item(mut claims: MeltClaims, item: u64, source: str, group: MeltGroup) {
+    let .Some(choice) = deposit_recipe(claims, group, item) else { return }
+    let recipe = choice
+    recipe.item_hash = item
+    if claims.by_item.lookup(item) is .Some(index) {
+        let prior = claims.candidates[index].form
+        if claims.candidates[index].recipe != recipe {
+            claims.candidates[index].conflict = true
+        } else if (prior == .Nugget && group.form == .Oreberry) || (prior == .Oreberry && group.form == .Nugget) {
+            claims.candidates[index].form = .Oreberry
+        } else if prior != group.form { claims.candidates[index].conflict = true }
+    } else {
+        claims.by_item.insert(item, claims.candidates.len())
+        claims.candidates.push(MeltClaim { form: group.form, recipe, source: source.clone(), conflict: false })
+    }
+}
+
+// Gather aliases before publishing. An item with two incompatible prices
+// remains unbound, independent of registry iteration or namespace order.
+priv fn claim_melt_group(mut claims: MeltClaims, items: Map<u64, str>, tag: str, group: MeltGroup) -> Result<bool, str> needs { marrow.Data } {
+    let members = [0u64; 512]
+    let found = false
+    for name in melt_tags(tag) {
+        let size = match item_tag_override(name, mut members) {
+            .Err(reason) => return .Err(reason.clone()),
+            .Ok(.None) => continue,
+            .Ok(.Some(count)) => count,
+        }
+        found = true
+        for item in members[0u64..size] {
+            if !items.contains(item) { continue }
+            claim_melt_item(mut claims, item, name, group)
+        }
+    }
+    .Ok(found)
+}
+
+priv fn new_melt_claims() -> MeltClaims {
+    MeltClaims {
+        dawnstone: 0u64, creosote: 0u64, candidates: Vec.new<MeltClaim>(), by_item: Map.new<u64, u64>(),
+        sparse: Set.new<u64>(), dense: Set.new<u64>(), excluded: Set.new<u64>(),
+    }
+}
+
+priv fn bind_melting_tags(mut cat: TcCatalog, items: Map<u64, str>, ingots: Set<u64>, mut claims: MeltClaims) -> Option<str> needs { marrow.Data, marrow.Core } {
+    if bind_artifact_groups(mut cat, items, mut claims) is .Some(err) { return .Some(err) }
+    if bind_ender_pearls(mut cat, items, mut claims) is .Some(err) { return .Some(err) }
+    if bind_tagged_ores(mut cat, items, mut claims) is .Some(err) { return .Some(err.clone()) }
+    if conditional_ores(mut cat, items, ingots, mut claims) is .Some(err) { return .Some(err.clone()) }
+    let ceramics = has_loaded_mod("ceramics")
+    if bind_recycling(mut cat, items, mut claims, ceramics) is .Some(err) { return .Some(err.clone()) }
+    if ceramics && bind_ceramics(mut cat, items, mut claims) is .Some(err) { return .Some(err.clone()) }
+    if bind_composite_nuggets(mut cat, items, mut claims) is .Some(err) { return .Some(err.clone()) }
+    let fiery_ingot = 0u64
+    let fiery_block = 0u64
+    let sources = ingot_sources(cat, items)
+    for claim in claims.candidates {
+        let .Some(id) = items.get_cloned(claim.recipe.item_hash) else { continue }
+        if claim.conflict {
+            cat.bindings.warnings.push("Conflicting melting tags for ${id}")
+            continue
+        }
+        let recipe = claim.recipe
+        if claim.form == .Template && (!valid_recipe_stock(cat, items, recipe.item_hash) || cat.cast_items.contains(recipe.item_hash)) { continue }
+        publish_melt(mut cat, recipe, id, claim.source)
+        if claim.form == .EmptyContainer {
+            if cat.find_melting(recipe.item_hash) == .Some(recipe) { let _ = cat.bindings.plain_melts.insert(recipe.item_hash) }
+            continue
+        }
+        if claim.form == .MeltOnly || claim.form == .Oreberry { continue }
+        // A fixed or pack-authored form may have a different temperature.
+        // Only reverse an active one-for-one recipe for this same fluid.
+        let .Some(live) = cat.find_melting(recipe.item_hash) else { continue }
+        if live.fluid_hash != recipe.fluid_hash || live.amount != recipe.amount { continue }
+        bind_solid_stock(mut cat, sources, claim.form, live, id)
+        if claim.form == .FieryIngot || claim.form == .FieryBlock {
+            if live.bp_fluid != recipe.bp_fluid || live.bp_amount != recipe.bp_amount { continue }
+            if claim.form == .FieryIngot && fiery_ingot == 0u64 { fiery_ingot = live.item_hash }
+            if claim.form == .FieryBlock && fiery_block == 0u64 { fiery_block = live.item_hash }
+        } else { solid_cast(mut cat, live, claim.form) }
+    }
+    if bind_fiery_cast(mut cat, items, fiery_ingot, false) is .Some(err) { return .Some(err) }
+    bind_fiery_cast(mut cat, items, fiery_block, true)
+}

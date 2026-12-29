@@ -1,0 +1,595 @@
+namespace bloodyconstruct
+
+priv fn refresh_screen_preview(mut st: TcLiveState) needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite } {
+    if st.screen.kind != .Node { return }
+    let .Some(ni) = st.world.find(st.screen.pos) else { return }
+    let k: NodeKind = st.world.nodes[ni].kind
+    st.screen.quote.capture(st.world.nodes[ni])
+    if k == .Melter || k == .Alloyer {
+        let fuel = heater_slot(st.world, st.cat, ni, st.screen.player_id)
+        st.screen.quote.heater = fuel
+    }
+    st.screen.craft_preview = TcStack.empty()
+    st.screen.station_preview = TcStack.empty()
+    st.screen.station_msg = ""
+    st.screen.has_preview_stats = false
+    st.screen.has_side_chest = false
+    st.screen.conversions.clear()
+
+    if k == .ModifierWorktable && st.cfg.enchantment_converting {
+        st.screen.conversions = conversion_preview(st, ni)
+    } else if k == .CraftingStation {
+        let grid: [marrow.StackHandle; 9] = [marrow.stack_handle_empty(); 9]
+        let rems: [marrow.StackHandle; 9] = [marrow.stack_handle_empty(); 9]
+        let i: u64 = 0u64
+        while i < 9u64 && i < st.world.nodes[ni].items.len() {
+            grid[i] = stack_to_sh(st.world.nodes[ni].items[i])
+            i += 1u64
+        }
+        let res: marrow.StackHandle = match_workshop_grid(mut st.cat, st.cfg, st.screen.pos.dim, grid, mut rems)
+        st.screen.craft_preview = sh_to_stack(st.cat, res)
+        // Find adjacent Tinkers' chest for side-panel
+        let d: u8 = 2u8
+        while d <= 5u8 {
+            let np: BlockCoord = st.screen.pos.step(d)
+            if side_chest_index(st.world, np).is_some() && workshop_access(st.screen.player_id, np) {
+                st.screen.has_side_chest = true
+                st.screen.side_chest_pos = np
+                break
+            }
+            d += 1u8
+        }
+    } else if k == .PartBuilder {
+        let ev: PartBuilderEval = quote_builder(st.cat, st.world, ni)
+        if ev.ok { st.screen.station_preview = ev.output.stack(st.cat) }
+    } else if k == .TinkerStation || k == .TinkersAnvil || k == .ScorchedAnvil {
+        let ev: StationEval = eval_station_live(st, ni)
+        let smith = if st.cfg.record_maker { st.screen.player_id } else { 0u32 }
+        st.screen.station_preview = station_product(st.cat, ev, smith)
+        st.screen.quote.consume = ev.consume
+        st.screen.quote.output = ev.output
+        st.screen.station_msg = ev.message
+        if ev.ok && ev.tool_idx.to_u64() < st.cat.tools.len() {
+            if st.screen.station_preview.is_empty() { return }
+            st.screen.has_preview_stats = true
+            st.screen.preview_tool_idx = ev.tool_idx
+            st.screen.preview_td = ev.tool_data
+        } else if !st.world.nodes[ni].items[0u64].is_empty() {
+            let cs: TcStack = st.world.nodes[ni].items[0u64]
+            if st.cat.tool_by_hash.lookup(cs.item_hash) is .Some(ti) {
+                st.screen.has_preview_stats = true
+                st.screen.preview_tool_idx = ti
+                st.screen.preview_td = read_tool_meta(st.cat, ti, cs.meta_id)
+            }
+        }
+    }
+}
+
+// Return a cursor once, including when the player switches workshops.
+// Leave room for the unpaid remainder before any player inventory write.
+priv fn return_cursor(mut st: TcLiveState) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    let held = st.screen.carried
+    if held.is_empty() { return true }
+    if st.world.pending_drops.len() >= TC_SAVE_MAX_DROPS.to_u64() {
+        flush_pending_drops(mut st)
+        if st.world.pending_drops.len() >= TC_SAVE_MAX_DROPS.to_u64() { return false }
+    }
+    let pid = st.screen.player_id
+    if pid == 0u32 {
+        // A disconnected owner cannot receive a slot write. Recover the item
+        // at its station, even if the entity ID is already in use again.
+        queue_pending_drop(mut st.world, st.screen.pos, held)
+    } else if live_stack(st.world.components, held) is .Some(item) && admit_component(mut st.world, item.meta_id) {
+        give_or_drop(mut st, pid, item)
+    } else {
+        // The host can refuse to re-intern a cached item temporarily. Queue
+        // its original ID and let the same drop retry path remap it later.
+        if !st.world.components.patches.contains(held.meta_id) { return false }
+        queue_pending_drop(mut st.world, st.screen.pos, held)
+    }
+    st.screen.carried = TcStack.empty()
+    // A previous autosave may include this stack in its recovery queue.
+    st.world.revision += 1u64
+    true
+}
+
+priv fn close_screen_server(mut st: TcLiveState) needs { marrow.WorldRead, marrow.WorldWrite } {
+    if st.screen.kind == .None { return }
+    if !return_cursor(mut st) { st.screen.close_req = true; return }
+    let pid: u32 = st.screen.player_id
+    let was_node: bool = st.screen.kind == .Node
+    st.screen = TcScreen.closed()
+    if was_node && pid != 0u32 {
+        let _ = marrow.WorldWrite.close_screen(pid)
+    }
+}
+
+priv fn open_active_node(mut st: TcLiveState, pid: u32, pos: BlockCoord) needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite } {
+    if st.screen.kind == .Node && !return_cursor(mut st) { return }
+    let sid: u32 = st.next_sid
+    st.next_sid += 1u32
+    if st.next_sid == 0u32 { st.next_sid = 1u32 }
+    let sc: TcScreen = TcScreen.closed()
+    sc.kind = .Node
+    sc.session_id = sid
+    sc.player_id = pid
+    sc.pos = pos
+    st.screen = sc
+    refresh_screen_preview(mut st)
+    if marrow.WorldWrite.open_screen(pid, TC_SCREEN_NODE, pos.dim, pos.x, pos.y, pos.z) {
+        controller_opened(st, pid, pos)
+    }
+}
+
+priv fn check_rate(mut st: TcLiveState, pid: u32, trigger: bool) -> bool {
+    let now = st.server_tick
+    let spare = st.rate.len()
+    let i = 0u64
+    while i < st.rate.len() {
+        if st.rate[i].tick != now { spare = i }
+        else if st.rate[i].pid == pid {
+            if st.rate[i].count >= HK_MAX_C2S_PER_TICK || (trigger && st.rate[i].triggered) { return false }
+            if trigger { st.rate[i].triggered = true }
+            st.rate[i].count += 1u32
+            return true
+        }
+        i += 1u64
+    }
+    let entry = RateSlot { pid, tick: now, count: 1u32, triggered: trigger }
+    if spare < st.rate.len() { st.rate[spare] = entry } else { st.rate.push(entry) }
+    true
+}
+
+priv fn in_reach(pid: u32, pos: BlockCoord) -> bool needs { marrow.WorldRead } {
+    if pid == 0u32 { return false }
+    if marrow.WorldRead.player_dim(pid) != pos.dim { return false }
+    let .Some(v) = marrow.WorldRead.player_vitals(pid) else { return true }
+    if v.health <= 0.0f32 { return false }
+    let p: marrow.Vec3d = marrow.WorldRead.player_pos(pid)
+    let dx: f64 = p.x - (pos.x.to_f64() + 0.5f64)
+    let dy: f64 = p.y - (pos.y.to_f64() + 0.5f64)
+    let dz: f64 = p.z - (pos.z.to_f64() + 0.5f64)
+    dx*dx + dy*dy + dz*dz <= HK_REACH_SQ
+}
+
+priv fn handle_active_packet(mut st: TcLiveState, sender: u32, pkt: TcC2s) needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Save, marrow.Net, marrow.Data } {
+    let pid: u32 = if sender != 0u32 { sender } else { st.screen.player_id }
+    if pid == 0u32 || !check_rate(mut st, pid, pkt is .Trigger { .. }) { return }
+
+    match pkt {
+        .Train { choice, expected } => {
+            if sender != 0u32 { practice_request(mut st, sender, choice, expected) }
+            return
+        },
+        .Trigger { slot, tool } => {
+            if sender != 0u32 { run_held_action(mut st, sender, slot, tool) }
+            return
+        },
+        .KeyAction { kind } => {
+            if sender == 0u32 { return }
+            match kind {
+                0u8 => interact_helmet(mut st, sender),
+                1u8 => swap_travel_belt(mut st, sender),
+                2u8 => cycle_quiver(mut st, sender),
+                3u8 => {
+                    if selected_stack(st.cat, sender) is .Some(held) { fire_sinistral(mut st, sender, held) }
+                },
+                4u8 => use_sleeves(mut st, sender),
+                5u8 => open_portable_crafting(mut st, sender),
+                6u8 => finish_helmet(mut st, sender, false),
+                7u8 => cancel_helmet(mut st, sender),
+                8u8 => finish_helmet(mut st, sender, true),
+                9u8 => interact_cloak(mut st, sender),
+                _ => {},
+            }
+            return
+        },
+        .Close { session_id } => {
+            if st.screen.kind == .Node && st.screen.session_id == session_id && st.screen.player_id == pid {
+                close_screen_server(mut st)
+            }
+            return
+        },
+        _ => {},
+    }
+
+    if st.screen.kind != .Node || st.screen.player_id != pid { return }
+    let pos: BlockCoord = st.screen.pos
+    if !workshop_access(pid, pos) { close_screen_server(mut st); return }
+    let .Some(ni) = st.world.find(pos) else { close_screen_server(mut st); return }
+    if sealed_slot(st.world.nodes[ni].kind) || st.world.nodes[ni].kind == .ProxyTank { close_screen_server(mut st); return }
+
+    match pkt {
+        .View { ticket, known } => {
+            if sender == 0u32 { return }
+            if node_is_station_tab(st.world.nodes[ni].kind) && st.world.nodes[ni].items.len() <= 9u64
+                && !st.screen.quote.matches(st.world.nodes[ni]) { refresh_screen_preview(mut st) }
+            if st.world.nodes[ni].kind == .Melter || st.world.nodes[ni].kind == .Alloyer {
+                offer_heater(mut st.screen, st.world, st.cat, ni)
+            }
+            offer_heating_page(mut st.screen, st.world.nodes[ni], 0u32)
+            publish_workshop(mut st, ni, ticket, known)
+        },
+        .ViewRows { ticket, known, row } => {
+            if sender == 0u32 || !vessel_controller(st.world.nodes[ni].kind) { return }
+            offer_heating_page(mut st.screen, st.world.nodes[ni], row.to_u32())
+            publish_workshop(mut st, ni, ticket, known)
+        },
+        .SwitchTab { session_id, pos: tp } => {
+            if session_id != st.screen.session_id { return }
+            if !workshop_access(pid, tp) { return }
+            let tabs: Vec<(BlockCoord, u64, NodeKind)> = find_connected_stations(st.world, pos)
+            let ok: bool = false
+            let i: u64 = 0u64
+            while i < tabs.len() { if tabs[i].0 == tp { ok = true; break }; i += 1u64 }
+            if ok {
+                st.screen.pos = tp
+                st.screen.swap_target = 255u8
+                st.screen.stamp.proposed = .None
+                st.screen.scroll = 0u32
+                st.screen.rename_text = ""
+                refresh_screen_preview(mut st)
+                play_snd(tp, "minecraft:ui.button.click", 0.4f32, 1.0f32)
+            }
+        },
+        .Select { session_id, index } => {
+            if session_id != st.screen.session_id { return }
+            let k = st.world.nodes[ni].kind
+            if k == .TinkerStation || k == .TinkersAnvil || k == .ScorchedAnvil {
+                if index < 256u32 || index > 260u32 || st.world.nodes[ni].items.is_empty() { return }
+                let .Some(ti) = st.cat.tool_by_hash.lookup(st.world.nodes[ni].items[0u64].item_hash) else { return }
+                let target = (index - 256u32).to_u8()
+                if station_part(st.cat, ti.to_u64(), target.to_u64()).is_none() { return }
+                st.screen.swap_target = if target == st.screen.swap_target { 255u8 } else { target }
+                refresh_screen_preview(mut st)
+                return
+            }
+            if k != .PartBuilder || st.world.nodes[ni].items.is_empty() { return }
+            let menu = builder_choices(st.cat, st.world.nodes[ni])
+            if index.to_u64() >= menu.count { return }
+            st.world.nodes[ni].sel_idx = index
+            st.world.revision += 1u64
+            refresh_screen_preview(mut st)
+            play_snd(pos, "minecraft:ui.button.click", 0.35f32, 1.0f32)
+        },
+        .ExperimentAlloy { session_id, quote } => {
+            if session_id != st.screen.session_id || !st.cat.metallurgy.experiments { return }
+            watch_vessels(mut st.world)
+            if commit_experiment(mut st.world, st.cat, ni, quote) {
+                marrow.Save.mark_dirty()
+                play_snd(pos, "minecraft:block.fire.extinguish", 0.4f32, 1.2f32)
+            } else {
+                msg_player(pid, "The batch changed. Check the mixture and fuel.", true)
+            }
+        },
+        .TransferContainer { session_id, quote, bottom, shift } => {
+            if session_id != st.screen.session_id || quote == 0u16 || quote != st.screen.quote.id { return }
+            if st.world.nodes[ni].kind != st.screen.quote.kind || st.world.nodes[ni].tank.bottom().fluid_hash != bottom { return }
+            if transfer_cursor_container(mut st, pid, ni, shift, .Auto) { refresh_screen_preview(mut st) }
+        },
+        .ExchangeGauge { session_id, quote, port, source, fluid, pour, shift } => {
+            if session_id != st.screen.session_id || quote == 0u16 || quote != st.screen.quote.id
+                || st.world.nodes[ni].kind != st.screen.quote.kind { return }
+            if exchange_gauge(mut st, pid, ni, port, source, fluid, pour, shift) { refresh_screen_preview(mut st) }
+        },
+        .ExchangeLayer { session_id, quote, layer, fluid, shift } => {
+            if session_id != st.screen.session_id || quote == 0u16 || quote != st.screen.quote.id
+                || st.world.nodes[ni].kind != st.screen.quote.kind { return }
+            let direction: ContainerDirection = if layer == POUR_CONTAINER {
+                if st.world.nodes[ni].tank.bottom().fluid_hash != fluid { return }
+                .Empty
+            } else {
+                if layer >= st.world.nodes[ni].tank.count || fluid == 0u64
+                    || st.world.nodes[ni].tank.layers[layer.to_u64()].fluid_hash != fluid { return }
+                .Fill { fluid }
+            }
+            if transfer_cursor_container(mut st, pid, ni, shift, direction) { refresh_screen_preview(mut st) }
+        },
+        .ReorderFluid { session_id, layer, fluid } => {
+            if session_id != st.screen.session_id || layer == 0u8 || layer >= st.world.nodes[ni].tank.count
+                || !vessel_controller(st.world.nodes[ni].kind) || !st.world.nodes[ni].in_structure
+                || st.world.nodes[ni].tank.layers[layer.to_u64()].fluid_hash != fluid { return }
+            if st.world.nodes[ni].tank.move_to_bottom(layer) {
+                st.world.nodes[ni].state_dirty = true
+                st.world.revision += 1u64
+                marrow.Save.mark_dirty()
+                play_snd(pos, "minecraft:ui.button.click", 0.4f32, 1.1f32)
+            }
+        },
+        .Mark { session_id, mark } => {
+            if session_id != st.screen.session_id { return }
+            let kind = st.world.nodes[ni].kind
+            if kind != .TinkerStation && kind != .TinkersAnvil && kind != .ScorchedAnvil { return }
+            st.screen.stamp.proposed = .Some(mark)
+            refresh_screen_preview(mut st)
+        },
+        .Rename { session_id, name } => {
+            if session_id != st.screen.session_id { return }
+            st.screen.rename_text = name.clone()
+            refresh_screen_preview(mut st)
+        },
+        .WorktableAct { session_id, quote, mode, mod_slot } => {
+            if session_id != st.screen.session_id || st.world.nodes[ni].kind != .ModifierWorktable { return }
+            if quote == 0u16 || quote != st.screen.quote.id { return }
+            if !st.screen.quote.matches(st.world.nodes[ni]) {
+                refresh_screen_preview(mut st)
+                return
+            }
+            if worktable_apply(mut st, ni, pid, mode, mod_slot) {
+                marrow.Save.mark_dirty()
+                refresh_screen_preview(mut st)
+                play_snd(pos, if mode <= WT_REMOVE || mode == WT_CONVERT { "bconstruct:little_saw" } else { "minecraft:ui.button.click" }, 0.8f32, 1.0f32)
+            }
+        },
+        .Click { .. } | .HeatingClick { .. } => {
+            let .Some((session_id, channel, token, action, arg)) = workshop_click(pkt, st.screen, st.world.nodes[ni]) else { return }
+            if session_id != st.screen.session_id { return }
+            if channel == ZONE_RESULT {
+                if token != st.screen.quote.id || token == 0u16 { return }
+                if !st.screen.quote.matches(st.world.nodes[ni]) {
+                    refresh_screen_preview(mut st)
+                    return
+                }
+                if st.screen.station_preview.is_empty() && st.screen.craft_preview.is_empty() { return }
+                if action != CLICK_SHIFT {
+                    let out = if st.screen.station_preview.is_empty() { st.screen.craft_preview } else { st.screen.station_preview }
+                    if !admit_component(mut st.world, out.meta_id) { refresh_screen_preview(mut st); return }
+                }
+            }
+            let orig_inv: [TcStack; 36] = read_player_inv(st, pid)
+            let (target, zone, slot, fuel_limit) = if channel == ZONE_HEATER || channel == ZONE_HEATER_QUICK {
+                let .Some(resolved) = heater_click(st, ni, channel, token, action, arg, orig_inv) else {
+                    refresh_screen_preview(mut st)
+                    return
+                }
+                resolved
+            } else if channel == ZONE_SIDE_CHEST {
+                if !st.screen.has_side_chest || !workshop_access(pid, st.screen.side_chest_pos) {
+                    st.screen.has_side_chest = false
+                    return
+                }
+                let .Some(chest) = side_chest_index(st.world, st.screen.side_chest_pos) else { return }
+                (chest, ZONE_NODE, token, 0i32)
+            } else { (ni, channel, token, 0i32) }
+            let inv: [TcStack; 36] = orig_inv
+            let .Some(cursor) = live_stack(st.world.components, st.screen.carried) else { return }
+            if zone == ZONE_PLAYER && slot < 36u16 && !admit_component(mut st.world, inv[slot.to_u64()].meta_id) { return }
+            if !admit_component(mut st.world, cursor.meta_id) { return }
+            // A click owns at most one machine inventory. Record only the
+            // slots it can change, even in a chamber with thousands of cells.
+            let before = Vec.new<(u64, TcStack)>()
+            let first = if st.world.nodes[target].items.is_empty() { TcStack.empty() } else { st.world.nodes[target].items[0u64] }
+            let dirty: u64 = 0u64
+            let car: TcStack = cursor
+            let k: NodeKind = st.world.nodes[target].kind
+            let changed: bool = false
+            let click_drops: Vec<TcStack> = Vec.new<TcStack>()
+
+            if zone == ZONE_RESULT {
+                // A validated result has at most nine ingredients. Remainders
+                // may occupy a different position from the consumed stack.
+                let oi = 0u64
+                while oi < st.world.nodes[ni].items.len() {
+                    before.push((oi, st.world.nodes[ni].items[oi]))
+                    oi += 1u64
+                }
+                // Recheck live recipes and connected stencils before taking anything.
+                if k == .CraftingStation {
+                    let grid: [marrow.StackHandle; 9] = [marrow.stack_handle_empty(); 9]
+                    let rems: [marrow.StackHandle; 9] = [marrow.stack_handle_empty(); 9]
+                    let i: u64 = 0u64
+                    while i < 9u64 { grid[i] = stack_to_sh(st.world.nodes[ni].items[i]); i += 1u64 }
+                    let output = match_workshop_grid(mut st.cat, st.cfg, pos.dim, grid, mut rems)
+                    if output.aux_val >= META_INVALID.to_u64() { return }
+                    let out_s = sh_to_stack(st.cat, output)
+                    if out_s != st.screen.craft_preview {
+                        refresh_screen_preview(mut st)
+                        return
+                    }
+                    // A remainder can stay in the grid or become a deferred drop.
+                    // Check the raw handle before stack normalization or payment.
+                    for rem in rems {
+                        if !marrow.stack_handle_is_empty(rem) && (rem.aux_val >= META_INVALID.to_u64()
+                            || !admit_component(mut st.world, rem.aux_val.to_u32())) { return }
+                    }
+                    if !receive_result(mut inv, mut dirty, mut car, out_s, action) { return }
+                    i = 0u64
+                    while i < 9u64 {
+                        let cur: TcStack = st.world.nodes[ni].items[i]
+                        if !cur.is_empty() {
+                            let next: TcStack = cur.with_count(cur.count - 1i32)
+                            let rs: TcStack = sh_to_stack(st.cat, rems[i])
+                            if next.is_empty() && !rs.is_empty() {
+                                st.world.nodes[ni].items[i] = rs
+                            } else {
+                                st.world.nodes[ni].items[i] = next
+                                if !rs.is_empty() { click_drops.push(rs) }
+                            }
+                        }
+                        i += 1u64
+                    }
+                    changed = true
+                } else if k == .PartBuilder {
+                    if !collect_builder(mut st, ni, mut inv, mut dirty, mut car, action, mut click_drops) {
+                        refresh_screen_preview(mut st)
+                        return
+                    }
+                    changed = true
+                } else if k == .TinkerStation || k == .TinkersAnvil || k == .ScorchedAnvil {
+                    let ev: StationEval = eval_station_live(st, ni)
+                    if !ev.ok || ev.tool_idx != st.screen.preview_tool_idx || ev.tool_data != st.screen.preview_td
+                        || ev.consume != st.screen.quote.consume || ev.output != st.screen.quote.output {
+                        refresh_screen_preview(mut st)
+                        return
+                    }
+                    let out_s = st.screen.station_preview
+                    if ev.out_count != out_s.count || (ev.output != .Tool || bundle_projectile(out_s.item_hash) != 0u64
+                        || (st.cat.tools[ev.tool_idx.to_u64()].flags & 64u32) != 0u32)
+                        && station_product(st.cat, ev, 0u32) != out_s {
+                        refresh_screen_preview(mut st)
+                        return
+                    }
+                    let pmid = 0u32
+                    if ev.swap_return_part != IDX_NONE_U16 {
+                        pmid = intern_part_meta_quality(st.cat, ev.swap_return_part, ev.swap_return_mat, ev.swap_return_quality, ev.swap_return_variant)
+                        if pmid == 0u32 || !admit_component(mut st.world, pmid) { return }
+                    }
+                    if !receive_result(mut inv, mut dirty, mut car, out_s, action) { return }
+                    let s: u64 = 0u64
+                    while s < 6u64 {
+                        if ev.consume[s] > 0i32 && s < st.world.nodes[ni].items.len() {
+                            let cur: TcStack = st.world.nodes[ni].items[s]
+                            st.world.nodes[ni].items[s] = cur.with_count(cur.count - ev.consume[s])
+                            if s > 0u64 && ev.output is .Exchange { ingredient, container } && cur.item_hash == ingredient {
+                                return_remainder(mut st.world.nodes[ni].items[s], container.with_count(ev.consume[s]),
+                                    mut inv, mut dirty, mut click_drops)
+                            } else if ev.output is .Change { paid_slot, stack } && s == paid_slot {
+                                return_remainder(mut st.world.nodes[ni].items[s], stack,
+                                    mut inv, mut dirty, mut click_drops)
+                            }
+                        }
+                        s += 1u64
+                    }
+                    // Queue any part that does not fit back into inventory.
+                    if ev.swap_return_part != IDX_NONE_U16 && ev.swap_return_mat != IDX_NONE_U16 {
+                        let ph: u64 = st.cat.parts[ev.swap_return_part.to_u64()].item_hash
+                        let old_p: TcStack = TcStack.new(ph, pmid, st.cat.max_stack_of(ph), 1i32)
+                        let lo: TcStack = inv_insert(mut inv, old_p, mut dirty)
+                        if !lo.is_empty() { click_drops.push(lo) }
+                    }
+                    changed = true
+                }
+            } else if zone == ZONE_PLAYER && slot < 36u16 {
+                let si: u64 = slot.to_u64()
+                if action == CLICK_SHIFT && !inv[si].is_empty() {
+                    let src: TcStack = inv[si]
+                    let rem: i32 = src.count
+                    let slen: u64 = st.world.nodes[target].items.len()
+                    let lim = if fuel_limit > 0i32 { fuel_limit } else { insertion_limit(st.cat, st.world.nodes[target], src) }
+                    if lim == 0i32 { return }
+                    let i: u64 = 0u64
+                    while i < slen && rem > 0i32 {
+                        if lim == 1i32 && !st.world.nodes[target].occupied.is_empty() {
+                            i = next_chamber_slot(st.world.nodes[target], i, false)
+                            if i == slen { break }
+                        }
+                        let ok_s: bool = node_accepts_item(st.cat, k, i, src.item_hash)
+                            && !((k == .TinkerStation) && i > 3u64)
+                            && !((k == .TinkerStation || k == .TinkersAnvil || k == .ScorchedAnvil) && i == 0u64 && !st.cat.tool_by_hash.contains(src.item_hash))
+                        if ok_s && (k != .Furnace || st.world.nodes[target].melt_prog[i] != COOKED) {
+                            let cur: TcStack = st.world.nodes[target].items[i]
+                            if cur.is_empty() {
+                                let take: i32 = std.num.min(rem, lim)
+                                before.push((i, cur))
+                                st.world.nodes[target].items[i] = src.with_count(take)
+                                rem -= take; changed = true
+                            } else if cur.same_kind(src) && cur.count < lim {
+                                let take: i32 = std.num.min(rem, lim - cur.count)
+                                before.push((i, cur))
+                                st.world.nodes[target].items[i] = cur.with_count(cur.count + take)
+                                rem -= take; changed = true
+                            }
+                        }
+                        i += 1u64
+                    }
+                    if changed { inv[si] = src.with_count(rem); dirty = dirty | (1u64 << si) }
+                } else if action == CLICK_HOTBAR && arg <= 8u8 {
+                    let hi: u64 = arg.to_u64()
+                    if hi != si {
+                        let tmp: TcStack = inv[si]; inv[si] = inv[hi]; inv[hi] = tmp
+                        dirty = dirty | (1u64 << si) | (1u64 << hi); changed = true
+                    }
+                } else {
+                    let sl: TcStack = inv[si]
+                    let (ch, dr) = apply_basic_slot_click(mut sl, mut car, action, arg, 64i32, true)
+                    if ch { inv[si] = sl; dirty = dirty | (1u64 << si); changed = true }
+                    if !dr.is_empty() { click_drops.push(dr) }
+                }
+            } else if zone == ZONE_NODE {
+                let si: u64 = slot.to_u64()
+                if si < st.world.nodes[target].items.len() {
+                    let stored = st.world.nodes[target].items[si]
+                    let .Some(cur) = live_stack(st.world.components, stored) else { return }
+                    before.push((si, stored))
+                    if action == CLICK_SHIFT && !cur.is_empty() {
+                        let lo: TcStack = inv_insert(mut inv, cur, mut dirty)
+                        if lo.count != cur.count {
+                            st.world.nodes[target].items[si] = stored.with_count(lo.count)
+                            changed = true
+                        }
+                    } else {
+                        let sl: TcStack = cur
+                        let lim = if car.is_empty() { 64i32 } else { insertion_limit(st.cat, st.world.nodes[target], car) }
+                        let can_p = car.is_empty() || (lim > 0i32 && node_accepts_item(st.cat, k, si, car.item_hash)
+                            && (k != .Furnace || st.world.nodes[target].melt_prog[si] != COOKED))
+                        let (ch, dr) = apply_basic_slot_click(mut sl, mut car, action, arg, lim, can_p)
+                        if ch {
+                            if !admit_component(mut st.world, car.meta_id) || !admit_component(mut st.world, dr.meta_id) { return }
+                            st.world.nodes[target].items[si] = if sl.same_kind(cur) { stored.with_count(sl.count) } else { sl }
+                            changed = true
+                        }
+                        if !dr.is_empty() { click_drops.push(dr) }
+                    }
+                }
+            }
+
+            if changed {
+                let written: u64 = 0u64
+                // Keep room to retry every spill if the host refuses a drop.
+                let all_ok = saved_returns_fit(st, car, click_drops.len()) && click_fits_save(st.world, target, before)
+                if !all_ok { msg_player(pid, "Workshop storage is full. Remove items before adding more.", true) }
+                let i: u64 = 0u64
+                while all_ok && i < 36u64 {
+                    if (dirty & (1u64 << i)) != 0u64 {
+                        if try_write_slot(mut st, pid, i.to_u16(), inv[i]) {
+                            written = written | (1u64 << i)
+                        } else {
+                            all_ok = false
+                            break
+                        }
+                    }
+                    i += 1u64
+                }
+                if !all_ok {
+                    let ri: u64 = 0u64
+                    while ri < 36u64 {
+                        if (written & (1u64 << ri)) != 0u64 {
+                            let _ = try_write_slot(mut st, pid, ri.to_u16(), orig_inv[ri])
+                        }
+                        ri += 1u64
+                    }
+                    for entry in before { st.world.nodes[target].items[entry.0] = entry.1 }
+                    return
+                }
+                if k == .PartBuilder && zone == ZONE_RESULT {
+                    if first.item_hash == tc_hash("venom_bottle") { let _ = rng_next(mut st.world.rng) }
+                    play_snd(pos, "bconstruct:little_saw", 0.7f32, 1.0f32)
+                } else if zone == ZONE_RESULT && (k == .TinkerStation || k == .TinkersAnvil || k == .ScorchedAnvil) {
+                    play_snd(pos, "bconstruct:little_saw", 0.9f32, if k == .TinkerStation { 1.0f32 } else { 0.8f32 })
+                }
+                if k == .Heater {
+                    prepare_heater(mut st.world, st.cat, target)
+                } else if k == .Duct && !st.world.nodes[target].items.is_empty() && first != st.world.nodes[target].items[0u64] {
+                    prepare_port_input(mut st.world.nodes[target], st.cat)
+                } else if k == .Furnace || melting_inventory(k) {
+                    for entry in before { batch_changed(mut st.world.nodes[target], entry.0, entry.1) }
+                }
+                st.screen.carried = car
+                if target == ni && !st.world.nodes[target].items.is_empty() && !first.same_kind(st.world.nodes[target].items[0u64]) {
+                    st.screen.swap_target = 255u8
+                    st.screen.stamp.proposed = .None
+                }
+                let di: u64 = 0u64
+                while di < click_drops.len() {
+                    drop_at_player_q(mut st, pid, click_drops[di])
+                    di += 1u64
+                }
+                st.world.nodes[target].state_dirty = true
+                st.world.revision += 1u64
+                marrow.Save.mark_dirty()
+                refresh_screen_preview(mut st)
+            }
+        },
+        _ => {},
+    }
+}

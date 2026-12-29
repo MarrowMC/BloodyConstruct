@@ -1,0 +1,241 @@
+namespace bloodyconstruct
+
+// Read six handles per client tick. A component decode happens only when
+// a stack changes or a reload changes the meaning of its material IDs.
+@derive(Copy, Eq)
+priv enum Magnifier { None, Classic, Active }
+
+@derive(Copy)
+priv struct SightPiece {
+    stack: marrow.StackHandle
+    scale: f32
+    scope: bool
+    zoom: bool
+    aim: f32
+    preview: Option<StorageLayout>
+    selected: u8
+    map_key: bool
+    goggles: Magnifier
+    souls: bool
+}
+
+pub struct Sights {
+    pieces: [SightPiece; 6]
+    owner: u32
+    magnified: bool
+    revision: u64
+    applied: f32
+}
+
+pub fn Sights.new() -> Sights {
+    let empty = empty_sight(marrow.stack_handle_empty())
+    Sights { pieces: [empty; 6], owner: 0u32, magnified: false, revision: 0u64, applied: 1.0f32 }
+}
+
+// Lifecycle hooks without camera access leave a pending reset for the next
+// client tick. Marrow also clears per-mod multipliers on disconnect.
+priv fn reset_sights(mut sights: Sights) {
+    let dirty = sights.applied != 1.0f32
+    sights = Sights.new()
+    if dirty { sights.applied = 0.0f32 }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn empty_sight(stack: marrow.StackHandle) -> SightPiece {
+    SightPiece { stack, scale: 1.0f32, scope: false, zoom: false, aim: 0.0f32, preview: .None, selected: 0u8, map_key: false, goggles: .None, souls: false }
+}
+
+priv fn read_sight(cat: TcCatalog, slot: u16, stack: marrow.StackHandle) -> SightPiece needs { marrow.WorldRead } {
+    let piece = empty_sight(stack)
+    if stack.amount != 1i64 || stack.aux_val >= META_INVALID.to_u64() { return piece }
+    let .Some(ti) = cat.tool_by_hash.lookup(stack.key.bits) else { return piece }
+    let td = read_tool_meta(cat, ti, stack.aux_val.to_u32())
+    if td.broken || td.unreadable || tool_has_missing_ids(td) { return piece }
+    if slot >= 36u16 && slot <= 39u16 && !active_armor_piece(cat, ti, td, slot) { return piece }
+    let near = funded_rank(cat, ti, td, find_mod_or_none(cat.mod_by_hash, "nearsighted"))
+    let far = funded_rank(cat, ti, td, find_mod_or_none(cat.mod_by_hash, "farsighted"))
+    piece.scale = (1.0f32 + 0.05f32 * near) / (1.0f32 + 0.05f32 * far)
+    piece.scope = tool_mod_level(cat, ti, td, find_mod_or_none(cat.mod_by_hash, "scope")) != 0u8
+    piece.zoom = tool_mod_level(cat, ti, td, find_mod_or_none(cat.mod_by_hash, "zoom")) != 0u8
+    // The local use state cannot distinguish a meal or drink from a draw.
+    // Leave mixed-purpose bows to their explicit optics.
+    if !piece.scope && !piece.zoom && cat.tools[ti.to_u64()].launch.aim_zoom is .Some(power)
+        && power > 100u16 && tool_bite(cat, ti, td).is_none() && tank_ability(cat, ti, td, "slurping").is_none() {
+        piece.aim = (power - 100u16).to_f32() / 100.0f32
+    }
+    if slot == 39u16 {
+        let lenses = [0u8; 3]
+        modifier_ranks(cat, ti, td, [cat.m_soul_sight, cat.m_travel_goggles, cat.m_self_destructive], mut lenses)
+        piece.souls = accessory_state(cat, td, cat.m_soul_sight, lenses[0u64]) == .Active
+        piece.map_key = enabled_rank(td, find_mod_or_none(cat.mod_by_hash, "minimap")) > 0i32
+        let state = accessory_state(cat, td, cat.m_travel_goggles, lenses[1u64])
+        if state == .Active {
+            piece.goggles = .Active
+        } else if state == .Absent && cat.tools[ti.to_u64()].behavior == "travelers_helmet" && !piece.map_key
+            && lenses[2u64] == 0u8 {
+            piece.goggles = .Classic
+        }
+    }
+    if slot < 37u16 || slot > 39u16 { return piece }
+    let id = if slot == 39u16 { "item_frame" } else if slot == 38u16 { "sleeves" } else { "shield_strap" }
+    if tool_mod_level(cat, ti, td, find_mod_or_none(cat.mod_by_hash, id)) == 0u8 { return piece }
+    let layout = gear_storage(cat, ti, td)
+    if slot == 38u16 {
+        piece.selected = gear_selection(td.source_meta, SLEEVE_SLOT, 0u8) ?? SELECTION_OFF
+        if piece.selected.to_u64() >= layout.main { return piece }
+    }
+    piece.preview = .Some(layout)
+    piece
+}
+
+// The second result forwards a helmet press to the server. A local
+// magnification change must never arm a helmet or toggle Night Vision.
+priv fn sight_frame(mut st: TcLiveState, use_state: marrow.PlayerUseState, helmet: bool, pressed: bool)
+    -> (f32, bool) needs { marrow.WorldRead } {
+    let pid = st.local_pid
+    let selected = marrow.WorldRead.player_selected_slot(pid.to_u64())
+    if selected > 8u32 {
+        st.sights.magnified = false
+        st.sights.pieces[5u64] = empty_sight(marrow.stack_handle_empty())
+        return (1.0f32, false)
+    }
+    let slots = [selected.to_u16(), HK_OFFHAND_SLOT, 36u16, 37u16, 38u16, 39u16]
+    let scale = 1.0f32
+    let i = 0u64
+    while i < slots.len() {
+        let stack = marrow.WorldRead.player_slot_get(pid, slots[i])
+        if st.sights.revision != st.catalog_revision || st.sights.owner != pid || st.sights.pieces[i].stack != stack {
+            if i == 5u64 {
+                st.sights.magnified = false
+                st.render.souls.marks.clear()
+            }
+            st.sights.pieces[i] = read_sight(st.cat, slots[i], stack)
+        }
+        scale *= st.sights.pieces[i].scale
+        i += 1u64
+    }
+    st.sights.revision = st.catalog_revision
+    st.sights.owner = pid
+    let head = st.sights.pieces[5u64]
+    let classic = st.cfg.classic_goggles && head.goggles == .Classic
+    let active = head.goggles == .Active
+    if !classic { st.sights.magnified = false }
+    let zoom = false
+    let aim = 1.0f32
+    if use_state.is_using && use_state.hand <= 1u8 {
+        let hand = st.sights.pieces[use_state.hand.to_u64()]
+        if hand.stack.key.bits == use_state.item_hash {
+            zoom = hand.zoom
+            if (hand.scope || hand.aim > 0.0f32) && use_state.ticks_using > 0.0f32 && std.f32.is_finite(use_state.ticks_using) {
+                let draw = draw_duration(mut st, use_state)
+                let ticks = if draw > 0.0f32 { draw } else { 20.0f32 }
+                let progress = std.num.min(1.0f32, use_state.ticks_using / ticks)
+                if hand.scope { scale *= 1.0f32 - 0.6f32 * progress }
+                else if draw > 0.0f32 { aim += hand.aim * progress }
+            }
+        }
+    }
+    if scale == 1.0f32 && aim == 1.0f32 && !zoom && !active && !st.sights.magnified && !(helmet && head.zoom) && !(classic && pressed) {
+        return (scale, pressed)
+    }
+    let .Some(v) = marrow.WorldRead.player_vitals(pid) else { st.sights.magnified = false; return (1.0f32, false) }
+    if v.health <= 0.0f32 || v.game_mode == marrow.GAME_MODE_SPECTATOR || (v.flags & marrow.PLAYER_FLAG_DEAD) != 0u32 {
+        st.sights.magnified = false
+        return (1.0f32, false)
+    }
+    let crouch = (v.flags & marrow.PLAYER_FLAG_SNEAKING) != 0u32
+    let toggle = crouch && classic && pressed
+    if toggle { st.sights.magnified = !st.sights.magnified }
+    if helmet && head.zoom && !(crouch && (head.map_key || classic)) { zoom = true }
+    if zoom { scale *= 0.1f32 }
+    else if active || st.sights.magnified { scale *= 0.3f32 }
+    else { scale /= aim }
+    (scale, pressed && !toggle)
+}
+
+priv fn preview_item(cat: TcCatalog, key: str, row: marrow.ContainerSlot, x: f32, y: f32) needs { marrow.Ui } {
+    g_fill(marrow.rect(x - 2.0f32, y - 2.0f32, 20.0f32, 20.0f32), 0x170F_0ECDu32)
+    let stack = TcStack.new(row.item_hash, row.meta_id, cat.max_stack_of(row.item_hash), row.count.to_i32())
+    marrow.Ui.item(key, g_item_view(stack, cat, true), marrow.rect(x, y, 16.0f32, 16.0f32))
+}
+
+priv fn draw_helmet_frames(cat: TcCatalog, rows: [marrow.ContainerSlot], w: f32, h: f32) needs { marrow.Ui } {
+    // Echo uses the upper left. Leave the reticle and hotbar clear.
+    let columns = std.num.min(5u64, ((w * 0.5f32 - 20.0f32) / 20.0f32).to_u64())
+    let top = h * 0.5f32 - 12.0f32
+    let i = 0u64
+    while i < rows.len() {
+        let x = 6.0f32 + (i % columns).to_f32() * 20.0f32
+        let y = top + (i / columns).to_f32() * 20.0f32
+        if y + 20.0f32 > h - 42.0f32 { break }
+        preview_item(cat, "tc.helmet.${i}", rows[i], x + 2.0f32, y + 2.0f32)
+        i += 1u64
+    }
+}
+
+// Cache only the worn handle and layout. Resolve the nested stacks for
+// this frame after checking that the wearer still has the same gear.
+priv fn draw_equipment_hud(st: TcLiveState) needs { marrow.WorldRead, marrow.Ui } {
+    if st.sights.revision != st.catalog_revision || (st.sights.pieces[3u64].preview.is_none()
+        && st.sights.pieces[4u64].preview.is_none() && st.sights.pieces[5u64].preview.is_none()) { return }
+    if marrow.Ui.gui_screen_open() { return }
+    let .Some(v) = marrow.WorldRead.player_vitals(st.local_pid) else { return }
+    if v.health <= 0.0f32 || v.game_mode == marrow.GAME_MODE_SPECTATOR || (v.flags & marrow.PLAYER_FLAG_DEAD) != 0u32 { return }
+    let (w, h) = marrow.Ui.viewport()
+    let center = w * 0.5f32
+    let bottom = h
+    let left = (v.flags & marrow.PLAYER_FLAG_LEFT_HANDED) != 0u32
+    if marrow.Ui.hud_bars() is .Some(bars) {
+        let hide = marrow.HUD_BAR_FLAG_HUD_HIDDEN | marrow.HUD_BAR_FLAG_SCREEN_OPEN | marrow.HUD_BAR_FLAG_OVERLAY_OPEN
+            | marrow.HUD_BAR_FLAG_SPECTATOR
+        if (bars.flags & (hide | marrow.HUD_BAR_FLAG_CAMERA_IS_PLAYER)) != marrow.HUD_BAR_FLAG_CAMERA_IS_PLAYER { return }
+        center = bars.hotbar_left.to_f32() + 91.0f32
+        bottom = bars.hotbar_top.to_f32() + 22.0f32
+        left = bars.main_arm == marrow.MAIN_ARM_LEFT
+    }
+    if w < 80.0f32 || h < 100.0f32 { return }
+    for slot in [37u16, 38u16, 39u16] {
+        let piece = st.sights.pieces[slot.to_u64() - 34u64]
+        let .Some(layout) = piece.preview else { continue }
+        if marrow.WorldRead.player_slot_get(st.local_pid, slot) != piece.stack { continue }
+        let rows = empty_gear_rows()
+        let .Some(n) = storage_read(piece.stack.aux_val.to_u32(), layout, mut rows) else { continue }
+        if n == 0u64 { continue }
+        if slot == 39u16 {
+            let count = primary_count(layout, rows[0u64..n])
+            draw_helmet_frames(st.cat, rows[0u64..count], w, h)
+            continue
+        }
+        let sleeve = slot == 38u16
+        let index = if sleeve { row_at_or_after(rows[0u64..n], piece.selected.to_u16()) }
+            else { primary_count(layout, rows[0u64..n]) }
+        if index == n { continue }
+        let row = rows[index]
+        if sleeve && (row.slot != piece.selected.to_u16() || row.count > 16u32 || !instant_throw(st.cat, row.item_hash)) { continue }
+        let offset = if sleeve { 136.0f32 } else { 117.0f32 }
+        let x = if left { center + offset - 16.0f32 } else { center - offset }
+        let y = if sleeve { bottom - 19.0f32 } else { bottom - 38.0f32 }
+        if x < 2.0f32 || y < 2.0f32 || x + 18.0f32 > w || y + 18.0f32 > h { continue }
+        preview_item(st.cat, if sleeve { "tc.sleeve" } else { "tc.strap" }, row, x, y)
+    }
+}
+
+priv fn update_sights(mut st: TcLiveState) -> bool needs { marrow.WorldRead, marrow.Input, marrow.Ui, marrow.Gpu } {
+    let visible = st.screen.kind == .None && !marrow.Ui.gui_screen_open()
+    let (scale, forward) = if visible {
+        let key = st.equipment_keys[0u64]
+        sight_frame(mut st, marrow.WorldRead.local_player_use_state(0.0f32),
+            marrow.Input.keybind_down(key), marrow.Input.keybind_just_pressed(key))
+    } else {
+        st.sights.magnified = false
+        (1.0f32, false)
+    }
+    if visible && st.sights.pieces[5u64].souls && inspect_player(st.local_pid) == st.local_pid {
+        observe_souls(mut st.render.souls, st.local_pid, st.client_tick)
+    } else if !st.render.souls.marks.is_empty() { st.render.souls.marks.clear() }
+    if scale != st.sights.applied {
+        marrow.Gpu.set_fov(scale)
+        st.sights.applied = scale
+    }
+    forward
+}

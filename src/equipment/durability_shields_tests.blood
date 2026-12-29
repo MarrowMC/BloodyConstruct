@@ -1,0 +1,256 @@
+namespace bloodyconstruct
+
+test "Shield charges survive a reload and spend bark, stone and frost before overslime" {
+    let cat = TcCatalog.build()
+    let .Some(ti) = cat.tool_by_hash.lookup(tc_hash("pickaxe")) else { assert false; return }
+    let td = ToolData.default_for(cat, ti)
+    assert tool_add_mod(mut td, cat.m_stoneshield, 1u8)
+    assert tool_add_mod(mut td, cat.m_frostshield, 1u8)
+    td.pick_xp = 32u32
+    td.overslime = 3i32
+    td.shields = ToolShields { bark: 1i32, stone: 2i32, frost: 3i32 }
+    let raw = encode_tool_bytes(cat, td)
+    assert raw[0u64] == 5u8
+    let .Some(saved) = decode_tool_bytes(cat, raw.view_of()) else { assert false; return }
+    assert saved == td
+    let seed = 16u64
+    assert damage_tool(cat, ti, mut td, 2i32, mut seed) == (true, false)
+    assert td.shields.bark == 0i32 && td.shields.stone == 1i32 && td.shields.frost == 3i32 && td.overslime == 3i32
+    let _ = damage_tool(cat, ti, mut td, 5i32, mut seed)
+    assert td.shields == empty_shields() && td.overslime == 2i32 && td.damage == 0i32
+    assert encode_tool_bytes(cat, td)[0u64] == 3u8
+    let _ = damage_tool(cat, ti, mut td, 3i32, mut seed)
+    assert td.damage == 1i32 && td.overslime == 0i32 && seed == 16u64
+    for end in [5u64, 64u64, 68u64, 79u64, raw.len() - 1u64] {
+        assert decode_tool_bytes(cat, raw[0u64..end]).is_none()
+    }
+    raw[79u64] = 255u8
+    assert decode_tool_bytes(cat, raw.view_of()).is_none()
+    raw[79u64] = 0u8
+    raw[68u64] = 0u8
+    raw[72u64] = 0u8
+    raw[76u64] = 0u8
+    assert decode_tool_bytes(cat, raw.view_of()).is_none()
+}
+
+test "Frostshield only prevents the freezing damage the worn item accepts" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        on_init()
+        on_world_load()
+        defer reset_live_state()
+        let cat = TcCatalog.build()
+        let .Some(ti) = cat.tool_by_hash.lookup(tc_hash("plate_helmet")) else { assert false; return }
+        let td = ToolData.default_for(cat, ti)
+        assert tool_add_mod(mut td, cat.m_frostshield, 1u8)
+        let limit = compute_tool_stats(cat, ti, td).shield_capacity.frost
+        assert limit == 100i32
+        td.shields.frost = limit - 4i32
+        armor_trait_slot(cat, ti, td, 39u16)
+        let ci = marrow.combat_event_info_empty()
+        ci.target_id = marrow.player_entity(1u32).bits
+        ci.flags = marrow.COMBAT_FLAG_BYPASSES_ARMOR
+        ci.damage_in = 1.25f32
+        ci.weapon_hash = full_hash("minecraft:fall")
+        assert incoming_hit(sim, ci) == 1.25f32
+        ci.weapon_hash = full_hash("minecraft:freeze")
+        marrow.sim_set_faults(sim, marrow.SimFaultConfig.fail_after(marrow.SIM_FAULT_SET_PLAYER_SLOT, 0u16, 1u16))
+        assert incoming_hit(sim, ci) == 1.25f32
+        assert incoming_hit(sim, ci) == 0.0f32
+        ci.damage_in = 5.0f32
+        assert incoming_hit(sim, ci) == 3.0f32
+        assert incoming_hit(sim, ci) == 5.0f32
+        let slot = marrow.WorldRead.player_slot_get(1u32, 39u16)
+        let filled = read_tool_meta(cat, ti, slot.aux_val.to_u32())
+        assert filled.shields.frost == limit && filled.damage == 0i32
+    }
+}
+
+test "Stoneshield uses registered loot, returns a refused debit and respects the remaining capacity" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    let rock = full_hash("field:quarry_chunk")
+    marrow.sim_add_tag(sim, tc_hash("stoneshields"), resource.key_from_bits(rock))
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        on_init()
+        on_world_load()
+        defer reset_live_state()
+        let cat = TcCatalog.build()
+        let .Some(ti) = cat.tool_by_hash.lookup(tc_hash("pickaxe")) else { assert false; return }
+        let td = ToolData.default_for(cat, ti)
+        assert tool_add_mod(mut td, cat.m_stoneshield, 5u8)
+        let cap = compute_tool_stats(cat, ti, td).shield_capacity.stone
+        assert cap == 500i32
+        td.shields.stone = cap - 5i32
+        let meta = intern_tool_meta(cat, ti, td)
+        let pick = stack_to_sh(TcStack.new(tc_hash("pickaxe"), meta, 1u16, 1i32))
+        assert marrow.WorldWrite.set_player_slot(1u32, 0u16, pick)
+        let actors = marrow.LootActors { this_entity: marrow.player_entity(1u32), attacker_entity: ai.ENTITY_NULL }
+        let info = marrow.loot_context_info_empty()
+        info.block_hash = full_hash("minecraft:stone")
+        info.tool_hash = tc_hash("pickaxe")
+        info.flags = marrow.LOOT_FLAG_HAS_BLOCK | marrow.LOOT_FLAG_HAS_TOOL
+        let rock_drop = marrow.LootStack { item_hash: rock, count: 4u32, meta_id: 0u32 }
+        let gem = marrow.LootStack { item_hash: full_hash("minecraft:diamond"), count: 1u32, meta_id: 0u32 }
+        marrow.sim_set_faults(sim, marrow.SimFaultConfig.fail_after(marrow.SIM_FAULT_SET_PLAYER_SLOT, 0u16, 1u16))
+        for expected in [4u32, 2u32, 4u32] {
+            marrow.sim_begin_loot_modify(sim, info, [rock_drop, gem])
+            marrow.sim_set_loot_actors(sim, .Some(actors))
+            on_loot_modify()
+            let loot = marrow.sim_finish_loot_modify(sim)
+            let count = 0u32
+            let gems = 0u32
+            let i = 0u64
+            while i < loot.len() {
+                if loot[i].item_hash == rock { count += loot[i].count }
+                if loot[i].item_hash == gem.item_hash { gems += loot[i].count }
+                i += 1u64
+            }
+            assert count == expected && gems == 1u32
+            let held = marrow.WorldRead.player_slot_get(1u32, 0u16)
+            let next = read_tool_meta(cat, ti, held.aux_val.to_u32())
+            if expected == 2u32 { assert next.shields.stone == cap }
+            else if next.shields.stone < cap { assert held == pick }
+        }
+        let seed = 5u64
+        let named = rock_drop
+        named.meta_id = meta
+        assert stone_payment([rock_drop, named], rock, 5u8, 12i32, mut seed) == 0u32
+    }
+}
+
+test "Deciduous shares one mining payment across the hotbar and restores a refused strike" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        on_init()
+        on_world_load()
+        defer reset_live_state()
+        let cat = TcCatalog.build()
+        let .Some(ti) = cat.tool_by_hash.lookup(tc_hash("pickaxe")) else { assert false; return }
+        let donor = ToolData.default_for(cat, ti)
+        let .Some(wood) = cat.material_index("ironwood") else { assert false; return }
+        donor.mats[0u64] = wood
+        let rank = tool_mod_level(cat, ti, donor, find_mod_or_none(cat.mod_by_hash, "deciduous"))
+        assert rank > 0u8
+        armor_trait_slot(cat, ti, donor, 0u16)
+        let other = ToolData.default_for(cat, ti)
+        other.custom_name = "Field pick"
+        armor_trait_slot(cat, ti, other, 9u16)
+        let original = marrow.WorldRead.player_slot_get(1u32, 9u16)
+        mine_event(sim, 600u32, marrow.EV_FLAG_CAN_HARVEST)
+        on_block_break()
+        let first = marrow.WorldRead.player_slot_get(1u32, 0u16)
+        assert read_tool_meta(cat, ti, first.aux_val.to_u32()).damage == 1i32
+        assert marrow.WorldRead.player_slot_get(1u32, 9u16) == original
+        armor_trait_slot(cat, ti, other, HK_OFFHAND_SLOT)
+        marrow.sim_set_faults(sim, marrow.SimFaultConfig.fail_after(marrow.SIM_FAULT_SET_PLAYER_SLOT, 1u16, 1u16))
+        on_block_break()
+        assert marrow.WorldRead.player_slot_get(1u32, 0u16) == first
+        assert marrow.WorldRead.player_slot_get(1u32, HK_OFFHAND_SLOT) == original
+        on_block_break()
+        let main = read_tool_meta(cat, ti, marrow.WorldRead.player_slot_get(1u32, 0u16).aux_val.to_u32())
+        let peer = read_tool_meta(cat, ti, marrow.WorldRead.player_slot_get(1u32, HK_OFFHAND_SLOT).aux_val.to_u32())
+        assert main.damage == 3i32 && main.shields.bark == 0i32
+        assert peer.shields.bark == rank.to_i32() + 1i32 && peer.custom_name == "Field pick"
+        assert peer.damage == 0i32 && peer.xp == 0u32
+        assert marrow.WorldRead.player_slot_get(1u32, 9u16) == original
+    }
+}
+
+test "Deciduous armor charges only the worn peer and spends its own durability through Overslime" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        on_init()
+        on_world_load()
+        defer reset_live_state()
+        let cat = TcCatalog.build()
+        let .Some(head) = cat.tool_by_hash.lookup(tc_hash("plate_helmet")) else { assert false; return }
+        let .Some(boots) = cat.tool_by_hash.lookup(tc_hash("plate_boots")) else { assert false; return }
+        let donor = ToolData.default_for(cat, head)
+        assert tool_add_mod(mut donor, cat.m_deciduous, 2u8)
+        donor.overslime = 3i32
+        armor_trait_slot(cat, head, donor, 39u16)
+        let other = ToolData.default_for(cat, boots)
+        armor_trait_slot(cat, boots, other, 36u16)
+        armor_trait_slot(cat, boots, other, 1u16)
+        on_living_damaged(armor_hit())
+        let paid = read_tool_meta(cat, head, marrow.WorldRead.player_slot_get(1u32, 39u16).aux_val.to_u32())
+        assert paid.damage == 2i32 && paid.overslime == 1i32 && paid.xp == 1u32
+        let peer = read_tool_meta(cat, boots, marrow.WorldRead.player_slot_get(1u32, 36u16).aux_val.to_u32())
+        assert peer.shields.bark == 6i32 && peer.damage == 2i32 && peer.xp == 1u32
+        let spare = read_tool_meta(cat, boots, marrow.WorldRead.player_slot_get(1u32, 1u16).aux_val.to_u32())
+        assert spare.shields.bark == 0i32 && spare.damage == 0i32
+    }
+}
+
+test "Deciduous on a bow rolls back a refused shot and charges once for a crystal projectile" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        on_init()
+        on_world_load()
+        defer reset_live_state()
+        let cat = TcCatalog.build()
+        let ev = arm_crystalshot(sim, cat, 4u8, false)
+        let .Some(ti) = cat.tool_by_hash.lookup(ev.item_hash) else { assert false; return }
+        let td = read_tool_meta(cat, ti, ev.meta_id)
+        assert tool_add_mod(mut td, cat.m_deciduous, 1u8)
+        armor_trait_slot(cat, ti, td, 0u16)
+        ev.meta_id = marrow.WorldRead.player_slot_get(1u32, 0u16).aux_val.to_u32()
+        let .Some(pi) = cat.tool_by_hash.lookup(tc_hash("pickaxe")) else { assert false; return }
+        armor_trait_slot(cat, pi, ToolData.default_for(cat, pi), 2u16)
+        let before = marrow.WorldRead.player_slot_get(1u32, 2u16)
+        let .Some(lease) = hk_claim() else { assert false; return }
+        let st = std.Box.view_of_mut<TcLiveState>(mut lease.value)
+        marrow.sim_set_faults(sim, marrow.SimFaultConfig.fail_after(marrow.SIM_FAULT_SET_PLAYER_SLOT, 1u16, 1u16))
+        bow_action(mut st[0u64], ev, ti, observed_draw(ev, 12u32))
+        assert marrow.WorldRead.player_slot_get(1u32, 2u16) == before
+        assert marrow.WorldRead.player_slot_get(1u32, 0u16).aux_val == ev.meta_id.to_u64()
+        bow_action(mut st[0u64], ev, ti, observed_draw(ev, 12u32))
+        marrow.state_release<std.Box<TcLiveState>>(move lease)
+        let paid = read_tool_meta(cat, ti, marrow.WorldRead.player_slot_get(1u32, 0u16).aux_val.to_u32())
+        let peer = read_tool_meta(cat, pi, marrow.WorldRead.player_slot_get(1u32, 2u16).aux_val.to_u32())
+        assert paid.damage == 10i32 && peer.shields.bark == 10i32
+    }
+}
+
+test "Secondary equipment bar follows the next absorbed layer and preserves primary wear" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    provide { marrow.SimHost(sim) } {
+        let cat = TcCatalog.build()
+        let .Some(ti) = cat.tool_by_hash.lookup(tc_hash("pickaxe")) else { assert false; return }
+        let td = ToolData.default_for(cat, ti)
+        assert tool_add_mod(mut td, cat.m_stoneshield, 1u8)
+        assert tool_add_mod(mut td, cat.m_frostshield, 1u8)
+        td.damage = 7i32
+        td.overslime = 1i32
+        td.shields = ToolShields { bark: 1i32, stone: 1i32, frost: 1i32 }
+        let seed = 47u64
+        for color in [BARK_RGB, STONE_RGB, FROST_RGB, OVERSLIME_BAR_RGB, 0u32] {
+            let meta = intern_tool_meta(cat, ti, td)
+            let raw = [0u8; 4]
+            assert marrow.WorldRead.component_read(meta, component.component_key_hash(KEY_OS_VAL), mut raw) == 4i64
+            if color == 0u32 { assert wire.get_u32_le(raw, 0u64) == 0u32; break }
+            assert wire.get_u32_le(raw, 0u64) == 1u32
+            assert marrow.WorldRead.component_read(meta, component.component_key_hash(KEY_OS_COL), mut raw) == 4i64
+            assert wire.get_u32_le(raw, 0u64) == color
+            assert damage_tool(cat, ti, mut td, 1i32, mut seed) == (true, false)
+            assert td.damage == 7i32
+            td.source_meta = meta
+        }
+    }
+}

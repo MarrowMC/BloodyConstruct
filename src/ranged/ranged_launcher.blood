@@ -1,0 +1,159 @@
+namespace bloodyconstruct
+
+// Store the canonical patch, never a transient host handle. A transferred
+// launcher takes its charge with it, including effects supplied by other mods.
+priv const LOADED_POTION: str = "bconstruct:loaded_potion"
+
+@budget(max_heap_allocs: 0)
+priv fn potion_projectile(item: u64) -> u64 {
+    if item == full_hash("minecraft:lingering_potion") { return item }
+    if item == full_hash("minecraft:potion") || item == full_hash("minecraft:splash_potion") {
+        return full_hash("minecraft:splash_potion")
+    }
+    0u64
+}
+
+priv fn first_potion(pid: u32) -> Option<(u16, TcStack)> needs { marrow.WorldRead } {
+    let i = 0u16
+    while i < 36u16 {
+        let stack = marrow.WorldRead.player_slot_get(pid, i)
+        if stack.amount > 0i64 && stack.amount <= 99i64 && stack.aux_val < META_INVALID.to_u64()
+            && potion_projectile(stack.key.bits) != 0u64 {
+            return .Some((i, TcStack.new(stack.key.bits, stack.aux_val.to_u32(), 1u16, stack.amount.to_i32())))
+        }
+        i += 1u16
+    }
+    .None
+}
+
+// The original potion format stores the item hash followed by its canonical
+// patch. A preloaded bolt also records whether it can be returned.
+priv fn launcher_payload(ammo: TcStack, recovery: Option<bool>) -> Option<Vec<u8>> needs { marrow.WorldRead } {
+    let offset = if recovery.is_some() { 9u64 } else { 8u64 }
+    let probe: [u8; 0] = []
+    let plain = recovery.is_some() && ammo.meta_id == 0u32
+    let n = if plain { 0i64 } else { marrow.WorldRead.component_export(ammo.meta_id, mut probe) }
+    if (!plain && n < 12i64) || n > TC_SAVE_MAX_META_BYTES.to_i64() - offset.to_i64() { return .None }
+    let charge = Vec.filled<u8>(n.to_u64() + offset, 0u8)
+    let payload = charge.view_of_mut()
+    wire.put_u64_le(mut payload, 0u64, ammo.item_hash)
+    if recovery is .Some(paid) { payload[8u64] = if paid { 1u8 } else { 0u8 } }
+    if !plain && marrow.WorldRead.component_export(ammo.meta_id, mut payload[offset..(n.to_u64() + offset)]) != n { return .None }
+    .Some(move charge)
+}
+
+priv fn load_potion(mut st: TcLiveState, pid: u32, slot: u16, held: TcStack, creative: bool) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    let .Some((source, ammo)) = first_potion(pid) else { return false }
+    let .Some(charge) = launcher_payload(ammo, .None) else { return false }
+    let patch = component.ComponentPatch.new()
+    component.ComponentPatch.set_key(mut patch, LOADED_POTION, charge.view_of())
+    let data = component.encode_patch(patch)
+    let loaded = held
+    loaded.meta_id = marrow.WorldWrite.component_merge(held.meta_id, data.view_of())
+    if loaded.meta_id == META_INVALID || loaded.meta_id == 0u32 { return false }
+    if !reserve_items(mut st, pid, source, ammo, 1i32, creative) { return false }
+    if !try_write_slot(mut st, pid, slot, loaded) {
+        refund_items(mut st, pid, source, ammo, 1i32, creative)
+        return false
+    }
+    true
+}
+
+priv fn launcher_charge(mid: u32, key: str, size: i64) -> Option<(u64, u32, bool)> needs { marrow.WorldRead, marrow.WorldWrite } {
+    let bolt = key == LOADED_BOLT
+    let offset = if bolt { 9u64 } else { 8u64 }
+    if size < offset.to_i64() || size > TC_SAVE_MAX_META_BYTES.to_i64() { return .None }
+    let buf = Vec.filled<u8>(size.to_u64(), 0u8)
+    if marrow.WorldRead.component_read(mid, component.component_key_hash(key), mut buf.view_of_mut()) != size { return .None }
+    let hash = wire.get_u64_le(buf.view_of(), 0u64)
+    if (bolt && buf[8u64] > 1u8) || (!bolt && potion_projectile(hash) == 0u64) { return .None }
+    let paid = bolt && buf[8u64] == 1u8
+    if bolt && size.to_u64() == offset { return .Some((hash, 0u32, paid)) }
+    let raw = buf.view_of()[offset..size.to_u64()]
+    if !component.is_valid_canonical_patch(raw) { return .None }
+    let meta = marrow.WorldWrite.component_merge(0u32, raw)
+    if meta == META_INVALID { return .None }
+    .Some((hash, meta, paid))
+}
+
+priv fn read_charge(mid: u32, size: i64) -> Option<TcStack> needs { marrow.WorldRead, marrow.WorldWrite } {
+    let (hash, meta, _) = launcher_charge(mid, LOADED_POTION, size)?
+    .Some(TcStack.new(hash, meta, 1u16, 1i32))
+}
+
+// Only the host serializes ammunition components. Never interpolate raw
+// player text or replace a failed export with the default projectile.
+priv fn ammunition_components(ammo: TcStack, limit: u64) -> Option<str> needs { marrow.WorldRead } {
+    let probe: [u8; 0] = []
+    let n = marrow.WorldRead.item_components_snbt(ammo.item_hash, ammo.meta_id, false, mut probe)
+    if n < 2i64 || n.to_u64() > limit { return .None }
+    let raw = Vec.filled<u8>(n.to_u64(), 0u8)
+    if marrow.WorldRead.item_components_snbt(ammo.item_hash, ammo.meta_id, false, mut raw.view_of_mut()) != n { return .None }
+    let parts = try { std.text.from_utf8_slice(raw.view_of())? } catch { std.Malformed { .. } => return .None }
+    if !parts.starts_with("{") || !parts.ends_with("}") { return .None }
+    .Some(move parts)
+}
+
+priv fn shot_tag(ammo: TcStack, hi: u64, lo: u64, yaw: f32, pitch: f32) -> Option<str> needs { marrow.WorldRead } {
+    if !std.f32.is_finite(yaw) || !std.f32.is_finite(pitch) { return .None }
+    let parts = ammunition_components(ammo, marrow.ENTITY_SAVE_SNBT_MAX_BYTES - 512u64)?
+    let id = if ammo.item_hash == full_hash("minecraft:lingering_potion") { "minecraft:lingering_potion" } else { "minecraft:splash_potion" }
+    let heading = yaw.to_f64() * 0.017453292519943295f64
+    let arc = (pitch.to_f64() - 10.0f64) * 0.017453292519943295f64
+    let vx = -std.f64.sin(heading) * std.f64.cos(arc)
+    let vy = -std.f64.sin(arc)
+    let vz = std.f64.cos(heading) * std.f64.cos(arc)
+    let owner = entity_owner_uuid(hi, lo)
+    .Some("{Owner:${owner},Motion:[${vx}d,${vy}d,${vz}d],Item:{id:\"${id}\",count:1,components:${parts}}}")
+}
+
+priv fn fire_potion(mut st: TcLiveState, pid: u32, slot: u16, held: TcStack, ammo: TcStack) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    if st.world.pending_drops.len() >= TC_SAVE_MAX_DROPS.to_u64() { return false }
+    let .Some((pp, yaw, pitch)) = marrow.WorldRead.player_pose(pid) else { return false }
+    let .Some((hi, lo)) = marrow.WorldRead.entity_uuid(marrow.player_entity(pid)) else { return false }
+    let .Some(tag) = shot_tag(ammo, hi, lo, yaw, pitch) else { return false }
+    let patch = component.ComponentPatch.new()
+    component.ComponentPatch.remove_key(mut patch, LOADED_POTION)
+    let data = component.encode_patch(patch)
+    let empty = held
+    empty.meta_id = marrow.WorldWrite.component_merge(held.meta_id, data.view_of())
+    if !try_write_slot(mut st, pid, slot, empty) { return false }
+    let origin = marrow.Vec3d { x: pp.x, y: pp.y + 1.5f64, z: pp.z }
+    let eid = marrow.WorldWrite.spawn_entity_nbt(marrow.WorldRead.player_dim(pid), origin, potion_projectile(ammo.item_hash), tag)
+    if ai.EntityId.is_null(eid) {
+        if !try_write_slot(mut st, pid, slot, held) { drop_at_player_q(mut st, pid, ammo) }
+        return false
+    }
+    true
+}
+
+priv fn launcher_action(ev: marrow.EventContext) needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite } {
+    let pid = ev.player_id
+    let last = (ev.flags & marrow.EV_FLAG_ITEM_SUBEVENT_MASK) == marrow.EV_FLAG_ITEM_USE_TICK && ev.block_state_id == 1u32
+    if pid == 0u32 || ev.hand > 1u8 || (!last && !marrow.event_is_plain_item_use(ev)) { return }
+    let slot = if ev.hand == 1u8 { HK_OFFHAND_SLOT } else { marrow.WorldRead.player_selected_slot(pid.to_u64()).to_u16() }
+    let stack = marrow.WorldRead.player_slot_get(pid, slot)
+    if stack.key.bits != ev.item_hash || stack.amount != 1i64 || stack.aux_val != ev.meta_id.to_u64() || ev.meta_id == META_INVALID { return }
+    let held = TcStack.new(stack.key.bits, ev.meta_id, 1u16, 1i32)
+    let probe: [u8; 0] = []
+    let size = marrow.WorldRead.component_read(ev.meta_id, component.component_key_hash(LOADED_POTION), mut probe)
+    if size == -1i64 && !last {
+        if first_potion(pid).is_some() && marrow.WorldWrite.player_start_using_item(pid, ev.hand) { marrow.Core.cancel_event() }
+        return
+    }
+    if (last && size != -1i64) || (!last && size <= 0i64) { return }
+    let .Some(lease) = hk_claim() else { return }
+    defer marrow.state_release<std.Box<TcLiveState>>(move lease)
+    let sl = std.Box.view_of_mut<TcLiveState>(mut lease.value)
+    if !current_hand(sl[0u64], pid, slot, held) { return }
+    let sound = if last {
+        if !load_potion(mut sl[0u64], pid, slot, held, (ev.flags & HK_CREATIVE) != 0u32) { return }
+        "minecraft:item.crossbow.loading_end"
+    } else {
+        let .Some(ammo) = read_charge(held.meta_id, size) else { return }
+        if !fire_potion(mut sl[0u64], pid, slot, held, ammo) { return }
+        "minecraft:entity.splash_potion.throw"
+    }
+    play_snd(BlockCoord.new(ev.dim, ev.x, ev.y, ev.z), sound, 0.8f32, 1.0f32)
+    marrow.Core.cancel_event()
+}

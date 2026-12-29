@@ -1,0 +1,79 @@
+namespace bloodyconstruct
+
+/// A paid dose has an inclusive game tick deadline and a heat rate.
+/// It is independent of the current liquid and the player's equipment slot.
+@derive(Copy, Eq)
+pub struct CoatingFuel {
+    pub expires: u64
+    pub rate: u16
+}
+
+@budget(max_heap_allocs: 0)
+priv fn empty_coating_fuel() -> CoatingFuel { CoatingFuel { expires: 0u64, rate: 0u16 } }
+
+@budget(max_heap_allocs: 0)
+priv fn valid_coating_fuel(fuel: CoatingFuel) -> bool {
+    fuel.expires > 0u64 && fuel.expires <= 0x7FFFFFFFFFFFFFFFu64 && fuel.rate > 0u16 && fuel.rate <= 10000u16
+}
+
+// The regular inventory visit indexes active slots. A global pulse prevents
+// moving an item between players from purchasing extra updates.
+@budget(max_heap_allocs: 0)
+priv fn burn_interval(rank: u8) -> u64 {
+    5u64 << (6u32 - std.num.min(rank, 6u8).to_u32())
+}
+
+// Prepare the fluid debit on the same component patch as the coating.
+// No tank change takes effect until the combined slot write succeeds.
+priv fn overburn_rate(cat: TcCatalog, ti: u16, mut td: ToolData, pid: u32, interval: u64)
+    -> u16 needs { marrow.WorldRead, marrow.WorldWrite } {
+    let .Some(world) = marrow.WorldRead.world_info(marrow.WorldRead.player_dim(pid)) else { return 0u16 }
+    if world.game_time < 0i64 { return 0u16 }
+    let now = world.game_time.to_u64()
+    if td.burn.rate > 0u16 && td.burn.expires >= now { return td.burn.rate }
+    let .Some(fluid) = checked_item_fluid(cat, td.source_meta) else { return 0u16 }
+    let .Some(fuel) = cat.find_fuel(fluid.fluid_hash) else {
+        td.burn = empty_coating_fuel()
+        return 0u16
+    }
+    if fuel.amount <= 0i64 || fuel.amount > MAX_ITEM_FLUID_MB || fuel.duration <= 0i32
+        || fuel.rate <= 0i32 || fuel.rate > 10000i32 || fluid.amount > tool_tank_capacity(cat, ti, td) { return 0u16 }
+
+    let used = std.num.min(fluid.amount, fuel.amount)
+    let duration = fuel.duration.to_u64() * interval / 5u64 * used.to_u64() / fuel.amount.to_u64()
+    if duration > 0x7FFFFFFFFFFFFFFFu64 - now { return 0u16 }
+    let rest = FluidStack.new(fluid.fluid_hash, fluid.amount - used)
+    let mid = with_tool_fluid_for(cat, ti, td, td.source_meta, rest)
+    if mid == 0u32 || mid == td.source_meta { return 0u16 }
+    td.source_meta = mid
+    // A remainder smaller than one interval still pays the current pulse.
+    td.burn = if duration < interval { empty_coating_fuel() }
+        else { CoatingFuel { expires: now + duration, rate: fuel.rate.to_u16() } }
+    fuel.rate.to_u16()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn coating_yield(rate: u16, mut rng: u64) -> i32 {
+    let base = rate.to_i32() / 10i32
+    let remainder = rate.to_u64() % 10u64
+    if remainder > 0u64 && rng_next(mut rng) % 10u64 < remainder { base + 1i32 } else { base }
+}
+
+priv fn regrow_coating(cat: TcCatalog, ti: u16, mut td: ToolData, pid: u32, growth: u8, burn: u8, worked: u8, mut rng: u64)
+    -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    if growth == 0u8 && burn == 0u8 { return false }
+    let cap = compute_tool_stats(cat, ti, td).overslime_cap
+    if td.overslime >= cap { return false }
+    let before = td.overslime
+    let paid = td.burn
+    let base = td.source_meta
+    let gain = 1i32 + worked.to_i32()
+    if growth > 0u8 && rng_fraction(mut rng) < growth.to_f32() * 0.05f32 {
+        td.overslime = std.num.min(cap, td.overslime + gain)
+    }
+    if burn > 0u8 && td.overslime < cap {
+        let rate = overburn_rate(cat, ti, mut td, pid, burn_interval(burn))
+        td.overslime = std.num.min(cap, td.overslime + gain * coating_yield(rate, mut rng))
+    }
+    td.overslime != before || td.burn != paid || td.source_meta != base
+}

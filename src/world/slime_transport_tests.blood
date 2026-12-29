@@ -1,0 +1,154 @@
+namespace bloodyconstruct
+
+priv fn transport_fixture(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>) {
+    mining_fixture(sim)
+    let id = 1500u32
+    for name in ["slime_channel", "slime_pad"] {
+        for powered in [false, true] {
+            for face in ["south", "west", "north", "east"] {
+                for diagonal in [false, true] {
+                    table_block(sim, id, "bconstruct:${name}[diagonal=${diagonal},facing=${face},powered=${powered}]")
+                    id += 1u32
+                }
+            }
+        }
+    }
+}
+
+test "Slime transport registers directional pass-through blocks and precise selection outlines" {
+    let raw = build_content_defs()
+    let flags = content.MBLX_ENTITY_INSIDE_EVENT | content.MBLX_NEIGHBOR_EVENT
+    let bits = content.STATE_FACING | content.STATE_POWERED
+    for name in ["slime_channel", "slime_pad"] {
+        let key = tc_hash(name)
+        let .Some(block) = content.find_block(raw.view_of(), key) else { assert false; return }
+        let .Some(extra) = content.find_block_extras_by_hash(raw.view_of(), key) else { assert false; return }
+        assert (extra.flags & flags) == flags && (block.state_bits & bits) == bits
+        assert (block.flags & content.BLK_NO_COLLISION) != 0u32 && (block.flags & content.BLK_REPLACEABLE) == 0u32
+        let .Some((off, count)) = content.find_block_shape_msh2_by_hash(raw.view_of(), key,
+            content.MSH2_STATE_DEFAULT, content.MSH2_CH_OUTLINE) else { assert false; return }
+        let box = if name == "slime_pad" { qb(2i16, 1i16, 2i16, 14i16, 10i16, 14i16) }
+            else { qb(0i16, 0i16, 0i16, 16i16, 8i16, 16i16) }
+        assert count == 1u32 && content.msh2_read_box(raw.view_of(), off, 0u32) == .Some(box)
+    }
+}
+
+test "Slime transport uses all eight headings, reverses when sneaking and samples power during placement" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    transport_fixture(sim)
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        on_init()
+        on_world_load()
+        defer reset_live_state()
+        let p = BlockCoord.new(0i32, 8i32, 64i32, 8i32)
+        let held = TcStack.new(tc_hash("slime_channel"), 0u32, 64u16, 1i32)
+        let ev = container_use(p, held, false)
+        ev.block_state_id = 1504u32
+        ev.block_hash = held.item_hash
+        for row in [(0.0f32, 0u32), (22.5f32, 1u32), (90.0f32, 2u32), (135.0f32, 3u32),
+            (180.0f32, 4u32), (-135.0f32, 5u32), (-90.0f32, 6u32), (-45.0f32, 7u32)] {
+            std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut host: marrow.SimState| {
+                host.players[0u64].yaw = row.0
+            })
+            marrow.WorldWrite.set_block(p.dim, p.x, p.y, p.z, ev.block_state_id)
+            marrow.sim_set_event_context(sim, ev)
+            on_block_place()
+            assert !marrow.sim_event_cancelled(sim)
+            assert marrow.WorldRead.get_block(p.dim, p.x, p.y, p.z) == 1500u32 + row.1
+        }
+        // A powered west neighbor stops a reversed southeast channel before its first collision.
+        ev.flags |= HK_SNEAK
+        marrow.WorldWrite.redstone_set(0i32, 7i32, 64i32, 8i32, 7u8)
+        marrow.WorldWrite.set_block(p.dim, p.x, p.y, p.z, ev.block_state_id)
+        marrow.sim_set_event_context(sim, ev)
+        on_block_place()
+        assert marrow.WorldRead.get_block(p.dim, p.x, p.y, p.z) == 1511u32
+        marrow.sim_set_player_may_interact(sim, 1u32, p.dim, p.x, p.y, p.z, false)
+        marrow.WorldWrite.set_block(p.dim, p.x, p.y, p.z, ev.block_state_id)
+        marrow.sim_set_event_context(sim, ev)
+        on_block_place()
+        assert marrow.sim_event_cancelled(sim)
+        assert marrow.WorldRead.get_block(p.dim, p.x, p.y, p.z) == ev.block_state_id
+    }
+}
+
+test "Slime transport stops on a powered edge, rejects a stale push and resumes without replacing the item" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    transport_fixture(sim)
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        on_init()
+        on_world_load()
+        defer reset_live_state()
+        let p = marrow.Vec3d { x: 8.5f64, y: 64.0f64, z: 8.5f64 }
+        let drop = marrow.sim_add_entity(sim, "minecraft:item", 0i32, p, 0.125f32, 0.25f32, 1.0f32)
+        assert marrow.WorldWrite.entity_set_velocity(drop, 0.0f32, -0.125f32, 0.25f32)
+        let ev = slime_bed_event(1505u32, marrow.BEV_ENTITY_INSIDE)
+        ev.block_hash = tc_hash("slime_channel")
+        ev.entity_id = drop.bits
+        marrow.WorldWrite.set_block(ev.dim, ev.x, ev.y, ev.z, ev.state)
+        let edge = ev
+        edge.kind = marrow.BEV_NEIGHBOR_CHANGED
+        edge.aux = 15u8
+        assert plant_event_allowed(sim, edge)
+        assert marrow.WorldRead.get_block(ev.dim, ev.x, ev.y, ev.z) == 1513u32
+        assert plant_event_allowed(sim, ev)
+        ev.state = 1513u32
+        assert plant_event_allowed(sim, ev)
+        let .Some(stopped) = marrow.WorldRead.entity_get(drop) else { assert false; return }
+        assert stopped.vel.x == 0.0f64 && stopped.vel.z == 0.25f64
+        edge.state = ev.state
+        edge.aux = 0u8
+        assert plant_event_allowed(sim, edge)
+        ev.state = 1505u32
+        assert plant_event_allowed(sim, ev)
+        let .Some(moving) = marrow.WorldRead.entity_get(drop) else { assert false; return }
+        assert std.f64.abs(moving.vel.x - 0.01f64) < 0.00001f64 && moving.vel.y == -0.125f64
+        assert std.f64.abs(moving.vel.z - 0.24f64) < 0.00001f64
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut host: marrow.SimState| {
+            assert host.sounds.is_empty() && host.automation.teleport_calls.is_empty()
+        })
+    }
+}
+
+test "Slime transport pads lift unobstructed drops and apply a single player impulse with fall reset" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    transport_fixture(sim)
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        on_init()
+        on_world_load()
+        defer reset_live_state()
+        let ev = slime_bed_event(1517u32, marrow.BEV_ENTITY_INSIDE)
+        ev.block_hash = tc_hash("slime_pad")
+        marrow.WorldWrite.set_block(ev.dim, ev.x, ev.y, ev.z, ev.state)
+        let p = marrow.Vec3d { x: 8.5f64, y: 64.0f64, z: 8.5f64 }
+        let drop = marrow.sim_add_entity(sim, "minecraft:item", 0i32, p, 0.125f32, 0.25f32, 1.0f32)
+        ev.entity_id = drop.bits
+        assert plant_event_allowed(sim, ev)
+        let .Some(item) = marrow.WorldRead.entity_get(drop) else { assert false; return }
+        assert item.vel.x == -0.25f64 && item.vel.y == 0.5f64 && item.vel.z == 0.25f64
+        marrow.WorldWrite.set_block(0i32, 8i32, 65i32, 8i32, 700u32)
+        let covered = marrow.sim_add_entity(sim, "minecraft:item", 0i32, p, 0.125f32, 0.25f32, 1.0f32)
+        ev.entity_id = covered.bits
+        assert plant_event_allowed(sim, ev)
+        ev.z = 5i32
+        ev.flags = marrow.BEV_FLAG_PLAYER | marrow.BEV_FLAG_LIVING
+        ev.entity_id = marrow.player_entity(1u32).bits
+        marrow.WorldWrite.set_block(ev.dim, ev.x, ev.y, ev.z, ev.state)
+        assert plant_event_allowed(sim, ev)
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut host: marrow.SimState| {
+            assert host.automation.teleport_calls.len() == 1u64
+            let lift = host.automation.teleport_calls[0u64]
+            assert lift.entity.bits == drop.bits && lift.pos.y == 65.0f64 && lift.flags == marrow.ENTITY_TP_KEEP_VELOCITY
+            let player = host.players[0u64]
+            assert player.move_flags == (marrow.MOVE_ADD_IMPULSE | marrow.MOVE_NO_FALL_DAMAGE)
+            assert player.thrust_x == -0.25f32 && player.thrust_y == 0.5f32 && player.thrust_z == 0.25f32
+            assert host.sounds.len() == 3u64
+        })
+    }
+}

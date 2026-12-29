@@ -1,0 +1,222 @@
+namespace bloodyconstruct
+
+// A radius-six disk has 113 columns. Each writes up to five foundation
+// blocks, a surface and a plant. Tree crowns share this bounded write format.
+// A height-26 fungus tops out at 787 cells including its nine-wide skirt.
+priv struct TerrainBatch {
+    coords: [i32; 2373]
+    states: [u32; 791]
+    n: u64
+}
+
+@budget(max_heap_allocs: 0)
+priv fn plan_terrain_block(mut plan: TerrainBatch, x: i32, y: i32, z: i32, state: u32) {
+    let offset = plan.n * 3u64
+    plan.coords[offset] = x
+    plan.coords[offset + 1u64] = y
+    plan.coords[offset + 2u64] = z
+    plan.states[plan.n] = state
+    plan.n += 1u64
+}
+
+@budget(max_heap_allocs: 0)
+priv fn terrain_batch() -> TerrainBatch {
+    TerrainBatch { coords: [0i32; 2373], states: [0u32; 791], n: 0u64 }
+}
+
+priv fn submit_terrain(dim: i32, plan: TerrainBatch) -> bool needs { marrow.WorldWrite } {
+    marrow.WorldWrite.set_blocks(dim, plan.coords[0u64..plan.n * 3u64], plan.states[0u64..plan.n]) == plan.n.to_u32()
+}
+
+// A doubled fungus can reach 26 stem blocks and a 9 by 9 skirt.
+// Most crowns use seven columns per side and read only those cells.
+priv struct TreePlan {
+    root: BlockCoord
+    radius: i32
+    blocks: [u32; 2187]
+    edits: TerrainBatch
+}
+
+@budget(max_heap_allocs: 0)
+priv fn tree_index(radius: i32, dx: i32, dy: i32, dz: i32) -> u64 {
+    let width = 2i32 * radius + 1i32
+    ((dy * width + dz + radius) * width + dx + radius).to_u64()
+}
+
+priv fn read_tree_site(mut plan: TreePlan, before: u32, layers: u32) -> bool needs { marrow.WorldRead } {
+    let root = plan.root
+    let r = plan.radius
+    let width = (2i32 * r + 1i32).to_u32()
+    let count = marrow.WorldRead.get_blocks(root.dim, root.x - r, root.y, root.z - r, width, layers, width, mut plan.blocks)
+    let base = tree_index(r, 0i32, 0i32, 0i32)
+    if count != width * width * layers || plan.blocks[base] != before { return false }
+    // Only the outer ring of a wide cap or Enderbark can extend
+    // beyond an island's chunk. Never emit or depend on those cells.
+    let i = 0u32
+    while i < count {
+        let idx = i.to_u64()
+        i += 1u32
+        if before == 0u32 && r == 4i32 {
+            let x = root.x - r + (idx % 9u64).to_i32()
+            let z = root.z - r + ((idx / 9u64) % 9u64).to_i32()
+            if (x >> 4i32) != (root.x >> 4i32) || (z >> 4i32) != (root.z >> 4i32) {
+                plan.blocks[idx] = marrow.BLOCK_UNLOADED
+                continue
+            }
+        }
+        if plan.blocks[idx] == marrow.BLOCK_UNLOADED { return false }
+    }
+    plan.blocks[base] = 0u32
+    true
+}
+
+priv fn tree_block(mut plan: TreePlan, dx: i32, dy: i32, dz: i32, state: u32) -> bool {
+    if state == 0u32 || plan.edits.n == plan.edits.states.len() || dx < -plan.radius || dx > plan.radius
+        || dz < -plan.radius || dz > plan.radius || dy < 0i32 { return false }
+    let index = tree_index(plan.radius, dx, dy, dz)
+    if plan.blocks[index] != 0u32 { return false }
+    plan.blocks[index] = state
+    let p = plan.root.offset(dx, dy, dz)
+    plan_terrain_block(mut plan.edits, p.x, p.y, p.z, state)
+    true
+}
+
+priv fn drape_sky_vine(mut plan: TreePlan, dx: i32, dy: i32, dz: i32, pair: bool, mut rng: u64)
+    needs { marrow.WorldRead } {
+    let rolls = 1u64 + rng_next(mut rng) % 3u64
+    let sides = 0u8
+    while rolls > 0u64 {
+        sides |= 1u8 << (rng_next(mut rng) & 3u64).to_u8()
+        rolls -= 1u64
+    }
+    if tree_block(mut plan, dx, dy, dz, slime_vine_state("sky", "middle", sides | VINE_UP) ?? 0u32) && pair {
+        let _ = tree_block(mut plan, dx, dy - 1i32, dz, slime_vine_state("sky", "middle", sides) ?? 0u32)
+    }
+}
+
+priv fn diamond_canopy(mut plan: TreePlan, height: i32, leaf: u32, vines: bool, mut rng: u64)
+    needs { marrow.WorldRead } {
+    let dx = -3i32
+    while dx <= 3i32 {
+        let dz = -3i32
+        while dz <= 3i32 {
+            let distance = (if dx < 0i32 { -dx } else { dx }) + (if dz < 0i32 { -dz } else { dz })
+            let diagonal = dx * dx + dz * dz == 2i32
+            let layer = 0i32
+            while layer < 4i32 {
+                if distance <= layer + 1i32 && !(layer == 3i32 && vines && diagonal) {
+                    let _ = tree_block(mut plan, dx, height - layer, dz, leaf)
+                }
+                layer += 1i32
+            }
+            // The lower edge drips at the four tips. The source repeats
+            // the west tip in place of the northeast diagonal.
+            let tip = distance == 3i32 && (dx == 0i32 || dz == 0i32)
+            if tip || (!vines && diagonal && !(dx == 1i32 && dz == -1i32)) {
+                if tree_block(mut plan, dx, height - 4i32, dz, leaf) && vines {
+                    drape_sky_vine(mut plan, dx, height - 5i32, dz, false, mut rng)
+                }
+            } else if vines && dx * dx + dz * dz == 8i32 && plan.blocks[tree_index(plan.radius, dx, height - 3i32, dz)] == leaf {
+                drape_sky_vine(mut plan, dx, height - 4i32, dz, true, mut rng)
+            }
+            dz += 1i32
+        }
+        dx += 1i32
+    }
+}
+
+priv fn rounded_canopy(mut plan: TreePlan, height: i32, leaf: u32) {
+    let y = height - 2i32
+    while y <= height + 1i32 {
+        let r = if y == height + 1i32 { 1i32 } else { 2i32 }
+        let dx = -r
+        while dx <= r {
+            let dz = -r
+            while dz <= r {
+                if dx * dx + dz * dz <= r * r + (if y == height { 1i32 } else { 0i32 }) {
+                    let _ = tree_block(mut plan, dx, y, dz, leaf)
+                }
+                dz += 1i32
+            }
+            dx += 1i32
+        }
+        y += 1i32
+    }
+}
+
+priv fn tree_height(kind: u8, roll: u64, mut rng: u64) -> i32 {
+    if kind == 0u8 { return 4i32 + (roll % 3u64).to_i32() }
+    if kind == 1u8 {
+        let h = 5i32 + (roll % 4u64).to_i32()
+        return if rng_next(mut rng) % 10u64 == 0u64 { h * 2i32 } else { h }
+    }
+    if kind == 2u8 || kind == 3u8 {
+        let h = 4i32 + (roll % 10u64).to_i32()
+        return if rng_next(mut rng) % 12u64 == 0u64 { h * 2i32 } else { h }
+    }
+    5i32 + (roll % 3u64).to_i32()
+}
+
+priv fn grow_tree_at(c: TcWgCache, root: BlockCoord, kind: u8, before: u32, pid: u32, mut rng: u64) -> bool
+    needs { marrow.WorldRead, marrow.WorldWrite } {
+    let (trunk, leaves) = match kind {
+        0u8 => (c.earth_log, c.earth_leaves),
+        1u8 => (c.sky_log, c.sky_leaves),
+        2u8 => (c.blood_log, c.blood_leaves),
+        3u8 => (c.blood_log, c.ichor_leaves),
+        4u8 => (c.ender_log, c.ender_leaves),
+        5u8 => clay_island_tree(mut rng),
+        _ => return false,
+    }
+    if trunk == 0u32 || leaves == 0u32 || before == marrow.BLOCK_UNLOADED { return false }
+    // Keep one height draw per tree on the island stream. A vine or
+    // doubled Skyroot must never perturb the next tree or another site.
+    let roll = rng_next(mut rng)
+    let detail = roll
+    if kind == 4u8 {
+        if c.ender_roots == 0u32 { return false }
+        let plan = TreePlan { root, radius: 4i32, blocks: [0u32; 2187], edits: terrain_batch() }
+        if !grow_enderbark(mut plan, c, before, roll % 20u64 < 17u64, mut detail) { return false }
+        return submit_tree(plan, pid)
+    }
+    let height = tree_height(kind, roll, mut detail)
+    let fungus = kind == 2u8 || kind == 3u8
+    let wide = fungus && (kind == 3u8 || before == 0u32) && rng_fraction(mut detail) < 0.06f32
+    let layers = (height + (if kind <= 3u8 { 1i32 } else { 2i32 })).to_u32()
+    let radius = if wide && height >= 12i32 { 4i32 } else { 3i32 }
+    let plan = TreePlan { root, radius, blocks: [0u32; 2187], edits: terrain_batch() }
+    if !read_tree_site(mut plan, before, layers) { return false }
+    let y = 0i32
+    while y < height {
+        if !tree_block(mut plan, 0i32, y, 0i32, trunk) { return false }
+        y += 1i32
+    }
+    while y < layers.to_i32() {
+        if plan.blocks[tree_index(plan.radius, 0i32, y, 0i32)] != 0u32 { return false }
+        y += 1i32
+    }
+    if kind <= 1u8 { diamond_canopy(mut plan, height, leaves, kind == 1u8 && before == 0u32, mut detail) }
+    else if fungus { fungus_canopy(mut plan, height, trunk, leaves, c.blood.gel, wide, mut detail) }
+    else { rounded_canopy(mut plan, height, leaves) }
+    submit_tree(plan, pid)
+}
+
+priv fn submit_tree(plan: TreePlan, pid: u32) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    let root = plan.root
+    if pid != 0u32 {
+        let i = 0u64
+        while i < plan.edits.n * 3u64 {
+            if !marrow.WorldRead.player_may_interact(pid, root.dim, plan.edits.coords[i], plan.edits.coords[i + 1u64], plan.edits.coords[i + 2u64]) {
+                return false
+            }
+            i += 3u64
+        }
+    }
+    submit_terrain(root.dim, plan.edits)
+}
+
+/// Grows an island tree at a reserved, empty site.
+pub fn grow_slime_tree(c: TcWgCache, dim: i32, x: i32, y: i32, z: i32, kind: u8, mut rng: u64) -> bool
+    needs { marrow.WorldRead, marrow.WorldWrite } {
+    grow_tree_at(c, BlockCoord.new(dim, x, y, z), kind, 0u32, 0u32, mut rng)
+}

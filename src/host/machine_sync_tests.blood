@@ -1,0 +1,212 @@
+namespace bloodyconstruct
+
+test "Machine tracking validates the remote viewer once and publishes only changes to native chunk trackers" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let _ = marrow.sim_add_player(sim, 42u32, 0i32, marrow.Vec3d { x: -1.5, y: 64.0, z: -1.0 })
+    marrow.sim_set_chunk_loaded(sim, 0i32, -1i32, -1i32, true)
+    table_block(sim, 910u32, "bconstruct:seared_ingot_tank")
+    provide { marrow.SimHost(sim) } {
+        let area = loaded_area(display_column(0i32, -1i32, -1i32), 0u32)
+        let raw = write_view_area(area)
+        let pos = BlockCoord.new(0i32, -2i32, 64i32, -1i32)
+        marrow.WorldWrite.set_block(pos.dim, pos.x, pos.y, pos.z, 910u32)
+        let server = TcLiveState.new_boxed()
+        let st = std.Box.view_of_mut<TcLiveState>(mut server)
+        st[0u64].save_blocked = false
+        st[0u64].server_tick = 4u64
+        track_player(mut st[0u64], 42u32)
+        let ni = st[0u64].world.put(TcNode.new(pos, tc_hash("seared_ingot_tank"), .Tank, 2u8, CAP_INGOT_TANK, false, false))
+        let iron = tc_hash("molten_iron")
+        let water = full_hash("minecraft:water")
+        assert st[0u64].world.nodes[ni].tank.fill(iron, 100i64, false) == 100i64
+        request_machine_view(mut st[0u64], 41u32, raw)
+        for bad in [0u64, 1u64, 2u64, 6u64, 10u64, 23u64] {
+            let fake = raw
+            fake[bad] = 99u8
+            request_machine_view(mut st[0u64], 42u32, fake)
+        }
+        assert st[0u64].display_server.queued.is_empty()
+        request_machine_view(mut st[0u64], 42u32, raw)
+        request_machine_view(mut st[0u64], 42u32, raw)
+        sync_machine_views(mut st[0u64], false)
+        let first = std.sync.Shared.with_mutex<marrow.SimState, Vec<u8>>(sim, |mut host: marrow.SimState| -> Vec<u8> {
+            assert host.sent.len() == 1u64
+            let .Ok(pkt) = try host.sent.pop() else { return Vec.new<u8>() }
+            let .Tracking { dim, cx, cz } = pkt.target else { assert false; return Vec.new<u8>() }
+            assert dim == 0i32 && cx == -1i32 && cz == -1i32
+            pkt.payload
+        })
+        let remote = empty_display_client()
+        remote.area = .Some(area)
+        assert first.len() == MACHINE_VIEW_HEAD + MACHINE_VIEW_ROW
+        assert accept_machine_page(mut remote, first.view_of())
+        assert remote.pages.len() == 1u64 && remote.pages[0u64].visible == 1u64
+        assert remote.pages[0u64].rows[0u64].pos == pos && remote.pages[0u64].rows[0u64].view.fluid == iron
+        request_machine_view(mut st[0u64], 42u32, raw)
+        st[0u64].server_tick = 8u64
+        sync_machine_views(mut st[0u64], true)
+        assert last_workshop_packet(sim).is_empty()
+        assert st[0u64].world.nodes[ni].tank.drain(iron, 100i64, false).amount == 100i64
+        assert st[0u64].world.nodes[ni].tank.fill(water, 100i64, false) == 100i64
+        st[0u64].world.revision += 1u64
+        sync_machine_views(mut st[0u64], false)
+        let changed = last_workshop_packet(sim)
+        assert accept_machine_page(mut remote, changed.view_of())
+        assert remote.pages[0u64].rows[0u64].view.fluid == water
+        assert !accept_machine_page(mut remote, first.view_of())
+        assert remote.pages[0u64].rows[0u64].view.fluid == water
+        let _ = st[0u64].world.remove(pos)
+        sync_machine_views(mut st[0u64], false)
+        let empty = last_workshop_packet(sim)
+        assert empty.len() == MACHINE_VIEW_HEAD && accept_machine_page(mut remote, empty.view_of())
+        assert remote.pages.is_empty()
+        untrack_player(mut st[0u64], 42u32)
+        assert st[0u64].display_server.peers.is_empty() && st[0u64].display_server.pages.is_empty()
+    }
+}
+
+test "Machine tracking rejects torn and misplaced frames and clears the client view on unload" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    marrow.sim_set_chunk_loaded(sim, 0i32, 0i32, 0i32, true)
+    table_block(sim, 910u32, "bconstruct:seared_channel")
+    provide { marrow.SimHost(sim) } {
+        let client = empty_display_client()
+        let center = display_column(0i32, 0i32, 0i32)
+        let pos = BlockCoord.new(0i32, 1i32, 64i32, 2i32)
+        let w = TcWorld.new()
+        let ni = w.put(TcNode.new(pos, tc_hash("seared_channel"), .Channel, 0u8, CAP_CHANNEL, false, false))
+        assert w.nodes[ni].tank.fill(tc_hash("molten_gold"), 20i64, false) == 20i64
+        let page = empty_machine_page(center)
+        page.used = 1u64
+        let out = [0u8; 2401]
+        let len = write_machine_page(w, page, 7u64, mut out)
+        update_machine_area(mut client, center)
+        for bad in [0u64, 1u64, 10u64, 14u64, 21u64, 22u64, 31u64, 47u64, 49u64, 50u64] {
+            let fake = out
+            fake[bad] = 200u8
+            assert !accept_machine_page(mut client, fake[0u64..len])
+        }
+        assert !accept_machine_page(mut client, out[0u64..(len - 1u64)])
+        assert client.pages.is_empty()
+        assert accept_machine_page(mut client, out[0u64..len])
+        assert client.pages[0u64].visible == 0u64
+        marrow.WorldWrite.set_block(pos.dim, pos.x, pos.y, pos.z, 910u32)
+        update_machine_area(mut client, center)
+        assert client.pages[0u64].visible == 1u64
+        marrow.WorldWrite.set_block(pos.dim, pos.x, pos.y, pos.z, 0u32)
+        update_machine_area(mut client, center)
+        assert client.pages[0u64].visible == 0u64
+        marrow.sim_set_chunk_loaded(sim, 0i32, 0i32, 0i32, false)
+        update_machine_area(mut client, center)
+        assert client.pages.is_empty()
+        let later = write_machine_page(w, page, 8u64, mut out)
+        assert !accept_machine_page(mut client, out[0u64..later])
+    }
+}
+
+test "Machine tracking bounds dense pages, forwards the last cell and expires all pages on column unload" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let channel = full_hash("bloodyconstruct:main")
+    marrow.sim_set_chunk_loaded(sim, 0i32, 0i32, 0i32, true)
+    table_block(sim, 910u32, "bconstruct:seared_channel")
+    provide { marrow.SimHost(sim) } {
+        let w = TcWorld.new()
+        let i = 0u64
+        while i < 513u64 {
+            let pos = BlockCoord.new(0i32, (i % 16u64).to_i32(), 64i32 + (i / 256u64).to_i32(),
+                ((i / 16u64) % 16u64).to_i32())
+            marrow.WorldWrite.set_block(pos.dim, pos.x, pos.y, pos.z, 910u32)
+            let ni = w.put(TcNode.new(pos, tc_hash("seared_channel"), .Channel, 0u8, CAP_CHANNEL, false, false))
+            assert w.nodes[ni].tank.fill(full_hash("minecraft:water"), 1i64, false) == 1i64
+            i += 1u64
+        }
+        let center = display_column(0i32, 0i32, 0i32)
+        let d = empty_display_server()
+        let client = empty_display_client()
+        update_machine_area(mut client, center)
+        client.reported = client.area
+        let .Some(area) = client.area else { assert false; return }
+        d.queued.insert(1u32, area)
+        publish_machine_views(mut d, w, 4u64, channel, false)
+        assert d.sequence == 8u64 && d.retry && d.cursor == 8u64
+        let eighth = last_workshop_packet(sim)
+        assert eighth.len() == MACHINE_VIEW_HEAD + 64u64 * MACHINE_VIEW_ROW
+        assert accept_machine_page(mut client, eighth.view_of())
+        assert client.pages[0u64].visible == 0xFFFF_FFFF_FFFF_FFFFu64
+        publish_machine_views(mut d, w, 5u64, channel, false)
+        assert d.sequence == 9u64 && !d.retry
+        let last = last_workshop_packet(sim)
+        assert accept_machine_page(mut client, last.view_of())
+        assert client.pages.len() == 2u64 && client.pages[1u64].key.y == 8i32
+        assert client.pages[1u64].rows[0u64].pos == BlockCoord.new(0i32, 0i32, 66i32, 0i32)
+        assert !accept_machine_page(mut client, eighth.view_of())
+        let _ = w.remove(BlockCoord.new(0i32, 0i32, 66i32, 0i32))
+        publish_machine_views(mut d, w, 6u64, channel, false)
+        let tombstone = last_workshop_packet(sim)
+        assert tombstone.len() == MACHINE_VIEW_HEAD
+        assert accept_machine_page(mut client, tombstone.view_of())
+        assert client.pages.len() == 1u64 && client.pages[0u64].key.y == 7i32
+        assert !accept_machine_page(mut client, last.view_of())
+        marrow.sim_set_chunk_loaded(sim, 0i32, 0i32, 0i32, false)
+        update_machine_area(mut client, center)
+        assert client.pages.is_empty() && client.retained == 0u64
+        marrow.sim_set_chunk_loaded(sim, 0i32, 0i32, 0i32, true)
+        update_machine_area(mut client, center)
+        assert client.reported != client.area
+    }
+}
+
+test "Machine tracking coalesces a fast frontier return, omits idle requests and isolates dimensions" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let channel = full_hash("bloodyconstruct:main")
+    let here = marrow.Vec3d { x: -0.25, y: 64.0, z: 0.25 }
+    let _ = marrow.sim_add_player(sim, marrow.LOCAL_PLAYER_ID, 0i32, here)
+    let _ = marrow.sim_add_player(sim, 12u32, 0i32, here)
+    let _ = marrow.sim_add_player(sim, 13u32, 0i32, here)
+    let _ = marrow.sim_add_player(sim, 14u32, -1i32, here)
+    for dim in [0i32, -1i32] {
+        marrow.sim_set_chunk_loaded(sim, dim, -1i32, 0i32, true)
+        marrow.sim_set_chunk_loaded(sim, dim, -5i32, 0i32, true)
+    }
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        defer reset_live_state()
+        let d = empty_display_client()
+        service_machine_view(mut d, 1u64, channel)
+        let request = last_workshop_packet(sim)
+        let .Some(area) = read_view_area(request.view_of()) else { assert false; return }
+        assert area.center.x == -1i32 && area.center.dim == 0i32
+        assert view_contains(area, display_column(0i32, -5i32, 0i32))
+        service_machine_view(mut d, 20u64, channel)
+        assert last_workshop_packet(sim).is_empty()
+        update_machine_area(mut d, display_column(0i32, 0i32, 0i32))
+        service_machine_view(mut d, 21u64, channel)
+        let fresh = last_workshop_packet(sim)
+        let .Some(next) = read_view_area(fresh.view_of()) else { assert false; return }
+        assert next.center == area.center && next.rows == area.rows && next.generation != area.generation
+
+        let .Some(server) = hk_claim() else { assert false; return }
+        let st = std.Box.view_of_mut<TcLiveState>(mut server.value)
+        track_player(mut st[0u64], 12u32)
+        track_player(mut st[0u64], 14u32)
+        marrow.state_release<std.Box<TcLiveState>>(move server)
+        marrow.sim_push_packet(sim, channel, 14u32, fresh.view_of())
+        marrow.sim_push_packet(sim, channel, 12u32, fresh.view_of())
+        on_net_c2s()
+        let .Some(after) = hk_claim() else { assert false; return }
+        defer marrow.state_release<std.Box<TcLiveState>>(move after)
+        let ready = std.Box.view_of_mut<TcLiveState>(mut after.value)
+        assert ready[0u64].display_server.queued.len() == 1u64
+        assert ready[0u64].display_server.queued.contains(12u32)
+        respawn_viewer(mut ready[0u64].display_server, 12u32, 14u32)
+        assert !ready[0u64].display_server.queued.contains(14u32)
+        respawn_viewer(mut ready[0u64].display_server, 12u32, 13u32)
+        untrack_player(mut ready[0u64], 12u32)
+        assert ready[0u64].display_server.queued.len() == 1u64
+        assert ready[0u64].display_server.queued.contains(13u32)
+    }
+}

@@ -1,0 +1,472 @@
+namespace bloodyconstruct
+
+@derive(Copy)
+priv struct FieldEdit {
+    pos: BlockCoord
+    before: u32
+    after: u32
+}
+
+// These effects cannot be recalled once the host accepts them.
+@derive(Copy)
+priv enum FieldDelivery {
+    None
+    Harvest { seed: u64 }
+    Pick { face: u8 }
+    Gather { kind: FieldGather }
+    CutStem
+    Prime { hi: u64, lo: u64 }
+}
+
+// A two-cell action has one price and one rollback boundary. The lower
+// position owns the action even when the player clicked the upper half.
+@derive(Copy)
+priv struct FieldChange {
+    cell: FieldEdit
+    above: Option<FieldEdit>
+    delivery: FieldDelivery
+}
+
+@budget(max_heap_allocs: 0)
+priv fn single_change(cell: FieldEdit) -> FieldChange {
+    FieldChange { cell, above: .None, delivery: .None }
+}
+
+priv fn field_edit(st: TcLiveState, p: BlockCoord, pid: u32, action: FieldAction) -> Option<FieldChange> needs { marrow.WorldRead } {
+    field_under(st, p, pid, action, 0u32)
+}
+
+// Hand actions require air. A walking tool may also clear a verified
+// replaceable plant in the cell immediately above its soil.
+priv fn field_under(st: TcLiveState, p: BlockCoord, pid: u32, action: FieldAction, cover: u32) -> Option<FieldChange> needs { marrow.WorldRead } {
+    let target = field_target_at(st, p, pid, action, cover, 1u8)?
+    let .Ready { change } = target else { return .None }
+    .Some(change)
+}
+
+// An immature plant may anchor a sweep. An inaccessible, missing or invalid
+// plant must never grant that permission.
+@derive(Copy)
+priv enum FieldTarget {
+    Ready { change: FieldChange }
+    Growing
+    NeedsSmoke
+}
+
+priv const HARVEST_PLANT: u32 = 1u32
+priv const HARVEST_PICK: u32 = 2u32
+priv const HARVEST_STEM: u32 = 4u32
+priv const COPPER_GOLEM_BODY: u32 = 8u32
+
+priv fn load_harvest_plants(mut cat: TcCatalog) -> Option<str> needs { marrow.Data } {
+    let flags = Map.new<u64, u32>()
+    if bind_tag_flags(mut flags, marrow.TAG_KIND_BLOCK, "bconstruct:harvestable", HARVEST_PLANT) is .Some(err) { return .Some(err) }
+    if bind_tag_flags(mut flags, marrow.TAG_KIND_BLOCK, "bconstruct:harvestable/interact", HARVEST_PICK) is .Some(err) { return .Some(err) }
+    if bind_tag_flags(mut flags, marrow.TAG_KIND_BLOCK, "bconstruct:harvestable/stackable", HARVEST_STEM) is .Some(err) { return .Some(err) }
+    if bind_tag_flags(mut flags, marrow.TAG_KIND_BLOCK, "minecraft:copper", COPPER_GOLEM_BODY) is .Some(err) { return .Some(err) }
+    cat.harvest_plants = move flags
+    .None
+}
+
+// Only call empty-hand use on a known pickable plant. A block tag alone
+// cannot authorize arbitrary menus or block actions.
+priv fn berry_ready(id: str, name: str) -> Option<bool> {
+    match id {
+        "minecraft:sweet_berry_bush" => .Some(name.ends_with("[age=2]") || name.ends_with("[age=3]")),
+        "minecraft:cave_vines" | "minecraft:cave_vines_plant" => .Some(name.contains("berries=true")),
+        _ => .None,
+    }
+}
+
+// Removing one stem schedules survival checks for the rest of the column.
+// Verify the retained support and the complete release before touching it.
+priv fn stem_target(st: TcLiveState, p: BlockCoord, pid: u32, state: u32, plant: u64, kelp: bool)
+    -> Option<FieldTarget> needs { marrow.WorldRead } {
+    let cells = [0u32; 32]
+    let size = cells.len().to_u32()
+    if marrow.WorldRead.get_blocks(p.dim, p.x, p.y - 1i32, p.z, 1u32, size, 1u32, mut cells) != size
+        || cells[1u64] != state || cells[0u64] == marrow.BLOCK_UNLOADED { return .None }
+    let below = state_block_hash(cells[0u64])
+    if cells[0u64] != 0u32 && below == 0u64 { return .None }
+    let cut = if below == plant { 1u64 } else { 2u64 }
+    let i = cut - 1u64
+    while i < cells.len() {
+        let sid = cells[i]
+        if sid == marrow.BLOCK_UNLOADED { return .None }
+        if sid == 0u32 { break }
+        let block = if sid == state { plant } else { state_block_hash(sid) }
+        if block == 0u64 { return .None }
+        // A kelp tip can detach but is never an eligible body block.
+        if block != plant && (!kelp || block != full_hash("minecraft:kelp")) { break }
+        let at = p.offset(0i32, i.to_i32() - 1i32, 0i32)
+        if st.world.find(at).is_some() || !marrow.WorldRead.player_may_interact(pid, at.dim, at.x, at.y, at.z)
+            || mining_storage(at, pid) { return .None }
+        if block != plant { break }
+        i += 1u64
+    }
+    if i == cells.len() { return .None }
+    if i <= cut { return .Some(.Growing) }
+    let at = p.offset(0i32, cut.to_i32() - 1i32, 0i32)
+    let after = if kelp { marrow.WorldRead.block_state_id("minecraft:water[level=0]")? } else { 0u32 }
+    if kelp && (after == 0u32 || after == marrow.BLOCK_UNLOADED) { return .None }
+    let cell = FieldEdit { pos: at, before: cells[cut], after }
+    .Some(.Ready { change: FieldChange { cell, above: .None, delivery: .CutStem } })
+}
+
+priv fn field_target_at(st: TcLiveState, p: BlockCoord, pid: u32, action: FieldAction, cover: u32, face: u8)
+    -> Option<FieldTarget> needs { marrow.WorldRead } {
+    if !mining_loaded(p) || st.world.find(p).is_some() { return .None }
+    let state = marrow.WorldRead.get_block(p.dim, p.x, p.y, p.z)
+    if state == 0u32 || state == marrow.BLOCK_UNLOADED { return .None }
+    let after = 0u32
+    let seed = 0u64
+    if action == .Harvest {
+        let name = state_name_of(state)
+        let id = state_block_id(name)
+        if id == "minecraft:pumpkin" || id == "minecraft:beehive" || id == "minecraft:bee_nest" {
+            return gather_target(st, p, pid, name, id, state, face)
+        }
+        if id == "minecraft:sugar_cane" || id == "minecraft:kelp_plant" {
+            let plant = full_hash(id)
+            let required = HARVEST_PLANT | HARVEST_STEM
+            if ((st.cat.harvest_plants.lookup(plant) ?? 0u32) & required) != required { return .None }
+            return stem_target(st, p, pid, state, plant, id == "minecraft:kelp_plant")
+        }
+        if berry_ready(id, name) is .Some(ripe) {
+            let required = HARVEST_PLANT | HARVEST_PICK
+            let flags = st.cat.harvest_plants.lookup(full_hash(id)) ?? 0u32
+            if (flags & required) != required || !marrow.WorldRead.player_may_interact(pid, p.dim, p.x, p.y, p.z)
+                || mining_storage(p, pid) { return .None }
+            if !ripe { return .Some(.Growing) }
+            let change = FieldChange { cell: FieldEdit { pos: p, before: state, after: state }, above: .None, delivery: .Pick { face } }
+            return .Some(.Ready { change })
+        }
+        if marrow.WorldRead.block_plant_info(state) is .Some(crop) {
+            if crop.kind != marrow.PLANT_CROP && crop.kind != marrow.PLANT_NETHER_WART { return .None }
+            if crop.clone_item_hash == 0u64 || crop.block_hash == 0u64 { return .None }
+            if !crop.is_mature {
+                if crop.age >= crop.max_age || !marrow.WorldRead.player_may_interact(pid, p.dim, p.x, p.y, p.z)
+                    || mining_storage(p, pid) { return .None }
+                return .Some(.Growing)
+            }
+            after = crop.replant_state_id
+            seed = crop.clone_item_hash
+            if after == 0u32 || after == state || after == marrow.BLOCK_UNLOADED { return .None }
+            let young = marrow.WorldRead.block_plant_info(after)?
+            if young.is_mature || young.block_hash != crop.block_hash || young.age >= crop.age { return .None }
+        } else {
+            let (bare, bush) = oreberry_replant(state)?
+            after = bare
+            seed = bush
+        }
+    } else {
+        if (action == .Till || action == .Path) && marrow.WorldRead.get_block(p.dim, p.x, p.y + 1i32, p.z) != cover { return .None }
+        let name = state_name_of(state)
+        if (action == .Scrape || action == .Unwax) && state_block_id(name).ends_with("_door") {
+            let change = scrape_door(st, p, pid, action, name, state)?
+            return .Some(.Ready { change })
+        }
+        after = field_target(action, name)?
+        if after == 0u32 || after == state || after == marrow.BLOCK_UNLOADED { return .None }
+    }
+    if !marrow.WorldRead.player_may_interact(pid, p.dim, p.x, p.y, p.z) { return .None }
+    if !supported_placement(p, after) { return .None }
+    // Dousing only flips lit on the same campfire. Its cooking inventory stays in place.
+    if action != .Douse && mining_storage(p, pid) { return .None }
+    let cell = FieldEdit { pos: p, before: state, after }
+    let above: Option<FieldEdit> = .None
+    if cover != 0u32 { above = .Some(FieldEdit { pos: p.step(1u8), before: cover, after: 0u32 }) }
+    let delivery: FieldDelivery = if seed == 0u64 { .None } else { .Harvest { seed } }
+    .Some(.Ready { change: FieldChange { cell, above, delivery } })
+}
+
+priv fn set_field(edit: FieldEdit, reverse: bool) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    write_field(edit, reverse, marrow.SET_BLOCK_UPDATE_NEIGHBORS)
+}
+
+priv fn write_field(edit: FieldEdit, reverse: bool, updates: u32) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    let p = edit.pos
+    let to = if reverse { edit.before } else { edit.after }
+    // The block mirror can still show the original state immediately after a
+    // synchronous server write. Never overwrite an unrelated third state.
+    let live = marrow.WorldRead.get_block(p.dim, p.x, p.y, p.z)
+    if live != edit.before && !(reverse && live == edit.after) { return false }
+    marrow.WorldWrite.set_block_flags(p.dim, p.x, p.y, p.z, to, marrow.SET_BLOCK_UPDATE_CLIENTS | updates)
+}
+
+// A full buffer could be a truncated quote. Reserve a retry for every
+// stack before changing the block, even when immediate delivery is likely.
+priv fn field_drops_fit(world: TcWorld, drops: [marrow.LootStack], n: u64) -> bool {
+    if n >= drops.len() || world.pending_drops.len() + n > TC_SAVE_MAX_DROPS.to_u64() { return false }
+    for drop in drops[0u64..n] {
+        if drop.item_hash == 0u64 || drop.meta_id == META_INVALID || drop.count == 0u32 || drop.count > 99u32 { return false }
+    }
+    true
+}
+
+priv fn field_stack(cat: TcCatalog, drop: marrow.LootStack) -> TcStack {
+    let size = std.num.max(cat.max_stack_of(drop.item_hash), drop.count.to_u16())
+    TcStack.new(drop.item_hash, drop.meta_id, size, drop.count.to_i32())
+}
+
+/// Reserve the planted item from a single roll of the original block loot.
+priv fn field_loot(edit: FieldEdit, pid: u32, slot: u16, seed: u64) -> bool needs { marrow.WorldWrite } {
+    let p = edit.pos
+    marrow.WorldWrite.drop_block_loot(
+        p.dim, p.x, p.y, p.z, edit.before, pid, slot, seed, 1u32, marrow.DROP_LOOT_CHECK_MAY_INTERACT
+    )
+}
+
+@budget(max_heap_allocs: 0)
+priv fn field_wear(cat: TcCatalog, action: FieldAction) -> WearCost {
+    let mi = match action {
+        .Harvest => find_mod_or_none(cat.mod_by_hash, "harvest"),
+        .Till => cat.m_tilling,
+        .Path | .Douse => cat.m_pathing,
+        .Strip | .Scrape | .Unwax => cat.m_stripping,
+    }
+    modifier_wear(cat, mi, 1i32)
+}
+
+priv fn apply_field_edit(
+    mut st: TcLiveState, edit: FieldEdit, pid: u32, slot: u16, ti: u16,
+    mut held: TcStack, mut td: ToolData, wear: WearCost, first: bool, creative: bool
+) -> bool needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite } {
+    let change = single_change(edit)
+    apply_field_change(mut st, change, pid, slot, ti, mut held, mut td, wear, first, creative)
+}
+
+/// Each change commits independently. Only the first success earns XP.
+/// Loot comes last because an accepted roll cannot be recalled.
+priv fn apply_field_change(
+    mut st: TcLiveState, change: FieldChange, pid: u32, slot: u16, ti: u16,
+    mut held: TcStack, mut td: ToolData, wear: WearCost, first: bool, creative: bool
+) -> bool needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite } {
+    let edit = change.cell
+    let p = edit.pos
+    let rng = st.world.rng
+    let mid = held.meta_id
+    let gift: Option<BarkGift> = .None
+    let accepted = false
+    defer { if !accepted { restore_bark(mut st, pid, gift) } }
+    let xp: Option<u32> = .None
+    if !creative {
+        let earned = false
+        if first {
+            let rules = st.cfg.progression.for_item(st.cat, ti, td)
+            earned = earn_use(mut td, rules, 1u32)
+        }
+        let worn = reserve_action_wear(mut st, pid, slot, ti, mut td, wear, mut gift, mut rng)
+        if earned || worn {
+            mid = intern_tool_meta(st.cat, ti, td)
+            if mid == 0u32 || mid == META_INVALID { return false }
+        }
+        if change.delivery is .Harvest { .. } || change.delivery is .Pick { .. }
+            || change.delivery is .Gather { .. } || change.delivery is .CutStem {
+            xp = smelt_tool(st.cat, ti, td, pid, mut mid, 1.0f32, mut rng)
+        }
+    }
+    // A neighbor update can schedule other blocks to break. Refuse the
+    // debit before sending that update, and restore the old tool if needed.
+    let changed = mid != held.meta_id
+    if changed && !commit_tool_edit(mut st, pid, slot, held, mid) { return false }
+    defer {
+        if !accepted && changed && !try_write_slot(mut st, pid, slot, held) {
+            marrow.Core.log(marrow.LogLevel.Error, "Could not restore cultivation tool for player ${pid}")
+        }
+    }
+    // Clear a plant before changing its support to prevent double drops.
+    // A door must keep both shapes while its halves have different metals.
+    let updates = marrow.SET_BLOCK_UPDATE_NEIGHBORS
+    let cover = 0u32
+    if change.above is .Some(top) {
+        if top.after == 0u32 { cover = top.before }
+        else { updates = marrow.SET_BLOCK_KNOWN_SHAPE }
+        if !write_field(top, false, updates) { return false }
+    }
+    defer {
+        if !accepted && change.above is .Some(top) && !write_field(top, true, updates) {
+            marrow.Core.log(marrow.LogLevel.Error, "Could not restore block above ${p.x},${p.y},${p.z}")
+        }
+    }
+    let pick = change.delivery is .Pick { .. }
+    if change.delivery is .Gather { kind } {
+        if !gather_field(mut st, edit, pid, held.item_hash, kind, mut rng) { return false }
+    } else if pick {
+        if marrow.WorldRead.get_block(p.dim, p.x, p.y, p.z) != edit.before
+            || !marrow.WorldRead.player_may_interact(pid, p.dim, p.x, p.y, p.z) { return false }
+    } else if !write_field(edit, false, updates) { return false }
+    let delivered = if change.delivery is .Prime { hi, lo } { prime_tnt(p, pid, hi, lo, mut rng) }
+        else if change.delivery is .Pick { face } { marrow.WorldWrite.player_use_block(pid, p.dim, p.x, p.y, p.z, face) }
+        else if creative { true }
+        else if change.delivery is .CutStem {
+            marrow.WorldWrite.drop_block_loot(p.dim, p.x, p.y, p.z, edit.before, pid, marrow.TOOL_SLOT_NONE,
+                0u64, 0u32, marrow.DROP_LOOT_CHECK_MAY_INTERACT)
+        }
+        else if cover != 0u32 {
+            marrow.WorldWrite.drop_block_loot(p.dim, p.x, p.y + 1i32, p.z, cover, pid, marrow.TOOL_SLOT_NONE,
+                0u64, 0u32, marrow.DROP_LOOT_CHECK_MAY_INTERACT)
+        } else if change.delivery is .Harvest { seed } { field_loot(edit, pid, slot, seed) }
+        else { true }
+    if !delivered {
+        if !pick && !write_field(edit, true, updates) {
+            marrow.Core.log(marrow.LogLevel.Error, "Could not restore block at ${p.x},${p.y},${p.z}")
+        }
+        return false
+    }
+    accepted = true
+    held.meta_id = mid
+    td.source_meta = mid
+    award_smelt(pid, xp)
+    st.world.rng = rng
+    invalidate_vessels(mut st.world, p)
+    if change.above is .Some(top) { invalidate_vessels(mut st.world, top.pos) }
+    if td.broken { play_snd(p, "minecraft:entity.item.break", 0.9f32, 0.9f32) }
+    true
+}
+
+/// Cursor zero yields the center. Start at one if the center already committed.
+@budget(max_heap_allocs: 0)
+priv fn next_field_cell(pos: BlockCoord, face: u8, rows: [i32; 4], mut cursor: i32) -> Option<BlockCoord> {
+    if cursor == 0i32 { cursor = 1i32; return .Some(pos) }
+    let radius = rows[0u64]
+    let side = radius * 2i32 + 1i32
+    while cursor <= side * side {
+        let i = cursor - 1i32
+        cursor += 1i32
+        let a = i % side - radius
+        let b = i / side - radius
+        if a == 0i32 && b == 0i32 { continue }
+        let width = rows[(if b < 0i32 { -b } else { b }).to_u64()]
+        if a >= -width && a <= width { return .Some(face_offset(pos, face, a, b)) }
+    }
+    .None
+}
+
+// Attack-bound Harvest must leave ordinary attacks available if there
+// isn't a ripe neighbor to pick around a growing plant.
+priv fn can_work_field(st: TcLiveState, p: BlockCoord, pid: u32, ti: u16, action: FieldAction, face: u8, sneak: bool)
+    -> bool needs { marrow.WorldRead } {
+    let .Some(target) = field_target_at(st, p, pid, action, 0u32, face) else { return false }
+    if target is .Ready { .. } { return true }
+    if target is .NeedsSmoke { return false }
+    if sneak || st.cat.tools[ti.to_u64()].aoe_kind != 1u8 { return false }
+    let rows = mining_face(1u8, 0u8, 0i32)
+    let cursor = 1i32
+    loop {
+        let .Some(other) = next_field_cell(p, 1u8, rows, mut cursor) else { break }
+        if field_edit(st, other, pid, action).is_some() { return true }
+    }
+    false
+}
+
+// BlockInteract precedes vanilla use. Only claim known surfaces and leave
+// buttons, menus and unknown blocks to their own empty-hand actions.
+priv fn try_chest_field(mut st: TcLiveState, ev: marrow.EventContext, pos: BlockCoord, sel: u16, block: u64, name: str)
+    -> bool needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Data } {
+    if ev.item_hash != 0u64 || sel > 8u16 || (ev.flags & HK_SNEAK) != 0u32 || ev.face > 5u8 { return false }
+    let id = state_block_id(name)
+    let campfire = id == "minecraft:campfire" || id == "minecraft:soul_campfire"
+    let buttons = soil_actions(id)
+    if campfire {
+        if name.contains("lit=true") { buttons = USE_PATH }
+    } else if buttons == 0u16 {
+        if !marrow.Data.tag_has(tc_hash("chestplate_surfaces"), resource.key_from_bits(block)) { return false }
+        buttons = USE_STRIP
+    }
+    let .Some((ti, td, chest)) = fist_equipment(st, ev.player_id, sel) else { return false }
+    if marrow.WorldRead.player_item_cooldown(ev.player_id, chest.item_hash) > 0.0f32 || defer_use(st, ev.player_id, ev.hand, ti, td) { return false }
+    if field_action(st.cat, ti, td, id, buttons).is_some() {
+        return try_cultivate(mut st, ev, pos, 38u16, chest, ti, td, name, buttons)
+    }
+    // A lit candle belongs to the player's extinguish action. On candle
+    // cakes Firestarter alone precedes vanilla eating.
+    let lights = USE_FIRE | USE_GLOW
+    if id.ends_with("candle") || id.ends_with("candle_cake") {
+        if !name.contains("lit=false") || name.contains("waterlogged=true") { return false }
+        lights = USE_FIRE
+    }
+    try_light_block(mut st, ev, pos, 38u16, chest, ti, td, lights)
+}
+
+/// Harvest the center first. A rejected or unripe center never authorizes a sweep.
+priv fn try_cultivate(
+    mut st: TcLiveState, ev: marrow.EventContext, pos: BlockCoord, slot: u16,
+    stack: TcStack, ti: u16, data: ToolData, name: str, buttons: u16
+) -> bool needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite } {
+    let off = ev.hand == marrow.HAND_OFF
+    if st.save_blocked || off != (slot == HK_OFFHAND_SLOT) || (!off && slot > 8u16 && slot != 38u16) || stack.count != 1i32
+        || (ev.item_hash != 0u64 && ev.item_hash != stack.item_hash) || !current_hand(st, ev.player_id, slot, stack) { return false }
+    if ev.face > 5u8 { return false }
+    let id = state_block_id(name)
+    let .Some(action) = field_action(st.cat, ti, data, id, buttons) else { return false }
+    if ev.face == 0u8 && (action == .Till || action == .Path) { return false }
+    let pid = ev.player_id
+    let .Some(v) = marrow.WorldRead.player_vitals(pid) else { return false }
+    let creative = v.game_mode == marrow.GAME_MODE_CREATIVE
+    if v.health <= 0.0f32 || (v.flags & marrow.PLAYER_FLAG_DEAD) != 0u32 || (!creative && v.game_mode != marrow.GAME_MODE_SURVIVAL) { return false }
+    if creative != ((ev.flags & HK_CREATIVE) != 0u32) || !in_reach(pid, pos) { return false }
+    let sneaking = (ev.flags & HK_SNEAK) != 0u32 || (v.flags & marrow.PLAYER_FLAG_SNEAKING) != 0u32
+    if sneaking && action != .Harvest { return false }
+    // A native pick sends a deferred interaction carrying ItemStack.EMPTY.
+    // Never let that callback start a second sweep with the real held tool.
+    if action == .Harvest && berry_ready(id, name).is_some() && (sneaking || ev.item_hash != stack.item_hash) { return false }
+    let .Some(target) = field_target_at(st, pos, pid, action, 0u32, ev.face) else { return false }
+    let kind = st.cat.tools[ti.to_u64()].aoe_kind
+    if target is .NeedsSmoke {
+        msg_player(pid, "Place a lit campfire below the hive to calm the bees.", true)
+        return true
+    }
+    if target is .Growing && (sneaking || kind != 1u8) { return false }
+    let held = stack
+    let td = ToolData.clone_of(data)
+    let wear = field_wear(st.cat, action)
+    let center = pos
+    let worked = false
+    defer {
+        if worked {
+            if !creative { practice_use(mut st, pid) }
+            field_effect(pos, action)
+        }
+    }
+    if target is .Ready { change } {
+        center = change.cell.pos
+        if !apply_field_change(mut st, change, pid, slot, ti, mut held, mut td, wear, true, creative) {
+            // Claim a refused native pick to prevent vanilla trying it again.
+            let picked = change.delivery is .Pick { .. }
+            return picked
+        }
+        worked = true
+        if td.broken || sneaking { return true }
+    }
+    if action == .Strip && kind == TREE_AREA {
+        // Follow a contiguous trunk of this species. A denied cut ends the column.
+        let trunk = full_hash(id)
+        let p = pos
+        let i = 0u64
+        let limit = st.cat.tools[ti.to_u64()].tree_limit.to_u64()
+        while i < limit && !td.broken {
+            p = p.step(1u8)
+            let .Some(edit) = field_edit(st, p, pid, action) else { break }
+            if state_block_hash(edit.cell.before) != trunk { break }
+            if !apply_field_change(mut st, edit, pid, slot, ti, mut held, mut td, wear, false, creative) { break }
+            i += 1u64
+        }
+        return true
+    }
+    if action == .Harvest && kind != 1u8 { return true }
+    let expanded = if action == .Harvest { 0u8 } else { tool_mod_level(st.cat, ti, data, st.cat.m_expanded) }
+    let rows = mining_face(kind, expanded, 0i32)
+    let face = if action == .Harvest || action == .Till || action == .Path { 1u8 } else { ev.face }
+    let cursor = 1i32
+    while !td.broken {
+        let .Some(p) = next_field_cell(pos, face, rows, mut cursor) else { break }
+        let .Some(next) = field_target_at(st, p, pid, action, 0u32, ev.face) else { continue }
+        let .Ready { change } = next else { continue }
+        if change.above.is_some() && (change.cell.pos == center
+            || (p != change.cell.pos && lower_in_sweep(pos, face, rows, change.cell.pos))) { continue }
+        if !apply_field_change(mut st, change, pid, slot, ti, mut held, mut td, wear, !worked, creative) { break }
+        worked = true
+    }
+    worked
+}

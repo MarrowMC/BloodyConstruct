@@ -1,0 +1,162 @@
+namespace bloodyconstruct
+
+// The station caps Multishot at five ranks. A quote contains one source
+// per possible arrow so we can center the spread even with short stock.
+@derive(Copy)
+priv struct VolleySource {
+    slot: u16
+    quiver: bool
+    remaining: i32
+}
+
+@derive(Copy)
+priv struct Volley {
+    sources: [VolleySource; 11]
+    count: u64
+    limit: u64
+}
+
+priv fn Volley.add(mut plan: Volley, slot: u16, quiver: bool, count: i32) {
+    let left = count
+    while left > 0i32 && plan.count < plan.limit {
+        plan.sources[plan.count] = VolleySource { slot, quiver, remaining: left }
+        plan.count += 1u64
+        left -= 1i32
+    }
+}
+
+// The paid primary shot has left its carrier. A different carrier may
+// contribute extra bolts only when its actual projected shot is identical.
+priv fn matching_bundle(cat: TcCatalog, stack: TcStack, ammo: RangedAmmo) -> Option<AmmoBundle>
+    needs { marrow.WorldRead, marrow.WorldWrite } {
+    if stack.item_hash != bundle_hash(ammo.stack.item_hash) || stack.count != 1i32 { return .None }
+    let bundle = load_bundle(cat, stack)?
+    if bundle.ti != ammo.tool { return .None }
+    let (shot, _) = bundle_shot(cat, bundle)?
+    if shot != ammo.stack { return .None }
+    .Some(move bundle)
+}
+
+priv fn quote_volley(st: TcLiveState, pid: u32, hand: u16, ti: u16, td: ToolData,
+    ammo: RangedAmmo, creative: bool) -> Volley needs { marrow.WorldRead, marrow.WorldWrite } {
+    let level = if ammo.entity == tc_hash("thrown_tool") || is_fireball(ammo.entity) { 0u8 }
+        else { tool_mod_level(st.cat, ti, td, find_mod_or_none(st.cat.mod_by_hash, "multishot")) }
+    let limit = 1u64 + std.num.min(level, 5u8).to_u64() * 2u64
+    let source = VolleySource { slot: ammo.slot, quiver: ammo.quiver, remaining: ammo.stack.count }
+    let plan = Volley { sources: [source; 11], count: 0u64, limit }
+    // Spitting takes its shot count from the fluid trait. A Multishot
+    // upgrade must not fire extra doses against the same tank balance.
+    if ammo.supply is .Some(.Fluid) {
+        plan.count = std.num.clamp(ammo.stack.count, 0i32, plan.sources.len().to_i32()).to_u64()
+        return plan
+    }
+    if creative { plan.count = limit; return plan }
+    let loaded = ammo.supply is .Some(.Loaded { .. })
+    if !loaded && ammo.supply is .Some(supply) {
+        let available = match supply {
+            .Bound { bundle } => bundle.shots,
+            .Glass { shots } => shots,
+            .Loaded { .. } | .Crystal | .Fluid => ammo.stack.count,
+            .Split => 0i32,
+        }
+        plan.add(ammo.slot, false, available)
+        return plan
+    }
+    plan.add(ammo.slot, ammo.quiver, ammo.stack.count)
+    if plan.count >= limit { return plan }
+
+    // A trick cell selects the kind. Matching bulk stock can top it up
+    // without draining another priority cell or bypassing Barebow.
+    let layout = gear_storage(st.cat, ti, td)
+    if layout.reserve > 0u64 && tool_mod_level(st.cat, ti, td, find_mod_or_none(st.cat.mod_by_hash, "bulk_quiver")) > 0u8 {
+        let rows = [marrow.container_slot_empty(); 25]
+        let .Some(n) = storage_read(td.source_meta, layout, mut rows) else { return plan }
+        let i = 0u64
+        while i < n && plan.count < limit {
+            let row = rows[i]
+            if row.slot.to_u64() >= BULK_START && (!ammo.quiver || row.slot != ammo.slot)
+                && row.item_hash == ammo.stack.item_hash && row.meta_id == ammo.stack.meta_id
+                && row.count <= ammo.stack.max_stack.to_u32() {
+                plan.add(row.slot, true, row.count.to_i32())
+            }
+            i += 1u64
+        }
+    }
+    if plan.count >= limit || tool_mod_level(st.cat, ti, td, find_mod_or_none(st.cat.mod_by_hash, "barebow")) > 0u8 { return plan }
+    let i = 0u16
+    while i <= 36u16 && plan.count < limit {
+        let slot = if i == 0u16 { HK_OFFHAND_SLOT } else { i - 1u16 }
+        i += 1u16
+        if slot == hand || (!ammo.quiver && slot == ammo.slot) { continue }
+        let live = sh_to_stack(st.cat, marrow.WorldRead.player_slot_get(pid, slot))
+        if live.same_kind(ammo.stack) && live.count <= live.max_stack.to_i32() && current_hand(st, pid, slot, live) {
+            plan.add(slot, false, live.count)
+        } else if loaded && plan.count == 1u64 && current_hand(st, pid, slot, live)
+            && matching_bundle(st.cat, live, ammo) is .Some(bundle) {
+            plan.add(slot, false, bundle.shots)
+            return plan
+        }
+    }
+    plan
+}
+
+// A carrier's bar and repair history can change after every shot. Reload
+// its accepted write, never the inventory mirror that preceded the draw.
+priv fn next_projectile(st: TcLiveState, pid: u32, pick: VolleySource, mut ammo: RangedAmmo) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    if ammo.supply is .Some(.Crystal) || ammo.supply is .Some(.Fluid) { return true }
+    if ammo.supply is .Some(.Loaded { .. }) {
+        if !pick.quiver {
+            let live = sh_to_stack(st.cat, marrow.WorldRead.player_slot_get(pid, pick.slot))
+            if matching_bundle(st.cat, live, ammo) is .Some(bundle) {
+                ammo.stack = live
+                ammo.slot = pick.slot
+                ammo.supply = .Some(.Bound { bundle: move bundle })
+                return true
+            }
+        }
+        ammo.supply = .None
+    }
+    if ammo.supply.is_some() {
+        let .Some(stack) = pending_slot(st, pid, pick.slot) else { return false }
+        if stack.item_hash != ammo.stack.item_hash || stack.count != 1i32 { return false }
+        if stack.item_hash == tc_hash("glass_arrow_bundle") {
+            let .Some(shots) = glass_shots(st.cat, stack) else { return false }
+            if shots == 0i32 { return false }
+            ammo.supply = .Some(.Glass { shots })
+        } else {
+            let .Some(bundle) = load_bundle(st.cat, stack) else { return false }
+            if bundle.ti != ammo.tool || bundle.shots == 0i32 { return false }
+            ammo.supply = .Some(.Bound { bundle: move bundle })
+        }
+        ammo.stack = stack
+        return true
+    }
+    ammo.stack = ammo.stack.with_count(pick.remaining)
+    ammo.slot = pick.slot
+    ammo.quiver = pick.quiver
+    if pick.quiver { return true } // debit_quiver verifies the live row.
+    let current = pending_slot(st, pid, pick.slot) ?? sh_to_stack(st.cat, marrow.WorldRead.player_slot_get(pid, pick.slot))
+    current == ammo.stack
+}
+
+// Fire the middle arrow first. Bows fan in pitch. Crossbows rotate about
+// the shooter's local up vector, keeping speed constant when aiming high.
+@budget(max_heap_allocs: 0)
+priv fn volley_velocity(v: marrow.Vec3d, index: u64, count: u64, cross: bool) -> marrow.Vec3d {
+    let middle = count / 2u64
+    let order = if index == 0u64 { middle } else if index <= middle { index - 1u64 } else { index }
+    let degrees = order.to_i32() * 10i32 - (count.to_i32() - 1i32) * 5i32
+    if degrees == 0i32 { return v }
+    let angle = degrees.to_f64() * 0.017453292519943295f64
+    let c = std.f64.cos(angle)
+    let s = std.f64.sin(angle)
+    let horizontal = std.f64.sqrt(v.x * v.x + v.z * v.z)
+    let x = if horizontal > 0.0f64 { v.x / horizontal } else { 0.0f64 }
+    let z = if horizontal > 0.0f64 { v.z / horizontal } else { 1.0f64 }
+    if cross {
+        let side = s * std.f64.sqrt(horizontal * horizontal + v.y * v.y)
+        return marrow.Vec3d { x: v.x * c + z * side, y: v.y * c, z: v.z * c - x * side }
+    }
+    let along = horizontal * c + v.y * s
+    marrow.Vec3d { x: x * along, y: v.y * c - horizontal * s, z: z * along }
+}

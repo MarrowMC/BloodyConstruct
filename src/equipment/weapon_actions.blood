@@ -1,0 +1,662 @@
+namespace bloodyconstruct
+
+/// An explicit draw cannot turn into a different action on release.
+@derive(Copy, Eq)
+pub enum DrawAction {
+    Standard,
+    Eat,
+    Slurp,
+    Spit,
+    Throw,
+    Sling,
+    Ballista { quiver: bool, slot: u16, stack: TcStack },
+    Milk { pieces: [u32; 4] },
+}
+
+/// One active item use per player. Each tick comes from Marrow's server-side
+/// use lifecycle and names the actual hand and item, including its components.
+@derive(Copy, Eq)
+pub struct WeaponUse {
+    pub item: u64
+    pub meta: u32
+    pub hand: u8
+    pub tick: u64
+    pub remaining: u32
+    pub elapsed: u32
+    pub action: DrawAction
+}
+
+priv const WEAPON_USE_TICKS: u32 = 72_000u32
+
+/// The host may stop delivering use ticks on a slot switch. A new sequence
+/// cannot inherit elapsed time from a different hand, stack or earlier session.
+@budget(max_heap_allocs: 0)
+priv fn current_weapon_use(previous: WeaponUse, ev: marrow.EventContext, now: u64) -> bool {
+    previous.item == ev.item_hash && previous.meta == ev.meta_id && previous.hand == ev.hand
+        && now >= previous.tick && now - previous.tick <= 1u64
+}
+
+@budget(max_heap_allocs: 0)
+priv fn next_weapon_use(previous: Option<WeaponUse>, ev: marrow.EventContext, now: u64) -> WeaponUse {
+    let elapsed = 1u32
+    let action: DrawAction = .Standard
+    if previous is .Some(last) && current_weapon_use(last, ev, now) {
+        if last.elapsed == 0u32 {
+            action = last.action
+        } else if last.remaining == ev.block_state_id && last.tick == now { return last }
+        else if last.remaining > 0u32 && last.remaining - 1u32 == ev.block_state_id && last.tick < now {
+            elapsed = std.num.min(last.elapsed + 1u32, WEAPON_USE_TICKS)
+            action = last.action
+        }
+    }
+    WeaponUse {
+        item: ev.item_hash, meta: ev.meta_id, hand: ev.hand, tick: now,
+        remaining: ev.block_state_id, elapsed, action,
+    }
+}
+
+// Release and movement must see the same hand and stack. Single-tool
+// actions pass one, while a held knife can belong to a stack.
+priv fn drawn_stack(st: TcLiveState, pid: u32, active: WeaponUse, limit: u16)
+    -> Option<(u16, TcStack)> needs { marrow.WorldRead } {
+    if active.meta == META_INVALID || active.hand > marrow.USE_HAND_OFF { return .None }
+    let slot = if active.hand == marrow.USE_HAND_OFF { HK_OFFHAND_SLOT } else {
+        let selected = marrow.WorldRead.player_selected_slot(pid.to_u64())
+        if selected > 8u32 { return .None }
+        selected.to_u16()
+    }
+    let raw = marrow.WorldRead.player_slot_get(pid, slot)
+    if raw.key.bits != active.item || raw.aux_val != active.meta.to_u64()
+        || raw.amount <= 0i64 || raw.amount > limit.to_i64() { return .None }
+    let held = TcStack.new(active.item, active.meta, limit, raw.amount.to_i32())
+    if !current_hand(st, pid, slot, held) { return .None }
+    .Some((slot, held))
+}
+
+priv fn weapon_use_slot(st: TcLiveState, pid: u32, active: WeaponUse) -> Option<u16> needs { marrow.WorldRead } {
+    let (slot, _) = drawn_stack(st, pid, active, 1u16)?
+    .Some(slot)
+}
+
+priv fn still_wielded(st: TcLiveState, pid: u32, ti: u16, active: WeaponUse) -> bool needs { marrow.WorldRead } {
+    if weapon_use_slot(st, pid, active).is_none() { return false }
+    let td = read_tool_meta(st.cat, ti, active.meta)
+    !td.broken && !td.unreadable && !tool_has_missing_ids(td)
+}
+
+// These tools override the ordinary 20% walk speed. The host expects
+// a multiplier relative to that base, including the first 20%.
+@budget(max_heap_allocs: 0)
+priv fn active_walk_multiplier(tool: ToolSpec, standard: bool = true) -> f32 {
+    if standard {
+        if tool.behavior == "battleaxe" && tool.charge_limit > 0u32 { return 5.0f32 }
+        if tool.behavior == "longsword" && tool.dash.speed_milli > 0u16 { return 5.0f32 }
+        if tool.behavior == "shortbow" { return 1.5f32 }
+        if tool.behavior == "cutlass" || tool.behavior == "battlesign" { return 2.5f32 }
+    }
+    if tool.behavior == "dagger" { return 5.0f32 }
+    if tool.behavior == "travelers_shield" { return 4.0f32 }
+    if tool.behavior == "round_shield" { return 3.5f32 }
+    if tool.behavior == "throwing_knife" { return 3.0f32 }
+    if (tool.flags & 32u32) != 0u32 { return 2.0f32 }
+    1.0f32
+}
+
+// The base speed and Unburdened follow the item actually in use.
+// Passive armor bonuses remain in effect while using either hand.
+priv fn use_movement(st: TcLiveState, pid: u32, flags: u32, wards: WornProtections) -> f32 needs { marrow.WorldRead } {
+    let base = 1.0f32
+    if (flags & marrow.PLAYER_FLAG_USING_ITEM) != 0u32 && st.weapon_use.lookup(pid) is .Some(active)
+        && st.server_tick >= active.tick && st.server_tick - active.tick <= 1u64
+        && st.cat.tool_by_hash.lookup(active.item) is .Some(ti) {
+        let tool = st.cat.tools[ti.to_u64()]
+        let limit = if tool.behavior == "throwing_knife" { st.cat.max_stack_of(active.item) } else { 1u16 }
+        if drawn_stack(st, pid, active, limit).is_some() {
+            let td = read_tool_meta(st.cat, ti, active.meta)
+            if !td.broken && !td.unreadable && !tool_has_missing_ids(td) {
+                base = active_walk_multiplier(tool, active.action == .Standard)
+                    + tool_mod_level(st.cat, ti, td, st.cat.m_unburdened).to_f32() * 0.5f32
+            }
+        }
+    }
+    std.num.min(5.0f32, base + wards.melee.to_f32() * 0.25f32 + wards.use_bonus)
+}
+
+priv fn start_draw(mut st: TcLiveState, ev: marrow.EventContext, action: DrawAction) -> bool needs { marrow.WorldWrite } {
+    if !marrow.WorldWrite.player_start_using_item(ev.player_id, ev.hand) { return false }
+    st.weapon_use.insert(ev.player_id, WeaponUse {
+        hand: ev.hand, item: ev.item_hash, meta: ev.meta_id, tick: st.server_tick,
+        elapsed: 0u32, remaining: 0u32, action,
+    })
+    true
+}
+
+/// The charge count is observed, never reconstructed from a client duration.
+/// A release consumes the record before effects are issued, even on refusal.
+priv fn weapon_use_event(ev: marrow.EventContext) needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Data } {
+    let pid = ev.player_id
+    if pid == 0u32 || ev.hand > 1u8 { return }
+    let .Some(lease) = hk_claim() else { return }
+    defer marrow.state_release<std.Box<TcLiveState>>(move lease)
+    let sl = std.Box.view_of_mut<TcLiveState>(mut lease.value)
+    let last = sl[0u64].weapon_use.lookup(pid)
+    let stage = ev.flags & marrow.EV_FLAG_ITEM_SUBEVENT_MASK
+    if stage == marrow.EV_FLAG_ITEM_FINISH_USE && ev.item_hash == full_hash("minecraft:milk_bucket") {
+        let _ = sl[0u64].weapon_use.remove(pid)
+        finish_milk(mut sl[0u64], ev, last)
+        return
+    }
+    let tool = sl[0u64].cat.tool_by_hash.lookup(ev.item_hash)
+    if stage == marrow.EV_FLAG_ITEM_USE_TICK && ev.item_hash == tc_hash("slime_sling") {
+        let next = next_weapon_use(last, ev, sl[0u64].server_tick)
+        if next.action == .Sling {
+            sl[0u64].weapon_use.insert(pid, next)
+            return
+        }
+    }
+    if stage == marrow.EV_FLAG_ITEM_USE_TICK && tool is .Some(ti) {
+        let t = ti.to_u64()
+        // Native shields and legacy weapons may start use on a pass.
+        let continuing = if last is .Some(active) { current_weapon_use(active, ev, sl[0u64].server_tick) } else { false }
+        if !continuing && defer_use(sl[0u64], pid, ev.hand, ti, read_tool_meta(sl[0u64].cat, ti, ev.meta_id)) {
+            let _ = sl[0u64].weapon_use.remove(pid)
+            let _ = marrow.WorldWrite.player_start_using_item(pid, marrow.USE_HAND_STOP)
+            return
+        }
+        let next = next_weapon_use(last, ev, sl[0u64].server_tick)
+        if (next.elapsed == EAT_TICKS || next.elapsed == SLURP_TICKS)
+            && last is .Some(prior) && prior.elapsed < next.elapsed
+            && consume_during_use(mut sl[0u64], pid, ti, mut next) { return }
+        if next.action == .Throw || next.action == .Eat || next.action == .Slurp || next.action == .Spit {
+            sl[0u64].weapon_use.insert(pid, next)
+            return
+        }
+        if (sl[0u64].cat.tools[t].flags & 4u32) != 0u32 || sl[0u64].cat.tools[t].behavior == "dagger" {
+            guard_use_tick(mut sl[0u64], pid, ti, next)
+            return
+        }
+        if sl[0u64].cat.tools[t].charge_limit > 0u32 || sl[0u64].cat.tools[t].guard_ticks > 0u16
+            || sl[0u64].cat.tools[t].dash.direction > 0i32 || sl[0u64].cat.tools[t].behavior == "throwing_knife"
+            || (sl[0u64].cat.tools[t].flags & 32u32) != 0u32 || bow_family(sl[0u64].cat.tools[t].behavior) {
+            sl[0u64].weapon_use.insert(pid, next)
+            return
+        }
+    }
+    if last.is_some() { let _ = sl[0u64].weapon_use.remove(pid) }
+    if stage != marrow.EV_FLAG_ITEM_RELEASE_USE { return }
+    if last is .Some(active) && (active.action == .Eat || active.action == .Slurp) { marrow.Core.cancel_event(); return }
+    let elapsed = 0u32
+    if last is .Some(drawing) && current_weapon_use(drawing, ev, sl[0u64].server_tick)
+        && drawing.remaining > 0u32 && drawing.remaining - 1u32 == ev.block_state_id {
+        if drawing.action == .Sling {
+            if release_slime_sling(mut sl[0u64], pid, drawing) { marrow.Core.cancel_event() }
+            return
+        }
+        elapsed = drawing.elapsed
+    }
+    let .Some(ti) = tool else { return }
+    let t = ti.to_u64()
+    if bow_family(sl[0u64].cat.tools[t].behavior) {
+        // A stale release still needs the bow's veto before vanilla can fire.
+        if elapsed == 0u32 { marrow.Core.cancel_event(); return }
+        bow_action(mut sl[0u64], ev, ti, last)
+        return
+    }
+    if elapsed == 0u32 { return }
+    let .Some(active) = last else { return }
+    if active.action == .Spit {
+        if weapon_use_slot(sl[0u64], pid, active) is .Some(slot) {
+            release_spit(mut sl[0u64], pid, ti, slot, TcStack.new(active.item, active.meta, 1u16, 1i32), elapsed)
+        }
+        marrow.Core.cancel_event()
+        return
+    }
+    if active.action == .Throw {
+        if elapsed >= MIN_THROW_TICKS && !sl[0u64].save_blocked {
+            let .Some(slot) = weapon_use_slot(sl[0u64], pid, active) else { return }
+            let .Some(vit) = sling_ready(pid, active.item) else { return }
+            let held = TcStack.new(active.item, active.meta, 1u16, 1i32)
+            if try_throw_tool(mut sl[0u64], pid, slot, held, vit.game_mode == marrow.GAME_MODE_CREATIVE, elapsed) {
+                marrow.Core.cancel_event()
+            }
+        }
+        return
+    }
+    if (sl[0u64].cat.tools[t].flags & 32u32) != 0u32 {
+        if release_staff(mut sl[0u64], pid, ti, active) { marrow.Core.cancel_event() }
+        return
+    }
+    let dash = sl[0u64].cat.tools[t].dash
+    if dash.direction > 0i32 {
+        if still_wielded(sl[0u64], pid, ti, active) && longsword_release(mut sl[0u64], pid, active, dash) {
+            marrow.Core.cancel_event()
+        }
+        return
+    }
+    let knife = sl[0u64].cat.tools[t].behavior == "throwing_knife"
+    let ticks = std.num.min(elapsed, sl[0u64].cat.tools[t].charge_limit)
+    if !knife && (ticks == 0u32 || !still_wielded(sl[0u64], pid, ti, active)) { return }
+    let .Some(vit) = marrow.WorldRead.player_vitals(pid) else { return }
+    if vit.health <= 0.0f32 || vit.game_mode == marrow.GAME_MODE_SPECTATOR || (vit.flags & marrow.PLAYER_FLAG_DEAD) != 0u32 { return }
+    if knife {
+        let limit = sl[0u64].cat.max_stack_of(active.item)
+        let .Some((slot, held)) = drawn_stack(sl[0u64], pid, active, limit) else { return }
+        let creative = vit.game_mode == marrow.GAME_MODE_CREATIVE || (ev.flags & HK_CREATIVE) != 0u32
+        if try_throw_tool(mut sl[0u64], pid, slot, held, creative, elapsed) { marrow.Core.cancel_event() }
+        return
+    }
+    battleaxe_release(pid, vit, ticks, sl[0u64].cat.tools[t].boost_interval)
+    marrow.Core.cancel_event()
+}
+
+/// Grounded movement belongs to the equipment family. Pack derivatives inherit
+/// the direction, internal speed in thousandths of a block per tick and recovery time.
+@derive(Copy, Eq)
+pub struct WeaponDash {
+    pub direction: i32
+    pub speed_milli: u16
+    pub ticks: u16
+}
+
+pub fn WeaponDash.for_family(id: str) -> WeaponDash {
+    if id == "longsword" { return WeaponDash { direction: 1i32, speed_milli: 925u16, ticks: 30u16 } }
+    if id == "rapier" { return WeaponDash { direction: -1i32, speed_milli: 500u16, ticks: 20u16 } }
+    WeaponDash { direction: 0i32, speed_milli: 0u16, ticks: 0u16 }
+}
+
+pub fn WeaponDash.set(mut dash: WeaponDash, field: str, n: u64) -> bool {
+    if dash.direction == 0i32 { return false }
+    if field == "dash_speed" && n <= 200u64 { dash.speed_milli = (n * 10u64).to_u16(); return true }
+    if field == "dash_cooldown_ticks" && n >= 5u64 && n <= 1200u64 { dash.ticks = n.to_u16(); return true }
+    false
+}
+
+pub fn WeaponDash.hint(dash: WeaponDash, requirement: str) -> str {
+    if dash.speed_milli == 0u16 || !requirement.is_empty() { return requirement.clone() }
+    if dash.direction > 0i32 { return "Hold use for at least 6 ticks on ground, release to leap. Recover in ${dash.ticks} ticks." }
+    "Use on ground to hop back. Aim level for full reach. Recover in ${dash.ticks} ticks."
+}
+
+priv const LONGSWORD_USE_TICKS: u32 = 200u32
+
+priv fn sling_ready(pid: u32, item: u64) -> Option<marrow.PlayerVitals> needs { marrow.WorldRead } {
+    if marrow.WorldRead.player_item_cooldown(pid, item) > 0.0f32 { return .None }
+    let .Some(v) = marrow.WorldRead.player_vitals(pid) else { return .None }
+    if v.health <= 0.0f32 || v.game_mode == marrow.GAME_MODE_SPECTATOR
+        || (v.flags & (marrow.PLAYER_FLAG_DEAD | marrow.PLAYER_FLAG_SLEEPING)) != 0u32 { return .None }
+    .Some(v)
+}
+
+priv fn staff_projectile(mut st: TcLiveState, pid: u32, ti: u16, slot: u16, held: TcStack,
+    mut td: ToolData, v: marrow.PlayerVitals, buttons: u16) -> bool
+    needs { marrow.WorldRead, marrow.WorldWrite, marrow.Data } {
+    if (v.flags & marrow.PLAYER_FLAG_SNEAKING) != 0u32 {
+        if (buttons & USE_SLIVER) == 0u16 || tool_mod_level(st.cat, ti, td, st.cat.m_sliver) == 0u8 { return false }
+        if !st.save_blocked { rotate_quiver(mut st, pid, slot, held, gear_storage(st.cat, ti, td), true) }
+        return true
+    }
+    if (buttons & USE_SLIMEBALL) != 0u16 && tool_mod_level(st.cat, ti, td, st.cat.m_slimeball) > 0u8 {
+        if st.save_blocked { return true }
+        let choice = staff_ammo(st.cat, pid, slot, ti, td)
+        if choice is .Refuse { return true }
+        if choice is .Ready { ammo } {
+            if external_ammo(ammo) && !current_hand(st, pid, ammo.slot, ammo.stack) { return true }
+            let stats = draw_stats(st.cat, ti, td, pid)
+            shoot_bow(mut st, pid, slot, held, ti, mut td, stats, mut ammo, 1.0f32, v.game_mode == marrow.GAME_MODE_CREATIVE)
+            return true
+        }
+    }
+    false
+}
+
+// Only a charged ability starts a draw. A plain staff keeps its instant
+// sling, including the Earth family's reversed look vector.
+priv fn try_sling(mut st: TcLiveState, ev: marrow.EventContext, tool: Option<u16>, slot: u16,
+    hand: marrow.StackHandle) -> bool needs { marrow.WorldRead, marrow.WorldWrite, marrow.Data } {
+    let pid = ev.player_id
+    if ev.hand > 1u8 || (ev.hand == 0u8 && slot > 8u16)
+        || hand.amount != 1i64 || hand.key.bits != ev.item_hash
+        || ev.meta_id == META_INVALID || hand.aux_val != ev.meta_id.to_u64() { return false }
+    let held = sh_to_stack(st.cat, hand)
+    if !current_hand(st, pid, slot, held) { return false }
+    let .Some(v) = sling_ready(pid, ev.item_hash) else { return false }
+    if ev.item_hash == tc_hash("slime_sling") {
+        return !st.save_blocked && start_draw(mut st, ev, .Sling)
+    }
+    let .Some(ti) = tool else { return false }
+    let td = read_tool_meta(st.cat, ti, ev.meta_id)
+    if td.broken || td.unreadable || tool_has_missing_ids(td) { return false }
+    if !st.save_blocked && spit_supply(st.cat, ti, td).is_some() { return start_draw(mut st, ev, .Spit) }
+    let buttons = ~attack_bindings(st.cat, ti, td)
+    if staff_projectile(mut st, pid, ti, slot, held, mut td, v, buttons) { return true }
+    if st.cat.tools[ti.to_u64()].behavior == "melting_pan" { return false }
+    if staff_abilities(st.cat, ti, td).is_some() {
+        if st.save_blocked || !marrow.WorldWrite.player_start_using_item(pid, ev.hand) { return false }
+        let _ = st.weapon_use.remove(pid)
+        return true
+    }
+    if !st.save_blocked && can_slurp(st.cat, pid, ti, td) { return start_draw(mut st, ev, .Slurp) }
+    let .Some((pos, yaw, pitch)) = marrow.WorldRead.player_pose(pid) else { return false }
+    if !std.f32.is_finite(yaw) || !std.f32.is_finite(pitch) { return false }
+    let aim = sling_aim(yaw, pitch)
+    let power = if st.cat.tools[ti.to_u64()].behavior == "earth_staff" { -1.2f64 } else { 1.3f64 }
+    let lift = std.num.max(0.55f64, 0.45f64 + power * aim.y)
+    if !slime_impulse(pid, (aim.x * power).to_f32(), lift.to_f32(), (aim.z * power).to_f32()) { return false }
+    if !st.cfg.reborn_insatiable && tool_mod_level(st.cat, ti, td, st.cat.m_insatiable) > 0u8 {
+        let _ = gain_insatiable(mut st, pid, true)
+    }
+    let at = BlockCoord.new(marrow.WorldRead.player_dim(pid), pos.x.to_i32(), pos.y.to_i32(), pos.z.to_i32())
+    play_snd(at, "bconstruct:slime_sling", 0.9f32, 1.0f32)
+    true
+}
+
+@budget(max_heap_allocs: 0)
+priv fn can_launch(vit: marrow.PlayerVitals, yaw: f32) -> bool {
+    let blocked = marrow.PLAYER_FLAG_FLYING | marrow.PLAYER_FLAG_FALL_FLYING
+        | marrow.PLAYER_FLAG_SWIMMING | marrow.PLAYER_FLAG_IN_WATER | marrow.PLAYER_FLAG_IN_LAVA
+        | marrow.PLAYER_FLAG_ON_CLIMBABLE | marrow.PLAYER_FLAG_SLEEPING | marrow.PLAYER_FLAG_DEAD
+        | marrow.PLAYER_FLAG_FULLY_FROZEN | marrow.PLAYER_FLAG_JUMPING
+    std.f32.is_finite(yaw) && vit.health > 0.0f32
+        && vit.game_mode != marrow.GAME_MODE_SPECTATOR && vit.vehicle.bits == 0u64
+        && (vit.flags & (blocked | marrow.PLAYER_FLAG_ON_GROUND)) == marrow.PLAYER_FLAG_ON_GROUND
+}
+
+priv fn dash_ready(st: TcLiveState, pid: u32, item: u64, dash: WeaponDash) -> bool needs { marrow.WorldRead } {
+    dash.speed_milli != 0u16 && (st.dash_ready.lookup(pid) ?? 0u64) <= st.server_tick
+        && marrow.WorldRead.player_item_cooldown(pid, item) == 0.0f32
+}
+
+// The battleaxe and both blades replace horizontal motion and add to
+// vertical motion. Only a successful move spends exhaustion.
+priv fn launch_weapon_leap(pid: u32, vy: f64, x: f32, rise: f32, z: f32, exhaustion: f32)
+    -> bool needs { marrow.WorldWrite } {
+    let y = vy.to_f32() + rise
+    if !std.f32.is_finite(y) || !marrow.player_set_velocity(pid, x, y, z) { return false }
+    let _ = marrow.WorldWrite.player_add_exhaustion(pid, exhaustion)
+    true
+}
+
+priv fn move_blade(mut st: TcLiveState, pid: u32, item: u64, dash: WeaponDash, vy: f64, x: f32, rise: f32, z: f32)
+    -> bool needs { marrow.WorldWrite } {
+    if !marrow.WorldWrite.player_set_item_cooldown(pid, item, dash.ticks.to_i32()) { return false }
+    let cost = if dash.direction > 0i32 { 0.2f32 } else { 0.1f32 }
+    if !launch_weapon_leap(pid, vy, x, rise, z, cost) {
+        let _ = marrow.WorldWrite.player_set_item_cooldown(pid, item, 0i32)
+        return false
+    }
+    st.dash_ready.insert(pid, st.server_tick + dash.ticks.to_u64())
+    true
+}
+
+priv fn try_weapon_dash(mut st: TcLiveState, pid: u32, held: TcStack, hand: u8) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    if hand > 1u8 || held.count != 1i32 { return false }
+    let .Some(ti) = st.cat.tool_by_hash.lookup(held.item_hash) else { return false }
+    let dash = st.cat.tools[ti.to_u64()].dash
+    if !dash_ready(st, pid, held.item_hash, dash) { return false }
+    let .Some(vit) = marrow.WorldRead.player_vitals(pid) else { return false }
+    let .Some((_, yaw, pitch)) = marrow.WorldRead.player_pose(pid) else { return false }
+    if !can_launch(vit, yaw) || !std.f32.is_finite(pitch) { return false }
+    let td = read_tool_meta(st.cat, ti, held.meta_id)
+    if td.broken || td.unreadable || tool_has_missing_ids(td) { return false }
+    if dash.direction > 0i32 {
+        if !marrow.WorldWrite.player_start_using_item(pid, hand) { return false }
+        let _ = st.weapon_use.remove(pid)
+        return true
+    }
+    let aim = sling_aim(yaw, pitch)
+    let speed = -dash.speed_milli.to_f64() / 1000.0f64
+    move_blade(mut st, pid, held.item_hash, dash, vit.vy, (aim.x * speed).to_f32(), 0.32f32, (aim.z * speed).to_f32())
+}
+
+priv fn longsword_release(mut st: TcLiveState, pid: u32, active: WeaponUse, dash: WeaponDash) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    if active.elapsed <= 5u32 || !dash_ready(st, pid, active.item, dash) { return false }
+    let .Some(vit) = marrow.WorldRead.player_vitals(pid) else { return false }
+    let .Some((_, yaw, pitch)) = marrow.WorldRead.player_pose(pid) else { return false }
+    let cap = dash.speed_milli.to_f64() / 1000.0f64
+    let .Some((x, y, z)) = charged_leap(active.elapsed, vit, yaw, pitch, 0.05f64, cap) else { return false }
+    move_blade(mut st, pid, active.item, dash, vit.vy, x, y, z)
+}
+
+// Temperature follows every confirmed melee hit. Charged effects and
+// fluid payments still require full strength.
+priv fn confirmed_tool_contact(ev: marrow.LivingDamagedEvent) needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Data } {
+    if (ev.flags & marrow.COMBAT_FLAG_DIRECT) == 0u32 || (ev.flags & marrow.COMBAT_FLAG_PROJECTILE) != 0u32
+        || ev.attacker.bits != ev.direct_entity.bits
+        || ev.attacker.bits == ev.victim.bits || ev.damage_type_hash != full_hash("minecraft:player_attack") { return }
+    let full = (ev.flags & marrow.COMBAT_FLAG_FULL_STRENGTH) != 0u32
+    let .Some(pid) = marrow.entity_player_id(ev.attacker) else { return }
+    let sel = marrow.WorldRead.player_selected_slot(pid.to_u64())
+    if sel > 8u32 { return }
+    let slot = sel.to_u16()
+    let hand = marrow.WorldRead.player_slot_get(pid, slot)
+    if hand.key.bits != ev.weapon_hash { return }
+    let .Some(lease) = hk_claim() else { return }
+    defer marrow.state_release<std.Box<TcLiveState>>(move lease)
+    let live = std.Box.view_of_mut<TcLiveState>(mut lease.value)
+    let .Some(v) = marrow.WorldRead.player_vitals(pid) else { return }
+    if v.game_mode == marrow.GAME_MODE_SPECTATOR || v.health <= 0.0f32
+        || (v.flags & marrow.PLAYER_FLAG_DEAD) != 0u32 { return }
+    if ev.weapon_hash == 0u64 {
+        if hand.amount != 0i64 { return }
+        if fist_equipment(live[0u64], pid, slot) is .Some((ti, td, _)) {
+            let fx = melee_traits(live[0u64].cat, ti, td)
+            if full {
+                manual_contact(mut live[0u64], fx, pid, ev.victim, .None)
+                if ev.damage < ev.health_before {
+                    lacerate(live[0u64], ev.victim, .Some(pid), fx.effects.strike.lacerating, 0u16)
+                }
+            }
+            else {
+                let rng = live[0u64].world.rng
+                apply_strike_effects(live[0u64].cat, ev.victim, fx.effects.strike, false, mut rng)
+                live[0u64].world.rng = rng
+            }
+        }
+        return
+    }
+    if hand.amount != 1i64 || hand.aux_val >= META_INVALID.to_u64() { return }
+    let .Some(ti) = live[0u64].cat.tool_by_hash.lookup(ev.weapon_hash) else { return }
+    // The pre-damage hook may have already awarded XP and applied wear.
+    let held = pending_slot(live[0u64], pid, slot) ?? sh_to_stack(live[0u64].cat, hand)
+    if held.item_hash != ev.weapon_hash || held.count != 1i32 { return }
+    let td = read_tool_meta(live[0u64].cat, ti, held.meta_id)
+    if td.broken || td.unreadable || tool_has_missing_ids(td) { return }
+    weapon_contact(contact_kind(live[0u64].cat.tools[ti.to_u64()].behavior), pid, ev.victim, ev.damage < ev.health_before)
+    let effects = item_hit_effects(live[0u64].cat, ti, td)
+    let rng = live[0u64].world.rng
+    apply_strike_effects(live[0u64].cat, ev.victim, effects.strike, full, mut rng)
+    live[0u64].world.rng = rng
+    if !full { return }
+    apply_hit_effects(ev.victim, effects, .Some(pid), mut live[0u64].world.rng)
+    if ev.damage < ev.health_before {
+        lacerate(live[0u64], ev.victim, .Some(pid), effects.strike.lacerating, effects.strike.looting + effects.strike.luck.to_u16())
+    }
+    magnetize_tool(live[0u64].cat, ti, td, pid)
+    spill_on_hit(mut live[0u64], pid, slot, held, hand, ti, td, ev.victim, v.game_mode == marrow.GAME_MODE_CREATIVE)
+}
+
+// A reflected hit can carry the direct flag. Only a strike with the held
+// weapon can trigger its powers, wear it out or award experience.
+priv fn melee_source(hit: marrow.CombatEventInfo, weapon: u64) -> bool needs { marrow.WorldRead } {
+    let attack = full_hash("minecraft:player_attack")
+    if hit.weapon_hash != weapon && hit.weapon_hash != attack { return false }
+    let .Some(source) = marrow.WorldRead.combat_damage_extra() else { return hit.weapon_hash == weapon }
+    source.damage_type_hash == attack && source.direct_entity.bits == hit.attacker_id
+}
+
+priv fn blunted_sound(aid: u32) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let pos = marrow.WorldRead.player_pos(aid)
+    play_snd(BlockCoord.new(marrow.WorldRead.player_dim(aid), floor_f64_i32(pos.x), floor_f64_i32(pos.y),
+        floor_f64_i32(pos.z)), "bconstruct:toy_squeak", 1.0f32, 1.0f32)
+}
+
+@derive(Copy, Eq)
+priv enum ContactKind { Ordinary, Dagger, FryingPan, Bonk }
+
+priv fn contact_kind(behavior: str) -> ContactKind {
+    match behavior {
+        "dagger" => .Dagger,
+        "frying_pan" => .FryingPan,
+        "melting_pan" | "sledge_hammer" => .Bonk,
+        _ => .Ordinary,
+    }
+}
+
+// The host initializes hurt resistance between CombatDamage and
+// LivingDamaged. Wait for actual health loss before changing it.
+priv fn weapon_contact(kind: ContactKind, aid: u32, victim: ai.EntityId, surviving: bool)
+    needs { marrow.WorldRead, marrow.WorldWrite } {
+    if kind == .Ordinary { return }
+    if kind == .Dagger {
+        if surviving { let _ = marrow.WorldWrite.entity_set_invulnerable_time(victim.bits, 10i32) }
+        return
+    }
+    if kind == .FryingPan && surviving {
+        let _ = marrow.WorldWrite.entity_effect_ex(victim.bits, full_hash("minecraft:slowness"), 100i32, 0u8, 0u8)
+    }
+    let p = marrow.WorldRead.player_pos(aid)
+    play_snd(BlockCoord.new(marrow.WorldRead.player_dim(aid), p.x.to_i32(), p.y.to_i32(), p.z.to_i32()), "bconstruct:bonk", 0.7f32, 1.0f32)
+}
+
+priv fn melee_strike(st: TcLiveState, ti: u16, fx: MeleeTraits, aid: u32, actor: marrow.PlayerVitals,
+    victim: ai.EntityId, base: f32, mut rng: u64) -> f32 needs { marrow.WorldRead } {
+    let behavior = st.cat.tools[ti.to_u64()].behavior
+    let bonus = practice_bonus(st, aid, 2u64)
+    // GTNH boosts the strike before adding the modifier damage.
+    let sprint = behavior == "longsword" && (actor.flags & marrow.PLAYER_FLAG_SPRINTING) != 0u32
+    let damage = (if sprint { base * 1.5f32 } else { base }) + melee_bonus(st.cat, ti, fx, aid, actor, victim, base)
+    if fx.insatiable > 0u8 { damage += melee_insatiable(st, aid, fx) }
+    damage *= conducting_scale(aid, fx.conducting)
+    direct_weapon_damage(st.cat.tools[ti.to_u64()], damage, actor, bonus, mut rng)
+}
+
+priv fn remember_strike(mut st: TcLiveState, ci: marrow.CombatEventInfo, pid: u32, held: TcStack, slot: u16,
+    insatiable: bool, deferred_use: bool, necrotic: u8) needs { marrow.WorldRead } {
+    st.impact = .Some(WeaponImpact {
+        tick: st.server_tick, dim: marrow.WorldRead.player_dim(pid), direct: ci.attacker_id,
+        owner: ci.attacker_id, target: ci.target_id, kills: empty_kill_traits(),
+        insatiable: if insatiable { .Melee } else { .Inactive },
+        deferred_use, damage_type: 0u64, held, slot, necrotic: necrotic.to_u16(),
+    })
+}
+
+priv fn attack_with_tool(mut st: TcLiveState, ci: marrow.CombatEventInfo, mut outgoing: f32, mut armor: StrikeArmor) needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite } {
+    if ci.damage_in <= 0.0f32 || ci.target_id == 0u64 || ci.target_id == ci.attacker_id
+        || (ci.flags & (marrow.COMBAT_FLAG_DIRECT | marrow.COMBAT_FLAG_PROJECTILE)) != marrow.COMBAT_FLAG_DIRECT { return }
+    let attacker = ai.EntityId { bits: ci.attacker_id }
+    st.impact = .None
+    let .Some(aid) = marrow.entity_player_id(attacker) else { return }
+    let .Some(actor) = marrow.WorldRead.player_vitals(aid) else { return }
+    if actor.game_mode == marrow.GAME_MODE_SPECTATOR { return }
+    let sel = marrow.WorldRead.player_selected_slot(aid.to_u64())
+    if sel > 8u32 { return }
+    let hand = marrow.WorldRead.player_slot_get(aid, sel.to_u16())
+    let full = (ci.flags & marrow.COMBAT_FLAG_FULL_STRENGTH) != 0u32
+    if hand.key.bits == 0u64 && hand.amount == 0i64 {
+        if melee_source(ci, 0u64) && fist_equipment(st, aid, sel.to_u16()) is .Some((ti, td, chest)) {
+            let fx = melee_traits(st.cat, ti, td)
+            armor.pierce = fx.effects.pierce
+            if full && fx.effects.strike.enderference > 0u16 { lock_teleport(ai.EntityId { bits: ci.target_id }) }
+            if (fx.necrotic > 0u8 || fx.melting) && actor.game_mode != marrow.GAME_MODE_CREATIVE {
+                remember_strike(mut st, ci, aid, chest, 38u16, false, false, fx.necrotic)
+            }
+            let bonus = fist_bonus(st.cat, ti, td, fx, aid, actor, ai.EntityId { bits: ci.target_id })
+            if bonus != 0.0f32 {
+                let damage = marrow.WorldRead.entity_attr_value(attacker, full_hash("minecraft:attack_damage"))
+                let scale = if damage is .Some(base) && base > 0.0f64 && std.f64.is_finite(base) {
+                    std.num.min(1.5f32, ci.damage_in / base.to_f32())
+                } else { 1.0f32 }
+                outgoing = std.num.max(0.0f32, ci.damage_in + bonus * scale)
+            }
+        }
+        return
+    }
+    let held = sh_to_stack(st.cat, hand)
+    let .Some(ti) = st.cat.tool_by_hash.lookup(held.item_hash) else { return }
+    if !melee_source(ci, held.item_hash) { return }
+    let td = read_tool_meta(st.cat, ti, held.meta_id)
+    if td.broken || td.unreadable || tool_has_missing_ids(td) { return }
+    let fx = melee_traits(st.cat, ti, td)
+    if fx.blunted {
+        outgoing = 0.0f32
+        marrow.Core.cancel_event()
+        blunted_sound(aid)
+        return
+    }
+    let victim = ai.EntityId { bits: ci.target_id }
+    armor = StrikeArmor { pierce: fx.effects.pierce, bypass: fx.bypass }
+    if full && fx.effects.strike.enderference > 0u16 { lock_teleport(victim) }
+    if fx.enderporting { let _ = switch_places(st, aid, victim) }
+    if actor.game_mode == marrow.GAME_MODE_CREATIVE { return }
+    practice_use(mut st, aid)
+    let rng = st.world.rng
+    let hit = melee_strike(st, ti, fx, aid, actor, victim, ci.damage_in, mut rng)
+    st.world.rng = rng
+    outgoing = hit
+    apply_ext_attack(st, ci, aid, ti, td, false, mut outgoing)
+    let insatiable = fx.insatiable > 0u8 && (st.cfg.reborn_insatiable || full)
+    let deferred_use = st.cfg.progression.damage_xp || (insatiable && st.cfg.reborn_insatiable)
+        || fx.smelting || fx.enderclearance || fx.necrotic > 0u8 || fx.melting || fx.kills.experienced > 0.0f32
+        || (fx.slimey != 0u8 && st.cfg.slimey_chance > 0i32)
+        || passive_luck(st.cat, ti, td, st.cfg.progression).is_some()
+    if insatiable || deferred_use {
+        remember_strike(mut st, ci, aid, held, sel.to_u16(), insatiable, deferred_use, fx.necrotic)
+        if deferred_use { return }
+    }
+    let _ = apply_weapon_use(mut st, aid, sel.to_u16(), held, ti, mut td, 1i32, 1u32, 0u8, 0.0f32, ai.ENTITY_NULL)
+}
+
+// Resolve wear, use and luck together. The offhand can reserve this
+// metadata before making its synchronous attack and restore it on refusal.
+priv fn prepare_weapon_use(mut st: TcLiveState, pid: u32, slot: u16, ti: u16, mut td: ToolData, wear: i32,
+    points: u32, luck_rolls: u8, mut rng: u64) -> Option<(u32, Option<BarkGift>)> needs { marrow.WorldRead, marrow.WorldWrite } {
+    let rules = st.cfg.progression
+    let price = rules.for_item(st.cat, ti, td)
+    let earned = earn_use(mut td, price, points)
+    let lucky = progress_luck(st.cat, ti, mut td, rules, luck_rolls, mut rng)
+    // A launcher already paid for Overwield at release. The zero-wear
+    // impact settles its credit and tank without another coating charge.
+    let boosted = wear > 0i32 && spend_overwield(st.cat, ti, mut td, false)
+    let gift: Option<BarkGift> = .None
+    let changed = reserve_action_wear(mut st, pid, slot, ti, mut td, ordinary_wear(wear), mut gift, mut rng)
+    if !boosted && !changed && !earned && !lucky { return .Some((0u32, .None)) }
+    let mid = intern_tool_meta(st.cat, ti, td)
+    if mid == 0u32 || mid == META_INVALID {
+        restore_bark(mut st, pid, gift)
+        return .None
+    }
+    .Some((mid, gift))
+}
+
+priv fn apply_weapon_use(mut st: TcLiveState, aid: u32, slot: u16, held: TcStack,
+    ti: u16, mut td: ToolData, wear: i32, points: u32, luck_rolls: u8, heat: f32, target: ai.EntityId)
+    -> Option<u32> needs { marrow.WorldRead, marrow.WorldWrite } {
+    let rng = st.world.rng
+    let (mid, gift) = prepare_weapon_use(mut st, aid, slot, ti, mut td, wear, points, luck_rolls, mut rng)?
+    let base = if mid == 0u32 { held.meta_id } else { mid }
+    let after = melt_contact(st.cat, ti, td, base, target, heat)
+    let .Some(payment) = reserve_contact(mut st, aid, slot, held, ti, td, after, heat, mut rng)
+        else { restore_bark(mut st, aid, gift); return .None }
+    st.world.rng = rng
+    award_smelt(aid, payment.1)
+    .Some(payment.0)
+}
+
+/// The host already handles falling criticals. Roll the family bonus only on
+/// level or rising attacks, then apply practice once to the combined damage.
+@budget(max_heap_allocs: 0)
+priv fn direct_weapon_damage(tool: ToolSpec, damage: f32, actor: marrow.PlayerVitals, practice: u8, mut rng: u64) -> f32 {
+    let hit = damage
+    let vy = actor.vy
+    let grounded = (actor.flags & marrow.PLAYER_FLAG_ON_GROUND) != 0u32
+    if tool.behavior == "mace" && vy < -0.5f64 {
+        hit += std.num.min(12.0f32, (-vy.to_f32() - 0.5f32) * 6.0f32)
+    }
+    if tool.critical_chance > 0u8 && (grounded || vy >= 0.0f64) && damage > 0.0f32
+        && rng_next(mut rng) % 100u64 < tool.critical_chance.to_u64() {
+        // GTNH rolls an integer from zero through floor(damage / 2) + 1.
+        let bound = std.num.min(damage, 2_147_483_648.0f32).to_u64() / 2u64 + 2u64
+        hit += (rng_next(mut rng) % bound).to_f32()
+    }
+    std.num.max(0.0f32, hit) * (1.0f32 + practice.to_f32() / 100.0f32)
+}

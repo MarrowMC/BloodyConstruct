@@ -1,0 +1,356 @@
+namespace bloodyconstruct
+priv fn fill_tool_mcp1_base(mut p: component.ComponentPatch, cat: TcCatalog, tool_idx: u16, td: ToolData, st: ToolStats) -> bool {
+    let raw: Vec<u8> = encode_bound_record(cat, tool_idx, td, .Equipment)
+    if raw.is_empty() { return false }
+    reset_equipment_effects(mut p, td)
+    write_finish(mut p, cat, td)
+    if td.source_meta != 0u32 && cat.tools[tool_idx.to_u64()].repairs.mending
+        && tool_applied_level(td, cat.m_moss) == 0u8 && tool_mod_level(cat, tool_idx, td, cat.m_moss) == 0u8 {
+        component.ComponentPatch.remove_key(mut p, MENDING_KEY)
+    }
+    if td.source_meta != 0u32 && cat.tools[tool_idx.to_u64()].armor_slot == 1u8
+        && tool_applied_level(td, cat.m_amphibious) == 0u8 && tool_mod_level(cat, tool_idx, td, cat.m_amphibious) == 0u8 {
+        component.ComponentPatch.remove_key(mut p, OXYGEN_KEY)
+    }
+    if td.source_meta != 0u32 && ((cat.tools[tool_idx.to_u64()].flags & 64u32) != 0u32
+        || cat.tools[tool_idx.to_u64()].behavior == "fishing_rod") && tipped_level(cat, tool_idx, td) == 0u8 {
+        component.ComponentPatch.remove_key(mut p, TIPPED_KEY)
+    }
+    component.ComponentPatch.set_key(mut p, KEY_TC_TOOL, raw.view_of())
+    let rem = if td.broken { 0i32 } else { std.num.max(0i32, st.max_dur - td.damage) }
+    primary_bar(mut p, rem, st.max_dur)
+    let (charge, limit, color) = shield_bar(td, st)
+    bar_field(mut p, KEY_OS_VAL, charge.to_u32())
+    bar_field(mut p, KEY_OS_MAX, limit.to_u32())
+    if charge > 0i32 { bar_field(mut p, KEY_OS_COL, color) }
+    true
+}
+
+/// Interns a modular tool's `MCP1` + `26.4.1` `DataComponentPatch` SNBT and returns the new `meta_id`.
+pub fn intern_tool_meta(cat: TcCatalog, tool_idx: u16, td: ToolData) -> u32 needs { marrow.WorldWrite } {
+    if td.unreadable || tool_has_missing_ids(td) { return td.source_meta }
+    if tool_idx.to_u64() >= cat.tools.len() { return 0u32 }
+    let st = compute_tool_stats(cat, tool_idx, td)
+    if td.wear_basis > 0i32 && td.wear_basis != st.max_dur {
+        let adjusted = ToolData.clone_of(td)
+        adjust_saved_wear(mut adjusted, st.max_dur)
+        return write_equipment(cat, tool_idx, adjusted, st, .Update)
+    }
+    write_equipment(cat, tool_idx, td, st, .Update)
+}
+
+priv enum EquipmentWrite {
+    Update
+    ResizeAmmo
+    Assemble { smith: str }
+}
+
+priv fn write_equipment(cat: TcCatalog, tool_idx: u16, td: ToolData, st: ToolStats, edit: EquipmentWrite) -> u32 needs { marrow.WorldWrite } {
+    let patch = component.ComponentPatch.new()
+    if !fill_tool_mcp1_base(mut patch, cat, tool_idx, td, st) { return 0u32 }
+    if edit is .Assemble { smith } && valid_smith(smith) { patch.set_key(MAKER_KEY, smith) }
+    write_tool_layers(mut patch, cat, tool_idx, td)
+    let ov = component.encode_patch(patch)
+    if ov.is_empty() { return 0u32 }
+    let base = marrow.WorldWrite.component_merge(td.source_meta, ov.view_of())
+    if base == META_INVALID || base == 0u32 { return 0u32 }
+    let snbt = build_tool_snbt(cat, tool_idx, td, st)
+    let result = marrow.WorldWrite.component_intern_snbt(base, marrow.SNBT_ITEM_COMPONENTS, snbt)
+    // No opaque component may be multiplied or destroyed when a swap
+    // changes quantity. Compare the finished patch with a clean render.
+    if edit is .ResizeAmmo {
+        let clean = marrow.WorldWrite.component_merge(0u32, ov.view_of())
+        if clean == META_INVALID || clean == 0u32
+            || marrow.WorldWrite.component_intern_snbt(clean, marrow.SNBT_ITEM_COMPONENTS, snbt) != result { return 0u32 }
+    }
+    if result == META_INVALID { 0u32 } else { result }
+}
+
+/// Only an uninstantiated creative item receives showcase materials. Preserve
+/// any unrecognized record verbatim until a compatible reader is available.
+pub fn read_tool_meta(cat: TcCatalog, tool_idx: u16, meta_id: u32) -> ToolData needs { marrow.WorldRead } {
+    read_tool_record(cat, tool_idx, meta_id, .Equipment)
+}
+
+priv fn read_tool_record(cat: TcCatalog, tool_idx: u16, meta_id: u32, expected: ToolRecord) -> ToolData needs { marrow.WorldRead } {
+    if meta_id == 0u32 && expected == .Equipment && tool_idx.to_u64() < cat.tools.len()
+        && !cat.tools[tool_idx.to_u64()].replaced_parts.is_some() { return ToolData.default_for(cat, tool_idx) }
+    if load_tool_record(cat, tool_idx, meta_id, expected) is .Some(td) {
+        td.source_meta = meta_id
+        if tool_idx.to_u64() < cat.tools.len() { normalize_suit(cat, cat.tools[tool_idx.to_u64()].behavior, mut td) }
+        // A carrier's bar counts shots and cannot establish a wear basis.
+        if expected == .Equipment && (td.damage > 0i32 || td.broken) && !tool_has_missing_ids(td) && tool_idx.to_u64() < cat.tools.len() {
+            let bar = [0u8; 4]
+            if marrow.WorldRead.component_read(meta_id, component.component_key_hash(KEY_BAR_MAX), mut bar) == 4i64 {
+                let old = wire.get_u32_le(bar, 0u64)
+                if old > 0u32 && old <= 10_000_000u32 { td.wear_basis = old.to_i32() }
+            }
+            adjust_saved_wear(mut td, compute_tool_stats(cat, tool_idx, td).max_dur)
+        }
+        return td
+    }
+    let invalid: ToolData = ToolData.from_mats([IDX_NONE_U16; 5], 0u8)
+    invalid.broken = true
+    invalid.unreadable = true
+    invalid.source_meta = meta_id
+    invalid
+}
+
+/// Interns a standard-quality part.
+pub fn intern_part_meta(cat: TcCatalog, part_idx: u16, mat_idx: u16) -> u32 needs { marrow.WorldWrite } {
+    if part_idx.to_u64() < cat.parts.len() && cat.parts[part_idx.to_u64()].item_hash == tc_hash("bolt_core") {
+        return showcase_bolt_core(cat, part_idx, mat_idx)
+    }
+    intern_part_meta_quality(cat, part_idx, mat_idx, 0u8)
+}
+
+/// Keep the quality attached to the part through assembly and replacement.
+pub fn intern_part_meta_quality(cat: TcCatalog, part_idx: u16, mat_idx: u16, quality: u8, variant: u16 = 0u16) -> u32 needs { marrow.WorldWrite } {
+    if part_idx.to_u64() >= cat.parts.len() { return 0u32 }
+    intern_material_shape(cat, mat_idx, quality, cat.parts[part_idx.to_u64()].name, part_idx, variant)
+}
+
+/// A compressed stack carries the same material record as its nine ingots.
+/// The block owns its model, so only loose parts supply a model layer.
+priv fn intern_material_block(cat: TcCatalog, mat_idx: u16, quality: u8, variant: u16 = 0u16) -> u32 needs { marrow.WorldWrite } {
+    intern_material_shape(cat, mat_idx, quality, "Block", IDX_NONE_U16, variant)
+}
+
+priv fn intern_material_shape(cat: TcCatalog, mat_idx: u16, quality: u8, pname: str, part_idx: u16, variant: u16 = 0u16) -> u32 needs { marrow.WorldWrite } {
+    if mat_idx.to_u64() >= cat.materials.len() || quality > 2u8 { return 0u32 }
+    let mu: u64 = mat_idx.to_u64()
+    let key = part_key(cat, mat_idx, variant)
+    if key == 0u64 { return 0u32 }
+    let mid = cat.materials[mu].id
+    let col: i32 = rgb_to_signed_argb(part_color(cat, mat_idx, variant))
+    let nm: str = escape_snbt_str("${part_material_name(cat, mat_idx, variant)} ${pname}")
+    let snbt: str = "{\"minecraft:custom_model_data\":{strings:[\"${mid}\"],colors:[${col}]},\"minecraft:item_name\":{\"text\":\"${nm}\"}}"
+    let p: component.ComponentPatch = component.ComponentPatch.new()
+    let b: [u8; 11] = encode_loose_id(key, quality)
+    component.ComponentPatch.set_key(mut p, KEY_TC_PART, b)
+    if cat.part_models.lookup(part_idx) is .Some(pmi) {
+        let pmu: u64 = pmi.to_u64()
+        if pmu < cat.part_model_list.len() {
+            let ls: [marrow.ItemLayerSpec; 1] = [make_mat_item_layer(
+                cat, cat.part_model_list[pmu].base_sprite, mat_idx,
+                cat.part_model_list[pmu].offset_x, cat.part_model_list[pmu].offset_y, 0u8, variant,
+            )]
+            let lb: Vec<u8> = marrow.encode_item_layers_text(ls)
+            if !lb.is_empty() { component.ComponentPatch.set_key(mut p, marrow.ITEM_LAYERS_KEY, lb.view_of()) }
+        }
+    }
+    let ov: Vec<u8> = component.encode_patch(p)
+    let ms: u32 = marrow.WorldWrite.component_intern_snbt(0u32, marrow.SNBT_ITEM_COMPONENTS, snbt)
+    if ms != META_INVALID {
+        let m2: u32 = marrow.WorldWrite.component_merge(ms, ov.view_of())
+        if m2 != META_INVALID { return m2 }
+    }
+    let m1: u32 = marrow.WorldWrite.component_merge(0u32, ov.view_of())
+    if m1 == META_INVALID { 0u32 } else { m1 }
+}
+
+/// Interns a client-side render-only component patch for a loose tool part in `(mat_idx, variant)`
+/// so `marrow.Ui.item` renders the actual material part sprite without needing `WorldWrite`.
+pub fn intern_part_preview_client(cat: TcCatalog, part_idx: u16, mat_idx: u16, variant: u16) -> u32 needs { marrow.Ui } {
+    if mat_idx.to_u64() >= cat.materials.len() { return 0u32 }
+    let .Some(pmi) = cat.part_models.lookup(part_idx) else { return 0u32 }
+    let pmu: u64 = pmi.to_u64()
+    if pmu >= cat.part_model_list.len() { return 0u32 }
+    let p: component.ComponentPatch = component.ComponentPatch.new()
+    let ls: [marrow.ItemLayerSpec; 1] = [make_mat_item_layer(
+        cat, cat.part_model_list[pmu].base_sprite, mat_idx,
+        cat.part_model_list[pmu].offset_x, cat.part_model_list[pmu].offset_y, 0u8, variant,
+    )]
+    let lb: Vec<u8> = marrow.encode_item_layers_text(ls)
+    if lb.is_empty() { return 0u32 }
+    component.ComponentPatch.set_key(mut p, marrow.ITEM_LAYERS_KEY, lb.view_of())
+    let raw: Vec<u8> = component.encode_patch(p)
+    let mid: u32 = marrow.Ui.component_intern_client(raw.view_of())
+    if mid == META_INVALID { 0u32 } else { mid }
+}
+
+/// A missing material must never turn into a different creative part.
+pub fn read_part_meta(cat: TcCatalog, part_idx: u16, meta_id: u32) -> u16 needs { marrow.WorldRead } {
+    part_details(cat, part_idx, meta_id).0
+}
+
+/// One host read supplies both the material and grade.
+pub fn part_details(cat: TcCatalog, part_idx: u16, meta_id: u32) -> (u16, u8) needs { marrow.WorldRead } {
+    let part = read_part_material(cat, part_idx, meta_id)
+    (part.material, part.quality)
+}
+
+priv fn read_part_material(cat: TcCatalog, part_idx: u16, meta_id: u32) -> PartMaterial needs { marrow.WorldRead } {
+    if part_idx.to_u64() >= cat.parts.len() {
+        return PartMaterial { material: IDX_NONE_U16, quality: 0u8, variant: 0u16 }
+    }
+    if meta_id == 0u32 {
+        return PartMaterial { material: creative_part_material(cat, part_idx), quality: 0u8, variant: 0u16 }
+    }
+    let (key, quality) = loose_key(cat, meta_id, false)
+    resolve_part_material(cat, key, quality)
+}
+
+priv fn creative_part_material(cat: TcCatalog, part_idx: u16) -> u16 {
+    // Default compatible material for un-instantiated creative-tab part
+    let prefs: [str; 6] = ["cobalt", "iron", "wood", "leather", "string", "feather"]
+    let k: u64 = 0u64
+    while k < 6u64 {
+        if cat.mat_by_hash.lookup(std.hash.xxh64(prefs[k], 0u64)) is .Some(mi) {
+            if cat.accepts_part(mi, part_idx) { return mi }
+        }
+        k += 1u64
+    }
+    let i: u64 = 0u64
+    while i < cat.materials.len() {
+        if cat.accepts_part(i.to_u16(), part_idx) { return i.to_u16() }
+        i += 1u64
+    }
+    IDX_NONE_U16
+}
+
+// Containers and equipment share one fluid component. Only standalone
+// containers use their item bar to display the fluid level.
+priv fn patch_item_fluid(mut p: component.ComponentPatch, fs: FluidStack) {
+    if fs.is_empty() {
+        component.ComponentPatch.remove_key(mut p, KEY_TC_FLUID)
+        return
+    }
+    let raw: [u8; 16] = [0u8; 16]
+    wire.put_u64_le(mut raw, 0u64, fs.fluid_hash)
+    wire.put_u64_le(mut raw, 8u64, fs.amount.to_u64())
+    component.ComponentPatch.set_key(mut p, KEY_TC_FLUID, raw)
+}
+
+/// Interns a fluid-container `meta_id` (`copper_can`, `seared_*_tank`, `scorched_*_tank`, `lantern`).
+pub fn intern_fluid_item_meta(cat: TcCatalog, fs: FluidStack, cap: i64, is_can: bool) -> u32 needs { marrow.WorldWrite } {
+    filled_container_meta(cat, 0u32, fs, cap, is_can)
+}
+
+priv fn filled_container_meta(cat: TcCatalog, base: u32, fs: FluidStack, cap: i64, is_can: bool) -> u32 needs { marrow.WorldWrite } {
+    if base == META_INVALID || fs.is_empty() || fs.amount > cap || cap > TC_I32_MAX { return 0u32 }
+    let rgb = cat.fluid_rgb(fs.fluid_hash)
+    let p = component.ComponentPatch.new()
+    patch_item_fluid(mut p, fs)
+    item_bar(mut p, fs.amount.to_i32(), cap.to_i32(), rgb)
+    let ov: Vec<u8> = component.encode_patch(p)
+    if is_can {
+        let col: i32 = rgb_to_signed_argb(rgb)
+        let fnm: str = escape_snbt_str("${cat.fluid_name(fs.fluid_hash)} Copper Can")
+        let snbt: str = "{\"minecraft:custom_model_data\":{flags:[1b],colors:[${col}]},\"minecraft:item_name\":{\"text\":\"${fnm}\"}}"
+        let ms: u32 = marrow.WorldWrite.component_intern_snbt(base, marrow.SNBT_ITEM_COMPONENTS, snbt)
+        if ms != 0u32 && ms != META_INVALID {
+            let m2: u32 = marrow.WorldWrite.component_merge(ms, ov.view_of())
+            if m2 != 0u32 && m2 != META_INVALID { return m2 }
+        }
+    }
+    let m1: u32 = marrow.WorldWrite.component_merge(base, ov.view_of())
+    if m1 == META_INVALID { 0u32 } else { m1 }
+}
+
+// Remove only the keys owned by filling. Cans also own their generated display.
+priv fn emptied_container_meta(base: u32, is_can: bool) -> u32 needs { marrow.WorldWrite } {
+    if base == 0u32 || base == META_INVALID { return META_INVALID }
+    let p = component.ComponentPatch.new()
+    for key in [KEY_TC_FLUID, KEY_BAR_VAL, KEY_BAR_MAX, KEY_BAR_COL] { p.remove_key(key) }
+    if is_can {
+        p.remove_key("minecraft:custom_model_data")
+        p.remove_key("minecraft:item_name")
+    }
+    let bytes = component.encode_patch(p)
+    if bytes.is_empty() { return META_INVALID }
+    let updated = marrow.WorldWrite.component_merge(base, bytes.view_of())
+    if updated == META_INVALID || updated == 0u32 { return updated }
+    // Marrow interns explicit removals too. Only a byte-identical patch
+    // containing these removals alone can stack with a fresh container.
+    if updated == marrow.WorldWrite.component_merge(0u32, bytes.view_of()) { 0u32 } else { updated }
+}
+
+priv const MAX_ITEM_FLUID_MB: i64 = 100_000_000i64
+
+// Never treat a malformed or newer component as space for a refill.
+priv fn checked_item_fluid(cat: TcCatalog, meta_id: u32) -> Option<FluidStack> needs { marrow.WorldRead } {
+    if meta_id == 0u32 { return .Some(FluidStack.empty()) }
+    if meta_id == META_INVALID { return .None }
+    let buf: [u8; 16] = [0u8; 16]
+    let rc: i64 = marrow.WorldRead.component_read(meta_id, cat.k_fluid, mut buf)
+    if rc == -1i64 { return .Some(FluidStack.empty()) }
+    if rc != 16i64 { return .None }
+    let fh: u64 = wire.get_u64_le(buf, 0u64)
+    let amt_u: u64 = wire.get_u64_le(buf, 8u64)
+    if fh == 0u64 || amt_u == 0u64 || amt_u > MAX_ITEM_FLUID_MB.to_u64() { return .None }
+    .Some(FluidStack.new(fh, amt_u.to_i64()))
+}
+
+/// Reads a `FluidStack` from a fluid-container item's `meta_id`.
+pub fn read_fluid_item_meta(cat: TcCatalog, meta_id: u32) -> FluidStack needs { marrow.WorldRead } {
+    checked_item_fluid(cat, meta_id) ?? FluidStack.empty()
+}
+
+/// Interns a `modifier_crystal` `meta_id` for `mod_idx`.
+pub fn intern_crystal_meta(cat: TcCatalog, mod_idx: u16) -> u32 needs { marrow.WorldWrite } {
+    if mod_idx.to_u64() >= cat.modifiers.len() { return 0u32 }
+    let col: i32 = rgb_to_signed_argb(cat.modifiers[mod_idx.to_u64()].color_rgb)
+    let nm: str = escape_snbt_str("${cat.modifiers[mod_idx.to_u64()].name} Modifier Crystal")
+    let snbt: str = "{\"minecraft:custom_model_data\":{colors:[${col}]},\"minecraft:item_name\":{\"text\":\"${nm}\"}}"
+    let p: component.ComponentPatch = component.ComponentPatch.new()
+    let b: [u8; 11] = encode_loose_id(cat.modifiers[mod_idx.to_u64()].id_hash, 0u8)
+    component.ComponentPatch.set_key(mut p, KEY_TC_CRYSTAL, b)
+    let ov: Vec<u8> = component.encode_patch(p)
+    let ms: u32 = marrow.WorldWrite.component_intern_snbt(0u32, marrow.SNBT_ITEM_COMPONENTS, snbt)
+    if ms != META_INVALID {
+        let m2: u32 = marrow.WorldWrite.component_merge(ms, ov.view_of())
+        if m2 != META_INVALID { return m2 }
+    }
+    let m1: u32 = marrow.WorldWrite.component_merge(0u32, ov.view_of())
+    if m1 == META_INVALID { 0u32 } else { m1 }
+}
+
+/// Reads `mod_idx` from a `modifier_crystal` `meta_id`.
+pub fn read_crystal_meta(cat: TcCatalog, meta_id: u32) -> u16 needs { marrow.WorldRead } {
+    read_loose_id(cat, meta_id, true).0
+}
+
+/// Interns a `marrow:materials` retextured-block `meta_id` (`slot=ns:block\n`).
+pub fn intern_retex_meta(slot_name: str, block_id: str) -> u32 needs { marrow.WorldWrite } {
+    if block_id.is_empty() { return 0u32 }
+    let line: str = "${slot_name}=${block_id}\n"
+    let p: component.ComponentPatch = component.ComponentPatch.new()
+    component.ComponentPatch.set_key(mut p, marrow.MATERIAL_OVERRIDES_KEY, line)
+    let ov: Vec<u8> = component.encode_patch(p)
+    let m: u32 = marrow.WorldWrite.component_merge(0u32, ov.view_of())
+    if m == META_INVALID { 0u32 } else { m }
+}
+
+/// Reads the `ns:block` ID from a `marrow:materials` `meta_id` (empty if none).
+pub fn read_retex_meta(cat: TcCatalog, meta_id: u32) -> str needs { marrow.WorldRead } {
+    if meta_id == 0u32 || meta_id == META_INVALID { return "" }
+    let buf: [u8; 128] = [0u8; 128]
+    let rc: i64 = marrow.WorldRead.component_read(meta_id, cat.k_materials, mut buf)
+    if rc <= 2i64 || rc > 128i64 { return "" }
+    let sopt: Option<str> = try { .Some(std.text.from_utf8_slice(buf[0u64..rc.to_u64()])?) } catch { std.Malformed { .. } => .None }
+    let .Some(s) = sopt else { return "" }
+    let eq: Option<u64> = try { .Some(s.find("=")?) } catch { NotFound { .. } => .None }
+    let .Some(ei) = eq else { return "" }
+    s[(ei + 1u64)..s.len()].trim().clone()
+}
+
+/// Interns a `creative_slot` item's `meta_id` for slot kind (`"upgrades"`, `"abilities"`, `"defense"`, `"souls"`).
+pub fn intern_creative_slot_meta(slot_name: str, slot_kind: u8) -> u32 needs { marrow.WorldWrite } {
+    let label: str = if slot_name == "upgrades" { "Creative Upgrade Slot" }
+        else if slot_name == "abilities" { "Creative Ability Slot" }
+        else if slot_name == "defense" { "Creative Defense Slot" }
+        else { "Creative Soul Slot" }
+    let snbt: str = "{\"minecraft:custom_model_data\":{strings:[\"${slot_name}\"]},\"minecraft:item_name\":{\"text\":\"${label}\"}}"
+    let p: component.ComponentPatch = component.ComponentPatch.new()
+    let b: [u8; 1] = [slot_kind]
+    component.ComponentPatch.set_key(mut p, KEY_TC_SLOT, b)
+    let ov: Vec<u8> = component.encode_patch(p)
+    let ms: u32 = marrow.WorldWrite.component_intern_snbt(0u32, marrow.SNBT_ITEM_COMPONENTS, snbt)
+    if ms != META_INVALID {
+        let m2: u32 = marrow.WorldWrite.component_merge(ms, ov.view_of())
+        if m2 != META_INVALID { return m2 }
+    }
+    let m1: u32 = marrow.WorldWrite.component_merge(0u32, ov.view_of())
+    if m1 == META_INVALID { 0u32 } else { m1 }
+}

@@ -1,0 +1,160 @@
+namespace bloodyconstruct
+
+// Only the hand that has raised this exact shield receives the doubled
+// counter chance. A slot switch cannot inherit a previous shield's timer.
+priv fn guarding_hand(st: TcLiveState, pid: u32, slot: u16, flags: u32, held: TcStack) -> Option<WeaponUse> {
+    if (flags & marrow.PLAYER_FLAG_USING_ITEM) == 0u32 { return .None }
+    let .Some(active) = st.weapon_use.lookup(pid) else { return .None }
+    if active.item != held.item_hash || active.meta != held.meta_id
+        || (active.hand == marrow.USE_HAND_OFF) != (slot == HK_OFFHAND_SLOT)
+        || st.server_tick < active.tick || st.server_tick - active.tick > 1u64 { return .None }
+    .Some(active)
+}
+
+// A shield can carry both modifiers. Wetting targets the wearer first,
+// then Bursting can spend only the fluid left after that accepted write.
+priv fn fluid_counters(mut st: TcLiveState, pid: u32, slot: u16, ti: u16, td: ToolData, mut after: TcStack,
+    hit: marrow.LivingDamagedEvent, raised: bool, direct: bool) -> bool needs { marrow.WorldRead, marrow.WorldWrite, marrow.Data } {
+    if hit.attacker.bits == hit.victim.bits { return false }
+    let chance = if raised { 0.5f32 } else { 0.25f32 }
+    let paid = false
+    for self_target in [true, false] {
+        if self_target {
+            if slot == 38u16 || (hit.flags & marrow.COMBAT_FLAG_BYPASSES_INVULN) != 0u32 { continue }
+        } else if slot == 37u16 || !direct { continue }
+        let mi = if self_target { st.cat.m_wetting } else { st.cat.m_bursting }
+        let rank = tool_mod_level(st.cat, ti, td, mi)
+        if rank == 0u8 { continue }
+        if self_target && damage_in_tag(hit.damage_type_hash, "minecraft:bypasses_effects") { continue }
+        let fluid = read_fluid_item_meta(st.cat, after.meta_id)
+        if fluid.is_empty() { break }
+        if rng_fraction(mut st.world.rng) >= rank.to_f32() * chance { continue }
+        let target = if self_target { hit.victim } else { hit.attacker }
+        let next = spill_dose(mut st, pid, slot, after, fluid, 1i64, target, false)
+        if next != 0u32 {
+            after.meta_id = next
+            paid = true
+        }
+    }
+    paid
+}
+
+// Flammable is a single response even when several fittings carry it.
+// The native timer setter replaces the duration, so leave an existing burn alone.
+priv fn flammable_tool(cat: TcCatalog, ti: u16, td: ToolData) -> bool {
+    tool_mod_level(cat, ti, td, find_mod_or_none(cat.mod_by_hash, "flammable")) > 0u8
+}
+
+priv fn ignitable_attacker(cat: TcCatalog, attacker: marrow.EntityInfo) -> bool {
+    (attacker.flags & (marrow.ENTITY_FLAG_DEAD | marrow.ENTITY_FLAG_SPECTATOR | marrow.ENTITY_FLAG_ON_FIRE)) == 0u32
+        && !cat.fire_immune_types.contains(attacker.type_hash)
+}
+
+// A shield can counter a hit without receiving the wear or XP reserved
+// for worn armor. Commit a piece's counter results only after any required
+// wear reaches its original slot.
+priv fn react_equipment_slot(mut st: TcLiveState, pid: u32, slot: u16, hit: marrow.LivingDamagedEvent,
+    flags: u32, mut counters: ArmorCounters) -> bool needs { marrow.WorldRead, marrow.WorldWrite, marrow.Data } {
+    let stack = sh_to_stack(st.cat, marrow.WorldRead.player_slot_get(pid, slot))
+    if stack.count != 1i32 { return false }
+    let .Some(ti) = st.cat.tool_by_hash.lookup(stack.item_hash) else { return false }
+    let held = slot == HK_OFFHAND_SLOT || slot < 9u16
+    if !current_hand(st, pid, slot, stack) { return false }
+    let use_state: Option<WeaponUse> = if held { guarding_hand(st, pid, slot, flags, stack) } else { .None }
+    let protects = !held || held_armor(st.cat.tools[ti.to_u64()])
+    if !protects && (use_state.is_none() || counters.yaw.is_none()) { return false }
+    let td = read_tool_meta(st.cat, ti, stack.meta_id)
+    if held {
+        if td.broken || td.unreadable || tool_has_missing_ids(td) { return false }
+        if counters.yaw.is_some() && use_state is .Some(active) && flammable_tool(st.cat, ti, td)
+            && weapon_use_slot(st, pid, active) == .Some(slot)
+            && marrow.WorldRead.entity_get(hit.attacker) is .Some(attacker) && ignitable_attacker(st.cat, attacker) {
+            counters.fire_ticks = std.num.max(counters.fire_ticks, 60i32)
+        }
+        if !protects { return false }
+    } else if !active_armor_piece(st.cat, ti, td, slot) { return false }
+    let raised = if use_state is .Some(guard) {
+        guard_ready(st.cat.tools[ti.to_u64()], guard.elapsed) && (st.cat.tools[ti.to_u64()].flags & 4u32) != 0u32
+    } else { false }
+    let next = counters
+    if hit.attacker.bits != 0u64 { next.kinetic += tool_mod_level(st.cat, ti, td, st.cat.m_kinetic).to_u16() }
+    let rng = st.world.rng
+    let gift: Option<BarkGift> = .None
+    let protected = spend_overshield(st.cat, ti, mut td, hit)
+    let changed = false
+    if held {
+        let payment = defense_reactions(st.cat, ti, td, hit, mut next, mut rng)
+        contact_wear(st.cat, ti, td, raised, mut next, mut payment, mut rng)
+        changed = pay_armor_wear(mut st, pid, slot, ti, mut td, payment, mut gift, mut rng)
+    } else {
+        changed = wear_equipped_armor(mut st, pid, ti, mut td, slot, hit, mut next, mut gift, mut rng)
+    }
+    st.world.rng = rng
+    let after = stack
+    if changed || protected {
+        after.meta_id = intern_tool_meta(st.cat, ti, td)
+        if after.meta_id == 0u32 || after.meta_id == META_INVALID { restore_bark(mut st, pid, gift); return false }
+    }
+    let xp = smelt_tool(st.cat, ti, td, pid, mut after.meta_id, hit.damage, mut st.world.rng)
+    let paid = (held || slot == 37u16 || slot == 38u16)
+        && fluid_counters(mut st, pid, slot, ti, td, mut after, hit, raised, next.yaw.is_some())
+    if after.meta_id != stack.meta_id && !paid && !try_write_slot(mut st, pid, slot, after) {
+        restore_bark(mut st, pid, gift)
+        return false
+    }
+    award_smelt(pid, xp)
+    if next.spines > 0u8 {
+        let hurt = marrow.WorldWrite.apply_damage_ex(hit.attacker, tc_hash("armor_spines"), next.spines.to_f32(), hit.victim, 0u32, 0u8)
+        next.spines = 0u8
+        if hurt && !td.broken && finish_spines(mut st, pid, slot, ti, mut after) { td.broken = true }
+    }
+    if next.yaw.is_some() {
+        let seed = st.world.rng
+        ender_counter(st.cat, ti, td, pid, hit.attacker, raised, mut seed)
+        st.world.rng = seed
+    }
+    if armor_bite(mut st, pid, slot, ti, td, mut after) { td.broken = true }
+    if slot == 39u16 && !td.broken { avenge_hit(mut st, pid, ti, td, hit) }
+    counters = next
+    if use_state is .Some(active) && after.meta_id != stack.meta_id {
+        update_guard_use(mut st, pid, active, after.meta_id, td.broken)
+    }
+    td.broken
+}
+
+// One wear was paid for the attempt. Only the very same piece can owe
+// the other two after a successful synchronous hit.
+priv fn finish_spines(mut st: TcLiveState, pid: u32, slot: u16, ti: u16, mut expected: TcStack)
+    -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    let current = sh_to_stack(st.cat, marrow.WorldRead.player_slot_get(pid, slot))
+    if current != expected || !current_hand(st, pid, slot, current) { return false }
+    let td = read_tool_meta(st.cat, ti, current.meta_id)
+    if !active_armor_piece(st.cat, ti, td, slot) { return false }
+    let cost = modifier_wear(st.cat, st.cat.m_spiny, 2i32)
+    pay_equipment_wear(mut st, pid, slot, ti, mut expected, mut td, cost) && td.broken
+}
+
+priv fn react_equipment(mut st: TcLiveState, pid: u32, hit: marrow.LivingDamagedEvent, flags: u32)
+    needs { marrow.WorldRead, marrow.WorldWrite, marrow.Data } {
+    let counters = armor_counters(contact_yaw(hit))
+    let broken = [false; 4]
+    let refresh = false
+    let slot = 36u16
+    while slot <= 39u16 {
+        if react_equipment_slot(mut st, pid, slot, hit, flags, mut counters) {
+            broken[(slot - 36u16).to_u64()] = true
+            refresh = true
+        }
+        slot += 1u16
+    }
+    let selected = marrow.WorldRead.player_selected_slot(pid.to_u64())
+    st.armor_impact = .None
+    if selected < 9u32 && react_equipment_slot(mut st, pid, selected.to_u16(), hit, flags, mut counters) { refresh = true }
+    if react_equipment_slot(mut st, pid, HK_OFFHAND_SLOT, hit, flags, mut counters) { refresh = true }
+    if refresh {
+        refresh_player_traits(mut st, pid, broken)
+    }
+    finish_defense_reactions(mut st, pid, hit, counters)
+    gain_kinetic(mut st, pid, counters.kinetic)
+    apply_armor_counters(st, hit, counters)
+}

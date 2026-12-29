@@ -1,0 +1,305 @@
+namespace bloodyconstruct
+
+test "Material storage trades nine matching ingots for one graded block and back" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        on_init()
+        defer reset_live_state()
+        let cat = TcCatalog.build()
+        let .Some(pi) = cat.part_by_hash.lookup(tc_hash("fake_ingot")) else { assert false; return }
+        let .Some(iron) = cat.material_index("iron") else { assert false; return }
+        let .Some(cobalt) = cat.material_index("cobalt") else { assert false; return }
+        let mid = intern_part_meta_quality(cat, pi, iron, 2u8)
+        let ingot = stack_to_sh(TcStack.new(tc_hash("fake_ingot"), mid, 64u16, 1i32))
+        let grid = marrow.CraftInput { recipe_hash: tc_hash("fake_ingot_to_block"), width: 3u8, height: 3u8,
+            slots: Vec.filled<marrow.StackHandle>(9u64, ingot) }
+        grid.slots[1u64].amount = 64i64
+        let block = craft_grid_result(sim, grid)
+        assert block.key.bits == tc_hash("fake_storage_block") && block.amount == 1i64
+        assert read_loose_id(cat, block.aux_val.to_u32(), false) == (iron, 2u8)
+        let buf = [0u8; 64]
+        assert marrow.WorldRead.component_read(block.aux_val.to_u32(), component.component_key_hash(marrow.ITEM_LAYERS_KEY), mut buf) <= 0i64
+        for bad in [0i64, -1i64, 65i64] {
+            grid.slots[1u64].amount = bad
+            assert craft_grid_result(sim, grid).amount == 0i64
+        }
+        grid.slots[1u64] = ingot
+        for bad in [0u64, META_INVALID.to_u64(), 0x100000000u64 + mid.to_u64(),
+            intern_part_meta_quality(cat, pi, cobalt, 2u8).to_u64(), intern_part_meta_quality(cat, pi, iron, 1u8).to_u64()] {
+            grid.slots[8u64].aux_val = bad
+            assert craft_grid_result(sim, grid).amount == 0i64
+        }
+        grid.slots[8u64] = marrow.stack_handle_empty()
+        assert craft_grid_result(sim, grid).amount == 0i64
+        grid.slots[8u64] = ingot
+        grid.width = 2u8
+        assert craft_grid_result(sim, grid).amount == 0i64
+        let undo = marrow.CraftInput { recipe_hash: tc_hash("fake_block_to_ingots"), width: 3u8, height: 3u8,
+            slots: Vec.filled<marrow.StackHandle>(9u64, marrow.stack_handle_empty()) }
+        undo.slots[6u64] = block
+        let restored = craft_grid_result(sim, undo)
+        assert restored.key.bits == ingot.key.bits && restored.amount == 9i64 && restored.aux_val == ingot.aux_val
+        undo.slots[0u64] = block
+        assert craft_grid_result(sim, undo).amount == 0i64
+        undo.slots[0u64] = marrow.stack_handle_empty()
+        undo.slots[6u64].aux_val = 0u64
+        assert craft_grid_result(sim, undo).amount == 0i64
+
+        let oxide = named_part_material(cat, "iron#oxidized")
+        let dark = intern_part_meta_quality(cat, pi, iron, 2u8, oxide.variant)
+        grid.width = 3u8
+        grid.slots[8u64].aux_val = dark.to_u64()
+        assert craft_grid_result(sim, grid).amount == 0i64
+        grid.slots = Vec.filled<marrow.StackHandle>(9u64, grid.slots[8u64])
+        let coated = craft_grid_result(sim, grid)
+        assert coated.key.bits == block.key.bits && coated.aux_val != block.aux_val
+        assert loose_key(cat, coated.aux_val.to_u32(), false) == (full_hash("iron#oxidized"), 2u8)
+        undo.slots[6u64] = coated
+        let pieces = craft_grid_result(sim, undo)
+        assert pieces.amount == 9i64 && pieces.aux_val == dark.to_u64()
+    }
+}
+
+test "Material storage casts a composite block at nine ingot prices and verifies the original material on completion" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    provide { marrow.SimHost(sim) } {
+        let cat = TcCatalog.build()
+        let .Some(pi) = cat.part_by_hash.lookup(tc_hash("fake_ingot")) else { assert false; return }
+        let .Some(wood) = cat.material_index("wood") else { assert false; return }
+        let .Some(slimewood) = cat.material_index("slimewood") else { assert false; return }
+        let block = tc_hash("fake_storage_block")
+        let fluid = tc_hash("earth_slime")
+        let input = TcStack.new(block, intern_material_block(cat, wood, 1u8), 64u16, 1i32)
+        let swapped = TcStack.new(block, intern_material_block(cat, slimewood, 1u8), 64u16, 1i32)
+        let pos = BlockCoord.new(0i32, 8i32, 64i32, 8i32)
+        for units in [1i32, 2i32] {
+            set_part_cost(mut cat, pi, units)
+            let price = 2250i64 * units.to_i64()
+            let w = TcWorld.new()
+            let n = w.put(TcNode.new(pos, tc_hash("seared_basin"), .CastingBasin, 2u8, 0i64, false, false))
+            for invalid in [input.with_count(2i32), TcStack.new(block, 0u32, 64u16, 1i32)] {
+                w.nodes[n].items[0u64] = invalid
+                prepare_cast_input(mut w.nodes[n], cat)
+                assert world_fluid_fill(mut w, cat, pos, fluid, price, false) == 0i64
+            }
+            w.nodes[n].items[0u64] = input
+            prepare_cast_input(mut w.nodes[n], cat)
+            assert world_fluid_fill(mut w, cat, pos, fluid, 5000i64, true) == price
+            assert fill_from_source(mut w, cat, pos, fluid, 5000i64, false, 2u8) == price
+            let cool = if units == 1i32 { 154i32 } else { 218i32 }
+            assert w.nodes[n].cast.kind == 3u8 && w.nodes[n].cast.cool_total == cool
+            w.nodes[n].cast.cool_ticks = cool - 1i32
+            let retry = tick_smeltery_world(mut w, cat, TcConfig.defaults(), 10u64)
+            w.nodes[n].items[0u64] = swapped
+            complete_casts(mut w, cat, mut retry)
+            assert w.nodes[n].tank.amount_of(fluid) == price && w.nodes[n].items[1u64].is_empty()
+            w.nodes[n].items[0u64] = input
+            let finish = tick_smeltery_world(mut w, cat, TcConfig.defaults(), 11u64)
+            complete_casts(mut w, cat, mut finish)
+            let out = w.nodes[n].items[1u64]
+            assert out.item_hash == block && out.count == 1i32 && read_loose_id(cat, out.meta_id, false) == (slimewood, 2u8)
+            assert loose_key(cat, out.meta_id, false).0 == full_hash("slimewood#composite")
+            assert w.nodes[n].items[0u64].is_empty() && w.nodes[n].tank.total_mb() == 0i64
+        }
+    }
+}
+
+test "Material storage pours and remelts nine ingots at the configured material cost" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    provide { marrow.SimHost(sim) } {
+        let cat = TcCatalog.build()
+        let .Some(pi) = cat.part_by_hash.lookup(tc_hash("fake_ingot")) else { assert false; return }
+        let .Some(osmium) = cat.material_index("osmium") else { assert false; return }
+        let fluid = tc_hash("molten_osmium")
+        let pos = BlockCoord.new(0i32, 8i32, 64i32, 8i32)
+        for units in [1i32, 2i32] {
+            set_part_cost(mut cat, pi, units)
+            let price = units.to_i64() * 9i64 * MB_INGOT
+            let w = TcWorld.new()
+            let n = w.put(TcNode.new(pos, tc_hash("seared_basin"), .CastingBasin, 2u8, 0i64, false, false))
+            assert fill_from_source(mut w, cat, pos, fluid, price, false, 2u8) == price
+            assert w.nodes[n].cast.target_mb == price && w.nodes[n].cast.kind == 2u8
+            w.nodes[n].cast.cool_ticks = w.nodes[n].cast.cool_total - 1i32
+            let events = tick_smeltery_world(mut w, cat, TcConfig.defaults(), 10u64)
+            complete_casts(mut w, cat, mut events)
+            let block = w.nodes[n].items[1u64]
+            assert block.item_hash == tc_hash("fake_storage_block") && block.count == 1i32
+            assert read_loose_id(cat, block.meta_id, false) == (osmium, 2u8)
+            assert w.nodes[n].tank.total_mb() == 0i64
+            let m = w.put(TcNode.new(pos.step(1u8), tc_hash("seared_melter"), .Melter, 2u8, 2160i64, false, false))
+            w.nodes[m].items[0u64] = block
+            w.nodes[m].items[1u64] = TcStack.new(block.item_hash, 0u32, 64u16, 1i32)
+            assert prepare_melting_inputs(mut w, cat) == 1u64
+            let .Some(recipe) = melt_recipe(w.nodes[m], cat, 0u64) else { assert false; return }
+            assert recipe.fluid_hash == fluid && recipe.amount == price
+            let expected = if units == 1i32 { 197i32 } else { 278i32 }
+            assert recipe.time == expected
+            assert melt_recipe(w.nodes[m], cat, 1u64).is_none()
+        }
+    }
+}
+
+priv fn storage_place(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, mid: u32)
+    needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Save } {
+    let boxes: [f32; 0] = []
+    marrow.sim_register_block_state(sim, 790u32, "bconstruct:fake_storage_block", true, 0u32, 5.0f32, boxes)
+    marrow.WorldWrite.set_block(0i32, 8i32, 64i32, 8i32, 790u32)
+    let ev = marrow.event_context_empty()
+    ev.player_id = 1u32
+    ev.x = 8i32
+    ev.y = 64i32
+    ev.z = 8i32
+    ev.flags = HK_ITEM_META
+    ev.meta_id = mid
+    ev.block_state_id = 790u32
+    ev.item_hash = tc_hash("fake_storage_block")
+    ev.block_hash = ev.item_hash
+    marrow.sim_set_event_context(sim, ev)
+    on_block_place()
+}
+
+test "Material storage remains sealed on reload and a refused harvest can retry once" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        on_init()
+        on_world_load()
+        defer reset_live_state()
+        let cat = TcCatalog.build()
+        let .Some(iron) = cat.material_index("iron") else { assert false; return }
+        let pos = BlockCoord.new(0i32, 8i32, 64i32, 8i32)
+        storage_place(sim, intern_material_block(cat, iron, 2u8))
+        assert !marrow.sim_event_cancelled(sim)
+        on_world_save()
+        reset_live_state()
+        on_init()
+        on_world_load()
+        let .Some(first) = hk_claim() else { assert false; return }
+        let data = std.Box.view_of<TcLiveState>(first.value)
+        let .Some(ni) = data[0u64].world.find(pos) else { assert false; return }
+        let node = data[0u64].world.nodes[ni]
+        assert valid_sealed_item(node) && data[0u64].ports.is_empty()
+        assert !node_accepts_item(cat, node.kind, 0u64, node.block_hash)
+        assert node_comparator(node) == 0u8
+        let mid = node.items[0u64].meta_id
+        assert read_loose_id(cat, mid, false) == (iron, 2u8)
+        marrow.state_release<std.Box<TcLiveState>>(move first)
+
+        mine_event(sim, 790u32, marrow.EV_FLAG_CAN_HARVEST)
+        marrow.sim_set_faults(sim, marrow.SimFaultConfig.fail_after(marrow.SIM_FAULT_DROP_ITEM, 0u16, 1u16))
+        on_block_break()
+        assert marrow.sim_event_cancelled(sim) && marrow.sim_dropped_items_ex(sim).is_empty()
+        // SimHost retains the cancellation flag across event context writes.
+        marrow.sim_set_event_cancelled(sim, false)
+        mine_event(sim, 790u32, marrow.EV_FLAG_CAN_HARVEST)
+        on_block_break()
+        assert !marrow.sim_event_cancelled(sim) && marrow.sim_vanilla_drops_suppressed(sim)
+        let drops = marrow.sim_dropped_items_ex(sim)
+        assert drops.len() == 1u64 && drops[0u64].stack.key.bits == tc_hash("fake_storage_block")
+        assert drops[0u64].stack.amount == 1i64 && drops[0u64].stack.aux_val == mid.to_u64()
+        let .Some(last) = hk_claim() else { assert false; return }
+        assert std.Box.view_of<TcLiveState>(last.value)[0u64].world.find(pos).is_none()
+        marrow.state_release<std.Box<TcLiveState>>(move last)
+    }
+}
+
+test "Material storage keeps automation and stale chest clicks out of a sealed block" {
+    let raw = build_content_defs()
+    let hash = tc_hash("fake_storage_block")
+    let .Some(extra) = content.find_block_extras_by_hash(raw.view_of(), hash) else { assert false; return }
+    assert extra.push_reaction == content.PUSH_IMMOVEABLE
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        on_init()
+        on_world_load()
+        defer reset_live_state()
+        let .Some(lease) = hk_claim() else { assert false; return }
+        defer marrow.state_release<std.Box<TcLiveState>>(move lease)
+        let st = std.Box.view_of_mut<TcLiveState>(mut lease.value)
+        let .Some(iron) = st[0u64].cat.material_index("iron") else { assert false; return }
+        let mid = intern_material_block(st[0u64].cat, iron, 2u8)
+        let pos = BlockCoord.new(0i32, 8i32, 64i32, 8i32)
+        let table = pos.step(2u8)
+        let _ = st[0u64].world.put(TcNode.new(table, tc_hash("crafting_station"), .CraftingStation, 2u8, 0i64, false, false))
+        let _ = st[0u64].world.put(TcNode.new(pos, tc_hash("tinkers_chest"), .TinkersChest, 2u8, 0i64, false, false))
+        open_node_screen(mut st[0u64], 1u32, table)
+        let sid = st[0u64].screen.session_id
+        assert st[0u64].screen.has_side_chest && st[0u64].screen.side_chest_pos == pos
+        let block = TcNode.new(pos, hash, .MaterialBlock, 2u8, 0i64, false, false)
+        block.items[0u64] = TcStack.new(hash, mid, 64u16, 1i32)
+        let ni = st[0u64].world.put(move block)
+        assert side_chest_index(st[0u64].world, pos).is_none()
+        handle_c2s(mut st[0u64], 1u32, .Click { session_id: sid, zone: ZONE_SIDE_CHEST, slot: 0u16, action: CLICK_SHIFT, arg: 0u8 })
+        assert valid_sealed_item(st[0u64].world.nodes[ni])
+        let req = marrow.port_io_request_empty()
+        req.x = pos.x
+        req.y = pos.y
+        req.z = pos.z
+        req.amount = 1i64
+        req.domain = marrow.PORT_DOMAIN_ITEM
+        for face in [0u8, 1u8, 2u8, 3u8, 4u8, 5u8, mesh.FACE_NONE] {
+            req.query_face = face
+            for op in [marrow.PORT_IO_OP_QUERY, marrow.PORT_IO_OP_EXTRACT, marrow.PORT_IO_OP_INSERT] {
+                req.op = op
+                req.resource_hash = if op == marrow.PORT_IO_OP_QUERY { 0u64 } else { hash }
+                req.meta_id = if op == marrow.PORT_IO_OP_QUERY { 0u32 } else { mid }
+                marrow.sim_set_port_io_request(sim, .Some(req))
+                assert !dispatch_port_io(mut st[0u64], req)
+                let .Some(reply) = marrow.sim_take_port_io_reply(sim) else { assert false; return }
+                assert reply.amount_or_total == 0i64
+            }
+        }
+        assert valid_sealed_item(st[0u64].world.nodes[ni])
+    }
+}
+
+test "Material storage follows the explosion loot roll without spilling a second block" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        on_init()
+        on_world_load()
+        defer reset_live_state()
+        let cat = TcCatalog.build()
+        let .Some(iron) = cat.material_index("iron") else { assert false; return }
+        let mid = intern_material_block(cat, iron, 1u8)
+        storage_place(sim, mid)
+        let info = marrow.loot_context_info_empty()
+        info.table_hash = tc_hash("blocks/fake_storage_block")
+        info.block_hash = tc_hash("fake_storage_block")
+        info.flags = marrow.LOOT_FLAG_HAS_ORIGIN
+        info.origin_x = 8.5f64
+        info.origin_y = 64.5f64
+        info.origin_z = 8.5f64
+        marrow.sim_begin_loot_modify(sim, info, [])
+        on_loot_modify()
+        assert marrow.sim_finish_loot_modify(sim).is_empty()
+        let roll = marrow.LootStack { item_hash: info.block_hash, count: 1u32, meta_id: 0u32 }
+        marrow.sim_begin_loot_modify(sim, info, [roll])
+        on_loot_modify()
+        let drops = marrow.sim_finish_loot_modify(sim)
+        assert drops.len() == 1u64 && drops[0u64].count == 1u32 && drops[0u64].meta_id == mid
+        let ev = marrow.event_context_empty()
+        ev.x = 8i32
+        ev.y = 64i32
+        ev.z = 8i32
+        ev.flags = marrow.EV_FLAG_COMMITTED
+        marrow.sim_set_event_context(sim, ev)
+        on_block_break()
+        assert marrow.sim_dropped_items_ex(sim).is_empty()
+        let .Some(lease) = hk_claim() else { assert false; return }
+        assert std.Box.view_of<TcLiveState>(lease.value)[0u64].world.nodes.is_empty()
+        marrow.state_release<std.Box<TcLiveState>>(move lease)
+    }
+}

@@ -1,0 +1,192 @@
+namespace bloodyconstruct
+
+/// Extra material properties used only when the matching part is installed.
+/// Shaft and fletching yields are percentages for loose batches and charge capacity.
+@derive(Copy, Eq)
+pub struct RangedMaterial {
+    /// A loose arrow can carry a material's trait without its tool-head stats.
+    pub arrow_head_stats: bool
+    pub limb_damage: i32
+    pub shaft_yield: i32
+    pub shaft_bonus: i32
+    pub fletching_yield: i32
+    pub fletching_accuracy: i32
+}
+
+// These are the missing Reborn properties. The existing material rows own
+// draw, range and grip stats. Resolve defaults once before provider overrides.
+priv fn ranged_material(id: str) -> RangedMaterial {
+    let damage = match id {
+        "paper" => -200i32, "ardite" | "ichor" => 100i32, "silver" => 200i32,
+        "cobalt" | "lead" => 300i32, "manyullyn" => 400i32,
+        "copper" => 500i32, "bronze" => 600i32, "iron" | "pig_iron" => 700i32,
+        "alumite" => 800i32, "steel" => 900i32, _ => 0i32,
+    }
+    let (shaft, bonus) = match id {
+        "bone" => (90i32, 5i32), "blaze" => (80i32, 3i32),
+        "ice" => (95i32, 0i32),
+        _ => (100i32, 0i32),
+    }
+    let (yield_pct, accuracy) = if id == "leaves" { (150i32, 50i32) } else { (100i32, 100i32) }
+    RangedMaterial {
+        arrow_head_stats: id != "earthslime" && id != "skyslime" && id != "ichor",
+        limb_damage: damage, shaft_yield: shaft, shaft_bonus: bonus,
+        fletching_yield: yield_pct, fletching_accuracy: accuracy,
+    }
+}
+
+priv const AMMO_WEAR: i32 = 10i32
+
+@derive(Copy, Eq)
+priv struct AmmoCapacity {
+    durability: i32
+    shots: i32
+    head: u16
+}
+
+@derive(Copy)
+priv struct AmmoMaterials {
+    head: u16
+    roles: u32
+    shaft: i32
+    bonus: i32
+    feathers: i32
+}
+
+// A bolt's cast shaft occupies the extra material position only after the
+// station reads the core. Loose batch previews can run before that step.
+@budget(max_heap_allocs: 0)
+priv fn ammo_materials(cat: TcCatalog, ti: u64, td: ToolData, bolt: bool) -> AmmoMaterials {
+    let parts = AmmoMaterials { head: IDX_NONE_U16, roles: 0u32, shaft: 100i32, bonus: 0i32, feathers: 100i32 }
+    let i = 0u64
+    while i < td.mat_count.to_u64() && i < td.mats.len() {
+        let mat = td.mats[i].to_u64()
+        let role = if i < cat.tools[ti].part_count.to_u64() {
+            let part = cat.tools[ti].parts[i].to_u64()
+            if part < cat.parts.len() { cat.parts[part].stat_bit } else { 0u32 }
+        } else if bolt && i == 2u64 { 1024u32 } else { 0u32 }
+        if mat < cat.materials.len() {
+            if (cat.materials[mat].stat_mask & role) != 0u32 && td.qualities[i] <= 2u8 {
+                parts.roles |= role
+            }
+            if role == 1u32 || role == 512u32 {
+                parts.head = td.mats[i]
+            } else if role == 1024u32 {
+                parts.shaft = cat.materials[mat].ranged.shaft_yield
+                parts.bonus = cat.materials[mat].ranged.shaft_bonus
+            } else if role == 2048u32 {
+                parts.feathers = cat.materials[mat].ranged.fletching_yield
+            }
+        }
+        i += 1u64
+    }
+    parts
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ammo_batch(cat: TcCatalog, ti: u64, td: ToolData) -> i32 {
+    let bolt = cat.tools[ti].behavior == "bolt"
+    let amount = if cat.tools[ti].behavior == "throwing_axe" { 2i32 } else { 4i32 }
+    if bolt || cat.tools[ti].behavior == "arrow" {
+        let parts = ammo_materials(cat, ti, td, bolt)
+        amount = (amount * parts.feathers * parts.shaft + 5000i32) / 10000i32 + parts.bonus
+    }
+    // Craft-count traits apply once to the entire loose stack. Apply both
+    // factors before rounding so opposing traits preserve an odd count.
+    let economical = find_mod_or_none(cat.mod_by_hash, "economical")
+    let double = false
+    let halve = false
+    let cursor = trait_cursor()
+    while true {
+        let .Some(entry) = next_trait(cat, ti.to_u16(), td, mut cursor) else { break }
+        if entry.mod_idx == economical { double = true }
+        else if entry.mod_idx == cat.m_cheap { halve = true }
+    }
+    if double { amount *= 2i32 }
+    if halve { amount /= 2i32 }
+    std.num.clamp(amount, 1i32, cat.max_stack_of(cat.tools[ti].item_hash).to_i32())
+}
+
+// Batch conversions can copy the maker's design, never the XP, paid slots,
+// extra protection or modifier receipts attached to a physical projectile.
+priv fn plain_ammunition(td: ToolData) -> bool {
+    let plain = ToolData.from_mats(td.mats, td.mat_count)
+    plain.source_meta = td.source_meta
+    plain.qualities = td.qualities
+    plain.mark = td.mark
+    plain.dye_rgb = td.dye_rgb
+    plain.custom_name = td.custom_name.clone()
+    plain == td
+}
+
+// A replacement part pays for at most one assembly batch. Round the output
+// down, then charge the fewest whole inputs that can fund it. Rounding both
+// down would let two opposite swaps create ammunition.
+priv fn ammo_swap_counts(cat: TcCatalog, ti: u64, stack: TcStack, before: ToolData, after: ToolData) -> Option<(i32, i32)> {
+    let tool = cat.tools[ti]
+    if tool.behavior != "arrow" && tool.behavior != "shuriken" && tool.behavior != "throwing_axe" { return .None }
+    if stack.meta_id == 0u32 || before.source_meta != stack.meta_id || before.mat_count != tool.part_count
+        || stack.count > stack.max_stack.to_i32() || stack.count > cat.max_stack_of(stack.item_hash).to_i32() { return .None }
+    // Check the finished design so the replacement can also correct an
+    // old showcase head whose material no longer supports the part.
+    let p = 0u64
+    while p < tool.part_count.to_u64() {
+        if !accepts_installation(cat, ti, after.mats[p], tool.parts[p]) || after.qualities[p] > 2u8 { return .None }
+        p += 1u64
+    }
+    let old = ammo_batch(cat, ti, before)
+    let next = ammo_batch(cat, ti, after)
+    let out = std.num.min(stack.count, old) * next / old
+    if out < 1i32 || out > stack.max_stack.to_i32() { return .None }
+    let spent = (out * old + next - 1i32) / next
+    if spent != out && !plain_ammunition(before) { return .None }
+    .Some((spent, out))
+}
+
+// Item components can lower a catalog limit, including to one. Honor them
+// on the physical input and again after the new materials have been written.
+priv fn projectile_limit(cat: TcCatalog, item: u64, mid: u32) -> u16 needs { marrow.WorldRead } {
+    let limit = cat.max_stack_of(item)
+    if marrow.WorldRead.item_details_for(item, mid) is .Some(details) && details.max_stack < limit.to_u32() {
+        return details.max_stack.to_u16()
+    }
+    limit
+}
+
+priv fn retains_ammo_payload(cat: TcCatalog, stack: TcStack, ev: StationEval) -> bool needs { marrow.WorldRead } {
+    let mid = stack.meta_id
+    let limit = projectile_limit(cat, stack.item_hash, mid).to_i32()
+    if stack.count > limit || ev.out_count > limit || !empty_item_storage(mid) { return false }
+    let .Some(fluid) = checked_item_fluid(cat, mid) else { return false }
+    let .Some(tip) = tip_identity(mid) else { return false }
+    if ev.consume[0u64] != ev.out_count { return fluid.is_empty() && tip == 0u64 }
+    if !fluid.is_empty() {
+        let cap = payload_capacity(cat, ev.tool_idx, ev.tool_data, fluid.fluid_hash)
+        if fluid.amount > cap || (fluid.amount != cap && smashing_rank(cat, ev.tool_idx, ev.tool_data) > 0i64) { return false }
+    }
+    tip == 0u64 || tipped_level(cat, ev.tool_idx, ev.tool_data) > 0u8
+}
+
+// Use the physical projectile's tool index and retain full precision until
+// the last conversion. The bundle counts only complete shots.
+@budget(max_heap_allocs: 0)
+priv fn ammo_capacity(cat: TcCatalog, ti: u64, td: ToolData) -> Option<AmmoCapacity> {
+    if ti >= cat.tools.len() || td.mat_count != 3u8 || td.unreadable || tool_has_missing_ids(td) { return .None }
+    let bolt = cat.tools[ti].behavior == "bolt"
+    if !bolt && cat.tools[ti].behavior != "arrow" { return .None }
+    let parts = ammo_materials(cat, ti, td, bolt)
+    let head_role = if bolt { 1u32 } else { 512u32 }
+    if parts.roles != (head_role | 1024u32 | 2048u32) || parts.head == IDX_NONE_U16 { return .None }
+    if !bolt && !cat.materials[parts.head.to_u64()].ranged.arrow_head_stats { return .None }
+    let head = cat.materials[parts.head.to_u64()].hd_dur.to_i64()
+    if head <= 0i64 { return .None }
+
+    // Reborn rounds after each operation. The shaft bonus is in whole shots
+    // and the bolt penalty applies to the entire result before truncation.
+    let fletched = std.num.max(1i64, (head * parts.feathers.to_i64() + 50i64) / 100i64)
+    let points = (fletched * parts.shaft.to_i64() + 50i64) / 100i64 + parts.bonus.to_i64() * AMMO_WEAR.to_i64()
+    if bolt { points = points * 4i64 / 5i64 }
+    if points < AMMO_WEAR.to_i64() { return .None }
+    let durability = std.num.min(points, 1_000_000i64).to_i32()
+    .Some(AmmoCapacity { durability, shots: durability / AMMO_WEAR, head: parts.head })
+}

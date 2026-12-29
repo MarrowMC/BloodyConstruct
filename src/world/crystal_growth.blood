@@ -1,0 +1,114 @@
+namespace bloodyconstruct
+
+priv const GEODE_TYPES: [str; 4] = ["earth", "sky", "ichor", "ender"]
+priv const BUD_SIZES: [str; 3] = ["small", "medium", "large"]
+priv const CRYSTAL_CHIMES: [str; 4] = [
+    "bconstruct:block.earth_crystal.chime", "bconstruct:block.sky_crystal.chime",
+    "bconstruct:block.ichor_crystal.chime", "bconstruct:block.ender_crystal.chime",
+]
+
+@derive(Copy)
+pub enum CrystalNode {
+    Solid { family: u8 }
+    Source { family: u8 }
+    Bud { family: u8, size: u8 }
+    Cluster { family: u8 }
+    Metal { family: u8 }
+}
+
+priv fn crystal_path(family: u8, size: u8) -> str {
+    let kind = GEODE_TYPES[family.to_u64()]
+    if size == 3u8 { return "${kind}_slime_crystal_cluster" }
+    "${BUD_SIZES[size.to_u64()]}_${kind}_slime_crystal_bud"
+}
+
+priv fn crystal_index() -> Map<u64, CrystalNode> {
+    let nodes = Map.new<u64, CrystalNode>()
+    for family in [0u8, 1u8, 2u8, 3u8] {
+        nodes.insert(tc_hash("${GEODE_TYPES[family.to_u64()]}_slime_crystal_block"), CrystalNode.Solid { family })
+        nodes.insert(tc_hash("budding_${GEODE_TYPES[family.to_u64()]}_slime_crystal"), CrystalNode.Source { family })
+        for size in [0u8, 1u8, 2u8] {
+            nodes.insert(tc_hash(crystal_path(family, size)), CrystalNode.Bud { family, size })
+        }
+        nodes.insert(tc_hash(crystal_path(family, 3u8)), CrystalNode.Cluster { family })
+    }
+    for row in [("steel_cluster", 1u8), ("cobalt_cluster", 2u8), ("knightmetal_cluster", 3u8)] {
+        nodes.insert(tc_hash(row.0), CrystalNode.Metal { family: row.1 })
+    }
+    nodes
+}
+
+priv fn crystal_sound_set(id: str, node: CrystalNode) -> str {
+    match node {
+        .Source { family } => "bconstruct:${GEODE_TYPES[family.to_u64()]}_slime_crystal_block",
+        .Metal { family } => if family == 1u8 { "minecraft:metal" } else { "minecraft:netherite_block" },
+        _ => "bconstruct:${id}",
+    }
+}
+
+// Projectile hits play the raw hit event and the family chime. Regular
+// footsteps, placing and mining use the pitched block sound sets instead.
+priv fn chime_crystal(node: CrystalNode, p: BlockCoord, mut rng: u64) needs { marrow.WorldWrite } {
+    let (family, hit) = match node {
+        .Solid { family } => (family, "minecraft:block.amethyst_block.hit"),
+        .Source { family } => (family, "minecraft:block.amethyst_block.hit"),
+        .Bud { family, .. } => (family, "minecraft:block.amethyst_cluster.hit"),
+        .Cluster { family } => (family, "minecraft:block.amethyst_cluster.hit"),
+        .Metal { family } => (family, if family == 1u8 { "minecraft:block.metal.hit" } else { "minecraft:block.netherite_block.hit" }),
+    }
+    play_snd(p, hit, 1.0f32, 0.5f32 + 1.2f32 * rng_fraction(mut rng))
+    play_snd(p, CRYSTAL_CHIMES[family.to_u64()], 1.0f32, 0.5f32 + 1.2f32 * rng_fraction(mut rng))
+}
+
+priv fn register_crystal_shape(mut b: content.ContentPackBuilder, id: str) {
+    let h = if id.starts_with("small_") { 3i16 } else if id.starts_with("medium_") { 4i16 }
+        else if id.starts_with("large_") { 5i16 } else { 7i16 }
+    register_mounted_shape(mut b, id, h, false)
+}
+
+priv fn attached_crystal(path: str, direction: u8) -> Option<u32> needs { marrow.WorldRead } {
+    marrow.WorldRead.block_state_id("bconstruct:${path}[facing=${dir_name(direction)}]")
+}
+
+priv fn grow_crystal(cat: TcCatalog, family: u8, pid: u32, p: BlockCoord, direction: u8)
+    needs { marrow.WorldRead, marrow.WorldWrite } {
+    let target = p.step(direction)
+    let before = marrow.WorldRead.get_block(target.dim, target.x, target.y, target.z)
+    if before == marrow.BLOCK_UNLOADED { return }
+    let size = 0u8
+    if before != 0u32 {
+        // The existing bud registry has no waterlogged state. Only air
+        // and a younger bud from this geode family may be replaced.
+        let .Some(.Bud { family: owner, size: current }) = cat.crystal_nodes.lookup(state_block_hash(before)) else { return }
+        if family != owner { return }
+        size = current + 1u8
+    }
+    let .Some(after) = attached_crystal(crystal_path(family, size), direction) else { return }
+    let _ = grow_slime_block(pid, target, before, after)
+}
+
+priv fn crystal_event(cat: TcCatalog, ev: marrow.BlockHookEvent, p: BlockCoord, mut rng: u64) -> bool
+    needs { marrow.WorldRead, marrow.WorldWrite } {
+    let .Some(node) = cat.crystal_nodes.lookup(ev.block_hash) else { return false }
+    if ev.kind == marrow.BEV_PROJECTILE_HIT {
+        if ev.entity_id != 0u64 && ev.state != 0u32 && ev.state != marrow.BLOCK_UNLOADED
+            && marrow.WorldRead.get_block(p.dim, p.x, p.y, p.z) == ev.state {
+            chime_crystal(node, p, mut rng)
+        }
+        return true
+    }
+    if node is .Solid { .. } { return false }
+    let placing = ev.kind == marrow.BEV_PLACE_CHECK
+    let .Some(pid) = growth_event_actor(ev, p) else { return true }
+    if node is .Source { family } {
+        if ev.kind == marrow.BEV_RANDOM_TICK && rng_next(mut rng) % 5u64 == 0u64 {
+            grow_crystal(cat, family, pid, p, (rng_next(mut rng) % 6u64).to_u8())
+        }
+    } else if placing {
+        if mount_supported(p, ev.face) != .Some(true) { reject_plant(ev) }
+    } else if ev.kind == marrow.BEV_NEIGHBOR_CHANGED {
+        let face = state_facing_of(state_name_of(ev.state), 6u8)
+        if mount_supported(p, face) == .Some(false) { drop_unsupported_block(p, ev.state) }
+    }
+    true
+}

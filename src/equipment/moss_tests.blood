@@ -1,0 +1,173 @@
+namespace bloodyconstruct
+
+// The next SplitMix64 input wraps to zero, giving the first slot a hit
+// even under cover. The regular scheduler and payment checks still run.
+priv const MOSS_HIT_SEED: u64 = 0x61C8_8646_80B5_83EBu64
+
+test "Moss costs nine tagged stones per rank and accepts a pack replacement" {
+    let cat = TcCatalog.build()
+    let .Some(ti) = cat.tool_by_hash.lookup(tc_hash("pickaxe")) else { assert false; return }
+    let base = ToolData.default_for(cat, ti)
+    let rock = "minecraft:mossy_cobblestone"
+    let bricks = "minecraft:mossy_stone_bricks"
+    assert !pay_armor_rank(cat, ti, base, rock, 8i32).ok
+    let first = pay_armor_rank(cat, ti, base, rock, 10i32)
+    assert first.ok && first.consume[1u64] == 9i32 && first.tool_data.used_upg == 1i16
+    let second = pay_armor_rank(cat, ti, first.tool_data, bricks, 9i32)
+    assert second.ok && second.tool_data.used_upg == 2i16
+    let third = pay_armor_rank(cat, ti, second.tool_data, bricks, 9i32)
+    assert third.ok && tool_applied_level(third.tool_data, cat.m_moss) == 3u8
+    let earned = third.tool_data
+    assert tool_add_mod(mut earned, find_mod_or_none(cat.mod_by_hash, "writable"), 1u8)
+    let fourth = pay_armor_rank(cat, ti, earned, rock, 9i32)
+    assert fourth.ok && tool_applied_level(fourth.tool_data, cat.m_moss) == 4u8
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    marrow.sim_add_named_tag(sim, marrow.TAG_KIND_ITEM, "bconstruct:stone_mossy", [full_hash("garden:lichen")])
+    provide { marrow.SimHost(sim) } {
+        let .Ok(pack) = load_material_catalog() else { assert false; return }
+        let .Some(boots) = pack.tool_by_hash.lookup(tc_hash("plate_boots")) else { assert false; return }
+        let td = ToolData.default_for(pack, boots)
+        assert !pay_armor_rank(pack, boots, td, rock, 9i32).ok
+        let active = pay_armor_rank(pack, boots, td, "garden:lichen", 9i32)
+        assert active.ok && tool_applied_level(active.tool_data, pack.m_moss) == 1u8
+    }
+}
+
+test "Moss preserves the original sky, cover and ammunition rates" {
+    assert moss_thresholds(1u8, false) == (21u16, 69u16)
+    assert moss_thresholds(2u8, true) == (14u16, 46u16)
+    assert moss_thresholds(255u8, false) == (5355u16, MOSS_MISS)
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    provide { marrow.SimHost(sim) } {
+        let p = marrow.WorldRead.player_pos(1u32)
+        assert moss_grows(1u32, 1u8, false, 68u16)
+        assert !moss_grows(1u32, 1u8, false, 69u16)
+        marrow.WorldWrite.set_block(0i32, floor_f64_i32(p.x), floor_f64_i32(p.y) + 1i32, floor_f64_i32(p.z), 1u32)
+        assert !moss_grows(1u32, 1u8, false, 21u16)
+        assert moss_grows(1u32, 1u8, false, 20u16)
+        assert !moss_grows(1u32, 1u8, true, 7u16)
+        assert moss_grows(1u32, 1u8, true, 6u16)
+    }
+}
+
+test "Moss combines one paid Overburn pulse with idle repair and rejects a slot replacement" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    let world = marrow.world_info_empty()
+    world.game_time = 500i64
+    marrow.sim_set_world_info(sim, 0i32, world)
+    provide { marrow.SimHost(sim) } {
+        let state = TcLiveState.new_boxed()
+        let st = std.Box.view_of_mut<TcLiveState>(mut state)
+        st[0u64].save_blocked = false
+        track_player(mut st[0u64], 1u32)
+        let .Some(ti) = st[0u64].cat.tool_by_hash.lookup(tc_hash("pickaxe")) else { assert false; return }
+        let td = ToolData.default_for(st[0u64].cat, ti)
+        assert tool_add_mod(mut td, st[0u64].cat.m_moss, 1u8)
+        assert tool_add_mod(mut td, st[0u64].cat.m_overburn, 6u8)
+        assert tool_add_mod(mut td, st[0u64].cat.m_overslime, 1u8)
+        td.burn = CoatingFuel { expires: 600u64, rate: 10u16 }
+        td.damage = 10i32
+        td.mark = MakerMark.flat(55u64)
+        armor_trait_slot(st[0u64].cat, ti, td, 0u16)
+        let .Some(v) = marrow.WorldRead.player_vitals(1u32) else { assert false; return }
+        v.flags = marrow.PLAYER_FLAG_USING_ITEM
+        marrow.sim_set_player_vitals(sim, 1u32, .Some(v))
+        st[0u64].server_tick = 16u64
+        tick_inventory(mut st[0u64], 0u64)
+        assert st[0u64].players[0u64].moss_slots == 1u64
+        v.flags = marrow.PLAYER_FLAG_SWINGING
+        marrow.sim_set_player_vitals(sim, 1u32, .Some(v))
+        st[0u64].server_tick = 17u64
+        st[0u64].world.rng = MOSS_HIT_SEED
+        tick_passive_equipment(mut st[0u64])
+        assert st[0u64].pending_inv.is_empty()
+        v.flags = 0u32
+        marrow.sim_set_player_vitals(sim, 1u32, .Some(v))
+        st[0u64].server_tick = 20u64
+        st[0u64].world.rng = MOSS_HIT_SEED
+        tick_passive_equipment(mut st[0u64])
+        let mid = marrow.WorldRead.player_slot_get(1u32, 0u16).aux_val.to_u32()
+        let healed = read_tool_meta(st[0u64].cat, ti, mid)
+        assert healed.damage == 9i32 && healed.overslime == 1i32 && healed.burn == td.burn
+        assert healed.mark == td.mark && st[0u64].pending_inv.len() == 1u64
+        armor_trait_slot(st[0u64].cat, ti, td, 0u16)
+        st[0u64].server_tick = 26u64
+        st[0u64].world.rng = MOSS_HIT_SEED
+        tick_passive_equipment(mut st[0u64])
+        let same = marrow.WorldRead.player_slot_get(1u32, 0u16).aux_val.to_u32()
+        assert read_tool_meta(st[0u64].cat, ti, same).damage == 10i32
+    }
+}
+
+test "Moss repairs only worn armor while swinging and leaves disabled gear alone" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    provide { marrow.SimHost(sim) } {
+        let state = TcLiveState.new_boxed()
+        let st = std.Box.view_of_mut<TcLiveState>(mut state)
+        st[0u64].save_blocked = false
+        track_player(mut st[0u64], 1u32)
+        let .Some(ti) = st[0u64].cat.tool_by_hash.lookup(tc_hash("plate_boots")) else { assert false; return }
+        let td = ToolData.default_for(st[0u64].cat, ti)
+        assert tool_add_mod(mut td, st[0u64].cat.m_moss, 1u8)
+        td.damage = 1i32
+        armor_trait_slot(st[0u64].cat, ti, td, 1u16)
+        armor_trait_slot(st[0u64].cat, ti, td, 36u16)
+        let .Some(v) = marrow.WorldRead.player_vitals(1u32) else { assert false; return }
+        v.flags = marrow.PLAYER_FLAG_SWINGING
+        marrow.sim_set_player_vitals(sim, 1u32, .Some(v))
+        st[0u64].world.rng = MOSS_HIT_SEED
+        tick_inventory(mut st[0u64], 0u64)
+        let feet = marrow.WorldRead.player_slot_get(1u32, 36u16).aux_val.to_u32()
+        let bag = marrow.WorldRead.player_slot_get(1u32, 1u16).aux_val.to_u32()
+        assert read_tool_meta(st[0u64].cat, ti, feet).damage == 0i32
+        assert read_tool_meta(st[0u64].cat, ti, bag).damage == 1i32
+        assert st[0u64].players[0u64].moss_slots == 0u64
+        td.disabled_mask = 1u32
+        armor_trait_slot(st[0u64].cat, ti, td, 36u16)
+        st[0u64].server_tick = 20u64
+        st[0u64].world.rng = MOSS_HIT_SEED
+        tick_inventory(mut st[0u64], 0u64)
+        assert st[0u64].players[0u64].moss_slots == 0u64 && st[0u64].world.rng == MOSS_HIT_SEED
+    }
+}
+
+test "Moss restocks only nonempty dry bundles without touching partial credit or loose ammunition" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    provide { marrow.SimHost(sim) } {
+        let state = TcLiveState.new_boxed()
+        let st = std.Box.view_of_mut<TcLiveState>(mut state)
+        st[0u64].save_blocked = false
+        track_player(mut st[0u64], 1u32)
+        let item = tc_hash("arrow")
+        let .Some(ti) = st[0u64].cat.tool_by_hash.lookup(item) else { assert false; return }
+        let td = ToolData.default_for(st[0u64].cat, ti)
+        assert tool_add_mod(mut td, st[0u64].cat.m_moss, 1u8)
+        armor_trait_slot(st[0u64].cat, ti, td, 0u16)
+        let original = marrow.WorldRead.player_slot_get(1u32, 0u16)
+        td.ammo_credit = 5u8
+        td.ammo_repairs = 7u8
+        for slot in [1u16, 2u16] {
+            let mid = bind_bundle(st[0u64].cat, ti, td, slot.to_i32() - 1i32)
+            assert mid != 0u32 && marrow.WorldWrite.set_player_slot(1u32, slot,
+                stack_to_sh(TcStack.new(bundle_hash(item), mid, 1u16, 1i32)))
+        }
+        st[0u64].world.rng = MOSS_HIT_SEED
+        tick_inventory(mut st[0u64], 0u64)
+        assert marrow.WorldRead.player_slot_get(1u32, 0u16) == original
+        let empty = sh_to_stack(st[0u64].cat, marrow.WorldRead.player_slot_get(1u32, 1u16))
+        let supplied = sh_to_stack(st[0u64].cat, marrow.WorldRead.player_slot_get(1u32, 2u16))
+        let .Some(before) = load_bundle(st[0u64].cat, empty) else { assert false; return }
+        let .Some(after) = load_bundle(st[0u64].cat, supplied) else { assert false; return }
+        assert before.shots == 0i32 && after.shots == 2i32
+        assert after.td.ammo_credit == 5u8 && after.td.ammo_repairs == 7u8
+    }
+}

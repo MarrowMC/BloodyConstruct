@@ -1,0 +1,542 @@
+namespace bloodyconstruct
+
+// Item and fluid endpoints share each machine's storage. A casting surface
+// accepts an input in slot 0 and exposes only the cooled output in slot 1.
+// External fluid containers use the same routing as faucets and channels.
+
+/// One registered dynamic `PortBus` endpoint.
+@derive(Copy, Eq)
+pub struct TcPortEp {
+    /// Block position.
+    pub pos: BlockCoord
+    /// `PORT_DOMAIN_ITEM` or `PORT_DOMAIN_FLUID`.
+    pub domain: u64
+}
+
+priv fn pb_has(eps: Vec<TcPortEp>, pos: BlockCoord, domain: u64) -> bool {
+    let i: u64 = 0u64
+    while i < eps.len() {
+        if eps[i].pos == pos && eps[i].domain == domain { return true }
+        i += 1u64
+    }
+    false
+}
+
+priv fn pb_reg(mut eps: Vec<TcPortEp>, node: TcNode, domain: u64, filtered: bool) needs { marrow.WorldWrite } {
+    let pos = node.pos
+    if pb_has(eps, pos, domain) { return }
+    let access = if node.kind == .Channel { marrow.PORT_ACCESS_INSERT } else { marrow.PORT_ACCESS_BOTH }
+    let fl: u32 = marrow.PORT_FLAG_DYNAMIC | (if filtered { marrow.PORT_FLAG_FILTERED } else { 0u32 })
+    let cap: i64 = if domain == marrow.PORT_DOMAIN_FLUID { pb_mb_to_units(TC_I32_MAX) } else { TC_I32_MAX }
+    if marrow.WorldWrite.port_register(pos.dim, pos.x, pos.y, pos.z, mesh.FACE_NONE, domain, access, cap) {
+        let _ = marrow.WorldWrite.port_set_flags(pos.dim, pos.x, pos.y, pos.z, mesh.FACE_NONE, domain, fl)
+        eps.push(TcPortEp { pos, domain })
+    }
+}
+
+priv fn publish_workshop_ports(mut st: TcLiveState, ni: u64) needs { marrow.WorldWrite } {
+    portbus_publish(mut st.ports, st.world.nodes[ni])
+}
+
+/// Register the endpoints for the actual tank or station at this position.
+pub fn portbus_publish(mut eps: Vec<TcPortEp>, node: TcNode) needs { marrow.WorldWrite } {
+    let kind = node.kind
+    match kind {
+        .TinkersChest | .CraftingStation | .PartBuilder | .TinkerStation | .TinkersAnvil
+        | .ScorchedAnvil | .ModifierWorktable | .Chute => {
+            pb_reg(mut eps, node, marrow.PORT_DOMAIN_ITEM, false)
+        },
+        .PartChest | .CastChest | .Heater => {
+            pb_reg(mut eps, node, marrow.PORT_DOMAIN_ITEM, true)
+        },
+        .Melter | .CastingTable | .CastingBasin | .CastingTank | .ProxyTank => {
+            pb_reg(mut eps, node, marrow.PORT_DOMAIN_ITEM, kind == .ProxyTank || kind == .CastingTank)
+            pb_reg(mut eps, node, marrow.PORT_DOMAIN_FLUID, false)
+        },
+        .Channel => pb_reg(mut eps, node, marrow.PORT_DOMAIN_FLUID, true),
+        .Tank | .TinkerTank | .Alloyer | .Drain => {
+            if kind == .Tank && !node.items.is_empty() { pb_reg(mut eps, node, marrow.PORT_DOMAIN_ITEM, false) }
+            pb_reg(mut eps, node, marrow.PORT_DOMAIN_FLUID, false)
+        },
+        .Duct => {
+            pb_reg(mut eps, node, marrow.PORT_DOMAIN_ITEM, true)
+            pb_reg(mut eps, node, marrow.PORT_DOMAIN_FLUID, true)
+        },
+        _ => {},
+    }
+}
+
+/// Unregisters all `PortBus` endpoints at `pos`.
+pub fn portbus_unregister_pos(mut eps: Vec<TcPortEp>, pos: BlockCoord) needs { marrow.WorldWrite } {
+    let i: u64 = 0u64
+    while i < eps.len() {
+        if eps[i].pos == pos {
+            let dom: u64 = eps[i].domain
+            let _ = marrow.WorldWrite.port_unregister(pos.dim, pos.x, pos.y, pos.z, mesh.FACE_NONE, dom)
+            let last: u64 = eps.len() - 1u64
+            if i != last { eps[i] = eps[last] }
+            let _ = try { eps.pop()? } catch { NotFound { .. } => TcPortEp { pos, domain: dom } }
+        } else {
+            i += 1u64
+        }
+    }
+}
+
+/// Unregisters all tracked `PortBus` endpoints.
+pub fn portbus_unregister_all(mut eps: Vec<TcPortEp>) needs { marrow.WorldWrite } {
+    let i: u64 = 0u64
+    while i < eps.len() {
+        let ep: TcPortEp = eps[i]
+        let _ = marrow.WorldWrite.port_unregister(ep.pos.dim, ep.pos.x, ep.pos.y, ep.pos.z, mesh.FACE_NONE, ep.domain)
+        i += 1u64
+    }
+    eps.clear()
+}
+
+/// Registers `PortBus` endpoints for every node in `w`.
+pub fn portbus_register_all(mut eps: Vec<TcPortEp>, w: TcWorld) needs { marrow.WorldWrite } {
+    let i: u64 = 0u64
+    while i < w.nodes.len() {
+        portbus_publish(mut eps, w.nodes[i])
+        i += 1u64
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn pb_mb_to_units(mb: i64) -> i64 {
+    if mb <= 0i64 { return 0i64 }
+    let max_mb: i64 = std.i64.MAX / resource.FLUID_UNITS_PER_MB
+    if mb >= max_mb { std.i64.MAX } else { mb * resource.FLUID_UNITS_PER_MB }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn pb_units_to_mb(units: i64) -> i64 {
+    if units <= 0i64 { 0i64 } else { units / resource.FLUID_UNITS_PER_MB }
+}
+
+priv fn pb_page_cap(req_amt: i64) -> u64 {
+    if req_amt <= 0i64 { return marrow.PORT_IO_MAX_SLOTS }
+    if req_amt.to_u64() > marrow.PORT_IO_MAX_SLOTS { marrow.PORT_IO_MAX_SLOTS } else { req_amt.to_u64() }
+}
+
+priv fn pb_reply_empty(op: u8) needs { marrow.WorldWrite } {
+    if op == marrow.PORT_IO_OP_QUERY {
+        let _ = marrow.port_io_reply_slots(0u32, [])
+    } else {
+        let _ = marrow.port_io_reply_amount(0i64)
+    }
+}
+
+// A gauge and a PortBus query inspect the same contiguous range. A Duct
+// starts at the filtered fluid even when it is above the active layer.
+@budget(max_heap_allocs: 0)
+priv fn exposed_layers(n: TcNode, tank: MultiTank) -> (u64, u64) {
+    if n.kind != .Duct { return (0u64, tank.count.to_u64()) }
+    if fluid_layer(tank, n.filter_fluid) is .Some(i) { return (i, 1u64) }
+    (0u64, 0u64)
+}
+
+// A pipe or a player can arrive between a wall edit and the next survey.
+// Consume the existing change cursors here without starting a second survey.
+// The Duct owns its filter even when the rest of the assembly is gone.
+priv fn vessel_port_ready(mut w: TcWorld, ni: u64, domain: u64) -> bool needs { marrow.WorldRead } {
+    let kind = w.nodes[ni].kind
+    if kind == .Duct && domain == marrow.PORT_DOMAIN_ITEM { return true }
+    let owner = match kind {
+        .TinkerTank => ni,
+        .Drain | .Duct | .Chute => {
+            let .Some(index) = port_controller(w, ni) else { return false }
+            index
+        },
+        _ => return true,
+    }
+    if !w.nodes[owner].in_structure || w.nodes[owner].shape.dirty { return false }
+    watch_vessels(mut w)
+    !w.nodes[owner].shape.dirty && (owner == ni || live_workshop_block(w.nodes[owner]))
+}
+
+// Split the owner's world and catalog at the lease boundary.
+priv fn dispatch_port_io(mut st: TcLiveState, req: marrow.PortIoRequest) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    handle_port_io(req, mut st.world, st.cat)
+}
+
+/// Returns true only if the synchronous transfer changed the workshop.
+pub fn handle_port_io(req: marrow.PortIoRequest, mut w: TcWorld, cat: TcCatalog) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    let pos: BlockCoord = BlockCoord.new(req.dim, req.x, req.y, req.z)
+    if req.domain == marrow.PORT_DOMAIN_FLUID {
+        // MultiTank stores plain fluid. Never erase a component on ingress
+        // or satisfy an extraction for a different fluid identity.
+        if req.meta_id != 0u32 { pb_reply_empty(req.op); return false }
+        let .Some(ni) = w.find(pos) else { pb_reply_empty(req.op); return false }
+        if w.nodes[ni].kind == .Channel && !channel_accepts(w.nodes[ni], req.query_face) {
+            pb_reply_empty(req.op)
+            return false
+        }
+        if req.op == marrow.PORT_IO_OP_QUERY {
+            let .Some(ti) = tank_owner(w, ni) else { pb_reply_empty(req.op); return false }
+            let tk: MultiTank = w.nodes[ti].tank
+            // A Duct exposes the selected layer and the vacant segment only.
+            // All layers share the same remaining volume.
+            let (first, layers) = exposed_layers(w.nodes[ni], tk)
+            let free = std.num.max(0i64, tk.capacity - tk.total_mb())
+            let extra = if vessel_controller(w.nodes[ti].kind) { free > 0i64 && tk.count < tk.max_layers } else { layers == 0u64 }
+            let total = if extra { layers + 1u64 } else { layers }
+            let start: u64 = req.slot_start.to_u64()
+            let want: u64 = pb_page_cap(req.amount)
+            let page: Vec<marrow.PortSlotView> = Vec.new<marrow.PortSlotView>()
+            let i: u64 = start
+            while i < total && page.len() < want {
+                let fs = if i < layers { tk.layers[first + i] } else { FluidStack.empty() }
+                page.push(marrow.PortSlotView {
+                    resource_hash: fs.fluid_hash,
+                    amount: pb_mb_to_units(fs.amount),
+                    capacity: pb_mb_to_units(fs.amount + free),
+                    meta_id: 0u32,
+                    flags: 0u32,
+                })
+                i += 1u64
+            }
+            let _ = marrow.port_io_reply_slots(total.to_u32(), page.view_of())
+            return false
+        }
+        if req.op == marrow.PORT_IO_OP_INSERT {
+            let req_mb: i64 = pb_units_to_mb(req.amount)
+            if req_mb <= 0i64 { let _ = marrow.port_io_reply_amount(0i64); return false }
+            let got_mb: i64 = world_fluid_fill(mut w, cat, pos, req.resource_hash, req_mb, req.simulate)
+            if got_mb > 0i64 && !req.simulate {
+                if w.nodes[ni].kind == .Channel { w.nodes[ni].ch_fresh += got_mb }
+                else { process_tray(mut w, cat, ni) }
+            }
+            let _ = marrow.port_io_reply_amount(pb_mb_to_units(got_mb))
+            return got_mb > 0i64 && !req.simulate
+        }
+        if req.op == marrow.PORT_IO_OP_EXTRACT {
+            let req_mb: i64 = pb_units_to_mb(req.amount)
+            if req_mb <= 0i64 { let _ = marrow.port_io_reply_amount(0i64); return false }
+            let got: FluidStack = world_fluid_drain(mut w, pos, req.resource_hash, req_mb, req.simulate)
+            if got.amount > 0i64 && !req.simulate && w.find(pos) is .Some(ni) { process_tray(mut w, cat, ni) }
+            let _ = marrow.port_io_reply_amount(pb_mb_to_units(got.amount))
+            return got.amount > 0i64 && !req.simulate
+        }
+        pb_reply_empty(req.op)
+        return false
+    }
+
+    if req.domain != marrow.PORT_DOMAIN_ITEM {
+        pb_reply_empty(req.op)
+        return false
+    }
+
+    let .Some(raw_ni) = w.find(pos) else { pb_reply_empty(req.op); return false }
+    let ni: u64 = if w.nodes[raw_ni].kind == .Chute {
+        let .Some(mi) = port_controller(w, raw_ni) else { pb_reply_empty(req.op); return false }
+        mi
+    } else { raw_ni }
+    let kind: NodeKind = w.nodes[ni].kind
+    if w.nodes[ni].unloaded || sealed_slot(kind) { pb_reply_empty(req.op); return false }
+    let slen: u64 = w.nodes[ni].items.len()
+
+    if req.op == marrow.PORT_IO_OP_QUERY {
+        let start: u64 = req.slot_start.to_u64()
+        let want: u64 = pb_page_cap(req.amount)
+        let page: Vec<marrow.PortSlotView> = Vec.new<marrow.PortSlotView>()
+        let i: u64 = start
+        while i < slen && page.len() < want {
+            let .Some(s) = stored_item(cat, w.components, w.nodes[ni], i) else { pb_reply_empty(req.op); return false }
+            let lim: i64 = node_slot_limit(kind, if s.is_empty() { 64u16 } else { s.max_stack }).to_i64()
+            page.push(marrow.PortSlotView {
+                resource_hash: if s.is_empty() { 0u64 } else { s.item_hash },
+                amount: if s.is_empty() { 0i64 } else { s.count.to_i64() },
+                capacity: lim,
+                meta_id: if s.is_empty() { 0u32 } else { s.meta_id },
+                flags: 0u32,
+            })
+            i += 1u64
+        }
+        let _ = marrow.port_io_reply_slots(slen.to_u32(), page.view_of())
+        return false
+    }
+
+    if req.op == marrow.PORT_IO_OP_INSERT {
+        if req.resource_hash == 0u64 || req.amount <= 0i64 || req.meta_id == META_INVALID {
+            let _ = marrow.port_io_reply_amount(0i64); return false
+        }
+        let ms: u16 = cat.max_stack_of(req.resource_hash)
+        let mid = req.meta_id
+        // Reserve space before taking the item. A rejected or simulated
+        // transfer discards the quote without populating the cache.
+        let .Some(raw) = validate_component(w, mid) else { pb_reply_empty(req.op); return false }
+        let item = TcStack.new(req.resource_hash, mid, ms, 1i32)
+        if kind == .ProxyTank {
+            if (req.slot_start != 0u32 && req.slot_start != marrow.PORT_IO_SLOT_ANY) || !w.nodes[ni].items[0u64].is_empty() {
+                pb_reply_empty(req.op)
+                return false
+            }
+            let .Some(tank) = proxy_contents(cat, item) else { pb_reply_empty(req.op); return false }
+            if !req.simulate {
+                remember_component(mut w, mid, move raw)
+                mount_proxy(mut w.nodes[ni], item, tank)
+                w.revision += 1u64
+            }
+            let _ = marrow.port_io_reply_amount(1i64)
+            return !req.simulate
+        }
+        if casting_surface(kind) && (!idle_surface(w.nodes[ni]) || !w.nodes[ni].items[1u64].is_empty()) {
+            pb_reply_empty(req.op)
+            return false
+        }
+        let lim = insertion_limit(cat, w.nodes[ni], item)
+        if lim == 0i32 { pb_reply_empty(req.op); return false }
+        let rem: i64 = req.amount
+        let s0: u64 = if req.slot_start == marrow.PORT_IO_SLOT_ANY { 0u64 } else { req.slot_start.to_u64() }
+        let s1: u64 = if req.slot_start == marrow.PORT_IO_SLOT_ANY { slen } else { std.num.min(slen, s0 + 1u64) }
+        // Merges cost no sparse rows. Quote once for the entire batch,
+        // including its patch, before filling empty positions.
+        let rows = insertion_rows(w, ni, raw.len())
+        let pass: u8 = if lim == 1i32 { 1u8 } else { 0u8 }
+        while pass < 2u8 && rem > 0i64 {
+            let i: u64 = s0
+            while i < s1 && rem > 0i64 {
+                if pass == 1u8 && rows == 0u64 { break }
+                i = next_chamber_slot(w.nodes[ni], i, pass == 0u8)
+                if i >= s1 { break }
+                if node_accepts_item(cat, kind, i, req.resource_hash)
+                    && (kind != .Furnace || w.nodes[ni].melt_prog[i] != COOKED) {
+                    let cur: TcStack = w.nodes[ni].items[i]
+                    if pass == 0u8 && !cur.is_empty() && cur.item_hash == req.resource_hash && cur.meta_id == mid && cur.count < lim {
+                        let room: i64 = (lim - cur.count).to_i64()
+                        let take: i64 = if rem < room { rem } else { room }
+                        if !req.simulate {
+                            w.nodes[ni].items[i] = cur.with_count(cur.count + take.to_i32())
+                            batch_changed(mut w.nodes[ni], i, cur)
+                        }
+                        rem -= take
+                    } else if pass == 1u8 && cur.is_empty() {
+                        rows -= 1u64
+                        let take: i64 = if rem < lim.to_i64() { rem } else { lim.to_i64() }
+                        if !req.simulate {
+                            w.nodes[ni].items[i] = TcStack.new(req.resource_hash, mid, ms, take.to_i32())
+                            batch_changed(mut w.nodes[ni], i, cur)
+                        }
+                        rem -= take
+                    }
+                }
+                i += 1u64
+            }
+            pass += 1u8
+        }
+        let acc: i64 = req.amount - rem
+        if acc > 0i64 && !req.simulate {
+            remember_component(mut w, mid, move raw)
+            if kind == .CastingTank { process_tray(mut w, cat, ni) }
+            else { prepare_port_input(mut w.nodes[ni], cat) }
+            w.nodes[ni].state_dirty = true
+            w.revision += 1u64
+        }
+        let _ = marrow.port_io_reply_amount(acc)
+        return acc > 0i64 && !req.simulate
+    }
+
+    if req.op == marrow.PORT_IO_OP_EXTRACT {
+        if req.amount <= 0i64 { let _ = marrow.port_io_reply_amount(0i64); return false }
+        let rem: i64 = req.amount
+        let s0: u64 = if req.slot_start == marrow.PORT_IO_SLOT_ANY { 0u64 } else { req.slot_start.to_u64() }
+        let s1: u64 = if req.slot_start == marrow.PORT_IO_SLOT_ANY { slen } else { std.num.min(slen, s0 + 1u64) }
+        let i: u64 = s0
+        while i < s1 && rem > 0i64 {
+            // A pulse may leave the reusable mold in the output.
+            let allow = match kind {
+                .CastingTable | .CastingBasin => i == 1u64 && idle_surface(w.nodes[ni]),
+                .CastingTank => i == 1u64,
+                .Furnace => w.nodes[ni].melt_prog[i] == COOKED,
+                _ => true,
+            }
+            if allow {
+                let before = w.nodes[ni].items[i]
+                if before.is_empty() || (req.resource_hash != 0u64 && req.resource_hash != before.item_hash) {
+                    i += 1u64
+                    continue
+                }
+                let .Some(cur) = stored_item(cat, w.components, w.nodes[ni], i) else { break }
+                if req.resource_hash == 0u64 || cur.meta_id == req.meta_id {
+                    let take: i64 = if rem < cur.count.to_i64() { rem } else { cur.count.to_i64() }
+                    if !req.simulate {
+                        if kind == .ProxyTank { clear_proxy(mut w.nodes[ni]) }
+                        else {
+                            w.nodes[ni].items[i] = before.with_count(before.count - take.to_i32())
+                            batch_changed(mut w.nodes[ni], i, before)
+                        }
+                    }
+                    rem -= take
+                }
+            }
+            i += 1u64
+        }
+        let got: i64 = req.amount - rem
+        if got > 0i64 && !req.simulate {
+            if kind == .Duct || casting_surface(kind) { prepare_port_input(mut w.nodes[ni], cat) }
+            w.nodes[ni].state_dirty = true
+            w.revision += 1u64
+        }
+        let _ = marrow.port_io_reply_amount(got)
+        return got > 0i64 && !req.simulate
+    }
+
+    pb_reply_empty(req.op)
+    false
+}
+
+/// Converts internal millibuckets to canonical `PortBus` fluid units
+/// (`resource.FLUID_UNITS_PER_MB = 81`) when writing to an external neighbor.
+/// Uses the endpoint resolved by the host, including a sided refusal.
+priv fn insert_port_fluid(pos: BlockCoord, side: u8, fluid: u64, amount_mb: i64) -> i64
+    needs { marrow.WorldRead, marrow.WorldWrite } {
+    if amount_mb <= 0i64 { return 0i64 }
+    let port = marrow.WorldRead.port_query_neighbor(pos.dim, pos.x, pos.y, pos.z, side, marrow.PORT_DOMAIN_FLUID)
+    if !port.present || (port.flags & marrow.PORT_FLAG_LOCKED) != 0u32 || (port.access & marrow.PORT_ACCESS_INSERT) == 0u8 { return 0i64 }
+    let dst = pos.step(side)
+    let want_u = pb_mb_to_units(amount_mb)
+    let can_u = marrow.WorldWrite.port_insert(dst.dim, dst.x, dst.y, dst.z, port.face, marrow.PORT_DOMAIN_FLUID, fluid, 0u32, want_u, true)
+    let can_mb = std.num.min(amount_mb, pb_units_to_mb(can_u))
+    if can_mb <= 0i64 { return 0i64 }
+    let put_u = marrow.WorldWrite.port_insert(dst.dim, dst.x, dst.y, dst.z, port.face, marrow.PORT_DOMAIN_FLUID, fluid, 0u32, pb_mb_to_units(can_mb), false)
+    std.num.clamp(pb_units_to_mb(put_u), 0i64, can_mb)
+}
+
+priv fn pour_to_port(mut w: TcWorld, pos: BlockCoord, src: BlockCoord) -> u64 needs { marrow.WorldRead, marrow.WorldWrite } {
+    let fluid = world_fluid_drain(mut w, src, 0u64, FAUCET_MB_PER_TICK, true)
+    if fluid.is_empty() { return 0u64 }
+    // A shrunken tank cannot always take a refund. Debit only what was accepted.
+    let put = insert_port_fluid(pos, 0u8, fluid.fluid_hash, fluid.amount)
+    if put <= 0i64 { return 0u64 }
+    let paid = world_fluid_drain(mut w, src, fluid.fluid_hash, put, false)
+    paid.fluid_hash
+}
+
+priv fn route_channel_ports(mut w: TcWorld, cat: TcCatalog, ni: u64) needs { marrow.WorldRead, marrow.WorldWrite } {
+    if w.nodes[ni].tank.bottom().amount <= w.nodes[ni].ch_fresh { return }
+    let flow = channel_flow(w.nodes[ni])
+    if flow.outputs == 0u8 && flow.next != 0u8 { return }
+    let pos = w.nodes[ni].pos
+    // The local index retains machines when their chunks leave simulation.
+    // Keep a blocked side's share in the channel, just like a full receiver.
+    if !mining_loaded(pos) { flow.remaining = 0i64 }
+    else if flow.outputs != 0u8 {
+        for face in [2u8, 3u8, 4u8, 5u8] {
+            let bit = 1u8 << face
+            if (flow.outputs & bit) == 0u8 { continue }
+            let dst = pos.step(face)
+            if ((pos.x >> 4i32) != (dst.x >> 4i32) || (pos.z >> 4i32) != (dst.z >> 4i32)) && !mining_loaded(dst) {
+                flow.outputs &= ~bit
+            }
+        }
+    }
+    while true {
+        let .Some((side, amount)) = route_channel(mut w, cat, ni, mut flow, true) else { break }
+        let paid = insert_port_fluid(w.nodes[ni].pos, side, flow.fluid, amount)
+        if paid > 0i64 {
+            settle_channel(mut w.nodes[ni], mut flow, side, paid)
+            w.revision += 1u64
+        }
+    }
+    // The host has already visited all five outlets, including local ones.
+    // The following machine pass clears this hold without a second transfer.
+    w.nodes[ni].ch_fresh = w.nodes[ni].tank.bottom().amount
+}
+
+priv fn pull_fluid(
+    mut w: TcWorld, cat: TcCatalog, src: BlockCoord, dst: BlockCoord,
+    face: u8, fluid: u64, amount_u: i64,
+) -> u64 needs { marrow.WorldWrite } {
+    if fluid == 0u64 { return 0u64 }
+    let offer_mb = std.num.min(pb_units_to_mb(amount_u), FAUCET_MB_PER_TICK)
+    if offer_mb <= 0i64 { return 0u64 }
+    // The destination is local and cannot change between its admission
+    // check and the matching write. A short extraction credits only whole mB
+    // and refunds any sub-mB remainder so no droplets are voided.
+    let room_mb = world_fluid_fill(mut w, cat, dst, fluid, offer_mb, true)
+    if room_mb <= 0i64 { return 0u64 }
+    let got_u = marrow.WorldWrite.port_extract(src.dim, src.x, src.y, src.z, face, marrow.PORT_DOMAIN_FLUID, fluid, 0u32, pb_mb_to_units(room_mb), false)
+    let got_mb = std.num.min(room_mb, pb_units_to_mb(got_u))
+    let delivered_mb = if got_mb > 0i64 { world_fluid_fill(mut w, cat, dst, fluid, got_mb, false) } else { 0i64 }
+    let used_u = pb_mb_to_units(delivered_mb)
+    if got_u > used_u {
+        let _ = marrow.WorldWrite.port_insert(src.dim, src.x, src.y, src.z, face, marrow.PORT_DOMAIN_FLUID, fluid, 0u32, got_u - used_u, false)
+    }
+    if delivered_mb <= 0i64 { return 0u64 }
+    if w.find(dst) is .Some(i) && w.nodes[i].kind == .Channel { w.nodes[i].ch_fresh += delivered_mb }
+    fluid
+}
+
+priv fn pour_from_port(
+    mut w: TcWorld, cat: TcCatalog, pos: BlockCoord, back: u8, src: BlockCoord, dst: BlockCoord, local: bool,
+) -> u64 needs { marrow.WorldRead, marrow.WorldWrite } {
+    let port = marrow.WorldRead.port_query_neighbor(pos.dim, pos.x, pos.y, pos.z, back, marrow.PORT_DOMAIN_FLUID)
+    if !port.present || (port.flags & marrow.PORT_FLAG_LOCKED) != 0u32 || (port.access & marrow.PORT_ACCESS_EXTRACT) == 0u8 { return 0u64 }
+    if !local {
+        // Only the host can settle both sides. Static transfers commit
+        // atomically. Dynamic relays may need a refund to a read-only port.
+        if (port.flags & marrow.PORT_FLAG_DYNAMIC) != 0u32 || port.meta_id != 0u32 || port.amount <= 0i64 { return 0u64 }
+        let to = marrow.WorldRead.port_query_neighbor(pos.dim, pos.x, pos.y, pos.z, 0u8, marrow.PORT_DOMAIN_FLUID)
+        if !to.present || (to.flags & marrow.PORT_FLAG_DYNAMIC) != 0u32 { return 0u64 }
+        let moved = marrow.WorldWrite.port_transfer(
+            src.dim, src.x, src.y, src.z, port.face, dst.dim, dst.x, dst.y, dst.z, to.face,
+            marrow.PORT_DOMAIN_FLUID, port.resource_hash, 0u32, pb_mb_to_units(FAUCET_MB_PER_TICK),
+        )
+        if moved > 0i64 { return port.resource_hash }
+        return 0u64
+    }
+    if (port.flags & marrow.PORT_FLAG_DYNAMIC) == 0u32 {
+        if port.meta_id != 0u32 { return 0u64 }
+        return pull_fluid(mut w, cat, src, dst, port.face, port.resource_hash, port.amount)
+    }
+    // A dynamic port publishes the actual available fluid in its slots.
+    // Read one bounded page. The endpoint controls extraction ordering.
+    let slots: [marrow.PortSlotView; 64] = [marrow.port_slot_view_empty(); 64]
+    let count = marrow.WorldRead.port_slots_query(src.dim, src.x, src.y, src.z, port.face, marrow.PORT_DOMAIN_FLUID, 0u32, mut slots)
+    let i = 0u64
+    while i < count.to_u64() && i < slots.len() {
+        let entry = slots[i]
+        if entry.amount >= resource.FLUID_UNITS_PER_MB && entry.resource_hash != 0u64 && entry.meta_id == 0u32 && (entry.flags & marrow.PORT_FLAG_LOCKED) == 0u32 {
+            let moved = pull_fluid(mut w, cat, src, dst, port.face, entry.resource_hash, entry.amount)
+            if moved != 0u64 { return moved }
+        }
+        i += 1u64
+    }
+    0u64
+}
+
+/// Run the host-dependent part of each tick before local faucets and heat.
+/// A channel may mix local and external outputs in the same split.
+pub fn tick_faucets_portbus(mut w: TcWorld, cat: TcCatalog) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let i = 0u64
+    while i < w.nodes.len() {
+        if w.nodes[i].unloaded { i += 1u64; continue }
+        if w.nodes[i].kind == .Channel && w.nodes[i].tank.count > 0u8 {
+            route_channel_ports(mut w, cat, i)
+        } else if w.nodes[i].kind == .Faucet && faucet_running(w.nodes[i]) && w.nodes[i].faucet_wait == 0u8 {
+            let pos = w.nodes[i].pos
+            let back = dir_opposite(w.nodes[i].facing)
+            let src = pos.step(back)
+            let dst = pos.step(0u8)
+            let source_local = w.find(src).is_some()
+            let dest_local = w.find(dst).is_some()
+            let packet = w.nodes[i].tank.bottom()
+            if !packet.is_empty() {
+                if !dest_local {
+                    let amount = std.num.min(packet.amount, FAUCET_MB_PER_TICK)
+                    let paid = insert_port_fluid(pos, 0u8, packet.fluid_hash, amount)
+                    settle_pour(mut w, i, packet.fluid_hash, paid)
+                }
+            } else if !source_local || !dest_local {
+                let moved = if source_local {
+                    pour_to_port(mut w, pos, src)
+                } else {
+                    pour_from_port(mut w, cat, pos, back, src, dst, dest_local)
+                }
+                faucet_result(mut w, i, moved)
+            }
+        }
+        i += 1u64
+    }
+}

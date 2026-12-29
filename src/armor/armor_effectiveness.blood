@@ -1,0 +1,124 @@
+namespace bloodyconstruct
+
+// The attacker and the surroundings are common to the whole set. Record
+// each qualifying piece's two stats until the shield cost is known.
+@derive(Copy)
+priv struct ArmorEffectiveness {
+    unarmed: Option<bool>
+    stone: Option<bool>
+    recent: Option<bool>
+    infernal: Option<bool>
+    arid: Option<f32>
+    prideful: u8
+    /// Armor, toughness and the total effectiveness bonus in tenths.
+    pieces: [(i32, i32, f64); 4]
+}
+
+@budget(max_heap_allocs: 0)
+priv fn plain_effectiveness() -> ArmorEffectiveness {
+    ArmorEffectiveness {
+        unarmed: .None, stone: .None, recent: .None, infernal: .None, arid: .None,
+        prideful: 0u8, pieces: [(0i32, 0i32, 0.0f64); 4],
+    }
+}
+
+priv fn empty_attacking_hand(st: TcLiveState, source: Option<marrow.CombatDamageExtra>, pid: u32) -> bool needs { marrow.WorldRead } {
+    let .Some(extra) = source else { return false }
+    let direct = extra.direct_entity
+    if direct.bits == 0u64 { return false }
+    let .Some(entity) = marrow.WorldRead.entity_get(direct) else { return false }
+    if entity.dim != marrow.WorldRead.player_dim(pid) || (entity.flags & (marrow.ENTITY_FLAG_LIVING | marrow.ENTITY_FLAG_PLAYER)) == 0u32
+        || (entity.flags & (marrow.ENTITY_FLAG_DEAD | marrow.ENTITY_FLAG_SPECTATOR)) != 0u32 { return false }
+    if (entity.flags & marrow.ENTITY_FLAG_PLAYER) != 0u32 {
+        let .Some(attacker) = marrow.entity_player_id(direct) else { return false }
+        let slot = marrow.WorldRead.player_selected_slot(attacker.to_u64())
+        if slot > 8u32 { return false }
+        let raw = marrow.WorldRead.player_slot_get(attacker, slot.to_u16())
+        return marrow.stack_handle_is_empty(raw) && current_hand(st, attacker, slot.to_u16(), sh_to_stack(st.cat, raw))
+    }
+    marrow.stack_handle_is_empty(marrow.WorldRead.entity_item(direct, marrow.ENTITY_HAND_MAIN))
+}
+
+priv fn beside_stone(cat: TcCatalog, pid: u32) -> bool needs { marrow.WorldRead } {
+    let pos = marrow.WorldRead.player_pos(pid)
+    if !marrow.entity_nav_pos_valid(pos) { return false }
+    let center = BlockCoord.new(marrow.WorldRead.player_dim(pid), floor_f64_i32(pos.x), floor_f64_i32(pos.y), floor_f64_i32(pos.z))
+    // Check the floor first. The wearer's own cell also qualifies.
+    for face in [0u8, 6u8, 1u8, 2u8, 3u8, 4u8, 5u8] {
+        let p = center.step(face)
+        let sid = marrow.WorldRead.get_block(p.dim, p.x, p.y, p.z)
+        if sid != 0u32 && sid != marrow.BLOCK_UNLOADED && cat.petravidity_blocks.contains(state_block_hash(sid)) { return true }
+    }
+    false
+}
+
+priv fn recently_hurt(st: TcLiveState, pid: u32) -> bool {
+    let .Some(i) = online_index(st, pid) else { return false }
+    let until = st.players[i].hurt_until
+    until != 0u64 && st.server_tick <= until
+}
+
+priv fn rate_piece(st: TcLiveState, pid: u32, ti: u16, td: ToolData, slot: u16, source: Option<marrow.CombatDamageExtra>,
+    attacker: u64, ranks: [u8], mut ratings: ArmorEffectiveness) needs { marrow.WorldRead } {
+    let units = 0.0f64
+    if ranks[0u64] > 0u8 {
+        let unarmed = ratings.unarmed ?? empty_attacking_hand(st, source, pid)
+        ratings.unarmed = .Some(unarmed)
+        if unarmed { units = 2.0f64 * std.num.min(3u8, ranks[0u64]).to_f64() }
+    }
+    if ranks[1u64] > 0u8 {
+        let stone = ratings.stone ?? beside_stone(st.cat, pid)
+        ratings.stone = .Some(stone)
+        if stone { units += 2.0f64 }
+    }
+    if ranks[2u64] > 0u8 && source.is_some() {
+        let recent = ratings.recent ?? recently_hurt(st, pid)
+        ratings.recent = .Some(recent)
+        if recent {
+            units += 1.0f64
+            ratings.prideful |= 1u8 << (slot - 36u16).to_u8()
+        }
+    }
+    if ranks[3u64] > 0u8 {
+        let applies = ratings.infernal ?? infernal_protects(st.cat, attacker)
+        ratings.infernal = .Some(applies)
+        if applies { units += 2.0f64 }
+    }
+    if ranks[4u64] > 0u8 {
+        let dry = ratings.arid ?? wearer_aridity(st.cat, pid, true)
+        ratings.arid = .Some(dry)
+        units += dry.to_f64()
+    }
+    if units == 0.0f64 { return }
+    let stats = compute_tool_stats(st.cat, ti, td)
+    ratings.pieces[(slot - 36u16).to_u64()] = (stats.armor_x100, stats.tough_x100, units)
+}
+
+// Armory caps each piece independently. Express its absorption in armor
+// points (25 per full hit) and carry only the change into native combat.
+@budget(max_heap_allocs: 0)
+priv fn plate_points(damage: f64, defense: f64, toughness: f64, cap: f64) -> f64 {
+    let loss = damage / (8.0f64 + toughness)
+    std.num.min(cap, std.num.max(defense * 0.2f64, defense - loss))
+}
+
+@budget(max_heap_allocs: 0)
+priv fn additional_armor(ratings: ArmorEffectiveness, damage: f32) -> f64 {
+    if ratings.unarmed != .Some(true) && ratings.stone != .Some(true) && ratings.prideful == 0u8
+        && ratings.infernal != .Some(true) && ratings.arid.is_none() { return 0.0f64 }
+    let caps = [3.0f64, 6.0f64, 8.0f64, 3.0f64]
+    let bonus = 0.0f64
+    let i = 0u64
+    while i < caps.len() {
+        let (armor, tough, units) = ratings.pieces[i]
+        if units != 0.0f64 && armor > 0i32 {
+            let a = armor.to_f64() * 0.01f64
+            let t = std.num.max(0i32, tough).to_f64() * 0.01f64
+            let factor = 1.0f64 + units * 0.1f64
+            bonus += plate_points(damage.to_f64(), a * factor, t * factor, caps[i])
+                - plate_points(damage.to_f64(), a, t, caps[i])
+        }
+        i += 1u64
+    }
+    bonus
+}

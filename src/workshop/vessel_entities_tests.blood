@@ -1,0 +1,218 @@
+namespace bloodyconstruct
+
+// This slice has a wall at x=6 inside the controller's bounding box.
+priv fn chamber_fixture(mut st: TcLiveState, kind: NodeKind, slots: u32) -> u64 {
+    let ctrl = BlockCoord.new(0i32, 4i32, 64i32, 5i32)
+    let block = if kind == .Foundry { tc_hash("foundry_controller") } else { tc_hash("smeltery_controller") }
+    let n = TcNode.new(ctrl, block, kind, 2u8, 4000i64, kind == .Foundry, false)
+    n.in_structure = true
+    n.mb_min = BlockCoord.new(0i32, 5i32, 64i32, 5i32)
+    n.mb_max = BlockCoord.new(0i32, 7i32, 64i32, 5i32)
+    let rows = [0u16; 14]
+    rows[0u64] = 5u16
+    n.shape.levels.push(VesselLevel { rows, area: 2u16, depth: 1u16, rect_start: 0u32, rect_end: 0u32 })
+    n.shape.volume = 2u32
+    n.shape.dirty = false
+    let _ = resize_melting_slots(mut n, slots)
+    st.save_blocked = false
+    st.world.put(move n)
+}
+
+priv fn chamber_entity(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, name: str, x: f64) -> ai.EntityId {
+    marrow.sim_add_entity(sim, name, 0i32, marrow.Vec3d { x, y: 64.0, z: 5.5 }, 0.125f32, 0.25f32, 20.0f32)
+}
+
+test "Vessel intake splits a cold drop over free slots and preserves its component on reload" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let drop = chamber_entity(sim, "minecraft:item", 5.5)
+    provide { marrow.SimHost(sim) } {
+        let state = TcLiveState.new_boxed()
+        let live = std.Box.view_of_mut<TcLiveState>(mut state)
+        let ni = chamber_fixture(mut live[0u64], .Smeltery, 3u32)
+        let cat = TcCatalog.build()
+        let .Some(mi) = cat.material_index("ichor") else { assert false; return }
+        let h = tc_hash("repair_kit")
+        let .Some(pi) = cat.part_by_hash.lookup(h) else { assert false; return }
+        let mid = intern_part_meta(cat, pi, mi)
+        assert mid != 0u32 && mid != META_INVALID
+        let stack = TcStack.new(h, mid, 64u16, 3i32)
+        marrow.sim_set_entity_item(sim, drop, 0u8, stack_to_sh(stack))
+        let other = TcStack.new(full_hash("minecraft:iron_ingot"), 0u32, 64u16, 1i32)
+        live[0u64].world.nodes[ni].items[1u64] = other
+        live[0u64].world.nodes[ni].melt_prog[0u64] = 75i32
+        live[0u64].world.nodes[ni].melt_need[0u64] = 80i32
+        assert tick_vessel_entities(mut live[0u64])
+        assert live[0u64].world.nodes[ni].items[0u64].same_kind(stack)
+        assert live[0u64].world.nodes[ni].items[0u64].count == 1i32
+        assert live[0u64].world.nodes[ni].items[1u64] == other
+        assert live[0u64].world.nodes[ni].items[2u64] == live[0u64].world.nodes[ni].items[0u64]
+        assert live[0u64].world.nodes[ni].melt_prog[0u64] == 0i32
+        assert live[0u64].world.nodes[ni].melt_need[0u64] == 0i32
+        assert live[0u64].world.components.patches.contains(mid)
+        let rem = marrow.WorldRead.entity_item(drop, 0u8)
+        assert rem.amount == 1i64 && rem.aux_val == mid.to_u64()
+        assert !tick_vessel_entities(mut live[0u64])
+        live[0u64].world.nodes[ni].items[1u64] = TcStack.empty()
+        assert tick_vessel_entities(mut live[0u64])
+        assert marrow.stack_handle_is_empty(marrow.WorldRead.entity_item(drop, 0u8))
+        assert !tick_vessel_entities(mut live[0u64])
+        let .Some(metas) = export_inventory(live[0u64]) else { assert false; return }
+        assert metas.len() == 1u64
+        let blob = encode_world_save(live[0u64].world, metas)
+        let .Some(saved) = decode_world_save(blob.view_of()) else { assert false; return }
+        assert restore_inventory(cat, mut saved)
+        assert prepare_melting_inputs(mut saved.world, cat) == 3u64
+        let .Part { material, .. } = saved.world.nodes[ni].melt_inputs[1u64] else { assert false; return }
+        assert material == mi
+    }
+}
+
+test "Vessel intake respects foundry boundaries and refuses unsafe transfers" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let drop = chamber_entity(sim, "minecraft:item", 7.5)
+    let wall = chamber_entity(sim, "minecraft:item", 6.5)
+    let mob = chamber_entity(sim, "minecraft:zombie", 5.5)
+    let item = stack_to_sh(TcStack.new(full_hash("minecraft:gold_ingot"), 0u32, 64u16, 2i32))
+    marrow.sim_set_entity_item(sim, wall, 0u8, item)
+    marrow.sim_set_entity_item(sim, mob, 0u8, item)
+    marrow.sim_set_entity_item(sim, drop, 0u8, item)
+    provide { marrow.SimHost(sim) } {
+        let state = TcLiveState.new_boxed()
+        let live = std.Box.view_of_mut<TcLiveState>(mut state)
+        let ni = chamber_fixture(mut live[0u64], .Foundry, 4u32)
+        live[0u64].save_blocked = true
+        assert !tick_vessel_entities(mut live[0u64])
+        live[0u64].save_blocked = false
+        live[0u64].world.nodes[ni].in_structure = false
+        assert !tick_vessel_entities(mut live[0u64])
+        live[0u64].world.nodes[ni].in_structure = true
+        assert marrow.WorldRead.entity_item(drop, 0u8).amount == 2i64
+        let bad = item
+        bad.aux_val = META_INVALID.to_u64()
+        marrow.sim_set_entity_item(sim, drop, 0u8, bad)
+        assert !tick_vessel_entities(mut live[0u64])
+        assert marrow.WorldRead.entity_item(drop, 0u8).amount == 2i64
+        marrow.sim_set_entity_item(sim, drop, 0u8, item)
+        assert tick_vessel_entities(mut live[0u64])
+        assert marrow.stack_handle_is_empty(marrow.WorldRead.entity_item(drop, 0u8))
+        assert marrow.WorldRead.entity_item(wall, 0u8).amount == 2i64
+        assert marrow.WorldRead.entity_item(mob, 0u8).amount == 2i64
+        assert live[0u64].world.nodes[ni].items[2u64].is_empty()
+    }
+}
+
+priv fn chamber_fuel(mut st: TcLiveState, ni: u64, amount: i64) -> u64 {
+    let pos = BlockCoord.new(0i32, 5i32, 64i32, 4i32)
+    let foundry = st.world.nodes[ni].kind == .Foundry
+    let hash = if foundry { tc_hash("scorched_fuel_tank") } else { tc_hash("seared_fuel_tank") }
+    let n = TcNode.new(pos, hash, .Tank, 2u8, 4000i64, foundry, true)
+    let _ = n.tank.fill(full_hash("minecraft:lava"), amount, false)
+    st.world.nodes[ni].fuel_tanks.push(pos)
+    st.world.put(move n)
+}
+
+test "Living melting charges one cold tank for the whole chamber and uses native damage" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let blaze = chamber_entity(sim, "minecraft:blaze", 5.25)
+    let zombie = chamber_entity(sim, "minecraft:zombie", 7.5)
+    marrow.sim_set_entity_flags(sim, blaze, marrow.ENTITY_FLAG_LIVING)
+    marrow.sim_set_entity_flags(sim, zombie, marrow.ENTITY_FLAG_LIVING)
+    provide { marrow.SimHost(sim) } {
+        let state = TcLiveState.new_boxed()
+        let live = std.Box.view_of_mut<TcLiveState>(mut state)
+        let ni = chamber_fixture(mut live[0u64], .Smeltery, 2u32)
+        let fi = chamber_fuel(mut live[0u64], ni, 49i64)
+        let _ = live[0u64].cat.fire_immune_types.insert(full_hash("minecraft:blaze"))
+        assert !tick_vessel_entities(mut live[0u64])
+        let _ = live[0u64].world.nodes[fi].tank.fill(full_hash("minecraft:lava"), 51i64, false)
+        assert tick_vessel_entities(mut live[0u64])
+        assert live[0u64].world.nodes[fi].tank.total_mb() == 50i64
+        assert live[0u64].world.nodes[ni].fuel_ticks == 100i32
+        assert live[0u64].world.nodes[ni].tank.amount_of(tc_hash("blazing_blood")) == 20i64
+        assert live[0u64].world.nodes[ni].tank.amount_of(tc_hash("molten_iron")) == 10i64
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut host: marrow.SimState| {
+            assert host.automation.damage_ex_calls.len() == 2u64
+            let i = 0u64
+            while i < 2u64 {
+                let hit = host.automation.damage_ex_calls[i]
+                assert hit.attacker == ai.ENTITY_NULL && hit.flags == 0u32
+                if hit.target == blaze {
+                    assert hit.damage_type == tc_hash("smeltery_magic") && hit.amount == 2.0f32
+                } else {
+                    assert hit.target == zombie
+                    assert hit.damage_type == tc_hash("smeltery_heat") && hit.amount == 4.0f32
+                }
+                assert !host.ei.fire_ticks.contains(hit.target.bits)
+                i += 1u64
+            }
+        })
+        live[0u64].world.nodes[ni].shape.fuel_cost = 3i32
+        let _ = hk_tick_world(mut live[0u64], 11u64)
+        assert live[0u64].world.nodes[ni].fuel_ticks == 97i32
+        let _ = hk_tick_world(mut live[0u64], 12u64)
+        assert live[0u64].world.nodes[ni].fuel_ticks == 97i32
+    }
+}
+
+test "Living melting rejects protected and nonliving targets before buying heat" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let blaze = chamber_entity(sim, "minecraft:blaze", 5.25)
+    let dead = chamber_entity(sim, "minecraft:zombie", 7.25)
+    let watch = chamber_entity(sim, "minecraft:player", 7.5)
+    let _ = chamber_entity(sim, "minecraft:arrow", 5.25)
+    marrow.sim_set_entity_flags(sim, blaze, marrow.ENTITY_FLAG_LIVING)
+    marrow.sim_set_entity_flags(sim, dead, marrow.ENTITY_FLAG_LIVING | marrow.ENTITY_FLAG_DEAD)
+    marrow.sim_set_entity_flags(sim, watch, marrow.ENTITY_FLAG_PLAYER | marrow.ENTITY_FLAG_SPECTATOR)
+    let immunity = marrow.entity_effect_empty()
+    immunity.effect_hash = full_hash("minecraft:fire_resistance")
+    immunity.duration_ticks = -1i32
+    marrow.sim_set_entity_effects(sim, blaze, [immunity])
+    provide { marrow.SimHost(sim) } {
+        let state = TcLiveState.new_boxed()
+        let live = std.Box.view_of_mut<TcLiveState>(mut state)
+        let ni = chamber_fixture(mut live[0u64], .Foundry, 1u32)
+        let fi = chamber_fuel(mut live[0u64], ni, 50i64)
+        let _ = live[0u64].cat.fire_immune_types.insert(full_hash("minecraft:blaze"))
+        assert !tick_vessel_entities(mut live[0u64])
+        assert live[0u64].world.nodes[fi].tank.total_mb() == 50i64
+        assert live[0u64].world.nodes[ni].fuel_ticks == 0i32
+        marrow.sim_set_entity_effects(sim, blaze, [])
+        live[0u64].world.nodes[ni].tank.capacity = 7i64
+        assert tick_vessel_entities(mut live[0u64])
+        assert live[0u64].world.nodes[ni].tank.amount_of(tc_hash("blazing_blood")) == 7i64
+        assert live[0u64].world.nodes[fi].tank.total_mb() == 0i64
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut host: marrow.SimState| {
+            assert host.automation.damage_ex_calls.len() == 1u64
+        })
+    }
+}
+
+test "Living melting resolves pack families and blacklist before the soul fallback" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let custom = full_hash("example:cinder")
+    marrow.sim_add_named_tag(sim, marrow.TAG_KIND_ENTITY_TYPE, "forge:blazes", [custom])
+    marrow.sim_add_named_tag(sim, marrow.TAG_KIND_ENTITY_TYPE, "bconstruct:melting/blacklist", [full_hash("minecraft:iron_golem")])
+    provide { marrow.SimHost(sim) } {
+        let .Ok(cat) = load_material_catalog() else { assert false; return }
+        let .Some(fire) = living_product(cat, custom) else { assert false; return }
+        assert fire.fluid_hash == tc_hash("blazing_blood") && fire.amount == 20i64
+        let .Some(other) = living_product(cat, full_hash("minecraft:blaze")) else { assert false; return }
+        assert other.fluid_hash == tc_hash("liquid_soul") && other.amount == 50i64
+        assert living_product(cat, full_hash("minecraft:iron_golem")).is_none()
+        let .Some(cow) = living_product(cat, full_hash("minecraft:cow")) else { assert false; return }
+        assert cow.fluid_hash == tc_hash("meat_soup") && cow.amount == 50i64
+        let .Some(villager) = living_product(cat, full_hash("minecraft:wandering_trader")) else { assert false; return }
+        assert villager.fluid_hash == tc_hash("molten_emerald") && villager.damage == 5i32
+        let .Some(swimmer) = living_product(cat, full_hash("minecraft:drowned")) else { assert false; return }
+        assert swimmer.fluid_hash == tc_hash("molten_copper") && swimmer.damage == 4i32
+        let .Some(phantom) = living_product(cat, full_hash("minecraft:phantom")) else { assert false; return }
+        assert phantom.damage == 4i32 && cat.brew_by_fluid.lookup(phantom.fluid_hash) == .Some(full_hash("minecraft:slow_falling"))
+        let .Some(bone) = living_product(cat, full_hash("minecraft:skeleton")) else { assert false; return }
+        assert bone.fluid_hash == tc_hash("milk") && bone.amount == 100i64
+    }
+}

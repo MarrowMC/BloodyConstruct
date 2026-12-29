@@ -1,0 +1,119 @@
+namespace bloodyconstruct
+
+// Slime.setSize derives health from the square of the size. Nonempty spawn
+// data is loaded after sizing and skips finalizeSpawn. Eggs follow the other
+// path, so they need the same health correction at finalization.
+priv const KING_SLIME_NBT: str = "{Size:7,PersistenceRequired:1b,attributes:[{id:\"minecraft:max_health\",base:100.0d},{id:\"minecraft:jump_strength\",base:0.77d},{id:\"minecraft:fall_damage_multiplier\",base:0.0d}],Health:100.0f}"
+priv const TINY_SKYSLIME_NBT: str = "{Size:0,Health:1.0f,attributes:[{id:\"minecraft:jump_strength\",base:0.5d},{id:\"minecraft:bounciness\",base:0.9d},{id:\"minecraft:fall_damage_multiplier\",base:0.0d}]}"
+
+priv fn king_slime_spawn(ev: marrow.EntitySpawnEvent) needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite } {
+    if ev.entity_type_hash == tc_hash("king_slime") {
+        let id = marrow.spawn_event_entity_id(ev)
+        if ai.EntityId.is_null(id) { return }
+        let hp = full_hash("minecraft:max_health")
+        let base = marrow.WorldRead.entity_attr_base_value(id, hp) ?? 64.0f64
+        if base < 100.0f64 && marrow.WorldWrite.entity_attr_modifier_set(id, hp, "bconstruct:king_slime", 100.0f64 - base, marrow.ATTR_OP_ADD_VALUE, true) {
+            let _ = marrow.WorldWrite.entity_heal(id, 100.0f32)
+        }
+        return
+    }
+    if ev.reason != marrow.SPAWN_REASON_NATURAL || ev.entity_type_hash != tc_hash("sky_slime") { return }
+    let .Some(lease) = hk_claim() else { return }
+    defer marrow.state_release<std.Box<TcLiveState>>(move lease)
+    let sl = std.Box.view_of_mut<TcLiveState>(mut lease.value)
+    let chance = sl[0u64].cfg.king_slime_chance
+    if chance <= 0i32 || rng_next(mut sl[0u64].world.rng) % chance.to_u64() != 0u64 { return }
+    let x = floor_f64_i32(ev.x)
+    let y = floor_f64_i32(ev.y)
+    let z = floor_f64_i32(ev.z)
+    if !slime_surface(sl[0u64].cat, SPAWN_SKY, marrow.WorldRead.get_block(ev.dim, x, y - 1i32, z)) { return }
+    let pos = marrow.Vec3d { x: x.to_f64() + 0.5f64, y: y.to_f64(), z: z.to_f64() + 0.5f64 }
+    if !king_slime_room(ev.dim, pos, x, y, z) { return }
+    let _ = marrow.WorldWrite.spawn_entity_nbt(ev.dim, pos, tc_hash("king_slime"), KING_SLIME_NBT)
+}
+
+/// An eightfold 0.52 block slime fits in a five-block cube when centered.
+/// Reject unloaded cells and crowded areas with a truncated entity list.
+priv fn king_slime_room(dim: i32, pos: marrow.Vec3d, x: i32, y: i32, z: i32) -> bool needs { marrow.WorldRead } {
+    let cells = [0u32; 125]
+    if marrow.WorldRead.get_blocks(dim, x - 2i32, y, z - 2i32, 5u32, 5u32, 5u32, mut cells) != 125u32 { return false }
+    for sid in cells { if sid != 0u32 { return false } }
+    let low = marrow.Vec3d { x: pos.x - 32.0f64, y: pos.y - 32.0f64, z: pos.z - 32.0f64 }
+    let high = marrow.Vec3d { x: pos.x + 32.0f64, y: pos.y + 32.0f64, z: pos.z + 32.0f64 }
+    let ids = [ai.ENTITY_NULL; 64]
+    let n = marrow.WorldRead.entity_query_box(dim, low, high, mut ids).to_u64()
+    if n >= ids.len() { return false }
+    let i = 0u64
+    while i < n {
+        if marrow.entity_type(ids[i]) == .Some(tc_hash("king_slime")) { return false }
+        i += 1u64
+    }
+    true
+}
+
+/// The native split is disabled for kings only. Size is zero-based in NBT.
+/// A radial release prevents all 15 to 20 slimes colliding in one cell.
+priv fn king_slime_death(ev: marrow.LivingDeathEvent, mut rng: u64) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let count = 15u64 + rng_next(mut rng) % 6u64
+    let stride = 6.283185307179586f64 / count.to_f64()
+    let i = 0u64
+    while i < count {
+        let angle = stride * i.to_f64()
+        let dx = std.f64.cos(angle)
+        let dz = std.f64.sin(angle)
+        let pos = marrow.Vec3d { x: ev.pos.x + 1.7f64 * dx, y: ev.pos.y + 0.5f64, z: ev.pos.z + 1.7f64 * dz }
+        let child = marrow.WorldWrite.spawn_entity_nbt(ev.dim, pos, tc_hash("sky_slime"), TINY_SKYSLIME_NBT)
+        if !ai.EntityId.is_null(child) {
+            let _ = marrow.WorldWrite.entity_set_velocity(child, dx.to_f32() * 0.4f32, 0.15f32, dz.to_f32() * 0.4f32)
+        }
+        i += 1u64
+    }
+    if marrow.entity_player_id(ev.attacker_id).is_none() { return }
+    if marrow.WorldRead.game_rule_bool(ev.dim, full_hash("minecraft:mob_drops")) != .Some(true) { return }
+    // Vanilla already pays the slime's size. Respect changes to that reward.
+    let xp = marrow.WorldRead.entity_xp_reward(ev.entity_id, true)
+    if xp >= 0i32 && xp < 500i32 {
+        let _ = marrow.WorldWrite.spawn_xp_orb(ev.dim, ev.pos, 500i32 - xp)
+    }
+}
+
+/// Reservoir sampling gives each compatible design one equal chance without
+/// assembling every candidate. A pack may gate designs or remove tool roles.
+priv fn royal_design(cat: TcCatalog, mat: u16, mut rng: u64) -> Option<u16> {
+    let chosen: Option<u16> = .None
+    let seen = 0u64
+    let i = 0u64
+    while i < cat.tools.len() {
+        let ti = i
+        i += 1u64
+        if cat.is_tool_disabled(ti.to_u16()) { continue }
+        let n = cat.tools[ti].part_count.to_u64()
+        if n == 0u64 || n > 5u64 || (cat.tools[ti].flags & (2u32 | 4u32 | 8u32 | 32u32 | 64u32)) != 0u32 { continue }
+        if cat.tools[ti].access != DesignAccess.open() { continue }
+        let p = 0u64
+        while p < n && cat.accepts_part(mat, cat.tools[ti].parts[p]) { p += 1u64 }
+        if p != n { continue }
+        seen += 1u64
+        if rng_next(mut rng) % seen == 0u64 { chosen = .Some(ti.to_u16()) }
+    }
+    chosen
+}
+
+priv fn add_king_slime_loot(cat: TcCatalog, king: ai.EntityId) needs { marrow.WorldWrite } {
+    let .Some(mat) = cat.material_index("knightslime") else { return }
+    let rng = king.bits
+    let .Some(ti) = royal_design(cat, mat, mut rng) else { return }
+    let item = cat.tools[ti.to_u64()].item_hash
+    let n = cat.tools[ti.to_u64()].part_count
+    let td = ToolData.from_mats([IDX_NONE_U16; 5], n)
+    let p = 0u64
+    while p < n.to_u64() {
+        td.mats[p] = mat
+        td.qualities[p] = 2u8
+        p += 1u64
+    }
+    let name = "King Slime's ${cat.tools[ti.to_u64()].name}"
+    if name.len() <= MAX_TOOL_NAME_BYTES { td.custom_name = name }
+    let meta = intern_tool_meta(cat, ti, td)
+    if meta != 0u32 && meta != META_INVALID { let _ = marrow.loot_add(item, 1u32, meta) }
+}

@@ -1,0 +1,402 @@
+namespace bloodyconstruct
+
+priv fn entity_death_roll(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, info: marrow.LootContextInfo,
+    actors: Option<marrow.LootActors>, drops: [marrow.LootStack])
+    -> Vec<marrow.LootStack> needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Data } {
+    marrow.sim_begin_loot_modify(sim, info, drops)
+    marrow.sim_set_loot_actors(sim, actors)
+    on_loot_modify()
+    marrow.sim_finish_loot_modify(sim)
+}
+
+test "Ghast drops add exactly one tear even on an empty roll and preserve a pack opt-out" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let mob = marrow.sim_add_entity(sim, "minecraft:ghast", -1i32, marrow.Vec3d { x: 0.0, y: 64.0, z: 0.0 }, 4.0f32, 4.0f32, 10.0f32)
+    let details = marrow.entity_details_empty()
+    details.flags = marrow.ED_FLAG_LIVING
+    details.health = 0.0f32
+    marrow.sim_set_entity_details(sim, mob, .Some(details))
+    let actors = marrow.LootActors { this_entity: mob, attacker_entity: ai.ENTITY_NULL }
+    let info = marrow.loot_context_info_empty()
+    info.dim = -1i32
+    info.flags = marrow.LOOT_FLAG_HAS_ENTITY
+    info.entity_type_hash = full_hash("minecraft:ghast")
+    info.table_hash = full_hash("minecraft:entities/ghast")
+    let tear = marrow.LootStack { item_hash: full_hash("minecraft:ghast_tear"), count: 3u32, meta_id: 0u32 }
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        defer reset_live_state()
+        on_init()
+        let cfg = load_tc_config()
+        assert cfg.ghast_drops == .Bonus
+        assert ore_count(entity_death_roll(sim, info, .Some(actors), []), tear.item_hash) == 1u32
+        assert ore_count(entity_death_roll(sim, info, .Some(actors), [tear]), tear.item_hash) == 4u32
+        assert entity_death_roll(sim, info, .None, []).is_empty()
+        let other = info
+        other.entity_type_hash = full_hash("minecraft:happy_ghast")
+        assert entity_death_roll(sim, other, .Some(actors), []).is_empty()
+        other = info
+        other.table_hash = full_hash("example:entities/ghast")
+        assert entity_death_roll(sim, other, .Some(actors), []).is_empty()
+        details.health = 1.0f32
+        marrow.sim_set_entity_details(sim, mob, .Some(details))
+        assert entity_death_roll(sim, info, .Some(actors), []).is_empty()
+        details.health = 0.0f32
+        marrow.sim_set_entity_details(sim, mob, .Some(details))
+        cfg.ghast_drops = .Vanilla
+        save_tc_config(cfg)
+        on_init()
+        assert load_tc_config().ghast_drops == .Vanilla
+        let same = entity_death_roll(sim, info, .Some(actors), [tear])
+        assert same.len() == 1u64 && same[0u64] == tear
+        marrow.Save.cfg_set("bloodyconstruct.ghast_drops", "unknown")
+        assert load_tc_config().ghast_drops == .Bonus
+    }
+}
+
+test "Ghast drops convert only vanilla tears to equal gold ingots before independent rewards" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let mob = marrow.sim_add_entity(sim, "minecraft:ghast", -1i32, marrow.Vec3d { x: 0.0, y: 64.0, z: 0.0 }, 4.0f32, 4.0f32, 10.0f32)
+    let details = marrow.entity_details_empty()
+    details.flags = marrow.ED_FLAG_LIVING
+    details.health = 0.0f32
+    marrow.sim_set_entity_details(sim, mob, .Some(details))
+    let actors = marrow.LootActors { this_entity: mob, attacker_entity: marrow.player_entity(1u32) }
+    let info = marrow.loot_context_info_empty()
+    info.dim = -1i32
+    info.flags = marrow.LOOT_FLAG_HAS_ENTITY | marrow.LOOT_FLAG_KILLER_IS_PLAYER
+    info.entity_type_hash = full_hash("minecraft:ghast")
+    info.table_hash = full_hash("minecraft:entities/ghast")
+    let tear = marrow.LootStack { item_hash: full_hash("minecraft:ghast_tear"), count: 3u32, meta_id: 0u32 }
+    let extra = marrow.LootStack { item_hash: tear.item_hash, count: 1u32, meta_id: 0u32 }
+    let powder = marrow.LootStack { item_hash: full_hash("minecraft:gunpowder"), count: 2u32, meta_id: 19u32 }
+    let gold = full_hash("minecraft:gold_ingot")
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        defer reset_live_state()
+        let cfg = TcConfig.defaults()
+        cfg.ghast_drops = .Gold
+        save_tc_config(cfg)
+        on_init()
+        assert load_tc_config().ghast_drops == .Gold
+        assert entity_death_roll(sim, info, .Some(actors), []).is_empty()
+        let capped = entity_death_roll(sim, info, .Some(actors), [tear; 256])
+        assert capped.len() == 256u64 && ore_count(capped, gold) == 0u32
+        let named = extra
+        named.meta_id = 78u32
+        let mixed = entity_death_roll(sim, info, .Some(actors), [tear, named])
+        assert mixed.len() == 2u64 && mixed[0u64] == tear && mixed[1u64] == named
+        marrow.sim_set_named_loot_table(sim, tc_hash("gameplay/heart_canisters"), [named])
+        let drops = entity_death_roll(sim, info, .Some(actors), [tear, powder, extra])
+        assert drops.len() == 4u64 && drops[1u64] == powder && drops[3u64] == named
+        assert drops[0u64].item_hash == gold && drops[0u64].count == 3u32
+        assert drops[2u64].item_hash == gold && drops[2u64].count == 1u32
+    }
+}
+
+test "Wither bones share one player-kill bonus, honor the master switch and never spawn outside the loot roll" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let pos = marrow.Vec3d { x: 7.5, y: 64.0, z: 7.5 }
+    let victim = marrow.sim_add_entity(sim, "minecraft:wither_skeleton", -1i32, pos, 0.7f32, 2.4f32, 20.0f32)
+    let details = marrow.entity_details_empty()
+    details.flags = marrow.ED_FLAG_LIVING
+    details.health = 0.0f32
+    marrow.sim_set_entity_details(sim, victim, .Some(details))
+    let info = marrow.loot_context_info_empty()
+    info.dim = -1i32
+    info.flags = marrow.LOOT_FLAG_HAS_ENTITY
+    info.entity_type_hash = full_hash("minecraft:wither_skeleton")
+    info.table_hash = full_hash("minecraft:entities/wither_skeleton")
+    let death = marrow.LivingDeathEvent {
+        kind: marrow.LIVING_DEATH_EV_DEATH, flags: 0u32, dim: info.dim, from_dim: info.dim,
+        entity_id: victim, player_id: 0u32, old_player_id: 0u32, attacker_id: ai.ENTITY_NULL, direct_id: ai.ENTITY_NULL,
+        damage_type_hash: full_hash("minecraft:fall"), entity_type_hash: info.entity_type_hash, pos,
+    }
+    let actors = marrow.LootActors { this_entity: victim, attacker_entity: ai.ENTITY_NULL }
+    let native = marrow.LootStack { item_hash: full_hash("minecraft:bone"), count: 3u32, meta_id: 0u32 }
+    let bonus = marrow.LootStack { item_hash: tc_hash("necrotic_bone"), count: 1u32, meta_id: 0u32 }
+    marrow.sim_set_named_loot_table(sim, tc_hash("gameplay/wither_bone"), [bonus])
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        defer reset_live_state()
+        on_init()
+        let cfg = load_tc_config()
+        assert cfg.wither_bone_drop && !cfg.replace_wither_bones
+        marrow.sim_set_living_death_event(sim, .Some(death))
+        let i = 0u64
+        while i < 8u64 { on_living_death(); i += 1u64 }
+        assert marrow.sim_dropped_items_ex(sim).is_empty()
+        assert entity_death_roll(sim, info, .Some(actors), []).is_empty()
+        info.flags |= marrow.LOOT_FLAG_KILLER_IS_PLAYER
+        actors.attacker_entity = marrow.player_entity(1u32)
+        let both = entity_death_roll(sim, info, .Some(actors), [native])
+        assert both.len() == 2u64 && both[0u64] == native && both[1u64] == bonus
+        let supplied = entity_death_roll(sim, info, .Some(actors), [bonus])
+        assert supplied.len() == 1u64 && supplied[0u64] == bonus
+        let empty = entity_death_roll(sim, info, .Some(actors), [])
+        assert empty.len() == 1u64 && empty[0u64] == bonus
+        cfg.wither_bone_drop = false
+        save_tc_config(cfg)
+        on_init()
+        assert entity_death_roll(sim, info, .Some(actors), []).is_empty()
+        cfg.replace_wither_bones = true
+        save_tc_config(cfg)
+        on_init()
+        let off = entity_death_roll(sim, info, .Some(actors), [native])
+        assert off.len() == 1u64 && off[0u64] == native
+        cfg.wither_bone_drop = true
+        save_tc_config(cfg)
+        on_init()
+        assert load_tc_config().replace_wither_bones
+        assert entity_death_roll(sim, info, .Some(actors), []).is_empty()
+        let converted = entity_death_roll(sim, info, .Some(actors), [native, native])
+        assert converted.len() == 2u64 && ore_count(converted, bonus.item_hash) == 6u32
+        let named = native
+        named.meta_id = 91u32
+        let mixed = entity_death_roll(sim, info, .Some(actors), [native, named])
+        assert mixed.len() == 2u64 && mixed[0u64] == native && mixed[1u64] == named
+        info.flags = marrow.LOOT_FLAG_HAS_ENTITY
+        actors.attacker_entity = ai.ENTITY_NULL
+        let fall = entity_death_roll(sim, info, .Some(actors), [native])
+        assert fall.len() == 1u64 && ore_count(fall, bonus.item_hash) == 3u32
+        info.table_hash = full_hash("example:entities/wither_skeleton")
+        let custom = entity_death_roll(sim, info, .Some(actors), [native])
+        assert custom.len() == 1u64 && custom[0u64] == native
+        assert marrow.sim_dropped_items_ex(sim).is_empty()
+    }
+}
+
+test "Tasty bacon uses the confirmed victim and matching active loot tool once regardless of rank" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    let pos = marrow.Vec3d { x: 6.5, y: 64.0, z: 6.5 }
+    let pig = marrow.sim_add_entity(sim, "minecraft:pig", 0i32, pos, 0.8f32, 0.8f32, 10.0f32)
+    let archer = marrow.sim_add_entity(sim, "minecraft:skeleton", 0i32, pos, 0.6f32, 1.8f32, 20.0f32)
+    let external = marrow.sim_add_entity(sim, "field:boar", 0i32, pos, 0.8f32, 0.8f32, 10.0f32)
+    let details = marrow.entity_details_empty()
+    details.flags = marrow.ED_FLAG_LIVING
+    details.health = 0.0f32
+    marrow.sim_set_entity_details(sim, pig, .Some(details))
+    marrow.sim_set_entity_details(sim, external, .Some(details))
+    let info = marrow.loot_context_info_empty()
+    info.flags = marrow.LOOT_FLAG_HAS_ENTITY | marrow.LOOT_FLAG_HAS_TOOL
+    info.entity_type_hash = full_hash("minecraft:pig")
+    info.table_hash = full_hash("minecraft:entities/pig")
+    info.tool_hash = tc_hash("longsword")
+    let actors = marrow.LootActors { this_entity: pig, attacker_entity: marrow.player_entity(1u32) }
+    let bacon = marrow.LootStack { item_hash: tc_hash("bacon"), count: 2u32, meta_id: 0u32 }
+    let pork = marrow.LootStack { item_hash: full_hash("minecraft:porkchop"), count: 1u32, meta_id: 0u32 }
+    marrow.sim_add_named_tag(sim, marrow.TAG_KIND_ENTITY_TYPE, "bconstruct:bacon_producer", [info.entity_type_hash, full_hash("field:boar")])
+    marrow.sim_set_named_loot_table(sim, tc_hash("gameplay/tasty_bacon"), [bacon])
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        defer reset_live_state()
+        on_init()
+        on_world_load()
+        let cat = TcCatalog.build()
+        let .Some(ti) = cat.tool_by_hash.lookup(info.tool_hash) else { assert false; return }
+        let td = ToolData.default_for(cat, ti)
+        armor_trait_slot(cat, ti, td, 0u16)
+        assert entity_death_roll(sim, info, .Some(actors), []).is_empty()
+        let index = td.mod_count
+        assert tool_add_mod(mut td, cat.m_tasty, 2u8)
+        armor_trait_slot(cat, ti, td, 0u16)
+        let drops = entity_death_roll(sim, info, .Some(actors), [pork])
+        assert drops.len() == 2u64 && drops[0u64] == pork && drops[1u64] == bacon
+        let other = info
+        other.tool_hash = tc_hash("pickaxe")
+        assert entity_death_roll(sim, other, .Some(actors), []).is_empty()
+        other = info
+        other.flags = marrow.LOOT_FLAG_HAS_ENTITY
+        assert entity_death_roll(sim, other, .Some(actors), []).is_empty()
+        other = info
+        other.entity_type_hash = full_hash("minecraft:cow")
+        assert entity_death_roll(sim, other, .Some(actors), []).is_empty()
+        let held = marrow.WorldRead.player_slot_get(1u32, 0u16)
+        td.disabled_mask |= 1u32 << index.to_u32()
+        armor_trait_slot(cat, ti, td, 0u16)
+        assert entity_death_roll(sim, info, .Some(actors), []).is_empty()
+        td.disabled_mask = 0u32
+        td.broken = true
+        armor_trait_slot(cat, ti, td, 0u16)
+        assert entity_death_roll(sim, info, .Some(actors), []).is_empty()
+        actors.attacker_entity = archer
+        actors.this_entity = external
+        info.entity_type_hash = full_hash("field:boar")
+        info.table_hash = full_hash("field:entities/boar")
+        marrow.sim_set_entity_item(sim, archer, marrow.ENTITY_HAND_OFF, held)
+        assert entity_death_roll(sim, info, .Some(actors), []).is_empty()
+        marrow.sim_set_entity_item(sim, archer, marrow.ENTITY_HAND_MAIN, held)
+        assert ore_count(entity_death_roll(sim, info, .Some(actors), []), bacon.item_hash) == 2u32
+        details.health = 4.0f32
+        marrow.sim_set_entity_details(sim, external, .Some(details))
+        assert entity_death_roll(sim, info, .Some(actors), []).is_empty()
+    }
+}
+
+test "Death loot reserves an empty charged Creeper roll for one head and never spends it on a heart" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let pos = marrow.Vec3d { x: 8.5, y: 64.0, z: 7.0 }
+    let target = marrow.sim_add_entity(sim, "minecraft:blaze", 0i32, pos, 0.6f32, 1.8f32, 1.0f32)
+    let creeper = marrow.sim_add_entity(sim, "minecraft:creeper", 0i32, pos, 0.6f32, 1.7f32, 1.0f32)
+    let details = marrow.entity_details_empty()
+    details.flags = marrow.ED_FLAG_LIVING
+    let info = marrow.loot_context_info_empty()
+    info.table_hash = full_hash("minecraft:charged_creeper/root")
+    info.flags = marrow.LOOT_FLAG_HAS_ENTITY
+    info.entity_type_hash = full_hash("minecraft:blaze")
+    let head = marrow.LootStack { item_hash: tc_hash("blaze_head"), count: 1u32, meta_id: 0u32 }
+    let heart = marrow.LootStack { item_hash: tc_hash("red_heart"), count: 1u32, meta_id: 0u32 }
+    marrow.sim_set_named_loot_table(sim, tc_hash("gameplay/charged_creeper"), [head])
+    marrow.sim_set_named_loot_table(sim, tc_hash("gameplay/heart_canisters"), [heart])
+    provide { marrow.SimHost(sim) } {
+        let actors = marrow.LootActors { this_entity: target, attacker_entity: creeper }
+        for health in [1.0f32, 0.0f32] {
+            details.health = health
+            marrow.sim_set_entity_details(sim, target, .Some(details))
+            marrow.sim_begin_loot_modify(sim, info, [])
+            marrow.sim_set_loot_actors(sim, .Some(actors))
+            on_loot_modify()
+            let result = marrow.sim_finish_loot_modify(sim)
+            if health > 0.0f32 { assert result.is_empty() }
+            else { assert result.len() == 1u64 && result[0u64] == head }
+        }
+        let prior = marrow.LootStack { item_hash: full_hash("minecraft:skeleton_skull"), count: 1u32, meta_id: 0u32 }
+        marrow.sim_begin_loot_modify(sim, info, [prior])
+        marrow.sim_set_loot_actors(sim, .Some(actors))
+        on_loot_modify()
+        let preserved = marrow.sim_finish_loot_modify(sim)
+        assert preserved.len() == 1u64 && preserved[0u64] == prior
+        marrow.sim_begin_loot_modify(sim, info, [])
+        marrow.sim_set_loot_actors(sim, .Some(marrow.LootActors { this_entity: target, attacker_entity: ai.ENTITY_NULL }))
+        on_loot_modify()
+        assert marrow.sim_finish_loot_modify(sim).is_empty()
+        assert marrow.sim_dropped_items_ex(sim).is_empty()
+    }
+}
+
+priv fn beef_drop_fixture(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, pos: marrow.Vec3d) -> ai.EntityId {
+    mining_fixture(sim)
+    let cow = marrow.sim_add_entity(sim, "minecraft:cow", 0i32, pos, 0.9f32, 1.4f32, 10.0f32)
+    let details = marrow.entity_details_empty()
+    details.flags = marrow.ED_FLAG_LIVING
+    details.health = 0.0f32
+    marrow.sim_set_entity_details(sim, cow, .Some(details))
+    marrow.sim_add_cooking_recipe(sim, marrow.COOKING_SMELTING, full_hash("minecraft:beef"), marrow.CookingMatch {
+        result: stack_to_sh(TcStack.new(full_hash("minecraft:cooked_beef"), 0u32, 64u16, 1i32)),
+        experience: 0.35f32, cooking_time: 200u32,
+    })
+    cow
+}
+
+priv fn beef_roll(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, victim: ai.EntityId, attacker: ai.EntityId)
+    -> bool needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Data } {
+    let info = marrow.loot_context_info_empty()
+    info.table_hash = full_hash("minecraft:entities/cow")
+    info.entity_type_hash = full_hash("minecraft:cow")
+    info.flags = marrow.LOOT_FLAG_HAS_ENTITY | marrow.LOOT_FLAG_KILLER_IS_PLAYER
+    let beef = marrow.LootStack { item_hash: full_hash("minecraft:beef"), count: 3u32, meta_id: 0u32 }
+    let leather = marrow.LootStack { item_hash: full_hash("minecraft:leather"), count: 2u32, meta_id: 0u32 }
+    marrow.sim_begin_loot_modify(sim, info, [beef, leather])
+    marrow.sim_set_loot_actors(sim, .Some(marrow.LootActors { this_entity: victim, attacker_entity: attacker }))
+    on_loot_modify()
+    let result = marrow.sim_finish_loot_modify(sim)
+    let cooked = ore_count(result, full_hash("minecraft:cooked_beef"))
+    assert ore_count(result, leather.item_hash) == 2u32
+    assert ore_count(result, beef.item_hash) + cooked == 3u32
+    cooked == 3u32
+}
+
+test "Death loot a direct kill smelts one matching cow roll and preserves its leather" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let pos = marrow.Vec3d { x: 8.5, y: 64.0, z: 7.0 }
+    let cow = beef_drop_fixture(sim, pos)
+    let other = marrow.sim_add_entity(sim, "minecraft:cow", 0i32, pos, 0.9f32, 1.4f32, 10.0f32)
+    let player = marrow.player_entity(1u32)
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        on_init()
+        on_world_load()
+        defer reset_live_state()
+        let cat = TcCatalog.build()
+        let .Some(ti) = cat.tool_by_hash.lookup(tc_hash("longsword")) else { assert false; return }
+        let td = ToolData.default_for(cat, ti)
+        assert tool_add_mod(mut td, cat.m_autosmelt, 1u8)
+        armor_trait_slot(cat, ti, td, 0u16)
+        let death = marrow.LivingDeathEvent {
+            kind: marrow.LIVING_DEATH_EV_DEATH, flags: marrow.LIVING_DEATH_FLAG_DIRECT,
+            dim: 0i32, from_dim: 0i32, entity_id: cow, player_id: 0u32, old_player_id: 0u32,
+            attacker_id: player, direct_id: player, damage_type_hash: full_hash("minecraft:player_attack"),
+            entity_type_hash: full_hash("minecraft:cow"), pos,
+        }
+        marrow.sim_set_living_death_event(sim, .Some(death))
+        assert !beef_roll(sim, cow, player)
+        on_living_death()
+        assert beef_roll(sim, cow, player)
+        assert !beef_roll(sim, cow, player)
+        on_living_death()
+        assert !beef_roll(sim, other, player)
+        assert !beef_roll(sim, cow, player)
+        on_living_death()
+        assert !beef_roll(sim, cow, marrow.player_entity(2u32))
+        assert !beef_roll(sim, cow, player)
+        on_living_death()
+        on_server_tick()
+        assert !beef_roll(sim, cow, player)
+        death.damage_type_hash = full_hash("minecraft:thorns")
+        marrow.sim_set_living_death_event(sim, .Some(death))
+        on_living_death()
+        assert !beef_roll(sim, cow, player)
+    }
+}
+
+test "Death loot projectile Autosmelt follows the fired ammunition through a weapon switch and rejects stale hits" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let pos = marrow.Vec3d { x: 8.5, y: 64.0, z: 7.0 }
+    let cow = beef_drop_fixture(sim, pos)
+    let player = marrow.player_entity(1u32)
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        on_init()
+        on_world_load()
+        defer reset_live_state()
+        let cat = TcCatalog.build()
+        let .Some(ti) = cat.tool_by_hash.lookup(tc_hash("arrow")) else { assert false; return }
+        let td = ToolData.default_for(cat, ti)
+        assert tool_add_mod(mut td, cat.m_autosmelt, 1u8)
+        let spec = marrow.projectile_spawn_spec_default()
+        spec.owner_eid = player.bits
+        spec.entity_type_hash = tc_hash("arrow")
+        spec.item_hash = tc_hash("arrow")
+        spec.meta_id = intern_tool_meta(cat, ti, td)
+        spec.weapon_hash = tc_hash("longbow")
+        let hit = shot_hit(spec, cow, pos)
+        assert hit.projectile.bits != 0u64
+        let death = shot_death(hit)
+        death.entity_type_hash = full_hash("minecraft:cow")
+        marrow.sim_set_living_death_event(sim, .Some(death))
+        on_projectile_event(hit)
+        on_living_death()
+        assert !beef_roll(sim, cow, player)
+        on_projectile_event(hit)
+        let damaged = shot_damage(hit)
+        damaged.health_before += 1.0f32
+        on_living_damaged(damaged)
+        on_living_death()
+        assert !beef_roll(sim, cow, player)
+        on_projectile_event(hit)
+        let _ = mining_equip(cat, "longsword", 0i32)
+        on_living_damaged(shot_damage(hit))
+        on_living_death()
+        assert beef_roll(sim, cow, player)
+        on_living_death()
+        assert !beef_roll(sim, cow, player)
+    }
+}

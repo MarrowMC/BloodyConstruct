@@ -1,0 +1,325 @@
+namespace bloodyconstruct
+
+priv fn test_flight_spec(cat: TcCatalog, ti: u16, td: ToolData) -> marrow.ProjectileSpawnSpec needs { marrow.WorldWrite } {
+    let spec = marrow.projectile_spawn_spec_default()
+    spec.flags = marrow.PROJ_SPAWN_CRIT
+    spec.entity_type_hash = tc_hash("arrow")
+    spec.item_hash = tc_hash("arrow")
+    spec.meta_id = intern_tool_meta(cat, ti, td)
+    spec.weapon_hash = tc_hash("longbow")
+    spec.owner_eid = marrow.player_entity(1u32).bits
+    flight_modifiers(cat, ti, td, mut spec)
+    spec
+}
+
+test "Ammo flight keeps critical hits and wakes only timed shots for gravity and fuse expiry" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    let pos = marrow.Vec3d { x: 8.5, y: 64.0, z: 7.0 }
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        on_init()
+        on_world_load()
+        defer reset_live_state()
+        let cat = TcCatalog.build()
+        let .Some(ti) = cat.tool_by_hash.lookup(tc_hash("arrow")) else { assert false; return }
+        let .Some(rod) = cat.material_index("end_rod") else { assert false; return }
+        let .Some(powder) = cat.material_index("gunpowder") else { assert false; return }
+        let .Some(magma) = cat.material_index("magma") else { assert false; return }
+        let td = ToolData.default_for(cat, ti)
+        assert test_flight_spec(cat, ti, td).flags == marrow.PROJ_SPAWN_CRIT
+        td.mats[1u64] = rod
+        let spec = test_flight_spec(cat, ti, td)
+        assert spec.flags == (marrow.PROJ_SPAWN_CRIT | marrow.PROJ_SPAWN_NO_GRAVITY | marrow.PROJ_SPAWN_TICK_HOOK)
+        let hit = shot_hit(spec, ai.ENTITY_NULL, pos)
+        hit.kind = marrow.PROJ_EV_TICK
+        let mask = marrow.PROJ_STATE_NO_GRAVITY
+        assert marrow.WorldWrite.projectile_set_state(hit.projectile.bits, mask, mask, pos, 0u64)
+        hit.age_ticks = 19u32
+        on_projectile_event(hit)
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut host: marrow.SimState| {
+            assert host.entity_combat.projectiles[0u64].state_flags == mask
+        })
+        hit.age_ticks = 20u32
+        on_projectile_event(hit)
+        td.mats[0u64] = powder
+        td.mats[2u64] = magma
+        marrow.WorldWrite.set_block(0i32, 8i32, 64i32, 7i32, 611u32)
+        let shot = live_shot(sim, test_flight_spec(cat, ti, td), "arrow", ai.ENTITY_NULL, pos)
+        shot.kind = marrow.PROJ_EV_TICK
+        shot.age_ticks = 9u32
+        on_projectile_event(shot)
+        assert marrow.WorldRead.get_block(0i32, 8i32, 64i32, 7i32) == 611u32
+        shot.age_ticks = 10u32
+        on_projectile_event(shot)
+        assert marrow.WorldRead.get_block(0i32, 8i32, 64i32, 7i32) == 0u32
+        marrow.WorldWrite.set_block(0i32, 8i32, 64i32, 7i32, 611u32)
+        on_projectile_event(shot)
+        assert marrow.WorldRead.get_block(0i32, 8i32, 64i32, 7i32) == 611u32
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut host: marrow.SimState| {
+            assert host.entity_combat.game_events.len() == 1u64 && host.entity_combat.explosions.is_empty()
+            assert host.block_ops.loot_drops.len() == 1u64
+            assert host.entity_combat.projectiles[0u64].state_flags == 0u32
+            assert !host.entity_combat.projectiles[0u64].discarded && host.entity_combat.projectiles[1u64].discarded
+        })
+    }
+}
+
+test "Ammo flight resolves contact payloads on blocks and entities and only pulls living neighbors" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    let pos = marrow.Vec3d { x: 8.5, y: 64.0, z: 7.0 }
+    let near = marrow.Vec3d { x: 10.5, y: 64.0, z: 7.0 }
+    let mob = marrow.sim_add_entity(sim, "minecraft:cow", 0i32, near, 0.4f32, 1.9f32, 8.0f32)
+    let item = marrow.sim_add_entity(sim, "minecraft:item", 0i32, near, 0.2f32, 0.2f32, 1.0f32)
+    marrow.sim_set_entity_flags(sim, mob, marrow.ENTITY_FLAG_LIVING)
+    marrow.sim_set_entity_flags(sim, item, 0u32)
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        on_init()
+        on_world_load()
+        defer reset_live_state()
+        let cat = TcCatalog.build()
+        let .Some(ti) = cat.tool_by_hash.lookup(tc_hash("arrow")) else { assert false; return }
+        let .Some(powder) = cat.material_index("gunpowder") else { assert false; return }
+        let .Some(magnet) = cat.material_index("magnetite") else { assert false; return }
+        let td = ToolData.default_for(cat, ti)
+        td.mats[0u64] = powder
+        let spec = test_flight_spec(cat, ti, td)
+        assert spec.flags == marrow.PROJ_SPAWN_CRIT
+        let hit = live_shot(sim, spec, "arrow", mob, pos)
+        assert marrow.WorldWrite.entity_set_velocity(hit.projectile, 0.0f32, 0.0f32, 1.25f32)
+        hit.damage = 1.0f32
+        assert blast_power(hit) == 2.0f64
+        on_projectile_event(hit)
+        assert marrow.sim_event_cancelled(sim)
+        marrow.sim_set_event_cancelled(sim, false)
+        let block = live_shot(sim, spec, "arrow", ai.ENTITY_NULL, pos)
+        block.kind = marrow.PROJ_EV_HIT_BLOCK
+        block.bx = 8i32
+        block.by = 64i32
+        block.bz = 7i32
+        block.face = 1u8
+        block.block_state_id = 611u32
+        marrow.WorldWrite.set_block(0i32, 8i32, 64i32, 7i32, 611u32)
+        on_projectile_event(block)
+        assert marrow.sim_event_cancelled(sim) && marrow.WorldRead.get_block(0i32, 8i32, 64i32, 7i32) == 0u32
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut host: marrow.SimState| {
+            assert host.entity_combat.game_events.len() == 2u64 && host.entity_combat.explosions.is_empty()
+            assert host.block_ops.loot_drops.len() == 1u64
+        })
+        assert marrow.WorldWrite.entity_set_velocity(mob, 0.0f32, 0.0f32, 0.0f32)
+        td.mats[0u64] = magnet
+        marrow.sim_set_event_cancelled(sim, false)
+        let pull = shot_hit(test_flight_spec(cat, ti, td), mob, pos)
+        on_projectile_event(pull)
+        assert !marrow.sim_event_cancelled(sim)
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut host: marrow.SimState| {
+            assert !host.entity_combat.projectiles[2u64].discarded
+        })
+        pull.kind = marrow.PROJ_EV_POST_HURT
+        on_projectile_event(pull)
+        let .Some(cow) = marrow.WorldRead.entity_get(mob) else { assert false; return }
+        let .Some(drop) = marrow.WorldRead.entity_get(item) else { assert false; return }
+        assert cow.vel.x < -0.70f64 && cow.vel.x > -0.71f64 && drop.vel.x == 0.0f64
+    }
+}
+
+test "Ammo flight locks Dragonshot on release and reads Drawback from the original arrow" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    let pos = marrow.Vec3d { x: 8.5, y: 64.0, z: 7.0 }
+    let mob = marrow.sim_add_entity(sim, "minecraft:cow", 0i32, pos, 0.4f32, 1.9f32, 8.0f32)
+    let arrow = marrow.sim_add_entity(sim, "bconstruct:arrow", 0i32, pos, 0.2f32, 0.2f32, 1.0f32)
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        on_init()
+        defer reset_live_state()
+        let cat = TcCatalog.build()
+        let .Some(ti) = cat.tool_by_hash.lookup(tc_hash("arrow")) else { assert false; return }
+        let .Some(earth) = cat.material_index("earthslime") else { assert false; return }
+        let .Some(dragon) = cat.material_index("dragon_scale") else { assert false; return }
+        let td = ToolData.default_for(cat, ti)
+        td.mats[0u64] = earth
+        td.mats[2u64] = dragon
+        let .Some(bow) = cat.tool_by_hash.lookup(tc_hash("longbow")) else { assert false; return }
+        let arm = ToolData.default_for(cat, bow)
+        let .Some(player) = marrow.WorldRead.player_vitals(1u32) else { assert false; return }
+        player.flags = marrow.PLAYER_FLAG_ON_GROUND
+        marrow.sim_set_player_vitals(sim, 1u32, .Some(player))
+        let grounded = conditioned_arrow(cat, bow, arm, ti, td)
+        player.flags = 0u32
+        marrow.sim_set_player_vitals(sim, 1u32, .Some(player))
+        let jumping = conditioned_arrow(cat, bow, arm, ti, td)
+        assert std.f32.abs(jumping.base_damage - grounded.base_damage - 1.0f32) < 0.0001f32
+        let hit = shot_hit(jumping, mob, pos)
+        hit.projectile = arrow
+        assert marrow.WorldWrite.entity_set_velocity(arrow, 1.0f32, 0.0f32, -2.0f32)
+        marrow.sim_set_entity_flags(sim, hit.owner, marrow.ENTITY_FLAG_ON_GROUND)
+        marrow.sim_set_damage_out(sim, hit.damage)
+        on_projectile_event(hit)
+        let ground = marrow.sim_damage_out(sim)
+        marrow.sim_set_entity_flags(sim, hit.owner, 0u32)
+        on_projectile_event(hit)
+        assert marrow.sim_damage_out(sim) == ground
+        hit.kind = marrow.PROJ_EV_POST_HURT
+        on_projectile_event(hit)
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut host: marrow.SimState| {
+            assert host.ei.knockbacks.len() == 1u64
+            assert host.ei.knockbacks[0u64] == (mob.bits, 0.8f32 + 0.6f32, 1.0f64, -2.0f64)
+        })
+    }
+}
+
+test "Ammo flight applies impact temperature once after damage and scales Valiant with worn armor" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    marrow.sim_set_entity_data_mod_id(sim, "bconstruct")
+    let pos = marrow.Vec3d { x: 8.5, y: 64.0, z: 7.0 }
+    let mob = marrow.sim_add_entity(sim, "minecraft:cow", 0i32, pos, 0.4f32, 1.9f32, 8.0f32)
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        on_init()
+        defer reset_live_state()
+        let cat = TcCatalog.build()
+        let .Some(ti) = cat.tool_by_hash.lookup(tc_hash("arrow")) else { assert false; return }
+        let .Some(blaze) = cat.material_index("blaze") else { assert false; return }
+        let .Some(ice) = cat.material_index("ice") else { assert false; return }
+        let .Some(wool) = cat.material_index("wool") else { assert false; return }
+        let .Some(knight) = cat.material_index("knightly") else { assert false; return }
+        let td = ToolData.default_for(cat, ti)
+        td.mats[0u64] = knight
+        td.mats[1u64] = blaze
+        let hit = shot_hit(test_flight_spec(cat, ti, td), mob, pos)
+        hit.projectile = marrow.sim_add_entity(sim, "bconstruct:arrow", 0i32, pos, 0.2f32, 0.2f32, 1.0f32)
+        marrow.sim_set_damage_out(sim, hit.damage)
+        on_projectile_event(hit)
+        let bare = marrow.sim_damage_out(sim)
+        let helm = stack_to_sh(TcStack.new(full_hash("minecraft:iron_helmet"), 0u32, 1u16, 1i32))
+        marrow.sim_set_entity_item(sim, mob, marrow.ENTITY_ARMOR_HEAD, helm)
+        on_projectile_event(hit)
+        assert marrow.sim_damage_out(sim) == bare
+        hit.projectile = marrow.sim_add_entity(sim, "bconstruct:arrow", 0i32, pos, 0.2f32, 0.2f32, 1.0f32)
+        on_projectile_event(hit)
+        let gain = marrow.sim_damage_out(sim) - bare
+        assert gain > 0.199f32 && gain < 0.201f32
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut host: marrow.SimState| {
+            assert host.ei.fire_ticks.lookup(mob.bits).is_none()
+        })
+        hit.kind = marrow.PROJ_EV_POST_HURT
+        on_projectile_event(hit)
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut host: marrow.SimState| {
+            assert host.ei.fire_ticks.lookup(mob.bits) == .Some(100i32)
+        })
+        td.mats[1u64] = ice
+        let cold = shot_hit(test_flight_spec(cat, ti, td), mob, pos)
+        cold.kind = marrow.PROJ_EV_POST_HURT
+        on_projectile_event(cold)
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut host: marrow.SimState| {
+            assert host.ei.fire_ticks.lookup(mob.bits) == .Some(0i32)
+            assert host.entity_combat.entity_effects_ex.len() == 1u64
+            let frost = host.entity_combat.entity_effects_ex[0u64]
+            assert frost.effect_hash == full_hash("minecraft:freezing") && frost.duration_ticks == 320i32
+        })
+        td.mats[0u64] = wool
+        on_projectile_event(shot_hit(test_flight_spec(cat, ti, td), mob, pos))
+        assert marrow.sim_damage_out(sim) == 0.0f32
+    }
+}
+
+test "Ammo flight lets Fins reach stone underwater while an ordinary powder shot stops at water" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    glow_fixture(sim)
+    let pos = marrow.Vec3d { x: 8.5, y: 65.0, z: 7.5 }
+    let mob = burst_mob(sim, 8.5, 65.0, 9.5)
+    let protected = burst_mob(sim, 9.5, 65.0, 7.5)
+    marrow.sim_set_player_may_interact(sim, 1u32, 0i32, 9i32, 65i32, 7i32, false)
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        on_init()
+        on_world_load()
+        defer reset_live_state()
+        let cat = TcCatalog.build()
+        let batch = efln_batch(cat, "minecraft:gunpowder", "minecraft:prismarine_shard")
+        let data = batch.tool_data
+        let .Some(flint) = cat.material_index("flint") else { assert false; return }
+        marrow.WorldWrite.set_block(0i32, 8i32, 65i32, 7i32, 2228u32)
+        marrow.WorldWrite.set_block(0i32, 8i32, 64i32, 7i32, 600u32)
+        marrow.WorldWrite.set_block(0i32, 9i32, 65i32, 7i32, 611u32)
+        for fins in [false, true] {
+            let td = data
+            if !fins { td.mats[1u64] = flint }
+            let meta = intern_tool_meta(cat, batch.tool_idx, td)
+            let stack = TcStack.new(tc_hash("shuriken"), meta, 64u16, batch.out_count)
+            let .Some((spec, _)) = thrown_spec(cat, 1u32, stack, false, 0u32, 0i32, pos, 0.0f32, 0.0f32)
+                else { assert false; return }
+            assert spec.entity_type_hash == tc_hash("thrown_shuriken") && spec.meta_id == spec.weapon_meta_id
+            assert (spec.water_inertia == 0.99f32) == fins
+            let shot = live_shot(sim, spec, "thrown_shuriken", ai.ENTITY_NULL, pos)
+            shot.kind = marrow.PROJ_EV_HIT_BLOCK
+            shot.face = 1u8
+            shot.bx = 8i32
+            shot.by = 64i32
+            shot.bz = 7i32
+            shot.block_state_id = 600u32
+            shot.damage = spec.base_damage
+            assert blast_power(shot) == spec.base_damage.to_f64()
+            on_projectile_event(shot)
+            assert marrow.sim_event_cancelled(sim)
+            assert (marrow.WorldRead.get_block(0i32, 8i32, 64i32, 7i32) == 0u32) == fins
+            assert marrow.WorldRead.get_block(0i32, 9i32, 65i32, 7i32) == 611u32
+            assert marrow.WorldRead.get_block(0i32, 8i32, 65i32, 7i32) == 2228u32
+            on_projectile_event(shot)
+        }
+        let .Some(first) = marrow.WorldRead.entity_get(mob) else { assert false; return }
+        let .Some(second) = marrow.WorldRead.entity_get(protected) else { assert false; return }
+        assert first.vel.z > 0.0f64 && second.vel.x == 0.0f64
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut host: marrow.SimState| {
+            assert host.entity_combat.game_events.len() == 2u64 && host.entity_combat.explosions.is_empty()
+            assert host.automation.damage_ex_calls.len() == 2u64 && host.block_ops.loot_drops.len() == 1u64
+        })
+    }
+}
+
+test "Ammo flight consumes unowned and denied bursts without a fallback hit or delayed detonation" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    let pos = marrow.Vec3d { x: 8.5, y: 65.0, z: 7.5 }
+    let mob = burst_mob(sim, 9.5, 65.0, 7.5)
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        on_init()
+        on_world_load()
+        defer reset_live_state()
+        let cat = TcCatalog.build()
+        let batch = efln_batch(cat, "minecraft:gunpowder", "minecraft:prismarine_shard")
+        let meta = intern_tool_meta(cat, batch.tool_idx, batch.tool_data)
+        let stack = TcStack.new(tc_hash("shuriken"), meta, 64u16, batch.out_count)
+        let .Some((spec, _)) = thrown_spec(cat, 1u32, stack, false, 0u32, 0i32, pos, 0.0f32, 0.0f32)
+            else { assert false; return }
+        marrow.WorldWrite.set_block(0i32, 8i32, 64i32, 7i32, 600u32)
+        for denied in [false, true] {
+            let shot = live_shot(sim, spec, "thrown_shuriken", mob, pos)
+            if !denied { shot.owner = ai.ENTITY_NULL }
+            marrow.sim_set_player_may_interact(sim, 1u32, 0i32, 9i32, 65i32, 7i32, !denied)
+            marrow.sim_set_event_cancelled(sim, false)
+            on_projectile_event(shot)
+            assert marrow.sim_event_cancelled(sim)
+            shot.owner = marrow.player_entity(1u32)
+            marrow.sim_set_player_may_interact(sim, 1u32, 0i32, 9i32, 65i32, 7i32, true)
+            on_projectile_event(shot)
+        }
+        assert marrow.WorldRead.get_block(0i32, 8i32, 64i32, 7i32) == 600u32
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut host: marrow.SimState| {
+            assert host.entity_combat.game_events.is_empty() && host.entity_combat.explosions.is_empty()
+            assert host.automation.damage_ex_calls.is_empty() && host.block_ops.loot_drops.is_empty()
+            for shot in host.entity_combat.projectiles.view_of() { assert shot.discarded }
+        })
+    }
+}

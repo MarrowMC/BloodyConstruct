@@ -1,0 +1,208 @@
+namespace bloodyconstruct
+
+// A size-two slime is 1.04 blocks wide. Center it on the intersection of
+// four columns and apply the same headroom and support checks to all four.
+priv fn ender_room(pid: u32, cell: BlockCoord, span: i32) -> bool needs { marrow.WorldRead } {
+    let i = 0i32
+    while i < span * span {
+        let p = cell.offset(i % span, 0i32, i / span)
+        if i > 0i32 && !mining_loaded(p) { return false }
+        if warp_space(pid, p) != .Some(true) || warp_space(pid, p.step(1u8)) != .Some(true) { return false }
+        let below = marrow.WorldRead.get_block(p.dim, p.x, p.y - 1i32, p.z)
+        let facts = [marrow.block_facts_empty()]
+        if marrow.WorldRead.block_facts([below], mut facts) != 1u32 || (facts[0u64].flags & marrow.BLOCK_FULL_CUBE) == 0u32 { return false }
+        i += 1i32
+    }
+    true
+}
+
+@derive(Copy)
+priv enum EnderSearch {
+    Nearby { diameter: i32, span: i32 }
+    Escape
+}
+
+// Armory searches down from a random height. The surface heightmap
+// alone would always reject caves beneath a roof.
+priv fn escape_floor(pid: u32, cell: BlockCoord, world: marrow.WorldInfo) -> Option<i32> needs { marrow.WorldRead } {
+    let depth = cell.y.to_i64() - world.min_y.to_i64()
+    if depth <= 0i64 || depth + 1i64 >= world.height.to_i64() { return .None }
+    let origin = marrow.Vec3d { x: cell.x.to_f64() + 0.5, y: cell.y.to_f64() - 0.001, z: cell.z.to_f64() + 0.5 }
+    let down = marrow.Vec3d { x: 0.0, y: -1.0, z: 0.0 }
+    let floor = marrow.WorldRead.raycast(cell.dim, origin, down, depth.to_f32())?
+    if floor.y < world.min_y || floor.y >= cell.y
+        || !marrow.WorldRead.player_may_interact(pid, cell.dim, cell.x, floor.y, cell.z) { return .None }
+    let block = state_block_hash(floor.block_id)
+    if block == 0u64 || block == full_hash("minecraft:magma_block") || block == tc_hash("soft_obsidian") { return .None }
+    .Some(floor.y + 1i32)
+}
+
+priv fn ender_landing(pid: u32, dim: i32, pos: marrow.Vec3d, search: EnderSearch, mut rng: u64)
+    -> Option<marrow.Vec3d> needs { marrow.WorldRead } {
+    let (diameter, span, attempts, drop) = if search is .Nearby { diameter, span } {
+        (diameter, span, 16u8, 8i32)
+    } else { (64i32, 1i32, 64u8, 32i32) }
+    if !marrow.entity_nav_pos_valid(pos) || diameter < 1i32 || span < 1i32 || span > 2i32 { return .None }
+    let border = marrow.WorldRead.world_border(dim)?
+    let descent: Option<marrow.WorldInfo> = if search is .Escape { .Some(marrow.WorldRead.world_info(dim)?) } else { .None }
+    let ox = floor_f64_i32(pos.x)
+    let oy = floor_f64_i32(pos.y)
+    let oz = floor_f64_i32(pos.z)
+    let tries = 0u8
+    while tries < attempts {
+        tries += 1u8
+        let x = ox + (rng_next(mut rng) % diameter.to_u64()).to_i32() - diameter / 2i32
+        let z = oz + (rng_next(mut rng) % diameter.to_u64()).to_i32() - diameter / 2i32
+        let y = oy + (rng_next(mut rng) % diameter.to_u64()).to_i32() - drop
+        let cell = BlockCoord.new(dim, x, y, z)
+        if !mining_loaded(cell) || x.to_f64() < border.min_x || (x + span).to_f64() > border.max_x
+            || z.to_f64() < border.min_z || (z + span).to_f64() > border.max_z { continue }
+        if descent is .Some(world) {
+            let .Some(floor) = escape_floor(pid, cell, world) else { continue }
+            cell.y = floor
+        } else {
+            cell.y = marrow.WorldRead.heightmap_y(dim, marrow.HEIGHTMAP_MOTION_BLOCKING, x, z) ?? y
+            if cell.y > y || cell.y < oy - drop { continue }
+        }
+        if x == ox && z == oz && cell.y == oy { continue }
+        if !ender_room(pid, cell, span) { continue }
+        let half = span.to_f64() * 0.5
+        return .Some(marrow.Vec3d { x: x.to_f64() + half, y: cell.y.to_f64(), z: z.to_f64() + half })
+    }
+    .None
+}
+
+priv fn ender_sounds(dim: i32, pos: marrow.Vec3d, to: marrow.Vec3d) needs { marrow.WorldWrite } {
+    let sound = tc_hash("slime_teleport")
+    marrow.WorldWrite.play_sound(sound, 0u64, dim, pos, 1.0f32, 1.0f32, 0u16)
+    marrow.WorldWrite.play_sound(sound, 0u64, dim, to, 1.0f32, 1.0f32, 0u16)
+}
+
+// A forced teleport cannot assume a player or pet consents to the move.
+// Self-teleportation uses the player API and the same bounded landing rules.
+priv fn movable_target(pid: u32, target: ai.EntityId) -> Option<marrow.EntityInfo> needs { marrow.WorldRead } {
+    let e = marrow.WorldRead.entity_get(target)?
+    if can_move_mob(pid, target, e, 1i32) { .Some(e) } else { .None }
+}
+
+priv fn can_move_mob(pid: u32, target: ai.EntityId, e: marrow.EntityInfo, span: i32) -> bool needs { marrow.WorldRead } {
+    let excluded = marrow.ENTITY_FLAG_PLAYER | marrow.ENTITY_FLAG_DEAD | marrow.ENTITY_FLAG_TAMED | marrow.ENTITY_FLAG_SPECTATOR
+    if (e.flags & (marrow.ENTITY_FLAG_LIVING | excluded)) != marrow.ENTITY_FLAG_LIVING
+        || e.dim != marrow.WorldRead.player_dim(pid) || e.bb_max.x - e.bb_min.x > span.to_f64() || e.bb_max.z - e.bb_min.z > span.to_f64()
+        || e.bb_max.y - e.bb_min.y > 2.0f64 { return false }
+    let effects = [marrow.entity_effect_empty(); 64]
+    let n = marrow.WorldRead.entity_effects(target, mut effects).to_u64()
+    if n >= effects.len() { return false }
+    for effect in effects[0u64..n] {
+        if effect.effect_hash == tc_hash("enderference") && effect.duration_ticks != 0i32 { return false }
+    }
+    true
+}
+
+priv fn enderclearance(pid: u32, target: ai.EntityId, level: u16, mut rng: u64)
+    needs { marrow.WorldRead, marrow.WorldWrite } {
+    if level == 0u16 { return }
+    let .Some(e) = movable_target(pid, target) else { return }
+    move_ender_mob(pid, target, e, 8i32 + 8i32 * level.to_i32(), 1i32, mut rng)
+}
+
+priv fn move_ender_mob(pid: u32, target: ai.EntityId, e: marrow.EntityInfo, diameter: i32, span: i32, mut rng: u64)
+    needs { marrow.WorldRead, marrow.WorldWrite } {
+    let .Some(to) = ender_landing(pid, e.dim, e.pos, .Nearby { diameter, span }, mut rng) else { return }
+    if marrow.WorldWrite.entity_teleport(target, e.dim, to, e.yaw, e.pitch, 0u32).bits != 0u64 {
+        ender_sounds(e.dim, e.pos, to)
+    }
+}
+
+priv fn ender_counter(cat: TcCatalog, ti: u16, td: ToolData, pid: u32, attacker: ai.EntityId, raised: bool, mut rng: u64)
+    needs { marrow.WorldRead, marrow.WorldWrite } {
+    let rank = tool_mod_level(cat, ti, td, cat.m_enderclearance)
+    if rank > 0u8 && rng_fraction(mut rng) < (if raised { 0.5f32 } else { 0.25f32 }) {
+        enderclearance(pid, attacker, rank.to_u16(), mut rng)
+    }
+}
+
+priv fn ender_locked(st: TcLiveState, pid: u32) -> bool needs { marrow.WorldRead } {
+    if accepted_effects(st, pid).enderference { return true }
+    let effects = [marrow.active_effect_empty(); 64]
+    let n = marrow.WorldRead.player_effects(pid, mut effects).to_u64()
+    if n >= effects.len() { return true }
+    for effect in effects[0u64..n] {
+        if effect.effect_hash == tc_hash("enderference") && effect.duration_ticks != 0i32 { return true }
+    }
+    false
+}
+
+// A confirmed wound still costs health. Enderport grants no dodge or
+// immunity and never relocates a dead player or an occupied vehicle.
+priv fn escape_hazard(mut st: TcLiveState, pid: u32, hit: marrow.LivingDamagedEvent, pieces: u8)
+    needs { marrow.WorldRead, marrow.WorldWrite } {
+    let cause = hit.damage_type_hash
+    if cause != full_hash("minecraft:lava") && cause != full_hash("minecraft:drown") && cause != full_hash("minecraft:in_wall") { return }
+    if !std.f32.is_finite(hit.health_before) || hit.damage >= hit.health_before || hit.post_mitigation <= 0.0f32 { return }
+    let .Some(vitals) = marrow.WorldRead.player_vitals(pid) else { return }
+    if vitals.vehicle.bits != 0u64 || (vitals.flags & marrow.PLAYER_FLAG_DEAD) != 0u32
+        || marrow.WorldRead.player_dim(pid) != hit.dim || ender_locked(st, pid)
+        || rng_fraction(mut st.world.rng) >= 0.25f32 * pieces.to_f32() { return }
+    move_hurt_player(mut st, pid, hit.dim, .Escape)
+}
+
+priv fn move_hurt_player(mut st: TcLiveState, pid: u32, dim: i32, search: EnderSearch)
+    needs { marrow.WorldRead, marrow.WorldWrite } {
+    let .Some((from, yaw, pitch)) = marrow.WorldRead.player_pose(pid) else { return }
+    let .Some(to) = ender_landing(pid, dim, from, search, mut st.world.rng) else { return }
+    if marrow.WorldWrite.player_teleport(pid, dim, to, yaw, pitch) { ender_sounds(dim, from, to) }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn dodge_chance(ci: marrow.CombatEventInfo, raised: bool, level: u8) -> f32 {
+    if ci.attacker_id == ci.target_id || (ci.flags & marrow.COMBAT_FLAG_IS_FALL) != 0u32 { return 0.0f32 }
+    let projectile = (ci.flags & marrow.COMBAT_FLAG_PROJECTILE) != 0u32
+    if !projectile && ci.attacker_id == 0u64 { return 0.0f32 }
+    let rate = if projectile { 0.15f32 } else { 0.075f32 }
+    rate * level.to_f32() * (if raised { 2.0f32 } else { 1.0f32 })
+}
+
+// Enderference prevents teleportation in the live host. Apply it only
+// after moving. A refused teleport must keep both the hit and the wear
+// balance exactly as they were before the attempt.
+priv fn dodge_hit(mut st: TcLiveState, ci: marrow.CombatEventInfo, damage: f32, pid: u32, slot: u16,
+    gear: TcStack, ti: u16, mut td: ToolData, rank: u8, guard: Option<WeaponUse>)
+    -> bool needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite } {
+    let raised = if guard is .Some(active) { guard_ready(st.cat.tools[ti.to_u64()], active.elapsed) } else { false }
+    let chance = dodge_chance(ci, raised, rank)
+    if chance <= 0.0f32 || ender_locked(st, pid) || rng_fraction(mut st.world.rng) >= chance { return false }
+    let .Some((pos, yaw, pitch)) = marrow.WorldRead.player_pose(pid) else { return false }
+    let dim = marrow.WorldRead.player_dim(pid)
+    let .Some(to) = ender_landing(pid, dim, pos, .Nearby { diameter: 16i32, span: 1i32 }, mut st.world.rng) else { return false }
+    let rng = st.world.rng
+    let wear = std.num.min(damage, 2147483520.0f32).to_i32()
+    let gift: Option<BarkGift> = .None
+    let accepted = false
+    defer { if !accepted { restore_bark(mut st, pid, gift) } }
+    let cost = modifier_wear(st.cat, st.cat.m_enderdodging, wear)
+    let changed = reserve_action_wear(mut st, pid, slot, ti, mut td, cost, mut gift, mut rng)
+    let mid = gear.meta_id
+    if changed {
+        mid = intern_tool_meta(st.cat, ti, td)
+        if mid == gear.meta_id || !commit_tool_edit(mut st, pid, slot, gear, mid) { return false }
+    }
+    if !marrow.WorldWrite.player_teleport(pid, dim, to, yaw, pitch) {
+        if changed { let _ = try_write_slot(mut st, pid, slot, gear) }
+        return false
+    }
+    if marrow.WorldWrite.player_effect(pid.to_u64(), tc_hash("enderference"), 200i32, 0u8, false, true) {
+        let writes = accepted_effects(st, pid)
+        writes.enderference = true
+        st.effect_writes.insert(pid, writes)
+    } else if marrow.WorldWrite.player_teleport(pid, dim, pos, yaw, pitch) {
+        if changed { let _ = try_write_slot(mut st, pid, slot, gear) }
+        return false
+    }
+    accepted = true
+    if changed && guard is .Some(active) { update_guard_use(mut st, pid, active, mid, td.broken) }
+    st.world.rng = rng
+    ender_sounds(dim, pos, to)
+    marrow.Core.cancel_event()
+    true
+}

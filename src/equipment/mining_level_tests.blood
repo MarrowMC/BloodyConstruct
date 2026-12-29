@@ -1,0 +1,245 @@
+namespace bloodyconstruct
+
+test "Pick boost is opt in and a pack cannot accidentally impose it on a sword" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let path = "forge:bloodyconstruct/equipment/pick.json"
+    marrow.sim_push_data_resource(sim, marrow.DATA_DOMAIN_SERVER, path,
+        "{\"id\":\"bconstruct:pickaxe\",\"pick_boost_xp\":10,\"pick_boost_penalty\":67}")
+    provide { marrow.SimHost(sim) } {
+        let base = TcCatalog.build()
+        let .Some(ti) = base.tool_by_hash.lookup(tc_hash("pickaxe")) else { assert false; return }
+        let .Some(iron) = base.material_index("iron") else { assert false; return }
+        let td = ToolData.default_for(base, ti)
+        td.mats[0u64] = iron
+        assert compute_tool_stats(base, ti, td).harvest_tier == 2u8
+        let .Ok(cat) = load_material_catalog() else { assert false; return }
+        assert compute_tool_stats(cat, ti, td).harvest_tier == 1u8
+        assert tool_add_mod(mut td, cat.m_diamond, 1u8)
+        assert compute_tool_stats(cat, ti, td).harvest_tier == 3u8
+        marrow.sim_push_data_resource(sim, marrow.DATA_DOMAIN_SERVER, "forge:bloodyconstruct/equipment/sword.json",
+            "{\"id\":\"bconstruct:sword\",\"pick_boost_xp\":1}")
+        let .Err(reason) = load_material_catalog() else { assert false; return }
+        assert reason.contains("pick_boost_xp")
+    }
+}
+
+test "Pick boost advances only on effective survival harvests and stops at the configured goal" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    marrow.sim_push_data_resource(sim, marrow.DATA_DOMAIN_SERVER, "forge:bloodyconstruct/equipment/pick.json",
+        "{\"id\":\"bconstruct:pickaxe\",\"pick_boost_xp\":2}")
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        defer reset_live_state()
+        on_init()
+        on_world_load()
+        let .Ok(cat) = load_material_catalog() else { assert false; return }
+        let ti = mining_equip(cat, "pickaxe", 0i32)
+        let initial = ToolData.default_for(cat, ti)
+        let tier = compute_tool_stats(cat, ti, initial).harvest_tier
+        let hit = marrow.EV_FLAG_CAN_HARVEST
+        let states = [600u32, 611u32, 600u32, 600u32, 600u32, 600u32]
+        let flags = [hit | HK_CREATIVE, hit, 0u32, hit, hit, hit]
+        let expected = [0u32, 0u32, 0u32, 1u32, 2u32, 2u32]
+        let i = 0u64
+        while i < states.len() {
+            mine_event(sim, states[i], flags[i])
+            on_block_break()
+            let slot = marrow.WorldRead.player_slot_get(1u32, 0u16)
+            let td = read_tool_meta(cat, ti, slot.aux_val.to_u32())
+            assert !td.unreadable && td.pick_xp == expected[i]
+            let stats = compute_tool_stats(cat, ti, td)
+            if td.pick_xp < 2u32 { assert stats.harvest_tier == tier }
+            else { assert stats.harvest_tier == tier + 1u8 }
+            assert td.level == 0u16 && td.bonus_upg == 0i16
+            i += 1u64
+        }
+    }
+}
+
+test "Pick boost charges only for head changes and quotes both XP costs independently" {
+    let cat = TcCatalog.build()
+    let .Some(ti) = cat.tool_by_hash.lookup(tc_hash("pickaxe")) else { assert false; return }
+    let .Some(iron) = cat.material_index("iron") else { assert false; return }
+    cat.tools[ti.to_u64()].pick_boost = .Fixed { xp: 100u32 }
+    cat.tools[ti.to_u64()].pick_boost_penalty = 67u8
+    let td = ToolData.default_for(cat, ti)
+    td.pick_xp = 100u32
+    td.xp = 51u32
+    let cfg = TcConfig.defaults()
+    let slots = [TcStack.empty(); 6]
+    slots[0u64] = TcStack.new(tc_hash("pickaxe"), 1u32, 1u16, 1i32)
+    let mats = [IDX_NONE_U16; 6]
+    let empty = [IDX_NONE_U16; 6]
+    let request = StationChoice.automatic()
+    slots[5u64] = TcStack.new(tc_hash("tool_handle"), 2u32, 64u16, 1i32)
+    mats[5u64] = iron
+    let handle = quote_station(cat, cfg, true, slots, td, mats, empty, "", request)
+    assert handle.ok && handle.tool_data.pick_xp == 100u32
+    slots[5u64].item_hash = tc_hash("pick_head")
+    let changed = quote_station(cat, cfg, true, slots, td, mats, empty, "", request)
+    assert changed.ok && changed.tool_data.pick_xp == 33u32 && changed.tool_data.xp == 51u32
+    let stats = compute_tool_stats(cat, ti, changed.tool_data)
+    assert build_tool_snbt(cat, ti, changed.tool_data, stats).contains("incorrect_for_stone_tool")
+    cfg.progression.swap_xp_penalty = 33u8
+    let both = quote_station(cat, cfg, true, slots, td, mats, empty, "", request)
+    assert both.ok && both.tool_data.pick_xp == 33u32 && both.tool_data.xp == 34u32
+    assert both.message == "Costs 17 XP + 67 mining XP"
+    assert td.xp == 51u32 && td.pick_xp == 100u32
+}
+
+test "Scaled mining goals follow the installed heads and preserve completion across a swap" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    for id in ["pickaxe", "sledge_hammer", "vein_hammer"] {
+        marrow.sim_push_data_resource(sim, marrow.DATA_DOMAIN_SERVER, "forge:bloodyconstruct/equipment/${id}.json",
+            "{\"id\":\"bconstruct:${id}\",\"pick_boost_xp\":{\"tools_percent\":125,\"boost_percent\":125,\"tier_percent\":115},\"pick_boost_penalty\":67}")
+    }
+    provide { marrow.SimHost(sim) } {
+        let .Ok(cat) = load_material_catalog() else { assert false; return }
+        let .Some(ti) = cat.tool_by_hash.lookup(tc_hash("pickaxe")) else { assert false; return }
+        let .Some(iron) = cat.material_index("iron") else { assert false; return }
+        let .Some(wood) = cat.material_index("wood") else { assert false; return }
+        let td = ToolData.default_for(cat, ti)
+        assert compute_tool_stats(cat, ti, td).mining_goal == 579u32
+        let original = td.mats[0u64]
+        td.mats[0u64] = wood
+        assert compute_tool_stats(cat, ti, td).mining_goal == 0u32
+        td.mats[0u64] = iron
+        let iron_stats = compute_tool_stats(cat, ti, td)
+        assert iron_stats.harvest_tier == 1u8 && iron_stats.mining_goal == 523u32
+        td.pick_xp = 523u32
+        assert compute_tool_stats(cat, ti, td).harvest_tier == 2u8
+
+        let slots = [TcStack.empty(); 6]
+        slots[0u64] = TcStack.new(tc_hash("pickaxe"), 1u32, 1u16, 1i32)
+        slots[1u64] = TcStack.new(tc_hash("pick_head"), 2u32, 64u16, 1i32)
+        let mats = [IDX_NONE_U16; 6]
+        mats[1u64] = original
+        let first = quote_station(cat, TcConfig.defaults(), true, slots, td, mats, [IDX_NONE_U16; 6], "", StationChoice.automatic())
+        assert first.ok && first.tool_data.pick_xp == 191u32
+        assert first.message == "Mining XP 191/579"
+        cat.tools[ti.to_u64()].pick_boost_penalty = 0u8
+        let free = quote_station(cat, TcConfig.defaults(), true, slots, td, mats, [IDX_NONE_U16; 6], "", StationChoice.automatic())
+        assert free.ok && free.tool_data.pick_xp == 579u32
+        td.pick_xp = 200u32
+        let part = quote_station(cat, TcConfig.defaults(), true, slots, td, mats, [IDX_NONE_U16; 6], "", StationChoice.automatic())
+        assert part.ok && part.tool_data.pick_xp == 221u32
+        assert td.pick_xp == 200u32
+        for id in ["sledge_hammer", "vein_hammer"] {
+            let .Some(hi) = cat.tool_by_hash.lookup(tc_hash(id)) else { assert false; return }
+            let hammer = ToolData.default_for(cat, hi)
+            hammer.mats = [iron; 5]
+            let stats = compute_tool_stats(cat, hi, hammer)
+            assert stats.harvest_tier == 1u8
+            let expected = if id == "sledge_hammer" { 3937u32 } else { 3490u32 }
+            assert stats.mining_goal == expected
+        }
+    }
+}
+
+test "Scaled mining goals use one exact rounding even for a half point or a full width balance" {
+    assert transfer_xp(1u32, 3u32, 3u32, 50u8) == 1u32
+    assert transfer_xp(1u32, 2u32, 3u32, 67u8) == 0u32
+    assert transfer_xp(1u32, 2u32, 3u32, 66u8) == 1u32
+    assert transfer_xp(4294967295u32, 4294967295u32, 4294967295u32, 0u8) == 4294967295u32
+    assert transfer_xp(4294967295u32, 3u32, 7u32, 50u8) == 4u32
+    assert transfer_xp(4294967295u32, 3u32, 7u32, 100u8) == 0u32
+    assert transfer_xp(1u32, 0u32, 30u32, 0u8) == 0u32
+}
+
+test "Scaled mining goals agree across a harvest, saved tool, tooltip and strict equipment data" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    marrow.sim_push_data_resource(sim, marrow.DATA_DOMAIN_SERVER, "forge:bloodyconstruct/equipment/pick.json",
+        "{\"id\":\"bconstruct:pickaxe\",\"pick_boost_xp\":{\"tools_percent\":1,\"boost_percent\":1,\"tier_percent\":100}}")
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        defer reset_live_state()
+        on_init()
+        on_world_load()
+        let .Ok(cat) = load_material_catalog() else { assert false; return }
+        let ti = mining_equip(cat, "pickaxe", 0i32)
+        let before = ToolData.default_for(cat, ti)
+        let price = compute_tool_stats(cat, ti, before)
+        assert price.mining_goal == 1u32 && price.harvest_tier == 2u8
+        let rules = Progression.defaults()
+        let pending = false
+        for line in build_tool_tooltip(cat, ti, before, true, false, rules) {
+            if line.0 == "Mining XP: 0/1" { pending = true }
+        }
+        assert pending
+        mine_event(sim, 600u32, marrow.EV_FLAG_CAN_HARVEST)
+        on_block_break()
+        let slot = marrow.WorldRead.player_slot_get(1u32, 0u16)
+        let td = read_tool_meta(cat, ti, slot.aux_val.to_u32())
+        assert td.pick_xp == 1u32 && compute_tool_stats(cat, ti, td).harvest_tier == 3u8
+        let complete = false
+        for line in build_tool_tooltip(cat, ti, td, true, false, rules) {
+            if line.0 == "Full head tier" { complete = true }
+        }
+        assert complete
+        marrow.sim_push_data_resource(sim, marrow.DATA_DOMAIN_SERVER, "forge:bloodyconstruct/equipment/bad.json",
+            "{\"id\":\"bconstruct:vein_hammer\",\"pick_boost_xp\":{\"tools_percent\":1,\"boost_percent\":125,\"tier_percent\":99}}")
+        let .Err(reason) = load_material_catalog() else { assert false; return }
+        assert reason.contains("pick_boost_xp")
+    }
+}
+
+test "Mining offerings complete the installed head once and honor tier limits in both station layouts" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    marrow.sim_set_registry_ids(sim, full_hash("minecraft:item"), ["minecraft:zombie_head", "minecraft:skeleton_skull", "field:rock_pick"])
+    marrow.sim_push_data_resource(sim, marrow.DATA_DOMAIN_SERVER, "forge:bloodyconstruct/equipment/pick.json",
+        "{\"id\":\"bconstruct:pickaxe\",\"pick_boost_xp\":100,\"layer\":\"provider\",\"pick_boost_items\":{\"minecraft:zombie_head\":2,\"minecraft:skeleton_skull\":3}}")
+    register_rock_pick(sim)
+    provide { marrow.SimHost(sim) } {
+        let .Ok(cat) = load_material_catalog() else { assert false; return }
+        let empty = [IDX_NONE_U16; 6]
+        let cfg = TcConfig.defaults()
+        let slots = [TcStack.empty(); 6]
+        for key in ["bconstruct:pickaxe", "field:rock_pick"] {
+            let .Some(ti) = cat.tool_by_hash.lookup(full_hash(key)) else { assert false; return }
+            let td = ToolData.default_for(cat, ti)
+            td.pick_xp = 16u32
+            td.xp = 74u32
+            let auto = StationChoice.automatic()
+            let anvil = key == "field:rock_pick"
+            let at = if anvil { 5u64 } else { 3u64 }
+            slots[0u64] = TcStack.new(full_hash(key), 1u32, 1u16, 1i32)
+            slots[at] = TcStack.new(full_hash("minecraft:zombie_head"), 0u32, 64u16, 3i32)
+            assert !quote_station(cat, cfg, anvil, slots, td, empty, empty, "", auto).ok
+            slots[at].item_hash = full_hash("minecraft:skeleton_skull")
+            td.broken = true
+            assert !quote_station(cat, cfg, anvil, slots, td, empty, empty, "", auto).ok
+            td.broken = false
+            let result = quote_station(cat, cfg, anvil, slots, td, empty, empty, "Ore Finder", auto)
+            assert result.ok && result.consume[at] == 1i32 && result.consume[0u64] == 1i32
+            assert result.tool_data.pick_xp == 100u32 && result.tool_data.xp == 74u32
+            assert result.tool_data.custom_name == "Ore Finder" && result.tool_data.used_upg == 0i16
+            assert compute_tool_stats(cat, ti, result.tool_data).harvest_tier == 3u8
+            // Once trained the same head remains useful for a bonus slot.
+            // It must leave the completed tier and ordinary XP intact.
+            let bonus = quote_station(cat, cfg, anvil, slots, result.tool_data, empty, empty, "", auto)
+            let recapitated = find_mod_or_none(cat.mod_by_hash, "recapitated")
+            assert bonus.ok && bonus.consume[at] == 1i32 && tool_applied_level(bonus.tool_data, recapitated) == 1u8
+            assert bonus.tool_data.pick_xp == 100u32 && bonus.tool_data.xp == 74u32
+            assert !quote_station(cat, cfg, anvil, slots, bonus.tool_data, empty, empty, "", auto).ok
+            assert td.pick_xp == 16u32
+            assert tool_add_mod(mut td, cat.m_diamond, 1u8)
+            assert !quote_station(cat, cfg, anvil, slots, td, empty, empty, "", auto).ok
+            slots[at] = TcStack.empty()
+        }
+        let .Ok(reader) = guide_reader(cat, cfg) else { assert false; return }
+        reader.search("bconstruct:pickaxe")
+        let .Some(hit) = reader.result(0u64) else { assert false; return }
+        assert hit.summary.contains("minecraft:skeleton_skull") && hit.summary.contains("Diamond")
+        marrow.sim_push_data_resource(sim, marrow.DATA_DOMAIN_SERVER, "forge:bloodyconstruct/equipment/bad.json",
+            "{\"id\":\"bconstruct:sledge_hammer\",\"pick_boost_items\":{\"absent:head\":2}}")
+        let .Err(why) = load_material_catalog() else { assert false; return }
+        assert why.contains("absent:head")
+    }
+}

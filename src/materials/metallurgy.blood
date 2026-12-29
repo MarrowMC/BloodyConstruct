@@ -1,0 +1,329 @@
+namespace bloodyconstruct
+
+priv const METALLURGY_ROOT: str = "bloodyconstruct/metallurgy"
+priv const MAX_ALLOY_BATCH: i64 = 16_000_000i64
+
+/// Each player-designed batch must consist of these exact metals. Each
+/// fraction is a closed interval, expressed in whole percent.
+@derive(Copy, Eq)
+pub struct AlloyWindow {
+    pub id: u64
+    pub output: u64
+    pub temperature: i32
+    pub min_batch: i64
+    pub max_batch: i64
+    pub count: u8
+    pub metals: [u64; 4]
+    pub minimum: [u8; 4]
+    pub maximum: [u8; 4]
+}
+
+pub struct MetallurgyPolicy {
+    pub experiments: bool
+    pub quality: bool
+    pub modern_ore_yields: bool
+    pub cheaper_netherite_alloy: bool
+    pub force_integration_materials: bool
+    pub cast_metals: Map<u64, CastMetal>
+    pub ingotless: Vec<AlloyRecipe>
+    pub allow_ingotless: bool
+    pub tank_mb_per_cell: i64
+    pub lining_percent: u64
+    pub speed_percent: i32
+    pub duration_percent: i32
+    pub heat_per_grade: i32
+    pub ore_bonus_percent: i64
+    pub windows: Vec<AlloyWindow>
+    pub authored: Map<u64, u32>
+    pub first_alloy: Map<u64, u64>
+    pub next_alloy: Vec<u64>
+}
+
+pub fn MetallurgyPolicy.defaults() -> MetallurgyPolicy {
+    MetallurgyPolicy {
+        experiments: false, quality: true, modern_ore_yields: false, tank_mb_per_cell: 4000i64, lining_percent: 50u64,
+        speed_percent: 10i32, duration_percent: 10i32, heat_per_grade: 100i32, ore_bonus_percent: 0i64,
+        cheaper_netherite_alloy: true, force_integration_materials: false, cast_metals: Map.new<u64, CastMetal>(),
+        ingotless: Vec.new<AlloyRecipe>(), allow_ingotless: false,
+        windows: Vec.new<AlloyWindow>(), authored: Map.new<u64, u32>(),
+        first_alloy: Map.new<u64, u64>(), next_alloy: Vec.new<u64>(),
+    }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn MetallurgyPolicy.grade(p: MetallurgyPolicy, premium: u64, lining: u64, gauge: bool) -> u8 {
+    if !p.quality || lining == 0u64 || premium * 100u64 < lining * p.lining_percent { return 0u8 }
+    if gauge { 2u8 } else { 1u8 }
+}
+
+/// Lock the current charge when a machine spends fuel.
+@budget(max_heap_allocs: 0)
+pub fn MetallurgyPolicy.adjust_fuel(p: MetallurgyPolicy, grade: u8, base: FuelRecipe) -> FuelRecipe {
+    let rate = base.rate * (100i32 + grade.to_i32() * p.speed_percent) / 100i32
+    let factor = 100i32 + grade.to_i32() * p.duration_percent
+    let duration = (base.duration.to_i64() * factor.to_i64() / 100i64).to_i32()
+    FuelRecipe { fluid_hash: base.fluid_hash, amount: base.amount, duration, rate, temp_c: base.temp_c + grade.to_i32() * p.heat_per_grade }
+}
+
+/// The optional synergy applies to the primary ore output only. Part and
+/// ingot recipes have no ore rate. Byproducts use their own authored values.
+@budget(max_heap_allocs: 0)
+pub fn MetallurgyPolicy.primary_amount(p: MetallurgyPolicy, grade: u8, r: MeltingRecipe, nuggets: i32, shards: i32) -> i64 {
+    let base = apply_ore_rate(r.amount, r.rate, nuggets, shards)
+    if grade == 2u8 && r.rate == 1u8 && r.wear_unit == 0u8 && p.ore_bonus_percent > 0i64 {
+        return base + base * p.ore_bonus_percent / 100i64
+    }
+    base
+}
+
+@budget(max_heap_allocs: 0)
+priv fn alloy_catalyst(recipe: AlloyRecipe, i: u64) -> bool {
+    (recipe.catalysts & (1u8 << i.to_u8())) != 0u8
+}
+
+// Look up each layer once per scan. Only a chosen input changes identity,
+// so two providers of one metal remain separate even during a preview.
+@budget(max_heap_allocs: 0)
+priv fn alloy_families(cat: TcCatalog, layers: [FluidStack]) -> [u64; 32] {
+    let families = [0u64; 32]
+    if cat.cast_fluids.len() > 0u64 {
+        let i = 0u64
+        while i < layers.len() {
+            families[i] = cat.cast_fluids.lookup(layers[i].fluid_hash) ?? 0u64
+            i += 1u64
+        }
+    }
+    families
+}
+
+@budget(max_heap_allocs: 0)
+priv fn accepts_alloy_fluid(r: AlloyRecipe, j: u64, fluid: u64, family: u64) -> bool {
+    let required = r.inputs[j].fluid_hash
+    fluid == required || (r.tagged && family == required)
+}
+
+// Both vessels use the first unused layer holding the full dose. Return
+// its real fluid ID and position so payment cannot select a different tank.
+@budget(max_heap_allocs: 0)
+priv fn select_alloy(r: AlloyRecipe, layers: [FluidStack], families: [u64; 32]) -> Option<(AlloyRecipe, [u64; 4])> {
+    if r.input_count < 2u8 || r.input_count > 4u8 || r.input_count.to_u64() > layers.len() { return .None }
+    let sources = [0u64; 4]
+    let used = 0u32
+    let j = 0u64
+    while j < r.input_count.to_u64() {
+        let need = r.inputs[j]
+        let i = 0u64
+        while i < layers.len() {
+            let bit = 1u32 << i.to_u32()
+            if (used & bit) == 0u32 && layers[i].amount >= need.amount
+                && accepts_alloy_fluid(r, j, layers[i].fluid_hash, families[i]) {
+                used |= bit
+                sources[j] = i
+                break
+            }
+            i += 1u64
+        }
+        if i == layers.len() { return .None }
+        j += 1u64
+    }
+    let recipe = r
+    j = 0u64
+    while j < r.input_count.to_u64() {
+        recipe.inputs[j].fluid_hash = layers[sources[j]].fluid_hash
+        j += 1u64
+    }
+    .Some((recipe, sources))
+}
+
+/// Test the whole reaction on a bounded copy. This also handles the last
+/// free layer being released by one of the inputs.
+@budget(max_heap_allocs: 0)
+pub fn react(tank: MultiTank, r: AlloyRecipe) -> Option<MultiTank> {
+    if r.input_count < 2u8 || r.input_count > 4u8 || r.out_amount <= 0i64 || tank.total_mb() > tank.capacity { return .None }
+    let after = tank
+    let i = 0u64
+    while i < r.input_count.to_u64() {
+        let input = r.inputs[i]
+        if input.is_empty() || after.drain(input.fluid_hash, input.amount, alloy_catalyst(r, i)).amount != input.amount { return .None }
+        i += 1u64
+    }
+    if after.fill(r.out_fluid, r.out_amount, false) != r.out_amount { return .None }
+    .Some(after)
+}
+
+// Each formula belongs to one list, keyed by its first ingredient. Lists
+// follow catalog order. Disabling the optional suffix only shortens the
+// active range, so the same index works when the pack enables it again.
+priv fn index_alloys(mut cat: TcCatalog) {
+    let first = Map.new<u64, u64>()
+    let links = Vec.with_capacity<u64>(cat.alloys.len())
+    let i = 0u64
+    while i < cat.alloys.len() { links.push(cat.alloys.len()); i += 1u64 }
+    while i > 0u64 {
+        i -= 1u64
+        let key = cat.alloys[i].inputs[0u64].fluid_hash
+        links[i] = first.lookup(key) ?? cat.alloys.len()
+        first.insert(key, i)
+    }
+    cat.metallurgy.first_alloy = move first
+    cat.metallurgy.next_alloy = move links
+}
+
+// At most two keys per layer, the actual fluid and its tagged family.
+// Two providers of a metal must never schedule the same formula twice.
+priv struct AlloyCursor {
+    families: [u64; 32]
+    heads: [u64; 64]
+    count: u64
+}
+
+@budget(max_heap_allocs: 0)
+priv fn alloy_cursor(cat: TcCatalog, layers: [FluidStack]) -> AlloyCursor {
+    let scan = AlloyCursor { families: alloy_families(cat, layers), heads: [0u64; 64], count: 0u64 }
+    let i = 0u64
+    while i < layers.len() {
+        for key in [layers[i].fluid_hash, scan.families[i]] {
+            if key == 0u64 { continue }
+            let .Some(row) = cat.metallurgy.first_alloy.lookup(key) else { continue }
+            let j = 0u64
+            while j < scan.count && scan.heads[j] != row { j += 1u64 }
+            if j == scan.count && row < cat.alloys.len() {
+                scan.heads[j] = row
+                scan.count += 1u64
+            }
+        }
+        i += 1u64
+    }
+    scan
+}
+
+@budget(max_heap_allocs: 0)
+priv fn next_formula(cat: TcCatalog, mut scan: AlloyCursor) -> Option<u64> {
+    if scan.count == 0u64 { return .None }
+    let winner = 0u64
+    let i = 1u64
+    while i < scan.count {
+        if scan.heads[i] < scan.heads[winner] { winner = i }
+        i += 1u64
+    }
+    let row = scan.heads[winner]
+    let next = cat.metallurgy.next_alloy[row]
+    if next < cat.alloys.len() { scan.heads[winner] = next }
+    else {
+        scan.count -= 1u64
+        scan.heads[winner] = scan.heads[scan.count]
+    }
+    .Some(row)
+}
+
+// A pass can spend each measured input only once. Its products occupy
+// real tank space immediately but become ingredients on the next pass.
+priv struct AlloyPass {
+    scan: AlloyCursor
+    remaining: [FluidStack; 32]
+    count: u64
+    after: MultiTank
+}
+
+@budget(max_heap_allocs: 0)
+priv fn alloy_pass(cat: TcCatalog, tank: MultiTank) -> AlloyPass {
+    let count = if tank.count >= 2u8 && tank.count <= MAX_TANK_FLUIDS { tank.count.to_u64() } else { 0u64 }
+    AlloyPass { scan: alloy_cursor(cat, tank.layers[0u64..count]), remaining: tank.layers, count, after: tank }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn advance_alloy(cat: TcCatalog, temp: i32, mut pass: AlloyPass) -> Option<(u64, AlloyRecipe)> {
+    loop {
+        let .Some(index) = next_formula(cat, mut pass.scan) else { return .None }
+        let r = cat.alloys[index]
+        if r.temp_c > temp { continue }
+        let .Some((batch, sources)) = select_alloy(r, pass.remaining[0u64..pass.count], pass.scan.families) else { continue }
+        let .Some(after) = react(pass.after, batch) else { continue }
+        let j = 0u64
+        while j < batch.input_count.to_u64() {
+            if !alloy_catalyst(batch, j) { pass.remaining[sources[j]].amount -= batch.inputs[j].amount }
+            j += 1u64
+        }
+        pass.after = after
+        return .Some((index, batch))
+    }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn next_reaction(cat: TcCatalog, tank: MultiTank, temp: i32) -> Option<AlloyRecipe> {
+    let pass = alloy_pass(cat, tank)
+    let (_, recipe) = advance_alloy(cat, temp, mut pass)?
+    .Some(recipe)
+}
+
+/// A controller uses its entire measured batch. Do not round the percentages
+/// before comparing, and do not quietly consume an unlisted third metal.
+@budget(max_heap_allocs: 0)
+priv fn match_window(window: AlloyWindow, tank: MultiTank) -> Option<AlloyRecipe> {
+    if tank.count != window.count { return .None }
+    let amount = tank.total_mb()
+    if amount < window.min_batch || amount > window.max_batch || amount > tank.capacity { return .None }
+    let inputs = [FluidStack.empty(); 4]
+    let i = 0u64
+    while i < window.count.to_u64() {
+        let metal = window.metals[i]
+        let value = tank.amount_of(metal)
+        if value <= 0i64 || value * 100i64 < amount * window.minimum[i].to_i64()
+            || value * 100i64 > amount * window.maximum[i].to_i64() { return .None }
+        inputs[i] = FluidStack.new(metal, value)
+        i += 1u64
+    }
+    .Some(AlloyRecipe {
+        out_fluid: window.output, out_amount: amount, temp_c: window.temperature, inputs, input_count: window.count, tagged: false, catalysts: 0u8,
+    })
+}
+
+@derive(Copy, Eq)
+pub struct ExperimentQuote {
+    pub recipe: AlloyRecipe
+    /// Empty if the current charge covers the reaction.
+    pub charge: FluidStack
+}
+
+@budget(max_heap_allocs: 0)
+priv fn experiment_charge(w: TcWorld, cat: TcCatalog, ni: u64, temperature: i32) -> Option<FluidStack> {
+    if w.nodes[ni].fuel_ticks > 0i32 {
+        if w.nodes[ni].fuel_temp < temperature { return .None }
+        return .Some(FluidStack.empty())
+    }
+    let .Some(offer) = available_fuel_source(w, cat, ni) else { return .None }
+    if offer.burn.temp_c < temperature || offer.burn.fluid_hash == 0u64 { return .None }
+    .Some(FluidStack.new(offer.burn.fluid_hash, offer.burn.amount))
+}
+
+/// Every submitted field is recomputed by the server. Ambiguous windows,
+/// stale geometry, unformed controllers and insufficient heat have no quote.
+@budget(max_heap_allocs: 0)
+pub fn quote_experiment(w: TcWorld, cat: TcCatalog, ni: u64) -> Option<ExperimentQuote> {
+    if !cat.metallurgy.experiments || ni >= w.nodes.len() || w.nodes[ni].kind != .Smeltery
+        || !w.nodes[ni].in_structure || w.nodes[ni].shape.dirty || w.nodes[ni].tank.count < 2u8 { return .None }
+    let result: Option<ExperimentQuote> = .None
+    let i = 0u64
+    while i < cat.metallurgy.windows.len() {
+        if match_window(cat.metallurgy.windows[i], w.nodes[ni].tank) is .Some(recipe) {
+            if result.is_some() { return .None }
+            let .Some(charge) = experiment_charge(w, cat, ni, recipe.temp_c) else { return .None }
+            result = .Some(ExperimentQuote { recipe, charge })
+        }
+        i += 1u64
+    }
+    result
+}
+
+@budget(max_heap_allocs: 0)
+pub fn commit_experiment(mut w: TcWorld, cat: TcCatalog, ni: u64, expected: ExperimentQuote) -> bool {
+    let .Some(current) = quote_experiment(w, cat, ni) else { return false }
+    if current != expected { return false }
+    let .Some(after) = react(w.nodes[ni].tank, current.recipe) else { return false }
+    if !ensure_node_fuel(mut w, cat, ni) { return false }
+    w.nodes[ni].fuel_ticks -= 1i32
+    w.nodes[ni].tank = after
+    w.nodes[ni].state_dirty = true
+    w.revision += 1u64
+    true
+}

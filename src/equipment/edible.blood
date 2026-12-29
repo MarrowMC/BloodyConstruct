@@ -1,0 +1,210 @@
+namespace bloodyconstruct
+
+priv const EAT_TICKS: u32 = 16u32
+priv const SLURP_TICKS: u32 = 21u32
+
+priv const ARMORY_BITE_COST: i32 = 5i32
+priv const ARMORY_BITE_MAX: f32 = 0.0225f32
+
+// Armory checks each worn piece independently. Below ten food, saturation
+// can suppress even a wounded player's chance entirely.
+@budget(max_heap_allocs: 0)
+priv fn armor_bite_chance(v: marrow.PlayerVitals) -> f32 {
+    if v.food >= 20u32 || v.game_mode == marrow.GAME_MODE_CREATIVE
+        || (v.flags & marrow.PLAYER_FLAG_INVULNERABLE) != 0u32 { return 0.0f32 }
+    let chance = 0.002f32
+    if v.health < v.max_health { chance += 0.008f32 }
+    if v.food < 10u32 {
+        chance += (5.0f32 - v.food.to_f32()) * 0.0025f32
+        chance -= v.saturation * 0.005f32
+    }
+    std.num.max(0.0f32, chance)
+}
+
+// Commit a meal and simultaneous Parasitic exhaustion in one player
+// operation. The next piece sees the new food level immediately.
+priv fn armor_food(pid: u32, mut v: marrow.PlayerVitals, bite: bool, charge: bool) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    if !bite { return !charge || marrow.WorldWrite.player_add_exhaustion(pid, 0.08f32) }
+    let mask = marrow.FOOD_MASK_ADD | marrow.FOOD_MASK_FOOD
+    if charge { mask |= marrow.FOOD_MASK_EXHAUSTION }
+    if !marrow.WorldWrite.player_set_food(pid, 1i32, 0.0f32, 0.08f32, mask) { return false }
+    v.food += 1u32
+    marrow.WorldWrite.play_sound(full_hash("minecraft:entity.generic.eat"), 0u64, marrow.WorldRead.player_dim(pid),
+        marrow.WorldRead.player_pos(pid), 0.8f32, 1.0f32, 0u16)
+    true
+}
+
+@derive(Copy)
+priv struct ToolBite {
+    hunger: i32
+    saturation_x100: i32
+    cost: i32
+    savory: bool
+    honey: bool
+}
+
+// Each distinct ingredient contributes saturation once. Ranks increase
+// hunger and direct durability cost. A single bite combines all three.
+@budget(max_heap_allocs: 0)
+priv fn tool_bite(cat: TcCatalog, ti: u16, td: ToolData) -> Option<ToolBite> {
+    if td.broken || td.unreadable || tool_has_missing_ids(td) { return .None }
+    let tool = cat.tools[ti.to_u64()]
+    if (tool.flags & (2u32 | 4u32)) == 0u32 && !right_click_tool(tool.behavior) && !bow_family(tool.behavior)
+        && (tool.flags & 32u32) == 0u32 { return .None }
+    let ranks = [0u8; 3]
+    modifier_ranks(cat, ti, td, [cat.m_tasty, cat.m_savory, cat.m_scrumptious], mut ranks)
+    let tasty = ranks[0u64].to_i32()
+    let savory = ranks[1u64].to_i32()
+    let honey = ranks[2u64].to_i32()
+    let hunger = std.num.min(200i32, tasty + savory + honey)
+    if hunger == 0i32 { return .None }
+    let modifier = 0i32
+    let cost = 0i32
+    if tasty > 0i32 { modifier += 60i32; cost += 5i32 + 5i32 * tasty }
+    if savory > 0i32 { modifier += 40i32; cost += 4i32 + 4i32 * savory }
+    if honey > 0i32 { modifier += 10i32; cost += 5i32 + 3i32 * honey }
+    .Some(ToolBite { hunger, saturation_x100: 2i32 * hunger * modifier, cost, savory: savory > 0i32, honey: honey > 0i32 })
+}
+
+priv fn can_slurp(cat: TcCatalog, pid: u32, ti: u16, td: ToolData) -> bool needs { marrow.WorldRead } {
+    let .Some((fluid, level)) = tank_ability(cat, ti, td, "slurping") else { return false }
+    let limit = contact_unit(cat, fluid.fluid_hash) * level.to_i64()
+    resolve_dose(cat, pid, marrow.player_entity(pid), marrow.WorldRead.player_dim(pid), fluid, limit, ai.ENTITY_NULL).is_some()
+}
+
+priv fn drink_tool(mut st: TcLiveState, pid: u32, slot: u16, ti: u16, held: TcStack, td: ToolData)
+    -> u32 needs { marrow.WorldRead, marrow.WorldWrite, marrow.Data } {
+    if st.save_blocked || td.source_meta != held.meta_id { return 0u32 }
+    let .Some((fluid, level)) = tank_ability(st.cat, ti, td, "slurping") else { return 0u32 }
+    let .Some(vit) = sling_ready(pid, held.item_hash) else { return 0u32 }
+    let creative = vit.game_mode == marrow.GAME_MODE_CREATIVE
+    let mid = spill_dose(mut st, pid, slot, held, fluid, level.to_i64(), marrow.player_entity(pid), creative)
+    if mid != 0u32 && (mid != held.meta_id || creative) {
+        marrow.WorldWrite.play_sound(full_hash("minecraft:entity.generic.drink"), 0u64, marrow.WorldRead.player_dim(pid),
+            marrow.WorldRead.player_pos(pid), 0.5f32, 1.0f32, 0u16)
+    }
+    mid
+}
+
+priv fn begin_consuming(mut st: TcLiveState, ev: marrow.EventContext, ti: u16, td: ToolData)
+    -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    if st.save_blocked { return false }
+    if can_slurp(st.cat, ev.player_id, ti, td) { return start_draw(mut st, ev, .Slurp) }
+    if tool_bite(st.cat, ti, td).is_none() || !marrow.WorldRead.player_can_eat(ev.player_id, false) { return false }
+    start_draw(mut st, ev, .Eat)
+}
+
+// The host exposes no curative items. Both Plague and cheese exclude
+// the statuses Tinkers explicitly protects from milk.
+@budget(max_heap_allocs: 0)
+priv fn milk_curable(key: u64) -> bool {
+    key != 0u64 && key != tc_hash("teleport_cooldown") && key != tc_hash("fireball_cooldown")
+        && key != tc_hash("self_destructing") && key != tc_hash("helmet_charging") && key != tc_hash("bleeding")
+        && key != tc_hash("calcified") && key != tc_hash("momentum_harvest") && key != tc_hash("momentum_ranged")
+        && key != tc_hash("momentum_armor") && key != tc_hash("insatiable_melee")
+        && key != tc_hash("insatiable_ranged") && key != tc_hash("insatiable_armor")
+}
+
+priv fn cheese_cure(pid: u32, honey: bool, milk: u64, mut rng: u64) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let effects = [marrow.active_effect_empty(); 64]
+    let n = marrow.WorldRead.player_effects(pid, mut effects).to_u64()
+    let count = 0u64
+    let i = 0u64
+    while i < n {
+        let entry = effects[i]
+        i += 1u64
+        if entry.duration_ticks == 0i32 || !milk_curable(entry.effect_hash) || owns_boost(entry, full_hash("minecraft:resistance"), milk)
+            || (honey && entry.effect_hash == full_hash("minecraft:poison")) { continue }
+        effects[count] = entry
+        count += 1u64
+    }
+    if count > 0u64 {
+        let key = effects[rng_next(mut rng) % count].effect_hash
+        if marrow.WorldWrite.player_effect(pid.to_u64(), key, 0i32, 0u8, false, false)
+            && key == tc_hash("returning") { forget_return(marrow.player_entity(pid)) }
+    }
+}
+
+priv fn bite_effects(cat: TcCatalog, ti: u16, td: ToolData, pid: u32, bite: ToolBite, milk: u64, mut rng: u64)
+    needs { marrow.WorldRead, marrow.WorldWrite } {
+    if bite.honey { let _ = marrow.WorldWrite.player_effect(pid.to_u64(), full_hash("minecraft:poison"), 0i32, 0u8, false, false) }
+    if bite.savory { cheese_cure(pid, bite.honey, milk, mut rng) }
+    magnetize_tool(cat, ti, td, pid)
+    if tool_mod_level(cat, ti, td, cat.m_enderference) > 0u8 {
+        let _ = marrow.WorldWrite.player_effect(pid.to_u64(), tc_hash("enderference"), 100i32, 0u8, false, true)
+    }
+    let fx = item_hit_effects(cat, ti, td)
+    if fx.decay > 0u16 && rng_fraction(mut rng) >= 0.25f32 { fx.decay = 0u16 }
+    apply_hit_effects(marrow.player_entity(pid), fx, .None, mut rng)
+    let pos = marrow.WorldRead.player_pos(pid)
+    let dim = marrow.WorldRead.player_dim(pid)
+    let pitch = 1.0f32 + (rng_fraction(mut rng) - rng_fraction(mut rng)) * 0.4f32
+    marrow.WorldWrite.play_sound(full_hash("minecraft:entity.generic.eat"), 0u64, dim, pos, 1.0f32, pitch, 0u16)
+    marrow.WorldWrite.play_sound(full_hash("minecraft:entity.player.burp"), 0u64, dim, pos, 0.5f32, 0.9f32 + rng_fraction(mut rng) * 0.1f32, 0u16)
+}
+
+// The first write reserves only the bite. A refused food update restores
+// the exact previous patch, including any armor wear already paid this hit.
+priv fn eat_tool(mut st: TcLiveState, pid: u32, slot: u16, ti: u16, before: TcStack, bite: ToolBite, armor: bool)
+    -> Option<(u32, bool)> needs { marrow.WorldRead, marrow.WorldWrite } {
+    if st.save_blocked || !marrow.WorldRead.player_can_eat(pid, armor) { return .None }
+    let v = marrow.WorldRead.player_vitals(pid)?
+    if v.health <= 0.0f32 || v.game_mode == marrow.GAME_MODE_SPECTATOR || (v.flags & marrow.PLAYER_FLAG_DEAD) != 0u32 { return .None }
+    let current = pending_slot(st, pid, slot) ?? sh_to_stack(st.cat, marrow.WorldRead.player_slot_get(pid, slot))
+    if current != before || before.count != 1i32 { return .None }
+    let td = read_tool_meta(st.cat, ti, before.meta_id)
+    if td.broken || td.unreadable || tool_has_missing_ids(td) { return .None }
+    let next = before.meta_id
+    if v.game_mode != marrow.GAME_MODE_CREATIVE {
+        let limit = compute_tool_stats(st.cat, ti, td).max_dur
+        let _ = direct_wear(mut td, bite.cost, limit)
+        next = intern_tool_meta(st.cat, ti, td)
+        if !commit_tool_edit(mut st, pid, slot, before, next) { return .None }
+    }
+    if !marrow.player_add_food(pid, bite.hunger, bite.saturation_x100.to_f32() / 100.0f32) {
+        if next != before.meta_id && !try_write_slot(mut st, pid, slot, before) {
+            msg_player(pid, "Could not restore the durability of your equipment.", true)
+        }
+        return .None
+    }
+    let milk = if bite.savory && active_boost(st.last_traits.lookup(pid), st.server_tick, .StrongBones) is .Some((_, expiry)) {
+        expiry - st.server_tick
+    } else { 0u64 }
+    bite_effects(st.cat, ti, td, pid, bite, milk, mut st.world.rng)
+    .Some((next, td.broken))
+}
+
+// A second ability can feed the player at tick 16 or drink at tick 21
+// without resetting a draw. Release must match the paid stack.
+priv fn consume_during_use(mut st: TcLiveState, pid: u32, ti: u16, mut active: WeaponUse) -> bool
+    needs { marrow.WorldRead, marrow.WorldWrite, marrow.Data } {
+    let drink = active.elapsed == SLURP_TICKS
+    let stop = if drink { active.action == .Slurp } else { active.action == .Eat }
+    if weapon_use_slot(st, pid, active) is .Some(slot) {
+        let td = read_tool_meta(st.cat, ti, active.meta)
+        let held = TcStack.new(active.item, active.meta, 1u16, 1i32)
+        if drink {
+            let mid = drink_tool(mut st, pid, slot, ti, held, td)
+            if mid != 0u32 { active.meta = mid }
+        } else if tool_bite(st.cat, ti, td) is .Some(bite) {
+            if eat_tool(mut st, pid, slot, ti, held, bite, false) is .Some((mid, broken)) {
+                active.meta = mid
+                if broken { stop = true }
+            }
+        }
+    }
+    if stop {
+        let _ = st.weapon_use.remove(pid)
+        let _ = marrow.WorldWrite.player_start_using_item(pid, marrow.USE_HAND_STOP)
+    }
+    stop
+}
+
+priv fn armor_bite(mut st: TcLiveState, pid: u32, slot: u16, ti: u16, td: ToolData, mut after: TcStack)
+    -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    let .Some(bite) = tool_bite(st.cat, ti, td) else { return false }
+    if rng_fraction(mut st.world.rng) >= 0.15f32 * bite.hunger.to_f32() { return false }
+    let .Some((mid, broken)) = eat_tool(mut st, pid, slot, ti, after, bite, true) else { return false }
+    after.meta_id = mid
+    broken
+}

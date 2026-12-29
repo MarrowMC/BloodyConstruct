@@ -1,0 +1,145 @@
+namespace bloodyconstruct
+
+test "Crumbling speeds a permitted wrong-tool hit without enabling area mining or other speed traits" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    searing_fixture(sim)
+    marrow.sim_register_block_state(sim, 882u32, "arc:soil", true, 0u32, 0.5f32,
+        [0.0f32, 0.0f32, 0.0f32, 1.0f32, 1.0f32, 1.0f32])
+    let harvest = marrow.TOOL_CHECK_KNOWN | marrow.TOOL_CHECK_CAN_HARVEST
+    marrow.sim_set_block_tool_check(sim, 1u32, 0u32, 882u32, harvest)
+    provide { marrow.SimHost(sim) } {
+        let state = TcLiveState.new_boxed()
+        let live = std.Box.view_of_mut<TcLiveState>(mut state)
+        let cat = TcCatalog.build()
+        let .Some(ti) = cat.tool_by_hash.lookup(tc_hash("pickaxe")) else { assert false; return }
+        let .Some(metal) = cat.material_index("amethyst_bronze") else { assert false; return }
+        let td = ToolData.default_for(cat, ti)
+        td.mats[0u64] = metal
+        td.mats[1u64] = metal
+        assert tool_add_mod(mut td, cat.m_expanded, 1u8)
+        assert tool_add_mod(mut td, cat.m_lightspeed, 1u8)
+        let stats = compute_tool_stats(cat, ti, td)
+        assert stats.crumbling_x100 == 220i32 && stats.crystalbound == 0u8
+        armor_trait_slot(cat, ti, td, 0u16)
+        let pos = BlockCoord.new(0i32, 8i32, 64i32, 8i32)
+        marrow.WorldWrite.set_block(0i32, 8i32, 64i32, 8i32, 882u32)
+        terrain_light(sim, 8i32, 7i32, 15u8)
+        assert aimed_multiplier(sim, mut live[0u64]) == 3.2f32
+        let .Some(strike) = mining_strike(cat, ti, td, 1u32, 0u32, true) else { assert false; return }
+        assert select_mining_area(live[0u64].world, strike, pos, 882u32, 2u8).is_none()
+        marrow.sim_set_player_may_interact(sim, 1u32, 0i32, 8i32, 64i32, 8i32, false)
+        assert aimed_multiplier(sim, mut live[0u64]) == 1.0f32
+        marrow.sim_set_player_may_interact(sim, 1u32, 0i32, 8i32, 64i32, 8i32, true)
+        td.disabled_mask = 3u32
+        armor_trait_slot(cat, ti, td, 0u16)
+        marrow.sim_set_block_tool_check(sim, 1u32, 0u32, 882u32, harvest | marrow.TOOL_CHECK_FAST_TOOL)
+        assert aimed_multiplier(sim, mut live[0u64]) == 1.0f32 + 220.0f32 / stats.mspd_x100.to_f32()
+        marrow.WorldWrite.set_block(0i32, 8i32, 64i32, 8i32, 881u32)
+        assert aimed_multiplier(sim, mut live[0u64]) == 1.0f32
+    }
+}
+
+test "Crystalbound splits launcher velocity and ammo power and snaps the combined shot after scatter" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    marrow.sim_add_tag(sim, full_hash("minecraft:arrows"), resource.key_from_bits(tc_hash("arrow")))
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        on_init()
+        defer reset_live_state()
+        let cat = TcCatalog.build()
+        let ev = armed_use(sim, cat, "longbow")
+        let .Some(ti) = cat.tool_by_hash.lookup(ev.item_hash) else { assert false; return }
+        let .Some(ai) = cat.tool_by_hash.lookup(tc_hash("arrow")) else { assert false; return }
+        let .Some(metal) = cat.material_index("amethyst_bronze") else { assert false; return }
+        let .Some(gem) = cat.material_index("amethyst") else { assert false; return }
+        let bow = ToolData.default_for(cat, ti)
+        bow.mats[0u64] = metal
+        bow.mats[1u64] = metal
+        bow.mats[2u64] = metal
+        let launcher = compute_tool_stats(cat, ti, bow)
+        assert launcher.crystalbound == 3u8 && launcher.crumbling_x100 == 0i32
+        assert launcher.vel_x100 == 145i32 && launcher.projectile_x100 == 0i32
+        ev.meta_id = intern_tool_meta(cat, ti, bow)
+        assert marrow.WorldWrite.set_player_slot(1u32, 0u16, stack_to_sh(TcStack.new(ev.item_hash, ev.meta_id, 1u16, 1i32)))
+        let arrow = ToolData.default_for(cat, ai)
+        arrow.mats[0u64] = gem
+        let ammo = compute_tool_stats(cat, ai, arrow)
+        assert ammo.crystalbound == 1u8 && ammo.vel_x100 == 100i32 && ammo.projectile_x100 == 75i32
+        let mid = intern_tool_meta(cat, ai, arrow)
+        assert marrow.WorldWrite.set_player_slot(1u32, 1u16, stack_to_sh(TcStack.new(tc_hash("arrow"), mid, 64u16, 1i32)))
+        assert marrow.WorldWrite.player_teleport(1u32, 0i32, marrow.Vec3d { x: 8.5, y: 64.0, z: 5.0 }, -31.0f32, -15.0f32)
+        assert release_bow(sim, ev, 40u32)
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut host: marrow.SimState| {
+            assert host.entity_combat.projectiles.len() == 1u64
+            let p = host.entity_combat.projectiles[0u64].spec
+            assert p.inaccuracy == 0.0f32 && p.vel.y > 0.0f64
+            assert std.f64.abs(p.vel.x) < 0.00001f64 && p.vel.z > 2.0f64
+        })
+    }
+}
+
+test "Holy retains the first undead decision through later pierced targets and rebounds" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let zombie = offhand_zombie(sim)
+    marrow.sim_set_entity_data_mod_id(sim, "bconstruct")
+    marrow.sim_add_named_tag(sim, marrow.TAG_KIND_ENTITY_TYPE, "minecraft:undead", [zombie.target_type_hash])
+    marrow.sim_add_named_tag(sim, marrow.TAG_KIND_ITEM, "minecraft:undead", [full_hash("minecraft:cow")])
+    let cow = marrow.sim_add_entity(sim, "minecraft:cow", 0i32, zombie.hit_pos, 0.7f32, 1.6f32, 12.0f32)
+    provide { marrow.SimHost(sim) } {
+        let .Ok(cat) = load_material_catalog() else { assert false; return }
+        assert holy_target(cat, zombie.target_id) && !holy_target(cat, cow)
+        let .Some(ti) = cat.tool_by_hash.lookup(tc_hash("longbow")) else { assert false; return }
+        let .Some(silver) = cat.material_index("silver") else { assert false; return }
+        let td = ToolData.default_for(cat, ti)
+        td.mats[0u64] = silver
+        td.mats[2u64] = silver
+        let stats = compute_tool_stats(cat, ti, td)
+        assert stats.holy_x100 == 150i32 && tool_mod_level(cat, ti, td, cat.m_smite) == 0u8
+        let spec = marrow.projectile_spawn_spec_default()
+        spec.entity_type_hash = tc_hash("arrow")
+        let hit = shot_hit(spec, zombie.target_id, zombie.hit_pos)
+        let arrow = marrow.sim_add_entity(sim, "bconstruct:arrow", 0i32, zombie.hit_pos, 0.2f32, 0.2f32, 1.0f32)
+        hit.projectile = arrow
+        assert projectile_power(cat, ti, td, stats, hit) == 1.5f32
+        hit.kind = marrow.PROJ_EV_HIT_BLOCK
+        hit.face = 2u8
+        assert marrow.WorldWrite.entity_set_velocity(arrow, 1.0f32, -1.0f32, 2.0f32)
+        assert bounce_shot(hit, 1u8) && bounce_count(arrow) == .Some(1u16)
+        hit.kind = marrow.PROJ_EV_HIT_ENTITY
+        hit.target = cow
+        assert projectile_power(cat, ti, td, stats, hit) == 1.5f32
+        hit.projectile = marrow.sim_add_entity(sim, "bconstruct:arrow", 0i32, zombie.hit_pos, 0.2f32, 0.2f32, 1.0f32)
+        assert projectile_power(cat, ti, td, stats, hit) == 0.0f32
+        hit.target = zombie.target_id
+        assert projectile_power(cat, ti, td, stats, hit) == 0.0f32
+        assert marrow.WorldWrite.entity_data_set(arrow, [1u8, 0u8, 128u8])
+        hit.projectile = arrow
+        assert projectile_power(cat, ti, td, stats, hit) == 0.0f32 && bounce_count(arrow).is_none()
+    }
+}
+
+test "Holy and Smite follow the installed silver role and respect a pack replacement" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    marrow.sim_push_data_resource(sim, marrow.DATA_DOMAIN_SERVER, "atelier:bloodyconstruct/materials/silver.json",
+        "{\"id\":\"bconstruct:silver\",\"traits\":{\"bconstruct:crystalbound\":2}}")
+    provide { marrow.SimHost(sim) } {
+        let cat = TcCatalog.build()
+        // Fishing Rod combines a ranged Bow Limb (slot 0 -> Holy) with a Hooked Claw (slot 2 -> Smite).
+        let .Some(ti) = cat.tool_by_hash.lookup(tc_hash("fishing_rod")) else { assert false; return }
+        let .Some(silver) = cat.material_index("silver") else { assert false; return }
+        let td = ToolData.default_for(cat, ti)
+        td.mats[0u64] = silver
+        td.mats[2u64] = silver
+        assert tool_mod_level(cat, ti, td, cat.m_smite) == 1u8
+        assert compute_tool_stats(cat, ti, td).holy_x100 == 75i32
+        let .Ok(pack) = load_material_catalog() else { assert false; return }
+        let changed = compute_tool_stats(pack, ti, td)
+        assert changed.holy_x100 == 0i32 && changed.crystalbound == 4u8
+        assert tool_mod_level(pack, ti, td, pack.m_smite) == 0u8
+    }
+}

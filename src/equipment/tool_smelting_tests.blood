@@ -1,0 +1,198 @@
+namespace bloodyconstruct
+
+priv fn smelt_fixture(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, ticks: u32, meta: u32) {
+    let ore = full_hash("forge:raw_tin")
+    let tin = full_hash("forge:tin_nugget")
+    bag_fixture(sim, ore, 0u32, 64u32, 0u32)
+    bag_fixture(sim, tin, meta, 64u32, 0u32)
+    if meta != 0u32 { empty_gear_inventory(sim, meta) }
+    marrow.sim_add_cooking_recipe(sim, marrow.COOKING_SMELTING, ore, marrow.CookingMatch {
+        result: stack_to_sh(TcStack.new(tin, meta, 64u16, 2i32)), experience: 2.0f32, cooking_time: ticks,
+    })
+}
+
+priv fn smelt_click(item: u64, meta: u32, count: u32) -> marrow.ItemStackClickContext {
+    let click = gear_click(item, meta, full_hash("forge:raw_tin"), count)
+    click.kind = marrow.STACK_CLICK_ON_OTHER
+    click.flags = marrow.STACK_CLICK_FLAG_ALLOW_MOD
+    click
+}
+
+test "Equipment Smelting pays four campfire ranks on held tools and armor but refuses ammunition" {
+    let cat = TcCatalog.build()
+    for name in ["pickaxe", "cutlass", "shortbow", "travelers_shield", "plate_chestplate", "earth_staff"] {
+        let .Some(ti) = cat.tool_by_hash.lookup(tc_hash(name)) else { assert false; return }
+        let td = ToolData.default_for(cat, ti)
+        td.bonus_upg = 4i16
+        for level in [1u8, 2u8, 3u8, 4u8] {
+            let paid = pay_armor_rank(cat, ti, td, "minecraft:campfire", 1i32)
+            assert paid.ok && paid.tool_data.used_upg == level.to_i16()
+            td = paid.tool_data
+            assert gear_storage(cat, ti, td).smelting == level
+        }
+        assert !pay_armor_rank(cat, ti, td, "minecraft:campfire", 1i32).ok
+        assert crystal_cost(cat, TcConfig.defaults().progression, ti, td, cat.m_smelting).is_none()
+    }
+    let .Some(arrow) = cat.tool_by_hash.lookup(tc_hash("arrow")) else { assert false; return }
+    let plain = ToolData.default_for(cat, arrow)
+    assert !pay_armor_rank(cat, arrow, plain, "minecraft:campfire", 1i32).ok
+    assert crystal_cost(cat, TcConfig.defaults().progression, arrow, plain, cat.m_smelting).is_none()
+}
+
+test "Equipment Smelting heats paired cells on mining and withholds ingredients and XP on a refused write" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        on_init()
+        defer reset_live_state()
+        let mark = marrow.WorldWrite.component_intern_snbt(0u32, marrow.SNBT_ITEM_CUSTOM_DATA, "{ore:1}")
+        smelt_fixture(sim, 20u32, mark)
+        let cat = TcCatalog.build()
+        let pick = tc_hash("pickaxe")
+        let .Some(ti) = cat.tool_by_hash.lookup(pick) else { assert false; return }
+        let td = ToolData.default_for(cat, ti)
+        assert tool_add_mod(mut td, cat.m_smelting, 2u8)
+        let meta = intern_tool_meta(cat, ti, td)
+        empty_gear_inventory(sim, meta)
+        let ore = full_hash("forge:raw_tin")
+        bag_fixture(sim, full_hash("forge:stone"), 0u32, 64u32, 0u32)
+        assert bag_action(sim, gear_click(pick, meta, full_hash("forge:stone"), 1u32)).is_none()
+        let .Some(a) = bag_action(sim, gear_click(pick, meta, ore, 2u32)) else { assert false; return }
+        let .Some(b) = bag_action(sim, gear_click(pick, a.self_meta_id, ore, 1u32)) else { assert false; return }
+        let loaded = read_tool_meta(cat, ti, b.self_meta_id)
+        assert !detach_modifier(cat, ti, mut loaded, cat.m_smelting, false)
+        assert marrow.WorldWrite.set_player_slot(1u32, 0u16, stack_to_sh(TcStack.new(pick, b.self_meta_id, 1u16, 1i32)))
+        mine_event(sim, 600u32, marrow.EV_FLAG_CAN_HARVEST)
+        on_block_break()
+        let halfway = marrow.WorldRead.player_slot_get(1u32, 0u16)
+        let .Some(times) = smelt_time(halfway.aux_val.to_u32()) else { assert false; return }
+        assert wire.get_u32_le(times, 0u64) == 10u32 && wire.get_u32_le(times, 4u64) == 10u32
+        marrow.sim_set_faults(sim, marrow.SimFaultConfig.fail_next(marrow.SIM_FAULT_SET_PLAYER_SLOT, 1u16))
+        on_block_break()
+        assert marrow.WorldRead.player_slot_get(1u32, 0u16) == halfway
+        assert marrow.sim_spawned_xp_orbs(sim).is_empty()
+        on_block_break()
+        let after = marrow.WorldRead.player_slot_get(1u32, 0u16).aux_val.to_u32()
+        let paid = read_tool_meta(cat, ti, after)
+        assert paid.damage == 2i32 && paid.xp == 2u32
+        let xp = marrow.sim_spawned_xp_orbs(sim)
+        assert xp.len() == 1u64 && xp[0u64].amount == 4i32
+        let rows = [marrow.container_slot_empty(); 41]
+        let oven = [marrow.container_slot_empty(); 8]
+        assert storage_open(after, gear_storage(cat, ti, paid), mut rows, mut oven) == .Some(0u64)
+        assert oven[0u64].count == 1u32 && oven[1u64].count == 0u32
+        assert oven[4u64].count == 2u32 && oven[5u64].count == 2u32
+        assert oven[4u64].meta_id == mark && oven[5u64].meta_id == mark
+        assert !detach_modifier(cat, ti, mut paid, cat.m_smelting, false)
+        let .Some(lease) = hk_claim() else { assert false; return }
+        let live = std.Box.view_of_mut<TcLiveState>(mut lease.value)
+        live[0u64].server_tick += 5u64
+        marrow.state_release<std.Box<TcLiveState>>(move lease)
+        let .Some(take) = bag_action(sim, gear_click(pick, after, 0u64, 0u32)) else { assert false; return }
+        assert take.other_meta_id == mark && take.other_count == 2u32 && take.other_item_hash == full_hash("forge:tin_nugget")
+        let remaining = read_tool_meta(cat, ti, take.self_meta_id)
+        assert detach_modifier(cat, ti, mut remaining, cat.m_smelting, false)
+        // A full first output must leave the empty second pair available.
+        oven[0u64].count = 0u32
+        oven[4u64].count = 64u32
+        oven[5u64].count = 0u32
+        let full = storage_write(after, rows[0u64..0u64], oven)
+        let .Some(refill) = bag_action(sim, gear_click(pick, full, ore, 1u32)) else { assert false; return }
+        assert storage_open(refill.self_meta_id, gear_storage(cat, ti, paid), mut rows, mut oven) == .Some(0u64)
+        assert oven[0u64].count == 0u32 && oven[1u64].count == 1u32
+        assert oven[4u64].count == 64u32 && oven[5u64].count == 0u32
+    }
+}
+
+test "Equipment Smelting preserves pocket contents while cooking on armor damage and holds a full output at one tick" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    smelt_fixture(sim, 40u32, 0u32)
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        on_init()
+        defer reset_live_state()
+        let cat = TcCatalog.build()
+        let item = tc_hash("travelers_leggings")
+        let .Some(ti) = cat.tool_by_hash.lookup(item) else { assert false; return }
+        let td = ToolData.default_for(cat, ti)
+        assert tool_add_mod(mut td, cat.m_smelting, 1u8)
+        assert tool_add_mod(mut td, find_mod_or_none(cat.mod_by_hash, "pockets"), 1u8)
+        let meta = intern_tool_meta(cat, ti, td)
+        empty_gear_inventory(sim, meta)
+        let .Some(put) = bag_action(sim, smelt_click(item, meta, 3u32)) else { assert false; return }
+        let stone = full_hash("minecraft:stone")
+        bag_fixture(sim, stone, 0u32, 64u32, 0u32)
+        let .Some(pocket) = bag_action(sim, gear_click(item, put.self_meta_id, stone, 8u32)) else { assert false; return }
+        assert marrow.WorldWrite.set_player_slot(1u32, 37u16, stack_to_sh(TcStack.new(item, pocket.self_meta_id, 1u16, 1i32)))
+        on_living_damaged(armor_hit())
+        let after = marrow.WorldRead.player_slot_get(1u32, 37u16).aux_val.to_u32()
+        let worn = read_tool_meta(cat, ti, after)
+        let rows = [marrow.container_slot_empty(); 41]
+        let oven = [marrow.container_slot_empty(); 8]
+        assert storage_open(after, gear_storage(cat, ti, worn), mut rows, mut oven) == .Some(1u64)
+        assert rows[0u64].item_hash == stone && rows[0u64].count == 8u32
+        assert oven[0u64].count == 2u32 && oven[4u64].count == 2u32
+        assert compute_tool_stats(cat, ti, worn).wear.tanned && worn.damage == 1i32
+        oven[4u64].count = 64u32
+        let blocked = storage_write(after, rows[0u64..1u64], oven)
+        let rng = 3u64
+        assert smelt_tool(cat, ti, worn, 1u32, mut blocked, 100.0f32, mut rng).is_none()
+        let .Some(time) = smelt_time(blocked) else { assert false; return }
+        assert wire.get_u32_le(time, 0u64) == 1u32
+        worn.disabled_mask = 1u32
+        let previous = blocked
+        assert smelt_tool(cat, ti, worn, 1u32, mut blocked, 100.0f32, mut rng).is_none()
+        assert blocked == previous
+    }
+}
+
+test "Equipment Smelting consumes a quiver arrow and heats its own input on launch and confirmed impact" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    smelt_fixture(sim, 1u32, 0u32)
+    let pos = marrow.Vec3d { x: 8.5, y: 64.0, z: 7.0 }
+    let target = marrow.sim_add_entity(sim, "minecraft:cow", 0i32, pos, 0.5f32, 1.8f32, 20.0f32)
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        on_init()
+        defer reset_live_state()
+        let cat = TcCatalog.build()
+        let ev = quiver_bow(sim, cat, "shortbow", true, false)
+        let .Some(ti) = cat.tool_by_hash.lookup(ev.item_hash) else { assert false; return }
+        let td = read_tool_meta(cat, ti, ev.meta_id)
+        assert tool_add_mod(mut td, cat.m_smelting, 1u8)
+        let meta = intern_tool_meta(cat, ti, td)
+        empty_gear_inventory(sim, meta)
+        let glass = tc_hash("glass_arrow")
+        bag_fixture(sim, glass, 0u32, 64u32, 0u32)
+        let .Some(ammo) = bag_action(sim, gear_click(ev.item_hash, meta, glass, 2u32)) else { assert false; return }
+        let .Some(load) = bag_action(sim, smelt_click(ev.item_hash, ammo.self_meta_id, 3u32)) else { assert false; return }
+        ev.meta_id = load.self_meta_id
+        assert marrow.WorldWrite.set_player_slot(1u32, 0u16, stack_to_sh(TcStack.new(ev.item_hash, ev.meta_id, 1u16, 1i32)))
+        assert press_bow(sim, ev)
+        assert release_bow(sim, ev, 40u32)
+        let layout = gear_storage(cat, ti, td)
+        let rows = [marrow.container_slot_empty(); 25]
+        let oven = [marrow.container_slot_empty(); 8]
+        let fired = marrow.WorldRead.player_slot_get(1u32, 0u16).aux_val.to_u32()
+        assert storage_open(fired, layout, mut rows, mut oven) == .Some(1u64)
+        assert rows[0u64].item_hash == glass && rows[0u64].count == 1u32
+        assert oven[0u64].count == 2u32 && oven[4u64].count == 2u32
+        let spec = std.sync.Shared.with_mutex<marrow.SimState, marrow.ProjectileSpawnSpec>(sim,
+            |mut host: marrow.SimState| -> marrow.ProjectileSpawnSpec { host.entity_combat.projectiles[0u64].spec })
+        let shot = shot_hit(spec, target, pos)
+        on_projectile_event(shot)
+        on_living_damaged(shot_damage(shot))
+        on_living_damaged(shot_damage(shot))
+        let after = marrow.WorldRead.player_slot_get(1u32, 0u16).aux_val.to_u32()
+        assert storage_open(after, layout, mut rows, mut oven) == .Some(1u64)
+        assert rows[0u64].count == 1u32 && oven[0u64].count == 1u32 && oven[4u64].count == 4u32
+        assert read_tool_meta(cat, ti, after).xp == 1u32
+        assert marrow.sim_spawned_xp_orbs(sim).len() == 2u64
+    }
+}

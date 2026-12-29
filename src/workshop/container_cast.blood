@@ -1,0 +1,150 @@
+namespace bloodyconstruct
+
+// A fixed bucket must identify exactly one fluid in both directions.
+// Collect claims before publishing either side, including no-block fluids.
+priv fn bind_provider_buckets(mut cat: TcCatalog, items: Map<u64, str>, start: u64) needs { marrow.WorldRead } {
+    let end = cat.fluids.len()
+    if start >= end { return }
+    let owners = Map.new<u64, u64>()
+    let fi = start
+    while fi < end {
+        let bucket = cat.fluids[fi].bucket_hash
+        cat.fluids[fi].bucket_hash = 0u64
+        if bucket != 0u64 && items.contains(bucket) && !cat.fluid_by_bucket.contains(bucket) {
+            let owner = if owners.contains(bucket) { end } else { fi }
+            owners.insert(bucket, owner)
+        }
+        fi += 1u64
+    }
+    for bucket in owners.keys_view() {
+        let .Some(index) = owners.lookup(bucket) else { continue }
+        let .Some(id) = items.get_cloned(bucket) else { continue }
+        if index == end {
+            cat.bindings.warnings.push("Conflicting fluid providers for bucket ${id}")
+            continue
+        }
+        if id.starts_with("minecraft:") || cat.item_max_stack.contains(bucket) || cat.mat_item_by_hash.contains(bucket)
+            || cat.cast_items.contains(bucket) || cat.cast_aliases.contains(bucket) || cat.container_fills.contains(bucket)
+            || measured_item(cat, bucket) || cat.bindings.excluded.contains(bucket) { continue }
+        let limit = 1u16
+        if marrow.WorldRead.item_details_for(bucket, 0u32) is .Some(details) && details.max_stack > 0u32 {
+            limit = std.num.min(details.max_stack, 64u32).to_u16()
+        }
+        cat.fluids[index].bucket_hash = bucket
+        cat.fluid_by_bucket.insert(bucket, index.to_u32())
+        cat.item_max_stack.insert(bucket, limit)
+        cat.item_id_by_hash.insert(bucket, id)
+    }
+}
+
+@derive(Copy, Eq)
+pub struct ContainerFill {
+    pub table: i64
+    pub basin: i64
+    pub capacity: i64
+}
+
+// The recipe lists the amount per pour. The block owns its total capacity.
+// A lantern has two recipes and one tank.
+priv fn load_container_fills(mut cat: TcCatalog) {
+    let chunks = Vec.new<str>()
+    raw_fill_chunks(mut chunks)
+    for_each_pipe_row(chunks) { row =>
+        if row.len() == 3u64 {
+            let item = full_hash(row[1u64])
+            let dose = parse_i32_or(row[2u64], 0i32).to_i64()
+            if dose > 0i64 {
+                let cap = if item == full_hash("minecraft:bucket") { MB_BUCKET }
+                    else { portable_capacity(item) }
+                if cap > 0i64 {
+                    let recipe = cat.container_fills.lookup(item) ?? ContainerFill { table: 0i64, basin: 0i64, capacity: cap }
+                    if row[0u64] == "1" { recipe.basin = dose }
+                    else { recipe.table = dose }
+                    cat.container_fills.insert(item, recipe)
+                }
+            }
+        }
+    }
+}
+
+pub enum CastingInput {
+    None
+    Tank { liquid: FluidStack }
+    Tip { brew: u64, amount: i64 }
+    Part { variant: u16 }
+    Equipment { source: TcStack, offers: Map<u64, CastJob> }
+}
+
+// Slot writes, component remaps and registry reloads all rebuild this view.
+// A faucet can then simulate repeated transfers without host calls.
+priv fn prepare_cast_input(mut node: TcNode, cat: TcCatalog) needs { marrow.WorldRead } {
+    node.pending_cast_base_mat = IDX_NONE_U16
+    node.cast_contents = .None
+    let .Some(input) = pour_stock(node) else { return }
+    if input.is_empty() { return }
+    if material_form(cat, input.item_hash) is .Some((pi, _)) {
+        let part = read_part_material(cat, pi, input.meta_id)
+        node.pending_cast_base_mat = part.material
+        if part.variant != 0u16 { node.cast_contents = .Part { variant: part.variant } }
+    } else if input.meta_id != 0u32 && cat.container_fills.contains(input.item_hash) {
+        if resolved_container_fluid(cat, input.meta_id) is .Some(current) { node.cast_contents = .Tank { liquid: current } }
+    } else if input.meta_id != 0u32 && input.meta_id != META_INVALID && cat.tool_by_hash.lookup(input.item_hash) is .Some(ti) {
+        if (cat.tools[ti.to_u64()].flags & 64u32) != 0u32 {
+            if node.kind == .CastingTable && tip_identity(input.meta_id) is .Some(id) {
+                let amount = tip_volume(cat, input)
+                if amount > 0i64 { node.cast_contents = .Tip { brew: id, amount } }
+            }
+        } else {
+            node.cast_contents = prepare_recasting(cat, ti, node.kind == .CastingBasin, input)
+        }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn container_cast(cat: TcCatalog, basin: bool, input: TcStack, recipe: ContainerFill, fluid: u64,
+    contents: Option<FluidStack>) -> CastJob {
+    let dose = if basin { recipe.basin } else { recipe.table }
+    if dose <= 0i64 || input.count != 1i32 || input.meta_id == META_INVALID { return CastJob.empty() }
+    let current = if input.meta_id == 0u32 { FluidStack.empty() }
+        else if contents is .Some(stored) { stored }
+        else { return CastJob.empty() }
+    if !current.is_empty() && current.fluid_hash != fluid { return CastJob.empty() }
+    let take = std.num.min(dose, recipe.capacity - current.amount)
+    if take <= 0i64 { return CastJob.empty() }
+    let .Some(index) = cat.fluid_by_hash.lookup(fluid) else { return CastJob.empty() }
+    let bucket = input.item_hash == full_hash("minecraft:bucket")
+    let result = input.item_hash
+    let typed = bucket && cat.brew_by_fluid.contains(fluid)
+    if typed {
+        if take != MB_BUCKET { return CastJob.empty() }
+        result = tc_hash("potion_bucket")
+    } else if bucket {
+        result = cat.fluids[index.to_u64()].bucket_hash
+        if result == 0u64 || take != MB_BUCKET { return CastJob.empty() }
+    }
+    CastJob {
+        kind: if bucket && !typed { COPY_CAST } else { 6u8 }, consume_cast: true, switch_slots: false,
+        fluid_hash: fluid, target_mb: take, result_hash: result, result_count: 1i32,
+        result_key: 0u64, base_key: 0u64, quality: 0u8, cool_ticks: 0i32, cool_total: 5i32,
+    }
+}
+
+priv fn finish_container_cast(n: TcNode, cat: TcCatalog) -> u32 needs { marrow.WorldRead, marrow.WorldWrite } {
+    let input = n.items[0u64]
+    if n.cast.result_count != 1i32 || !n.cast.consume_cast { return 0u32 }
+    let .Some(rule) = cat.container_fills.lookup(input.item_hash) else {
+        if n.kind != .CastingTable { return 0u32 }
+        let quote = brew_cast(cat, input, n.cast.fluid_hash)
+        if quote.kind != 6u8 || quote.result_hash != n.cast.result_hash { return 0u32 }
+        // Previously paid water jobs used the ordinary potion quote.
+        let prior_water = n.cast.fluid_hash == full_hash("minecraft:water") && n.cast.target_mb == TIP_BOTTLE
+            && n.cast.cool_total == 5i32 && brew_container(input.item_hash).is_some()
+        if n.cast.target_mb != quote.target_mb && !prior_water { return 0u32 }
+        return fill_bottle(cat, n.cast.fluid_hash)
+    }
+    let .Some(now) = checked_item_fluid(cat, input.meta_id) else { return 0u32 }
+    let quote = container_cast(cat, n.kind == .CastingBasin, input, rule, n.cast.fluid_hash, .Some(now))
+    if quote.kind != 6u8 || quote.result_hash != n.cast.result_hash || quote.target_mb != n.cast.target_mb { return 0u32 }
+    let filled = FluidStack.new(n.cast.fluid_hash, now.amount + quote.target_mb)
+    filled_container_meta(cat, input.meta_id, filled, rule.capacity, input.item_hash == tc_hash("copper_can"))
+}

@@ -1,0 +1,238 @@
+namespace bloodyconstruct
+
+test "An external javelin template launches the provider's item with its own component and damage" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let _ = marrow.sim_add_player(sim, 1u32, 0i32, marrow.Vec3d { x: 0.5, y: 64.0, z: 0.5 })
+    marrow.sim_set_registry_ids(sim, full_hash("minecraft:item"), ["field:harpoon"])
+    marrow.sim_push_data_resource(sim, marrow.DATA_DOMAIN_SERVER, "field:bloodyconstruct/equipment/harpoon.json",
+        "{\"id\":\"field:harpoon\",\"name\":\"Harpoon\",\"template\":\"bconstruct:javelin\",\"parts\":[\"bconstruct:broad_blade\",\"bconstruct:tool_handle\",\"bconstruct:tough_binding\",\"bconstruct:counterweight\"],\"damage\":650}")
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        on_init()
+        defer reset_live_state()
+        let .Some(lease) = hk_claim() else { assert false; return }
+        let sl = std.Box.view_of_mut<TcLiveState>(mut lease.value)
+        initialize_catalog(mut sl[0u64])
+        let item = full_hash("field:harpoon")
+        let .Some(ti) = sl[0u64].cat.tool_by_hash.lookup(item) else { assert false; return }
+        let td = ToolData.default_for(sl[0u64].cat, ti)
+        td.custom_name = "Sounding Line"
+        let mid = intern_tool_meta(sl[0u64].cat, ti, td)
+        assert mid != 0u32 && mid != META_INVALID
+        let stats = compute_tool_stats(sl[0u64].cat, ti, td)
+        let damage = (stats.atk_x100 + 100i32).to_f32() * 0.01f32
+        assert sl[0u64].cat.tools[ti.to_u64()].base_atk == 650i32
+        let use_state = marrow.player_use_state_empty()
+        use_state.item_hash = item
+        assert !sl[0u64].cat.tools[ti.to_u64()].charge_throw
+        assert draw_duration(mut sl[0u64], use_state) == 0.0f32
+        marrow.state_release<std.Box<TcLiveState>>(move lease)
+        let held = TcStack.new(item, mid, 1u16, 1i32)
+        assert marrow.WorldWrite.set_player_slot(1u32, 0u16, stack_to_sh(held))
+        let ev = marrow.event_context_empty()
+        ev.player_id = 1u32
+        ev.item_hash = item
+        marrow.sim_set_event_context(sim, ev)
+        on_item_action()
+        assert marrow.stack_handle_is_empty(marrow.WorldRead.player_slot_get(1u32, 0u16))
+        let owner = std.sync.Shared.with_mutex<marrow.SimState, u64>(sim, |mut st: marrow.SimState| -> u64 {
+            assert st.entity_combat.projectiles.len() == 1u64
+            let shot = st.entity_combat.projectiles[0u64].spec
+            assert shot.entity_type_hash == tc_hash("thrown_tool")
+            assert shot.item_hash == item && shot.meta_id == mid
+            assert shot.weapon_hash == item && shot.weapon_meta_id == mid
+            assert shot.base_damage == damage && shot.vel.z == 2.2f64
+            shot.owner_eid
+        })
+        let .Some(shooter) = marrow.entity_player_id(ai.EntityId { bits: owner }) else { assert false; return }
+        assert shooter == 1u32
+    }
+}
+
+priv fn shot_hit(spec: marrow.ProjectileSpawnSpec, target: ai.EntityId, pos: marrow.Vec3d) -> marrow.ProjectileEvent needs { marrow.WorldWrite } {
+    marrow.ProjectileEvent {
+        kind: marrow.PROJ_EV_HIT_ENTITY, face: 255u8, flags: 0u32, dim: spec.dim, damage: 8.0f32,
+        projectile: ai.EntityId { bits: marrow.WorldWrite.spawn_projectile_ex(spec) },
+        owner: ai.EntityId { bits: spec.owner_eid }, target, entity_type_hash: spec.entity_type_hash,
+        item_hash: spec.item_hash, item_meta_id: spec.meta_id, def_id: 0u32, pos,
+        bx: 0i32, by: 0i32, bz: 0i32, block_state_id: 0u32, age_ticks: 5u32,
+        weapon_hash: spec.weapon_hash, weapon_meta_id: spec.weapon_meta_id,
+    }
+}
+
+// SimHost records launches and mirrors entity data separately. Bind the
+// recorded projectile to a live entity just as the server does on spawn.
+priv fn live_shot(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, spec: marrow.ProjectileSpawnSpec,
+    path: str, target: ai.EntityId, pos: marrow.Vec3d) -> marrow.ProjectileEvent needs { marrow.WorldWrite } {
+    let live = marrow.sim_add_entity(sim, "bconstruct:${path}", 0i32, pos, 0.25f32, 0.25f32, 1.0f32)
+    marrow.sim_set_entity_flags(sim, live, 0u32)
+    let hit = shot_hit(spec, target, pos)
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut host: marrow.SimState| {
+        let i = host.entity_combat.projectiles.len() - 1u64
+        host.entity_combat.projectiles[i].entity_id = live.bits
+    })
+    hit.projectile = live
+    hit
+}
+
+priv fn shot_damage(hit: marrow.ProjectileEvent) -> marrow.LivingDamagedEvent {
+    marrow.LivingDamagedEvent {
+        flags: marrow.COMBAT_FLAG_PROJECTILE, dim: hit.dim, victim: hit.target, attacker: hit.owner,
+        direct_entity: hit.projectile, damage_type_hash: full_hash("minecraft:arrow"), weapon_hash: hit.weapon_hash,
+        damage: hit.damage, post_mitigation: hit.damage, health_before: hit.damage,
+    }
+}
+
+priv fn shot_death(hit: marrow.ProjectileEvent) -> marrow.LivingDeathEvent {
+    marrow.LivingDeathEvent {
+        kind: marrow.LIVING_DEATH_EV_DEATH, flags: marrow.LIVING_DEATH_FLAG_PROJECTILE,
+        dim: hit.dim, from_dim: hit.dim, entity_id: hit.target, player_id: 0u32, old_player_id: 0u32,
+        attacker_id: hit.owner, direct_id: hit.projectile, damage_type_hash: full_hash("minecraft:arrow"),
+        entity_type_hash: full_hash("minecraft:zombie"), pos: hit.pos,
+    }
+}
+
+test "Projectile Severing follows the shot across a weapon switch without charging the held blade" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    let pos = marrow.Vec3d { x: 8.5, y: 64.0, z: 7.0 }
+    let zombie = marrow.sim_add_entity(sim, "minecraft:zombie", 0i32, pos, 0.4f32, 1.9f32, 8.0f32)
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        on_init()
+        defer reset_live_state()
+        let cat = TcCatalog.build()
+        let .Some(ti) = cat.tool_by_hash.lookup(tc_hash("crossbow")) else { assert false; return }
+        let bow = ToolData.default_for(cat, ti)
+        let .Some(blade) = cat.tool_by_hash.lookup(tc_hash("longsword")) else { assert false; return }
+        let sword = ToolData.default_for(cat, blade)
+        // Force a successful ordinary roll without relying on a random seed.
+        assert tool_add_mod(mut sword, cat.m_severing, 20u8)
+        let held = TcStack.new(tc_hash("longsword"), intern_tool_meta(cat, blade, sword), 1u16, 1i32)
+        assert marrow.WorldWrite.set_player_slot(1u32, 0u16, stack_to_sh(held))
+        let spec = marrow.projectile_spawn_spec_default()
+        spec.owner_eid = marrow.player_entity(1u32).bits
+        spec.entity_type_hash = tc_hash("bolt")
+        spec.item_hash = tc_hash("bolt")
+        spec.weapon_hash = tc_hash("crossbow")
+        spec.weapon_meta_id = intern_tool_meta(cat, ti, bow)
+        let hit = shot_hit(spec, zombie, pos)
+        assert hit.projectile.bits != 0u64
+        on_projectile_event(hit)
+        let ci = marrow.combat_event_info_empty()
+        ci.attacker_id = hit.owner.bits
+        ci.target_id = hit.target.bits
+        ci.flags = marrow.COMBAT_FLAG_PROJECTILE
+        ci.weapon_hash = hit.weapon_hash
+        ci.damage_in = hit.damage
+        marrow.sim_set_combat_info(sim, ci)
+        on_combat_damage()
+        on_living_damaged(shot_damage(hit))
+        marrow.sim_set_living_death_event(sim, .Some(shot_death(hit)))
+        on_living_death()
+        assert severing_roll(sim, "zombie", zombie, false, 0u16, []).is_empty()
+        assert marrow.sim_dropped_items_ex(sim).is_empty()
+        assert marrow.WorldRead.player_slot_get(1u32, 0u16).aux_val == held.meta_id.to_u64()
+
+        let melee = shot_death(hit)
+        melee.flags = marrow.LIVING_DEATH_FLAG_DIRECT
+        melee.direct_id = hit.owner
+        melee.damage_type_hash = full_hash("minecraft:thorns")
+        marrow.sim_set_living_death_event(sim, .Some(melee))
+        on_living_death()
+        assert severing_roll(sim, "zombie", zombie, false, 0u16, []).is_empty()
+        melee.damage_type_hash = full_hash("minecraft:player_attack")
+        marrow.sim_set_living_death_event(sim, .Some(melee))
+        on_living_death()
+        let direct = severing_roll(sim, "zombie", zombie, false, 0u16, [])
+        assert ore_count(direct, full_hash("minecraft:zombie_head")) == 1u32
+
+        let _ = mining_equip(cat, "longsword", 0i32)
+        assert tool_add_mod(mut bow, cat.m_severing, 20u8)
+        spec.weapon_meta_id = intern_tool_meta(cat, ti, bow)
+        let fired = shot_hit(spec, zombie, pos)
+        on_projectile_event(fired)
+        on_living_damaged(shot_damage(fired))
+        marrow.sim_set_living_death_event(sim, .Some(shot_death(fired)))
+        on_living_death()
+        let drops = severing_roll(sim, "zombie", zombie, false, 0u16, [])
+        assert drops.len() == 1u64 && drops[0u64].item_hash == full_hash("minecraft:zombie_head")
+        on_living_death()
+        assert severing_roll(sim, "zombie", zombie, false, 0u16, []).is_empty()
+        assert marrow.sim_dropped_items_ex(sim).is_empty()
+    }
+}
+
+test "Projectile Severing requires a matching lethal hit in the same tick and dimension" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    let pos = marrow.Vec3d { x: 8.5, y: 64.0, z: 7.0 }
+    let zombie = marrow.sim_add_entity(sim, "minecraft:zombie", 0i32, pos, 0.4f32, 1.9f32, 8.0f32)
+    let other = marrow.sim_add_entity(sim, "minecraft:zombie", 0i32, pos, 0.4f32, 1.9f32, 8.0f32)
+    let _ = marrow.sim_add_player(sim, 2u32, 0i32, pos)
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        on_init()
+        defer reset_live_state()
+        let cat = TcCatalog.build()
+        let .Some(ti) = cat.tool_by_hash.lookup(tc_hash("javelin")) else { assert false; return }
+        let spear = ToolData.default_for(cat, ti)
+        assert tool_add_mod(mut spear, cat.m_severing, 20u8)
+        let spec = marrow.projectile_spawn_spec_default()
+        spec.owner_eid = marrow.player_entity(1u32).bits
+        spec.entity_type_hash = tc_hash("thrown_tool")
+        spec.item_hash = tc_hash("javelin")
+        spec.meta_id = intern_tool_meta(cat, ti, spear)
+        let hit = shot_hit(spec, zombie, pos)
+        spec.meta_id = 0u32
+        let nested = shot_hit(spec, zombie, pos)
+        assert hit.projectile.bits != 0u64 && hit.projectile.bits != nested.projectile.bits
+        let step = 0u32
+        while step < 10u32 {
+            let damage = shot_damage(hit)
+            let death = shot_death(hit)
+            on_projectile_event(hit)
+            if step == 1u32 { damage.health_before = 20.0f32 }
+            if step == 2u32 { damage.attacker = marrow.player_entity(2u32) }
+            if step == 3u32 { death.direct_id = nested.projectile }
+            if step == 4u32 { death.entity_id = other }
+            if step == 5u32 { death.dim = 1i32 }
+            if step == 6u32 { death.damage_type_hash = full_hash("minecraft:explosion") }
+            if step != 0u32 { on_living_damaged(damage) }
+            if step == 7u32 { on_projectile_event(nested) }
+            if step == 8u32 {
+                let post = hit
+                post.kind = marrow.PROJ_EV_POST_HURT
+                on_projectile_event(post)
+            }
+            if step == 9u32 {
+                let .Some(lease) = hk_claim() else { assert false; return }
+                let sl = std.Box.view_of_mut<TcLiveState>(mut lease.value)
+                sl[0u64].server_tick += 1u64
+                marrow.state_release<std.Box<TcLiveState>>(move lease)
+            }
+            marrow.sim_set_living_death_event(sim, .Some(death))
+            on_living_death()
+            assert severing_roll(sim, "zombie", death.entity_id, false, 0u16, []).is_empty()
+            assert marrow.sim_dropped_items_ex(sim).is_empty()
+            step += 1u32
+        }
+        // A custom thrown damage type need not have the vanilla projectile tag.
+        let damage = shot_damage(hit)
+        damage.flags = 0u32
+        damage.damage_type_hash = tc_hash("thrown_tool")
+        let death = shot_death(hit)
+        death.flags = 0u32
+        death.damage_type_hash = damage.damage_type_hash
+        on_projectile_event(hit)
+        on_living_damaged(damage)
+        marrow.sim_set_living_death_event(sim, .Some(death))
+        on_living_death()
+        let drops = severing_roll(sim, "zombie", zombie, false, 0u16, [])
+        assert ore_count(drops, full_hash("minecraft:zombie_head")) == 1u32
+        assert marrow.sim_dropped_items_ex(sim).is_empty()
+    }
+}

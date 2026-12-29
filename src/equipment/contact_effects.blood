@@ -1,0 +1,246 @@
+namespace bloodyconstruct
+
+// Player impulses go through the movement publisher. Other entities keep
+// their current motion while adding the effect's velocity.
+priv fn push_entity(victim: ai.EntityId, target: marrow.EntityInfo, delta: marrow.Vec3d) -> bool needs { marrow.WorldWrite } {
+    if (target.flags & marrow.ENTITY_FLAG_PLAYER) != 0u32 {
+        let .Some(player) = marrow.entity_network_id(victim) else { return false }
+        return marrow.player_add_impulse(player, delta.x.to_f32(), delta.y.to_f32(), delta.z.to_f32())
+    }
+    marrow.WorldWrite.entity_set_velocity(victim, (target.vel.x + delta.x).to_f32(),
+        (target.vel.y + delta.y).to_f32(), (target.vel.z + delta.z).to_f32())
+}
+
+// An airborne tool resolves these at post-hurt. Endermen can refuse the
+// projectile entirely, so their teleport lock has a separate contact check.
+@derive(Copy, Eq)
+priv struct StrikeEffects {
+    fiery: f32
+    freezing: u16
+    webbed: u16
+    splintering: bool
+    bane: f32
+    enderference: u16
+    lacerating: u16
+    looting: u16
+    luck: u8
+}
+
+@budget(max_heap_allocs: 0)
+priv fn empty_strike_effects() -> StrikeEffects {
+    StrikeEffects { fiery: 0.0f32, freezing: 0u16, webbed: 0u16, splintering: false, bane: 0.0f32, enderference: 0u16,
+        lacerating: 0u16, looting: 0u16, luck: 0u8 }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn add_strike_effect(mut fx: StrikeEffects, cat: TcCatalog, entry: ModEntry, carried: bool = true) {
+    if entry.mod_idx == cat.m_fiery { fx.fiery += paid_level(entry) }
+    else if entry.mod_idx == cat.m_freezing { fx.freezing += entry.level.to_u16() }
+    else if carried && entry.mod_idx == cat.m_webbed { fx.webbed += entry.level.to_u16() }
+    else if carried && entry.mod_idx == cat.m_splintering && entry.level != 0u8 { fx.splintering = true }
+    else if entry.mod_idx == cat.m_bane { fx.bane += paid_level(entry) }
+    else if entry.mod_idx == cat.m_enderference { fx.enderference += entry.level.to_u16() }
+    else if entry.mod_idx == cat.m_lacerating { fx.lacerating += entry.level.to_u16() }
+    else if entry.mod_idx == cat.m_looting { fx.looting += entry.level.to_u16() }
+    else if entry.mod_idx == cat.m_luck {
+        let base = std.num.min(3u16, fx.luck.to_u16() + entry.level.to_u16()).to_u8()
+        fx.luck = promoted_luck(base, entry).1
+    }
+}
+
+priv fn lock_teleport(target: ai.EntityId) needs { marrow.WorldWrite } {
+    status_target(target, tc_hash("enderference"), 100i32, 1u16)
+}
+
+// Bleeding ticks on multiples of 20. A new wound starts 19 ticks before
+// its first pulse. An equal Looting rank preserves the existing clock.
+priv fn lacerate(st: TcLiveState, target: ai.EntityId, owner: Option<u32>, level: u16, item_loot: u16)
+    needs { marrow.WorldRead, marrow.WorldWrite } {
+    if level == 0u16 { return }
+    let .Some(body) = marrow.WorldRead.entity_get(target) else { return }
+    if body.health <= 0.0f32 || (body.flags & marrow.ENTITY_FLAG_DEAD) != 0u32 { return }
+    let loot = item_loot.to_i32()
+    if owner is .Some(pid) && st.last_traits.lookup(pid) is .Some(worn) {
+        loot += worn.looting.to_i32()
+    }
+    let amplifier = std.num.clamp(loot, 0i32, 255i32)
+    let effects = [marrow.entity_effect_empty(); 64]
+    let n = marrow.WorldRead.entity_effects(target, mut effects).to_u64()
+    let key = tc_hash("bleeding")
+    let ticks = 40i32 * level.to_i32()
+    let phase = 19i32
+    for old in effects[0u64..n] {
+        if old.effect_hash != key || old.duration_ticks == 0i32 { continue }
+        if old.amplifier == amplifier {
+            if old.duration_ticks < 0i32 { return }
+            phase = std.num.min(2_147_483_647i32 - ticks, old.duration_ticks)
+        }
+        break
+    }
+    status_target(target, key, ticks + phase, amplifier.to_u16() + 1u16)
+}
+
+// A physical shot and its launcher contribute to the same effect. Roll
+// duration once for the combined rank, using the server's contact RNG.
+@derive(Copy, Eq)
+priv struct HitEffects {
+    strike: StrikeEffects
+    pierce: u16
+    decay: u16
+    spectral: u16
+    venom: u16
+    poisonous: bool
+    conductive: u16
+    floaty: u16
+}
+
+@budget(max_heap_allocs: 0)
+priv fn empty_hit_effects() -> HitEffects {
+    HitEffects { strike: empty_strike_effects(), pierce: 0u16, decay: 0u16,
+        spectral: 0u16, venom: 0u16, poisonous: false, conductive: 0u16, floaty: 0u16 }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn add_hit_effect(mut fx: HitEffects, cat: TcCatalog, entry: ModEntry, carried: bool = true) {
+    if entry.mod_idx == IDX_NONE_U16 { return }
+    let rank = entry.level.to_u16()
+    if entry.mod_idx == cat.m_pierce { fx.pierce += rank }
+    else if entry.mod_idx == cat.m_decay { fx.decay += rank }
+    else if entry.mod_idx == cat.m_spectral { fx.spectral += rank }
+    else if entry.mod_idx == cat.m_venom { fx.venom += rank }
+    else if entry.mod_idx == cat.m_poisonous && rank > 0u16 { fx.poisonous = true }
+    else if entry.mod_idx == cat.m_conductive { fx.conductive += rank }
+    else if entry.mod_idx == cat.m_floaty { fx.floaty += rank }
+    else { add_strike_effect(mut fx.strike, cat, entry, carried) }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn item_hit_effects(cat: TcCatalog, ti: u16, td: ToolData) -> HitEffects {
+    let fx = empty_hit_effects()
+    let cursor = trait_cursor()
+    while true {
+        let .Some(entry) = next_trait(cat, ti, td, mut cursor) else { break }
+        add_hit_effect(mut fx, cat, entry)
+    }
+    fx
+}
+
+priv fn status_target(target: ai.EntityId, id: u64, ticks: i32, level: u16) needs { marrow.WorldWrite } {
+    if ticks <= 0i32 || level == 0u16 { return }
+    let _ = marrow.WorldWrite.entity_effect_ex(target.bits, id, ticks, std.num.min(255u16, level - 1u16).to_u8(),
+        marrow.EFFECT_APPLY_SHOW_PARTICLES | marrow.EFFECT_APPLY_SHOW_ICON)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn fiery_ticks(paid: f32) -> i32 {
+    (paid * 5.0f32 + 0.5f32).to_i32() * 20i32
+}
+
+// A successful freeze extinguishes the target. Do not erase an existing
+// fire when the host declines the freezing effect.
+priv fn apply_temperature(target: ai.EntityId, fire_ticks: i32, cold_ticks: i32) needs { marrow.WorldWrite } {
+    if cold_ticks > 0i32 {
+        if marrow.WorldWrite.entity_effect_ex(target.bits, full_hash("minecraft:freezing"), cold_ticks,
+            0u8, marrow.EFFECT_APPLY_SHOW_PARTICLES | marrow.EFFECT_APPLY_SHOW_ICON) {
+            let _ = marrow.WorldWrite.entity_set_fire(target, 0i32)
+        }
+    } else if fire_ticks > 0i32 { let _ = marrow.WorldWrite.entity_set_fire(target, fire_ticks) }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn freeze_duration(rank: u16) -> i32 {
+    if rank == 0u16 { 0i32 } else { 160i32 * (rank.to_i32() + 1i32) }
+}
+
+// Bane's damage applies to every direct strike. Only a fully charged
+// melee hit rolls Slowness. Check cold immunity in the same target read.
+priv fn apply_strike_effects(cat: TcCatalog, target: ai.EntityId, fx: StrikeEffects, charged: bool, mut rng: u64)
+    needs { marrow.WorldRead, marrow.WorldWrite } {
+    let cold = 0i32
+    let bane = charged && fx.bane > 0.0f32
+    if fx.splintering { add_splinter(target) }
+    // The native effect stack keeps the longer web behind a stronger Bane.
+    if fx.webbed != 0u16 { status_target(target, full_hash("minecraft:slowness"), 60i32 * fx.webbed.to_i32(), 2u16) }
+    if (fx.freezing > 0u16 || bane) && marrow.WorldRead.entity_get(target) is .Some(entity) {
+        if fx.freezing > 0u16 && accepts_cold(cat, target, entity) { cold = freeze_duration(fx.freezing) }
+        if bane && cat.bane_types.contains(entity.type_hash) {
+            let ticks = (20.0f32 + 10.0f32 * fx.bane * rng_fraction(mut rng)).to_i32()
+            status_target(target, full_hash("minecraft:slowness"), ticks, 4u16)
+        }
+    }
+    apply_temperature(target, fiery_ticks(fx.fiery), cold)
+}
+
+// Only the primary use exposes its owner. Pay and launch first so a
+// rejected shot never spends a roll or inflicts an effect.
+priv fn decay_exposure(pid: u32, level: u8, mut rng: u64) needs { marrow.WorldWrite } {
+    if level > 0u8 && rng_fraction(mut rng) < 0.25f32 {
+        status_target(marrow.player_entity(pid), full_hash("minecraft:wither"), 120i32, level.to_u16())
+    }
+}
+
+// Venom and Conductive extend the possible duration with each level.
+// Their effect amplifier stays at zero regardless of the modifier rank.
+@budget(max_heap_allocs: 0)
+priv fn exposure_ticks(rank: u16, mut rng: u64) -> i32 {
+    if rank == 0u16 { return 0i32 }
+    (100.0f32 + rng_fraction(mut rng) * rank.to_f32() * 100.0f32).to_i32()
+}
+
+priv fn apply_hit_effects(target: ai.EntityId, fx: HitEffects, melee: Option<u32>, mut rng: u64) needs { marrow.WorldRead, marrow.WorldWrite } {
+    status_target(target, tc_hash("pierce"), 80i32, fx.pierce)
+    status_target(target, full_hash("minecraft:wither"), 120i32, fx.decay)
+    if melee is .Some(pid) { decay_exposure(pid, std.num.min(255u16, fx.decay).to_u8(), mut rng) }
+    status_target(target, full_hash("minecraft:glowing"), 200i32 * fx.spectral.to_i32(), 1u16)
+    status_target(target, tc_hash("venom"), exposure_ticks(fx.venom, mut rng), 1u16)
+    if fx.poisonous && melee.is_some() && marrow.WorldRead.entity_get(target) is .Some(victim) && victim.health > 0.0f32 {
+        status_target(target, full_hash("minecraft:poison"), 101i32, 1u16)
+    }
+    status_target(target, tc_hash("conductive"), exposure_ticks(fx.conductive, mut rng), 1u16)
+    if fx.floaty > 0u16 {
+        let ticks = (40.0f32 + rng_fraction(mut rng) * fx.floaty.to_f32() * 100.0f32).to_i32()
+        status_target(target, full_hash("minecraft:levitation"), ticks, 1u16)
+    }
+}
+
+// Use the confirmed loss for both melee and missiles. A lethal hit still
+// counts, but a projectile in flight cannot revive a dead shooter.
+priv fn lifesteal(cat: TcCatalog, pid: u32, target: ai.EntityId, rank: u16, loss: f32)
+    needs { marrow.WorldRead, marrow.WorldWrite } {
+    if rank == 0u16 || loss <= 0.0f32 || !std.f32.is_finite(loss) { return }
+    let .Some(v) = marrow.WorldRead.player_vitals(pid) else { return }
+    if v.health <= 0.0f32 || v.health >= v.max_health || (v.flags & marrow.PLAYER_FLAG_DEAD) != 0u32
+        || v.game_mode == marrow.GAME_MODE_SPECTATOR { return }
+    if cat.necrotic_excluded.len() != 0u64 {
+        let .Some(victim) = marrow.WorldRead.entity_get(target) else { return }
+        if cat.necrotic_excluded.contains(victim.type_hash) { return }
+    }
+    if marrow.WorldWrite.player_heal(pid, loss * 0.05f32 * rank.to_f32()) {
+        marrow.WorldWrite.play_sound(tc_hash("necrotic_heal"), 0u64, marrow.WorldRead.player_dim(pid),
+            marrow.WorldRead.player_pos(pid), 1.0f32, 1.0f32, 0u16)
+    }
+}
+
+// Read the target once for all status effects. Piercing Guard can affect
+// any later armor-sensitive hit, even from another player or creature.
+priv fn exposed_damage(target: ai.EntityId, source: u64, raw: f32, armor: bool, strike: u16) -> (f32, u8) needs { marrow.Data, marrow.WorldRead } {
+    let fire = damage_in_tag(source, "bconstruct:protection/fire")
+    let magic = damage_in_tag(source, "bconstruct:protection/magic")
+    if !fire && !magic && !armor { return (raw, 0u8) }
+    let pierce = if armor { std.num.min(30u16, strike).to_u8() } else { 0u8 }
+    let effects = [marrow.entity_effect_empty(); 64]
+    let n = marrow.WorldRead.entity_effects(target, mut effects).to_u64()
+    let levels = 0i32
+    for status in effects[0u64..n] {
+        if status.duration_ticks == 0i32 || status.amplifier < 0i32 { continue }
+        if armor && status.effect_hash == tc_hash("pierce") {
+            pierce = std.num.max(pierce, (1i32 + std.num.min(29i32, status.amplifier)).to_u8())
+        }
+        if (fire && status.effect_hash == tc_hash("conductive")) || (magic && status.effect_hash == tc_hash("venom")) {
+            levels += 1i32 + std.num.min(255i32, status.amplifier)
+        }
+    }
+    if levels == 0i32 { return (raw, pierce) }
+    let result = (raw.to_f64() * std.f64.pow(2.0f64, levels.to_f64())).to_f32()
+    if std.f32.is_finite(result) { (result, pierce) } else { (raw, pierce) }
+}

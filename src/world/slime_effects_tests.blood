@@ -1,0 +1,148 @@
+namespace bloodyconstruct
+
+test "Slime effects combine with live armor once and fall back to its ranks on expiry" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    let player = marrow.player_entity(1u32)
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        on_init()
+        defer reset_live_state()
+        let cat = TcCatalog.build()
+        let .Some(ti) = cat.tool_by_hash.lookup(tc_hash("plate_boots")) else { assert false; return }
+        let td = ToolData.default_for(cat, ti)
+        assert tool_add_mod(mut td, cat.m_double_jump, 1u8)
+        assert tool_add_mod(mut td, cat.m_experienced, 1u8)
+        assert tool_add_mod(mut td, cat.m_ricochet, 1u8)
+        armor_trait_slot(cat, ti, td, 36u16)
+        marrow.sim_set_player_effects(sim, 1u32, [
+            marrow.ActiveEffect { effect_hash: tc_hash("bouncy"), amplifier: 0u32, duration_ticks: 600i32 },
+            marrow.ActiveEffect { effect_hash: tc_hash("double_jump"), amplifier: 1u32, duration_ticks: 1i32 },
+            marrow.ActiveEffect { effect_hash: tc_hash("experienced"), amplifier: 1u32, duration_ticks: -1i32 },
+            marrow.ActiveEffect { effect_hash: tc_hash("ricochet"), amplifier: 0u32, duration_ticks: 1i32 },
+        ])
+        assert simulated_equipment_scalar(sim, player, marrow.TRAIT_STAT_BOUNCY) == 0.9f32
+        assert simulated_equipment_scalar(sim, player, marrow.TRAIT_STAT_JUMP_COUNT) == 3.0f32
+        assert simulated_equipment_scalar(sim, player, marrow.TRAIT_STAT_XP_DROP_MULT) == 1.75f32
+        // Plate boots have Projectile Protection I before any upgrades.
+        assert simulated_equipment_scalar(sim, player, marrow.TRAIT_STAT_KNOCKBACK_MULT) == 1.7f32 * 0.95f32
+        marrow.sim_set_player_effects(sim, 1u32, [
+            marrow.ActiveEffect { effect_hash: tc_hash("double_jump"), amplifier: 255u32, duration_ticks: 1i32 },
+        ])
+        assert simulated_equipment_scalar(sim, player, marrow.TRAIT_STAT_JUMP_COUNT) == 16.0f32
+        let cleared: [marrow.ActiveEffect; 0] = []
+        marrow.sim_set_player_effects(sim, 1u32, cleared)
+        assert simulated_equipment_scalar(sim, player, marrow.TRAIT_STAT_BOUNCY) == 0.0f32
+        assert simulated_equipment_scalar(sim, player, marrow.TRAIT_STAT_JUMP_COUNT) == 1.0f32
+        assert simulated_equipment_scalar(sim, player, marrow.TRAIT_STAT_XP_DROP_MULT) == 1.25f32
+        assert simulated_equipment_scalar(sim, player, marrow.TRAIT_STAT_KNOCKBACK_MULT) == 1.2f32 * 0.95f32
+    }
+}
+
+test "Slime effects halve a crouched fall once and let Long Fall cancel it" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        on_init()
+        on_world_load()
+        defer reset_live_state()
+        let ci = marrow.combat_event_info_empty()
+        ci.target_id = marrow.player_entity(1u32).bits
+        ci.flags = marrow.COMBAT_FLAG_IS_FALL
+        ci.damage_in = 8.0f32
+        let .Some(v) = marrow.WorldRead.player_vitals(1u32) else { assert false; return }
+        v.flags = marrow.PLAYER_FLAG_SNEAKING
+        marrow.sim_set_player_vitals(sim, 1u32, .Some(v))
+        let bouncy = marrow.ActiveEffect { effect_hash: tc_hash("bouncy"), amplifier: 1u32, duration_ticks: 5i32 }
+        marrow.sim_set_player_effects(sim, 1u32, [bouncy])
+        assert incoming_hit(sim, ci) == 4.0f32 && !marrow.sim_event_cancelled(sim)
+        let cat = TcCatalog.build()
+        let .Some(ti) = cat.tool_by_hash.lookup(tc_hash("plate_boots")) else { assert false; return }
+        let td = ToolData.default_for(cat, ti)
+        assert tool_add_mod(mut td, cat.m_bouncy, 1u8)
+        armor_trait_slot(cat, ti, td, 36u16)
+        assert incoming_hit(sim, ci) == 4.0f32
+        assert tool_add_mod(mut td, find_mod_or_none(cat.mod_by_hash, "feather_fall"), 4u8)
+        assert tool_add_mod(mut td, cat.m_long_fall, 1u8)
+        armor_trait_slot(cat, ti, td, 36u16)
+        assert incoming_hit(sim, ci) == 0.0f32 && marrow.sim_event_cancelled(sim)
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut state: marrow.SimState| {
+            assert (state.players[0u64].move_flags & marrow.MOVE_ADD_IMPULSE) == 0u32
+        })
+        marrow.sim_set_event_cancelled(sim, false)
+        assert marrow.WorldWrite.set_player_slot(1u32, 36u16, marrow.stack_handle_empty())
+        v.flags = 0u32
+        marrow.sim_set_player_vitals(sim, 1u32, .Some(v))
+        assert incoming_hit(sim, ci) == 0.0f32 && marrow.sim_event_cancelled(sim)
+        marrow.sim_set_event_cancelled(sim, false)
+        bouncy.duration_ticks = 0i32
+        marrow.sim_set_player_effects(sim, 1u32, [bouncy])
+        assert incoming_hit(sim, ci) == ci.damage_in && !marrow.sim_event_cancelled(sim)
+    }
+}
+
+test "Slime effects remove only their own gravity modifier after cure" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    let player = marrow.player_entity(1u32)
+    let gravity = full_hash("minecraft:gravity")
+    marrow.sim_set_entity_attr_base(sim, player, gravity, 0.08f64)
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        on_init()
+        defer reset_live_state()
+        assert marrow.WorldWrite.entity_attr_modifier_set(player, gravity, "arc:heavy", 0.25f64, marrow.ATTR_OP_ADD_MULTIPLIED_TOTAL, false)
+        let effect = marrow.ActiveEffect { effect_hash: tc_hash("antigravity"), amplifier: 0u32, duration_ticks: 600i32 }
+        marrow.sim_set_player_effects(sim, 1u32, [effect])
+        let stat = marrow.TRAIT_STAT_JUMP_COUNT
+        let _ = simulated_equipment_scalar(sim, player, stat)
+        let _ = simulated_equipment_scalar(sim, player, stat)
+        assert marrow.WorldRead.entity_attr_value(player, gravity) == .Some(-0.1f64)
+        effect.amplifier = 1u32
+        marrow.sim_set_player_effects(sim, 1u32, [effect])
+        let _ = simulated_equipment_scalar(sim, player, stat)
+        let value = marrow.WorldRead.entity_attr_value(player, gravity) ?? 0.0f64
+        assert value.to_f32() == -0.3f32
+        let cleared: [marrow.ActiveEffect; 0] = []
+        marrow.sim_set_player_effects(sim, 1u32, cleared)
+        let _ = simulated_equipment_scalar(sim, player, stat)
+        assert marrow.WorldRead.entity_attr_value(player, gravity) == .Some(0.1f64)
+        assert marrow.WorldWrite.entity_attr_modifier_remove(player, gravity, "arc:heavy")
+        assert marrow.WorldRead.entity_attr_value(player, gravity) == .Some(0.08f64)
+    }
+}
+
+test "Slime effects apply void damage only above the dimension limit with negative gravity" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let world = marrow.world_info_empty()
+    world.min_y = -64i32
+    world.height = 384i32
+    marrow.sim_set_world_info(sim, 0i32, world)
+    let pos = marrow.Vec3d { x: 5.0, y: 6100.0, z: 5.0 }
+    let actor = marrow.sim_add_entity(sim, "minecraft:cow", 0i32, pos, 0.5f32, 1.5f32, 20.0f32)
+    marrow.sim_set_entity_flags(sim, actor, marrow.ENTITY_FLAG_LIVING)
+    let gravity = full_hash("minecraft:gravity")
+    marrow.sim_set_entity_attr_base(sim, actor, gravity, -0.08f64)
+    provide { marrow.SimHost(sim) } {
+        let ev = marrow.event_context_empty()
+        ev.block_hash = actor.bits
+        ev.item_hash = tc_hash("antigravity")
+        marrow.sim_set_event_context(sim, ev)
+        on_effect_tick()
+        world.height = 383i32
+        marrow.sim_set_world_info(sim, 0i32, world)
+        on_effect_tick()
+        marrow.sim_set_entity_attr_base(sim, actor, gravity, 0.08f64)
+        on_effect_tick()
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut host: marrow.SimState| {
+            assert host.automation.damage_ex_calls.len() == 1u64
+            let hit = host.automation.damage_ex_calls[0u64]
+            assert hit.target == actor && hit.damage_type == full_hash("minecraft:out_of_world") && hit.amount == 4.0f32
+        })
+    }
+}

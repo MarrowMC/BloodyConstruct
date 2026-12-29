@@ -1,0 +1,162 @@
+namespace bloodyconstruct
+
+test "Launch profile preserves defaults and bounds the draw and speed even at slow rates" {
+    let short = LaunchProfile.for_family("shortbow")
+    let long = LaunchProfile.for_family("longbow")
+    let cross = LaunchProfile.for_family("crossbow")
+    let pick = LaunchProfile.for_family("war_pick")
+    assert short.ticks(100i32) == 12u32 && short.speed == 3.0f32 * 0.9f32
+    assert long.ticks(100i32) == 20u32 && long.speed == 3.0f32 * 1.15f32
+    assert cross.ticks(100i32) == 25u32 && cross.speed == 3.15f32 * 1.1f32
+    assert pick.ticks(100i32) == 25u32 && pick.speed == 3.15f32
+    assert short.aim_zoom == .Some(120u16) && long.aim_zoom == .Some(170u16)
+    assert !short.set("aim_zoom", 99u64) && !long.set("aim_zoom", 1001u64)
+    assert long.set("aim_zoom", 1000u64) && long.aim_zoom == .Some(1000u16)
+    assert !cross.set("aim_zoom", 170u64) && !pick.set("aim_zoom", 120u64)
+    assert !cross.set("draw_ticks", 0u64) && !cross.set("draw_ticks", 51u64)
+    assert !cross.set("launch_speed", 9u64) && !cross.set("launch_speed", 1601u64)
+    assert !cross.set("minimum_draw_ticks", 51u64)
+    assert cross.set("draw_ticks", 1u64) && cross.set("launch_speed", 10u64)
+    assert cross.ticks(1000i32) == 1u32 && cross.speed == 0.1f32
+    assert cross.set("minimum_draw_ticks", 5u64) && cross.ticks(1000i32) == 5u32
+    assert cross.set("draw_ticks", 50u64) && cross.set("launch_speed", 1600u64)
+    assert cross.ticks(10i32) == 500u32 && cross.speed == 16.0f32
+    assert cross.earliest(500u32) == 25u32
+    let arrow = LaunchProfile.for_family("arrow")
+    assert !arrow.set("draw_ticks", 12u64) && !arrow.set("minimum_draw_ticks", 5u64)
+    assert !arrow.set("launch_speed", 700u64)
+}
+
+test "Launch profile loads family overrides and shares a five tick release with the reticle and tooltip" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    let arrow = full_hash("minecraft:arrow")
+    marrow.sim_add_tag(sim, full_hash("minecraft:arrows"), resource.key_from_bits(arrow))
+    marrow.sim_push_data_resource(sim, marrow.DATA_DOMAIN_SERVER, "field:bloodyconstruct/equipment/string.json",
+        "{\"id\":\"bconstruct:shortbow\",\"draw_ticks\":30,\"launch_speed\":550,\"minimum_draw_ticks\":5,\"aim_zoom\":100}")
+    provide { marrow.SimHost(sim) } {
+        let .Ok(cat) = load_material_catalog() else { assert false; return }
+        let ev = armed_use(sim, cat, "shortbow")
+        let .Some(ti) = cat.tool_by_hash.lookup(ev.item_hash) else { assert false; return }
+        let profile = cat.tools[ti.to_u64()].launch
+        assert profile.minimum == 5u16 && profile.draw_ticks == 30u16 && profile.speed == 5.5f32
+        let derived = tool_from_template(cat.tools[ti.to_u64()], "field:string", "Workshop Bow")
+        assert derived.launch.minimum == 5u16 && derived.launch.draw_ticks == 30u16 && derived.launch.speed == 5.5f32
+        assert derived.launch.aim_zoom == .Some(100u16)
+        let td = read_tool_meta(cat, ti, ev.meta_id)
+        let tip = build_tool_tooltip(cat, ti, td, true, false, Progression.defaults())
+        let messages = 0u8
+        for line in tip {
+            if line.0 == "Full draw in 30 ticks" { messages |= 1u8 }
+            if line.0 == "Earliest release after 5 ticks" { messages |= 2u8 }
+        }
+        assert messages == 3u8
+        let stock = TcStack.new(arrow, 0u32, 64u16, 2i32)
+        assert marrow.WorldWrite.set_player_slot(1u32, 2u16, stack_to_sh(stock))
+        let state = TcLiveState.new_boxed()
+        let live = std.Box.view_of_mut<TcLiveState>(mut state)
+        live[0u64].cat = move cat
+        live[0u64].local_pid = 1u32
+        let active = marrow.player_use_state_empty()
+        active.is_using = true
+        active.item_hash = ev.item_hash
+        assert draw_duration(mut live[0u64], active) == 30.0f32
+        active.ticks_using = 30.0f32
+        let (scale, _) = sight_frame(mut live[0u64], active, false, false)
+        assert scale == 1.0f32
+        bow_action(mut live[0u64], ev, ti, observed_draw(ev, 4u32))
+        assert marrow.WorldRead.player_slot_get(1u32, 2u16) == stack_to_sh(stock)
+        bow_action(mut live[0u64], ev, ti, observed_draw(ev, 5u32))
+        let remaining = sh_to_stack(live[0u64].cat, marrow.WorldRead.player_slot_get(1u32, 2u16))
+        assert remaining == stock.with_count(1i32)
+        let expected = 5.5f32 * shot_power(5u32, 30u32)
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut host: marrow.SimState| {
+            assert host.entity_combat.projectiles.len() == 1u64
+            let shot = host.entity_combat.projectiles[0u64].spec
+            assert (shot.flags & marrow.PROJ_SPAWN_CRIT) == 0u8
+            assert std.f64.abs(shot.vel.z - expected.to_f64()) < 0.0001f64
+        })
+    }
+}
+
+test "Launch profile uses the configured crossbow duration for loading and pays only at release" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    marrow.sim_push_data_resource(sim, marrow.DATA_DOMAIN_SERVER, "field:bloodyconstruct/equipment/bolt.json",
+        "{\"id\":\"bconstruct:crossbow\",\"draw_ticks\":45,\"launch_speed\":700}")
+    provide { marrow.SimHost(sim) } {
+        let .Ok(cat) = load_material_catalog() else { assert false; return }
+        let ev = armed_use(sim, cat, "crossbow")
+        let .Some(ti) = cat.tool_by_hash.lookup(ev.item_hash) else { assert false; return }
+        let stats = draw_stats(cat, ti, read_tool_meta(cat, ti, ev.meta_id), 1u32)
+        let profile = cat.tools[ti.to_u64()].launch
+        assert profile.ticks(100i32) == 45u32 && profile.speed == 7.0f32
+        let duration = profile.ticks(stats.draw_x100)
+        let stock = launch_supply(cat, "bolt", 2i32)
+        assert marrow.WorldWrite.set_player_slot(1u32, 2u16, stack_to_sh(stock))
+        let state = TcLiveState.new_boxed()
+        let live = std.Box.view_of_mut<TcLiveState>(mut state)
+        live[0u64].cat = move cat
+        live[0u64].cfg.progression.damage_xp = true
+        bow_action(mut live[0u64], ev, ti, observed_draw(ev, duration - 1u32))
+        assert marrow.WorldRead.player_slot_get(1u32, 0u16).aux_val == ev.meta_id.to_u64()
+        bow_action(mut live[0u64], ev, ti, observed_draw(ev, duration))
+        ev.meta_id = marrow.WorldRead.player_slot_get(1u32, 0u16).aux_val.to_u32()
+        assert crossbow_drawn(ev.meta_id)
+        assert marrow.WorldRead.player_slot_get(1u32, 2u16) == stack_to_sh(stock)
+        ev.flags = 0u32
+        bow_action(mut live[0u64], ev, ti, .None)
+        let after = sh_to_stack(live[0u64].cat, marrow.WorldRead.player_slot_get(1u32, 2u16))
+        let .Some(bundle) = load_bundle(live[0u64].cat, after) else { assert false; return }
+        assert bundle.shots == 1i32
+        let shot = std.sync.Shared.with_mutex<marrow.SimState, marrow.ProjectileSpawnSpec>(sim,
+            |mut host: marrow.SimState| -> marrow.ProjectileSpawnSpec {
+                assert host.entity_combat.projectiles.len() == 1u64
+                host.entity_combat.projectiles[0u64].spec
+            })
+        let data = [0u8; 6]
+        assert read_draw(shot.weapon_meta_id, 1u32, mut data) == .Some(duration)
+        assert shot.entity_type_hash == tc_hash("bolt") && shot.vel.z > 0.0f64
+    }
+}
+
+test "Launch profile rejects unsupported equipment before publishing a catalog" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    marrow.sim_push_data_resource(sim, marrow.DATA_DOMAIN_SERVER, "field:bloodyconstruct/equipment/sword.json",
+        "{\"id\":\"bconstruct:sword\",\"launch_speed\":700}")
+    provide { marrow.SimHost(sim) } {
+        let .Err(reason) = load_material_catalog() else { assert false; return }
+        assert reason.contains("launch_speed")
+    }
+}
+
+test "Launch profile preserves six byte draw records at long intervals and rejects invalid flags" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    provide { marrow.SimHost(sim) } {
+        let cat = TcCatalog.build()
+        let ev = armed_use(sim, cat, "crossbow")
+        let shot = marrow.projectile_spawn_spec_default()
+        shot.vel.z = 1.0f64
+        let data = [0u8; 6]
+        for ticks in [0u32, 250u32, 255u32, 256u32, 450u32, 500u32] {
+            assert record_draw(mut shot, ev.meta_id, 1u32, ticks, true, 0u8)
+            assert read_draw(shot.weapon_meta_id, 1u32, mut data) == .Some(ticks)
+            assert (data[5u64] & (DRAW_FAST | DRAW_PORT)) == (DRAW_FAST | DRAW_PORT)
+            assert ((data[5u64] & DRAW_HIGH) != 0u8) == (ticks > 255u32)
+            assert read_draw(shot.weapon_meta_id, 2u32, mut data).is_none()
+        }
+        assert !record_draw(mut shot, ev.meta_id, 1u32, 501u32, true, 0u8)
+        data[4u64] = 245u8
+        let high = draw_snapshot(ev.meta_id, data)
+        assert high != 0u32 && read_draw(high, 1u32, mut data).is_none()
+        data[4u64] = 20u8
+        data[5u64] = 8u8
+        let bad = draw_snapshot(ev.meta_id, data)
+        assert bad != 0u32 && read_draw(bad, 1u32, mut data).is_none()
+    }
+}

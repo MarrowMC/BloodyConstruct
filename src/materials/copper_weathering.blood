@@ -1,0 +1,88 @@
+namespace bloodyconstruct
+
+// Like axes, preserve all properties when moving between copper stages.
+// Doors and block entities count as neighbors but cannot be replaced by
+// a single cell write.
+priv fn copper_stage(id: str) -> u8 {
+    if id.starts_with("bconstruct:") {
+        return match id {
+            "bconstruct:copper_platform" => 0u8,
+            "bconstruct:exposed_copper_platform" => 1u8,
+            "bconstruct:weathered_copper_platform" => 2u8,
+            "bconstruct:oxidized_copper_platform" => 3u8,
+            _ => 4u8,
+        }
+    }
+    if !id.starts_with("minecraft:") { return 4u8 }
+    let path = id[10u64..id.len()]
+    let (age, start) = if path.starts_with("exposed_") { (1u8, 8u64) }
+        else if path.starts_with("weathered_") { (2u8, 10u64) }
+        else if path.starts_with("oxidized_") { (3u8, 9u64) }
+        else { (0u8, 0u64) }
+    match path[start..path.len()] {
+        "copper_block" => if age == 0u8 { age } else { 4u8 },
+        "copper" => if age != 0u8 { age } else { 4u8 },
+        "cut_copper" | "chiseled_copper" | "cut_copper_slab" | "cut_copper_stairs" | "copper_door"
+            | "copper_trapdoor" | "copper_bars" | "copper_grate" | "copper_bulb" | "copper_lantern"
+            | "copper_chest" | "copper_golem_statue" | "lightning_rod" | "copper_chain" => age,
+        _ => 4u8,
+    }
+}
+
+// One bounded read per acid impact. Adjacent cells in walls and roofs
+// usually repeat a small set of states, so cache their age for this roll.
+priv fn weather_chance(p: BlockCoord, age: u8) -> Option<f32> needs { marrow.WorldRead } {
+    let cells = [0u32; 729]
+    if marrow.WorldRead.get_blocks(p.dim, p.x - 4i32, p.y - 4i32, p.z - 4i32, 9u32, 9u32, 9u32, mut cells) != 729u32 { return .None }
+    let axis = [4u8, 3u8, 2u8, 1u8, 0u8, 1u8, 2u8, 3u8, 4u8]
+    let states = [0u32; 16]
+    let ages = [4u8; 16]
+    let same = 0u32
+    let older = 0u32
+    let i = 0u64
+    while i < cells.len() {
+        let index = i
+        i += 1u64
+        let sid = cells[index]
+        if sid == 0u32 || index == 364u64 { continue }
+        let distance = axis[index % 9u64] + axis[index / 9u64 % 9u64] + axis[index / 81u64]
+        if distance > 4u8 { continue }
+        if sid == marrow.BLOCK_UNLOADED { return .None }
+        let slot = sid.to_u64() & 15u64
+        if states[slot] != sid {
+            states[slot] = sid
+            ages[slot] = copper_stage(state_block_id(state_name_of(sid)))
+        }
+        let other = ages[slot]
+        if other < age { return .Some(0.0f32) }
+        if other == age { same += 1u32 }
+        else if other < 4u8 { older += 1u32 }
+    }
+    let ratio = (older + 1u32).to_f32() / (older + same + 1u32).to_f32()
+    let modifier = if age == 0u8 { 0.75f32 } else { 1.0f32 }
+    .Some(ratio * ratio * modifier)
+}
+
+priv fn weather_copper(mut st: TcLiveState, pid: u32, p: BlockCoord, state: u32)
+    -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    if state == 0u32 || st.world.find(p).is_some() { return false }
+    let name = state_name_of(state)
+    let id = state_block_id(name)
+    let age = copper_stage(id)
+    if age > 3u8 || id.ends_with("_door") || id.ends_with("_chest") || id.ends_with("_statue") { return false }
+    if !id.starts_with("bconstruct:") && mining_storage(p, pid) { return false }
+    if age == 3u8 { return true }
+    let stages = ["", "exposed_", "weathered_", "oxidized_"]
+    let prefix = if id.starts_with("bconstruct:") { 11u64 } else { 10u64 }
+    let base = prefix + stages[age.to_u64()].len()
+    let next = if id == "minecraft:copper_block" { "minecraft:exposed_copper" }
+        else { "${name[0u64..prefix]}${stages[age.to_u64() + 1u64]}${name[base..name.len()]}" }
+    let .Some(after) = marrow.WorldRead.block_state_id(next) else { return false }
+    let .Some(chance) = weather_chance(p, age) else { return false }
+    // The recipe pays for one weathering attempt, even when a nearby
+    // younger block or the random roll prevents visible oxidation.
+    if chance <= 0.0f32 || rng_fraction(mut st.world.rng) >= chance { return true }
+    if !set_field(FieldEdit { pos: p, before: state, after }, false) { return false }
+    invalidate_vessels(mut st.world, p)
+    true
+}

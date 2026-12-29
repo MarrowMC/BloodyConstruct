@@ -1,0 +1,180 @@
+namespace bloodyconstruct
+
+test "Dual Wielding sweeps with a partial chain deposit once and respects protected neighbors" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let ev = offhand_zombie(sim)
+    let neighbor = burst_mob(sim, 9.5f64, 64.0f64, 6.5f64)
+    let blocked = burst_mob(sim, 7.5f64, 64.0f64, 6.5f64)
+    // Both half-widths are 0.4. The sword's expanded box ends at 9.9.
+    let outside = burst_mob(sim, 10.4f64, 64.0f64, 6.5f64)
+    let pet = burst_mob(sim, 9.1f64, 64.0f64, 7.2f64)
+    marrow.sim_set_entity_flags(sim, pet, marrow.ENTITY_FLAG_LIVING | marrow.ENTITY_FLAG_TAMED)
+    marrow.sim_set_player_may_interact(sim, 1u32, 0i32, 7i32, 64i32, 6i32, false)
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        on_init()
+        on_world_load()
+        defer reset_live_state()
+        let cat = TcCatalog.build()
+        let .Some(ti) = cat.tool_by_hash.lookup(tc_hash("sword")) else { assert false; return }
+        let slots = [TcStack.empty(); 6]
+        slots[0u64] = TcStack.new(tc_hash("sword"), 1u32, 1u16, 1i32)
+        slots[1u64] = TcStack.new(full_hash("minecraft:iron_chain"), 0u32, 64u16, 2i32)
+        let blank = [IDX_NONE_U16; 6]
+        let offer = eval_tinker_station(cat, TcConfig.defaults(), true, slots, ToolData.default_for(cat, ti), blank, blank, "")
+        assert offer.ok
+        let td = offer.tool_data
+        assert tool_add_mod(mut td, find_mod_or_none(cat.mod_by_hash, "dual_wielding"), 1u8)
+        assert tool_add_mod(mut td, cat.m_fiery, 1u8)
+        assert tool_add_mod(mut td, cat.m_looting, 2u8)
+        armor_trait_slot(cat, ti, td, HK_OFFHAND_SLOT)
+        let held = marrow.WorldRead.player_slot_get(1u32, HK_OFFHAND_SLOT)
+        ev.item_hash = held.key.bits
+        ev.item_meta_id = held.aux_val.to_u32()
+        ev.item_count = 1i32
+        let actor = marrow.player_vitals_empty()
+        actor.health = 20.0f32
+        actor.game_mode = marrow.GAME_MODE_SURVIVAL
+        actor.flags = marrow.PLAYER_FLAG_ON_GROUND
+        marrow.sim_set_player_vitals(sim, 1u32, .Some(actor))
+        marrow.sim_set_faults(sim, marrow.SimFaultConfig.fail_next(marrow.SIM_FAULT_SET_PLAYER_SLOT, 1u16))
+        let _ = try_offhand_use(sim, ev)
+        assert marrow.WorldRead.player_slot_get(1u32, HK_OFFHAND_SLOT) == held
+        assert try_offhand_use(sim, ev)
+        let after = marrow.WorldRead.player_slot_get(1u32, HK_OFFHAND_SLOT)
+        let paid = read_tool_meta(cat, ti, after.aux_val.to_u32())
+        assert paid.damage == 1i32 && paid.xp == 1u32
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut host: marrow.SimState| {
+            for call in host.automation.damage_ex_calls.view_of() {
+                assert call.target.bits != blocked.bits && call.target.bits != pet.bits && call.target.bits != outside.bits
+            }
+            assert host.automation.damage_ex_calls.len() == 2u64
+            let primary = host.automation.damage_ex_calls[0u64]
+            let sweep = host.automation.damage_ex_calls[1u64]
+            assert primary.target.bits == ev.target_id.bits && sweep.target.bits == neighbor.bits
+            assert primary.looting_level == 2u8 && sweep.looting_level == 0u8
+            assert sweep.attacker.bits == marrow.player_entity(1u32).bits && sweep.damage_type == full_hash("minecraft:player_attack")
+            assert sweep.amount == 1.0f32 + primary.amount * 0.1f32
+            assert host.ei.knockbacks.len() == 1u64 && host.ei.knockbacks[0u64].0 == neighbor.bits
+            assert host.ei.fire_ticks.lookup(ev.target_id.bits).is_some() && host.ei.fire_ticks.lookup(neighbor.bits).is_none()
+        })
+    }
+}
+
+test "Dual Wielding checks offhand sweep stance, speed, reach and damage ceiling" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let ev = offhand_zombie(sim)
+    let near = burst_mob(sim, 10.2f64, 64.0f64, 6.5f64)
+    let _ = burst_mob(sim, 10.55f64, 64.0f64, 8.6f64)
+    marrow.sim_set_entity_attr_base(sim, marrow.player_entity(1u32), full_hash("minecraft:movement_speed"), 0.1f64)
+    provide { marrow.SimHost(sim) } {
+        let state = TcLiveState.new_boxed()
+        let live = std.Box.view_of_mut<TcLiveState>(mut state)
+        let actor = marrow.player_vitals_empty()
+        actor.health = 20.0f32
+        assert sweep_center("sword", ev, actor).is_none()
+        actor.flags = marrow.PLAYER_FLAG_ON_GROUND | marrow.PLAYER_FLAG_SPRINTING
+        assert sweep_center("sword", ev, actor).is_none()
+        actor.flags = marrow.PLAYER_FLAG_ON_GROUND
+        actor.vx = 0.25f64
+        assert sweep_center("cleaver", ev, actor).is_none()
+        actor.vx = 0.0f64
+        assert sweep_center("dagger", ev, actor).is_none()
+        let .Some(center) = sweep_center("cleaver", ev, actor) else { assert false; return }
+        assert sweep_damage(2.0f32, 750i32) == 2.0f32
+        for family in ["cleaver", "sword"] {
+            let .Some(ti) = live[0u64].cat.tool_by_hash.lookup(tc_hash(family)) else { assert false; return }
+            let td = ToolData.default_for(live[0u64].cat, ti)
+            if family == "sword" { assert tool_add_mod(mut td, live[0u64].cat.m_expanded, 1u8) }
+            let fx = melee_traits(live[0u64].cat, ti, td)
+            let swing = OffhandSwing { pid: ev.player_id, vitals: actor, ti, fx, base: 6.0f32 }
+            offhand_sweep(mut live[0u64], ev, center, swing, td, 6.0f32)
+        }
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut host: marrow.SimState| {
+            assert host.automation.damage_ex_calls.len() == 2u64
+            for hit in host.automation.damage_ex_calls.view_of() {
+                assert hit.target.bits == near.bits && hit.amount == 1.0f32
+            }
+        })
+    }
+}
+
+test "Dual Wielding carries Kama effects through one circle without repeating a falling critical" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let ev = offhand_zombie(sim)
+    let near = burst_mob(sim, 9.25f64, 64.0f64, 6.5f64)
+    let edge = burst_mob(sim, 9.5f64, 64.0f64, 6.5f64)
+    let blocked = burst_mob(sim, 7.75f64, 64.0f64, 6.5f64)
+    marrow.sim_set_player_may_interact(sim, 1u32, 0i32, 7i32, 64i32, 6i32, false)
+    marrow.sim_set_player_fall_distance(sim, 1u32, 1.0f32)
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        on_init()
+        on_world_load()
+        defer reset_live_state()
+        let cat = TcCatalog.build()
+        let .Some(ti) = cat.tool_by_hash.lookup(tc_hash("kama")) else { assert false; return }
+        let td = ToolData.default_for(cat, ti)
+        assert tool_add_mod(mut td, find_mod_or_none(cat.mod_by_hash, "dual_wielding"), 1u8)
+        assert tool_add_mod(mut td, cat.m_fiery, 1u8)
+        assert tool_add_mod(mut td, cat.m_luck, 1u8)
+        armor_trait_slot(cat, ti, td, HK_OFFHAND_SLOT)
+        let held = marrow.WorldRead.player_slot_get(1u32, HK_OFFHAND_SLOT)
+        ev.item_hash = held.key.bits
+        ev.item_meta_id = held.aux_val.to_u32()
+        ev.item_count = 1i32
+        assert try_offhand_use(sim, ev)
+        let after = marrow.WorldRead.player_slot_get(1u32, HK_OFFHAND_SLOT)
+        let paid = read_tool_meta(cat, ti, after.aux_val.to_u32())
+        assert paid.damage == 4i32 && paid.xp == 2u32
+        assert marrow.WorldRead.player_exhaustion(1u32) == .Some(0.2f32)
+        let base = 1.0f32 + compute_tool_stats(cat, ti, td).atk_x100.to_f32() / 100.0f32
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut host: marrow.SimState| {
+            for call in host.automation.damage_ex_calls.view_of() {
+                assert call.target.bits != blocked.bits && call.target.bits != edge.bits
+            }
+            assert host.automation.damage_ex_calls.len() == 2u64
+            let first = host.automation.damage_ex_calls[0u64]
+            let second = host.automation.damage_ex_calls[1u64]
+            assert first.target.bits == ev.target_id.bits && second.target.bits == near.bits
+            assert first.looting_level == 1u8 && second.looting_level == 1u8
+            assert std.f32.abs(first.amount - second.amount - base * 0.5f32) < 0.0001f32
+            assert host.ei.fire_ticks.lookup(near.bits) == .Some(100i32)
+            assert host.ei.fire_ticks.lookup(edge.bits).is_none() && host.ei.fire_ticks.lookup(blocked.bits).is_none()
+        })
+    }
+}
+
+test "Dual Wielding stops a Scythe circle when its next contact breaks the tool" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let ev = offhand_zombie(sim)
+    let _ = burst_mob(sim, 10.0f64, 64.0f64, 6.5f64)
+    let _ = burst_mob(sim, 7.0f64, 64.0f64, 6.5f64)
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        on_init()
+        on_world_load()
+        defer reset_live_state()
+        let cat = TcCatalog.build()
+        let .Some(ti) = cat.tool_by_hash.lookup(tc_hash("scythe")) else { assert false; return }
+        let td = ToolData.default_for(cat, ti)
+        assert tool_add_mod(mut td, find_mod_or_none(cat.mod_by_hash, "dual_wielding"), 1u8)
+        td.damage = compute_tool_stats(cat, ti, td).max_dur - 2i32
+        armor_trait_slot(cat, ti, td, HK_OFFHAND_SLOT)
+        let held = marrow.WorldRead.player_slot_get(1u32, HK_OFFHAND_SLOT)
+        ev.item_hash = held.key.bits
+        ev.item_meta_id = held.aux_val.to_u32()
+        ev.item_count = 1i32
+        assert try_offhand_use(sim, ev)
+        let after = marrow.WorldRead.player_slot_get(1u32, HK_OFFHAND_SLOT)
+        assert read_tool_meta(cat, ti, after.aux_val.to_u32()).broken
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut host: marrow.SimState| {
+            assert host.automation.damage_ex_calls.len() == 2u64
+            assert host.ei.knockbacks.len() == 1u64
+        })
+    }
+}

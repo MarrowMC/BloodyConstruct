@@ -1,0 +1,511 @@
+namespace bloodyconstruct
+
+test "Golden Head is always edible and applies ten seconds of Regeneration I through the native food definition" {
+    let raw = build_content_defs()
+    let .Ok(view) = content.ContentPackView.open(raw.view_of()) else { assert false; return }
+    let id = tc_hash("golden_head")
+    let .Some(item) = content.find_item(raw.view_of(), id) else { assert false; return }
+    assert item.category == content.ITEM_FOOD && item.rarity == content.RARITY_RARE && item.max_stack == 64u16
+    assert item.nutrition == 4u16 && std.f32.abs(item.saturation - 1.2f32) < 0.0001f32
+    let .Some(index) = content.find_index(raw.view_of(), content.TBL_ITEM, id) else { assert false; return }
+    let .Some(data) = view.item_extras(raw.view_of(), index) else { assert false; return }
+    let required = content.MITX_FLAG_ALWAYS_EDIBLE | content.MITX_FLAG_HAS_CONSUMABLE
+    assert (data.flags & required) == required && data.use_anim == content.USE_ANIM_EAT
+    let extra = view.decode_item_extras(raw.view_of(), data)
+    assert extra.consume_effects.len() == 1u64
+    let effect = extra.consume_effects[0u64]
+    assert effect.effect_id == "minecraft:regeneration" && effect.amplifier == 0u16
+    assert effect.duration_ticks == 200i32 && effect.chance_bps == 10000u16
+}
+
+test "Golden Head casting consumes one component-bearing head and eight ingots after fifty cooling ticks" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        defer reset_live_state()
+        on_init()
+        on_world_load()
+        let pos = BlockCoord.new(0i32, 8i32, 64i32, 8i32)
+        place_fluid_block(sim, pos, "bconstruct:seared_table", 817u32)
+        let gold = tc_hash("molten_gold")
+        let head = marked_container(full_hash("minecraft:player_head"), 1i32)
+        assert marrow.WorldWrite.set_player_slot(1u32, 0u16, stack_to_sh(head))
+        marrow.sim_set_event_context(sim, container_use(pos, head, false))
+        on_block_interact()
+        assert marrow.stack_handle_is_empty(marrow.WorldRead.player_slot_get(1u32, 0u16))
+        let .Some(lease) = hk_claim() else { assert false; return }
+        let live = std.Box.view_of_mut<TcLiveState>(mut lease.value)
+        let .Some(i) = live[0u64].world.find(pos) else { assert false; return }
+        let cat = TcCatalog.build()
+        let cfg = TcConfig.defaults()
+        assert match_casting_job(cat, true, false, head, IDX_NONE_U16, gold).kind == 0u8
+        assert match_casting_job(cat, false, false, head.with_count(2i32), IDX_NONE_U16, gold).kind == 0u8
+        assert world_fluid_fill(mut live[0u64].world, cat, pos, gold, 1000i64, true) == 720i64
+        assert world_fluid_fill(mut live[0u64].world, cat, pos, gold, 719i64, false) == 719i64
+        let _ = budget_tick_once(mut live[0u64].world, cat, cfg, 0u64)
+        assert live[0u64].world.nodes[i].cast.cool_ticks == 0i32
+        assert world_fluid_fill(mut live[0u64].world, cat, pos, gold, 2i64, false) == 1i64
+        let tick = 1u64
+        while tick < 50u64 {
+            let _ = budget_tick_once(mut live[0u64].world, cat, cfg, tick)
+            tick += 1u64
+        }
+        assert live[0u64].world.nodes[i].items[0u64].meta_id == head.meta_id
+        assert live[0u64].world.nodes[i].items[1u64].is_empty()
+        let _ = budget_tick_once(mut live[0u64].world, cat, cfg, tick)
+        assert live[0u64].world.nodes[i].items[0u64].is_empty()
+        assert live[0u64].world.nodes[i].tank.total_mb() == 0i64
+        marrow.state_release<std.Box<TcLiveState>>(move lease)
+        marrow.sim_set_event_context(sim, container_use(pos, TcStack.empty(), false))
+        on_block_interact()
+        let output = marrow.WorldRead.player_slot_get(1u32, 0u16)
+        assert output.key.bits == tc_hash("golden_head") && output.amount == 1i64 && output.aux_val == 0u64
+    }
+}
+
+test "Direct casts preserve every fixed table and basin tuple" {
+    let cat = TcCatalog.build()
+    for basin in [false, true] {
+        let chunks = Vec.new<str>()
+        if basin { raw_cast_basin_chunks(mut chunks) } else { raw_cast_table_chunks(mut chunks) }
+        let lines = parse_lines_of(chunks)
+        let total = if basin { cat.cast_basin.len() } else { cat.cast_table.len() }
+        let additional = if basin { 0u64 } else { 19u64 }
+        assert total == lines.len() + additional
+        let i = 0u64
+        while i < lines.len() {
+            let fields = lines[i].split("|")
+            i += 1u64
+            let mold = if fields[0u64].is_empty() { 0u64 } else { full_hash(fields[0u64]) }
+            let key = CastKey { mold, fluid: full_hash(fields[2u64]) }
+            let entry = if basin { cat.cast_basin.lookup(key) } else { cat.cast_table.lookup(key) }
+            let .Some(job) = entry else { assert false; return }
+            let part = fields.len() > 9u64 && !fields[9u64].is_empty()
+            assert job.kind == (if part { 2u8 } else { 1u8 }) && job.fluid_hash == key.fluid
+            assert job.result_key == (if part { std.hash.xxh64(fields[9u64], 0u64) } else { 0u64 })
+            assert job.consume_cast == (fields[1u64] == "1") && job.switch_slots == (fields[7u64] == "1")
+            assert job.target_mb == parse_i32_or(fields[3u64], -1i32).to_i64()
+            assert job.result_hash == full_hash(fields[4u64]) && job.result_count == parse_i32_or(fields[5u64], -1i32)
+            assert job.cool_total == parse_i32_or(fields[6u64], -1i32)
+            assert job.base_key == (if fields.len() > 8u64 && !fields[8u64].is_empty() { std.hash.xxh64(fields[8u64], 0u64) } else { 0u64 })
+        }
+    }
+}
+
+test "Fixed cast material keys strip the bconstruct prefix like material_index" {
+    let cat = TcCatalog.build()
+    let index: Map<CastKey, CastJob> = Map.new<CastKey, CastJob>()
+    let servings: Map<u64, CastKey> = Map.new<u64, CastKey>()
+    let raw: Vec<str> = Vec.new<str>()
+    raw.push("|0|bconstruct:molten_iron|90|bconstruct:pick_head|1|40|0|bconstruct:iron|bconstruct:iron")
+    index_casts(mut index, mut servings, raw, false, .None, .None)
+    let key = CastKey { mold: 0u64, fluid: full_hash("bconstruct:molten_iron") }
+    let .Some(job) = index.lookup(key) else { assert false; return }
+    assert job.kind == 2u8 && job.base_key == full_hash("iron") && job.result_key == full_hash("iron")
+    let .Some(iron) = cat.material_index("iron") else { assert false; return }
+    let input = TcStack.new(tc_hash("pick_head"), 7u32, 64u16, 1i32)
+    assert fixed_mold(cat, job, input, iron)
+}
+
+test "Direct casts duplicate a marked template after the full diamond pour and keep the original" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    provide { marrow.SimHost(sim) } {
+        let cat = TcCatalog.build()
+        let cfg = TcConfig.defaults()
+        let w = TcWorld.new()
+        let at = BlockCoord.new(0i32, 0i32, 64i32, 0i32)
+        let table = w.put(TcNode.new(at, tc_hash("seared_table"), .CastingTable, 2u8, 0i64, false, false))
+        let diamond = tc_hash("molten_diamond")
+        let template = full_hash("minecraft:bolt_armor_trim_smithing_template")
+        let original = marked_container(template, 1i32)
+        assert admit_component(mut w, original.meta_id)
+        w.nodes[table].items[0u64] = original
+        assert match_casting_job(cat, true, false, original, IDX_NONE_U16, diamond).kind == 0u8
+        assert match_casting_job(cat, false, false, original.with_count(2i32), IDX_NONE_U16, diamond).kind == 0u8
+        assert world_fluid_fill(mut w, cat, at, diamond, 1000i64, true) == 500i64
+        assert w.nodes[table].cast.kind == 0u8
+        assert world_fluid_fill(mut w, cat, at, diamond, 499i64, false) == 499i64
+        let _ = budget_tick_once(mut w, cat, cfg, 0u64)
+        assert w.nodes[table].cast.cool_ticks == 0i32
+        assert world_fluid_fill(mut w, cat, at, diamond, 1i64, false) == 1i64
+        let tick = 1u64
+        while tick < 186u64 {
+            let _ = budget_tick_once(mut w, cat, cfg, tick)
+            tick += 1u64
+        }
+        let metas = Vec.new<(u32, Vec<u8>)>()
+        let .Some(raw) = export_component(original.meta_id, 0u64, 0u64) else { assert false; return }
+        metas.push((original.meta_id, move raw))
+        let saved = encode_world_save(w, metas)
+        let .Some(restored) = decode_world_save(saved.view_of()) else { assert false; return }
+        assert restore_inventory(cat, mut restored)
+        assert restored.world.nodes[table].items[1u64].is_empty()
+        let kept = restored.world.nodes[table].items[0u64]
+        restored.world.nodes[table].items[0u64] = TcStack.empty()
+        let _ = budget_tick_once(mut restored.world, cat, cfg, 186u64)
+        assert restored.world.nodes[table].items[1u64].is_empty() && restored.world.nodes[table].tank.total_mb() == 500i64
+        restored.world.nodes[table].items[0u64] = kept
+        let _ = budget_tick_once(mut restored.world, cat, cfg, 187u64)
+        let copied = restored.world.nodes[table].items[1u64]
+        assert copied.item_hash == template && copied.count == 1i32 && copied.meta_id == kept.meta_id
+        assert has_container_mark(copied.meta_id)
+        let melter = TcNode.new(at.step(5u8), tc_hash("seared_melter"), .Melter, 2u8, CAP_MELTER, false, false)
+        melter.items[0u64] = copied
+        let .Some(returned) = melt_recipe(melter, cat, 0u64) else { assert false; return }
+        assert returned.fluid_hash == diamond && returned.amount == 500i64
+        assert returned.temp_c == 1450i32 && returned.time == 186i32
+        assert restored.world.nodes[table].items[0u64] == kept
+        assert restored.world.nodes[table].tank.total_mb() == 0i64
+        assert world_fluid_fill(mut restored.world, cat, at, diamond, 500i64, true) == 0i64
+    }
+}
+
+test "Direct casts let a pack replace brick and trim groups while retaining explicit molds" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let trim = full_hash("field:checked_trim")
+    let brick = full_hash("field:kiln_block")
+    marrow.sim_set_registry_ids(sim, full_hash("minecraft:item"), ["field:checked_trim", "field:kiln_block"])
+    marrow.sim_add_named_tag(sim, marrow.TAG_KIND_ITEM, "minecraft:trim_templates", [trim])
+    marrow.sim_add_named_tag(sim, marrow.TAG_KIND_ITEM, "bconstruct:smeltery_bricks", [brick])
+    marrow.sim_add_named_tag(sim, marrow.TAG_KIND_ITEM, "bconstruct:foundry_bricks", [])
+    provide { marrow.SimHost(sim) } {
+        let .Ok(cat) = load_material_catalog() else { assert false; return }
+        let diamond = tc_hash("molten_diamond")
+        let copper = tc_hash("molten_copper")
+        let .Some(job) = cat.cast_table.lookup(CastKey { mold: trim, fluid: diamond }) else { assert false; return }
+        let .Some(back) = cat.find_melting(trim) else { assert false; return }
+        assert job.kind == COPY_CAST && job.target_mb == back.amount && job.cool_total == back.time
+        assert back.amount == 500i64 && back.temp_c == 1450i32 && back.time == 186i32
+        assert cat.find_melting(full_hash("minecraft:bolt_armor_trim_smithing_template")).is_none()
+        assert !cat.cast_table.contains(CastKey { mold: full_hash("minecraft:bolt_armor_trim_smithing_template"), fluid: diamond })
+        assert cat.cast_table.contains(CastKey { mold: full_hash("minecraft:netherite_upgrade_smithing_template"), fluid: diamond })
+        assert cat.cast_basin.contains(CastKey { mold: brick, fluid: copper })
+        assert !cat.cast_basin.contains(CastKey { mold: tc_hash("seared_stone"), fluid: copper })
+        assert cat.cast_basin.contains(CastKey { mold: tc_hash("seared_heater"), fluid: copper })
+        assert cat.cast_basin.contains(CastKey { mold: tc_hash("seared_melter"), fluid: copper })
+        assert !cat.cast_basin.contains(CastKey { mold: tc_hash("scorched_road"), fluid: tc_hash("molten_obsidian") })
+    }
+}
+
+test "Direct casts keep the selected brick on cooled, placed and harvested controllers" {
+    for row in [
+        ("seared_fancy_bricks", "smeltery_controller", "molten_copper", 360i64, 100i32),
+        ("scorched_road", "foundry_controller", "molten_obsidian", 1000i64, 221i32),
+    ] {
+        let (brick, block, liquid, amount, duration) = row
+        let sim = marrow.sim_new()
+        defer marrow.sim_close(move sim)
+        mining_fixture(sim)
+        let material = "bconstruct:${brick}"
+        table_block(sim, 810u32, material)
+        table_block(sim, 811u32, "bconstruct:${block}[active=false,facing=north,in_structure=false]")
+        provide { marrow.SimHost(sim) } {
+            let cat = TcCatalog.build()
+            let cfg = TcConfig.defaults()
+            let w = TcWorld.new()
+            let at = BlockCoord.new(0i32, 8i32, 64i32, 8i32)
+            let basin = w.put(TcNode.new(at, tc_hash("seared_basin"), .CastingBasin, 2u8, 0i64, false, false))
+            let mold = TcStack.new(tc_hash(brick), 0u32, 64u16, 1i32)
+            w.nodes[basin].items[0u64] = mold
+            assert world_fluid_fill(mut w, cat, at, tc_hash(liquid), 1000i64, false) == amount
+            assert w.nodes[basin].cast.cool_total == duration
+            w.nodes[basin].cast.cool_ticks = duration - 1i32
+            let ready = budget_tick_once(mut w, cat, cfg, 1u64)
+            assert ready.has_pending_meta
+            w.nodes[basin].items[0u64] = TcStack.empty()
+            complete_casts(mut w, cat, mut ready)
+            assert w.nodes[basin].items[1u64].is_empty() && w.nodes[basin].tank.total_mb() == amount
+            w.nodes[basin].items[0u64] = mold
+            ready = budget_tick_once(mut w, cat, cfg, 2u64)
+            complete_casts(mut w, cat, mut ready)
+            let result = w.nodes[basin].items[1u64]
+            assert result.item_hash == tc_hash(block) && result.meta_id == intern_retex_meta("bricks", material)
+            assert result.meta_id != 0u32 && w.nodes[basin].items[0u64].is_empty() && w.nodes[basin].tank.total_mb() == 0i64
+            reset_live_state()
+            on_init()
+            on_world_load()
+            defer reset_live_state()
+            place_workshop_item(sim, at, 811u32, stack_to_sh(result))
+            on_world_save()
+            reset_live_state()
+            on_init()
+            on_world_load()
+            mine_event(sim, 811u32, marrow.EV_FLAG_CAN_HARVEST)
+            on_block_break()
+            let drops = marrow.sim_dropped_items_ex(sim)
+            assert drops.len() == 1u64 && drops[0u64].stack == stack_to_sh(result)
+        }
+    }
+}
+
+test "Direct casts convert only eligible dirt and consume one block after a full 250 mB water pour" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let water = full_hash("minecraft:water")
+    let dirt = full_hash("minecraft:dirt")
+    let soil = full_hash("arc:soil")
+    let block_item = full_hash("arc:earth")
+    marrow.sim_set_registry_ids(sim, full_hash("minecraft:block"), ["arc:soil"])
+    marrow.sim_set_registry_ids(sim, full_hash("minecraft:item"), ["arc:soil", "arc:earth"])
+    marrow.sim_register_block_state(sim, 916u32, "arc:soil", false, 0u32, 1.0f32, [])
+    marrow.sim_set_block_meta(sim, 916u32, .Some(marrow.BlockMeta {
+        block_hash: soil, block_item_hash: block_item, clone_item_hash: block_item, fluid_hash: 0u64,
+        fluid_bucket_hash: 0u64, host_state_id: 916u32, light_emission: 0u8, flags: 0u8,
+    }))
+    marrow.sim_add_named_tag(sim, marrow.TAG_KIND_ITEM, "minecraft:convertible_to_mud", [soil])
+    provide { marrow.SimHost(sim) } {
+        let .Ok(cat) = load_material_catalog() else { assert false; return }
+        for item in [dirt, full_hash("minecraft:coarse_dirt"), full_hash("minecraft:rooted_dirt")] {
+            let mold = TcStack.new(item, 0u32, 64u16, 1i32)
+            let job = match_casting_job(cat, true, false, mold, IDX_NONE_U16, water)
+            assert job.kind == 1u8 && job.consume_cast && job.result_hash == full_hash("minecraft:mud")
+            assert job.target_mb == 250i64 && job.cool_total == 47i32
+            assert match_casting_job(cat, false, false, mold, IDX_NONE_U16, water).kind == 0u8
+        }
+        let key = CastKey { mold: block_item, fluid: water }
+        assert !cat.cast_basin.contains(key)
+        marrow.sim_add_named_tag(sim, marrow.TAG_KIND_BLOCK, "minecraft:convertable_to_mud", [soil])
+        let .Ok(legacy) = load_material_catalog() else { assert false; return }
+        assert legacy.cast_basin.contains(key)
+        assert !legacy.cast_basin.contains(CastKey { mold: soil, fluid: water })
+        assert !legacy.cast_basin.contains(CastKey { mold: dirt, fluid: water })
+        marrow.sim_add_named_tag(sim, marrow.TAG_KIND_BLOCK, "minecraft:convertible_to_mud", [])
+        let .Ok(cleared) = load_material_catalog() else { assert false; return }
+        assert !cleared.cast_basin.contains(key)
+        let w = TcWorld.new()
+        let pos = BlockCoord.new(0i32, 7i32, 64i32, 8i32)
+        let ni = w.put(TcNode.new(pos, tc_hash("seared_basin"), .CastingBasin, 2u8, 0i64, false, false))
+        let input = TcStack.new(block_item, 0u32, 64u16, 1i32)
+        w.nodes[ni].items[0u64] = input
+        assert world_fluid_fill(mut w, legacy, pos, water, 249i64, false) == 249i64
+        let cfg = TcConfig.defaults()
+        let _ = budget_tick_once(mut w, legacy, cfg, 0u64)
+        assert w.nodes[ni].cast.cool_ticks == 0i32 && w.nodes[ni].items[0u64] == input
+        assert world_fluid_fill(mut w, legacy, pos, water, 250i64, false) == 1i64
+        let tick = 1u64
+        while tick < 47u64 {
+            let _ = budget_tick_once(mut w, legacy, cfg, tick)
+            tick += 1u64
+        }
+        assert w.nodes[ni].items[0u64] == input && w.nodes[ni].items[1u64].is_empty()
+        let _ = budget_tick_once(mut w, legacy, cfg, tick)
+        assert w.nodes[ni].items[0u64].is_empty() && w.nodes[ni].items[1u64].item_hash == full_hash("minecraft:mud")
+    }
+}
+
+test "Direct casts return a pearl through reusable or single use gem molds" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let alias = full_hash("atelier:gem_die")
+    let reusable = tc_hash("gem_cast")
+    marrow.sim_set_registry_ids(sim, full_hash("minecraft:item"), ["atelier:gem_die"])
+    marrow.sim_add_named_tag(sim, marrow.TAG_KIND_ITEM, "bconstruct:casts/multi_use/gem", [reusable, alias])
+    provide { marrow.SimHost(sim) } {
+        let .Ok(cat) = load_material_catalog() else { assert false; return }
+        let ender = tc_hash("molten_ender")
+        let pearl = full_hash("minecraft:ender_pearl")
+        let .Some(price) = cat.find_melting(pearl) else { assert false; return }
+        assert price.fluid_hash == ender && price.amount == 250i64
+        let at = BlockCoord.new(0i32, 3i32, 64i32, 6i32)
+        let w = TcWorld.new()
+        let table = w.put(TcNode.new(at, tc_hash("seared_table"), .CastingTable, 2u8, 0i64, false, false))
+        for item in [0u64, reusable, alias, tc_hash("gem_sand_cast"), tc_hash("gem_red_sand_cast")] {
+            let bare = item == 0u64
+            let consume = !bare && item != reusable && item != alias
+            let mold = if bare { TcStack.empty() } else { TcStack.new(item, 0u32, 64u16, 1i32) }
+            w.nodes[table].items[0u64] = mold
+            w.nodes[table].items[1u64] = TcStack.empty()
+            assert world_fluid_fill(mut w, cat, at, ender, 1000i64, false) == price.amount
+            let job = w.nodes[table].cast
+            assert job.consume_cast == consume && job.result_hash == pearl
+            assert job.cool_total == (if bare { 82i32 } else { 50i32 })
+            w.nodes[table].cast.cool_ticks = job.cool_total - 1i32
+            let _ = tick_smeltery_world(mut w, cat, TcConfig.defaults(), 1u64)
+            assert w.nodes[table].tank.total_mb() == 0i64
+            assert w.nodes[table].items[0u64] == (if consume { TcStack.empty() } else { mold })
+            let result = w.nodes[table].items[1u64]
+            assert result.item_hash == pearl && result.count == 1i32
+        }
+    }
+}
+
+test "Direct casts require the same iron plate material for Reinforcement after reload" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    provide { marrow.SimHost(sim) } {
+        let cat = TcCatalog.build()
+        let liquid = tc_hash("molten_obsidian")
+        let output = tc_hash("obsidian_reinforcement")
+        let pattern = TcStack.new(tc_hash("pattern"), 0u32, 64u16, 1i32)
+        let modern = match_casting_job(cat, false, false, pattern, IDX_NONE_U16, liquid)
+        let .Some(remelt) = cat.find_melting(output) else { assert false; return }
+        assert modern.result_hash == output && modern.target_mb == 1000i64 && modern.cool_total == 221i32
+        assert remelt.fluid_hash == liquid && remelt.amount == modern.target_mb
+
+        let plate = tc_hash("large_plate")
+        let .Some(pi) = cat.part_by_hash.lookup(plate) else { assert false; return }
+        let iron_key = std.hash.xxh64("iron", 0u64)
+        let .Some(iron) = cat.mat_by_hash.lookup(iron_key) else { assert false; return }
+        let .Some(wood) = cat.mat_by_hash.lookup(std.hash.xxh64("wood", 0u64)) else { assert false; return }
+        let base = TcStack.new(plate, intern_part_meta(cat, pi, iron), 64u16, 1i32)
+        let board = TcStack.new(plate, intern_part_meta(cat, pi, wood), 64u16, 1i32)
+        let composite = match_casting_job(cat, false, false, board, wood, liquid)
+        assert composite.kind == 3u8 && composite.result_key == std.hash.xxh64("nahuatl", 0u64)
+        assert match_casting_job(cat, false, false, base.with_count(2i32), iron, liquid).kind == 0u8
+        assert match_casting_job(cat, false, false, base, IDX_NONE_U16, liquid).kind == 0u8
+        assert match_casting_job(cat, true, false, base, iron, liquid).kind == 0u8
+
+        let at = BlockCoord.new(0i32, 7i32, 64i32, 8i32)
+        let w = TcWorld.new()
+        let table = w.put(TcNode.new(at, tc_hash("seared_table"), .CastingTable, 2u8, 0i64, false, false))
+        w.nodes[table].items[0u64] = base
+        prepare_cast_input(mut w.nodes[table], cat)
+        assert world_fluid_fill(mut w, cat, at, liquid, 2000i64, true) == 1152i64
+        assert world_fluid_fill(mut w, cat, at, liquid, 1000i64, false) == 1000i64
+        let job = w.nodes[table].cast
+        assert job.base_key == iron_key && job.consume_cast && job.cool_total == 79i32
+        w.nodes[table].items[0u64] = board
+        prepare_cast_input(mut w.nodes[table], cat)
+        assert world_fluid_fill(mut w, cat, at, liquid, 152i64, false) == 0i64
+        w.nodes[table].items[0u64] = base
+        prepare_cast_input(mut w.nodes[table], cat)
+        assert world_fluid_fill(mut w, cat, at, liquid, 152i64, false) == 152i64
+        w.nodes[table].cast.cool_ticks = 78i32
+        let metas = Vec.new<(u32, Vec<u8>)>()
+        let .Some(raw) = export_component(base.meta_id, 0u64, 0u64) else { assert false; return }
+        metas.push((base.meta_id, move raw))
+        let saved = encode_world_save(w, metas)
+        let .Some(restored) = decode_world_save(saved.view_of()) else { assert false; return }
+        assert restore_inventory(cat, mut restored)
+        let original = restored.world.nodes[table].items[0u64]
+        restored.world.nodes[table].items[0u64] = board
+        prepare_cast_input(mut restored.world.nodes[table], cat)
+        let _ = tick_smeltery_world(mut restored.world, cat, TcConfig.defaults(), 1u64)
+        assert restored.world.nodes[table].tank.total_mb() == 1152i64
+        assert restored.world.nodes[table].items[0u64] == board && restored.world.nodes[table].items[1u64].is_empty()
+        restored.world.nodes[table].items[0u64] = original
+        prepare_cast_input(mut restored.world.nodes[table], cat)
+        let _ = tick_smeltery_world(mut restored.world, cat, TcConfig.defaults(), 2u64)
+        assert restored.world.nodes[table].items[0u64].is_empty()
+        let result = restored.world.nodes[table].items[1u64]
+        assert result.item_hash == output && result.count == 1i32
+        assert restored.world.nodes[table].tank.total_mb() == 0i64
+    }
+}
+
+test "Direct casts recover clay from pottery sherds and keep explicit recipes when template tags are empty" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let sherd = full_hash("arc:sherd")
+    let stock = full_hash("minecraft:flow_pottery_sherd")
+    let template = full_hash("minecraft:flow_armor_trim_smithing_template")
+    let upgrade = full_hash("minecraft:netherite_upgrade_smithing_template")
+    let diamond = tc_hash("molten_diamond")
+    let brick = full_hash("minecraft:brick")
+    let embedded = TcCatalog.build()
+    let .Some(original) = embedded.find_melting(stock) else { assert false; return }
+    assert original.amount == 250i64 && original.temp_c == 450i32 && original.time == 48i32
+    assert original.fluid_hash == tc_hash("molten_clay")
+    marrow.sim_set_registry_ids(sim, full_hash("minecraft:item"), ["arc:sherd"])
+    marrow.sim_add_named_tag(sim, marrow.TAG_KIND_ITEM, "minecraft:trim_templates", [])
+    marrow.sim_add_named_tag(sim, marrow.TAG_KIND_ITEM, "minecraft:decorated_pot_sherds", [sherd, full_hash("absent:sherd")])
+    provide { marrow.SimHost(sim) } {
+        let .Ok(cat) = load_material_catalog() else { assert false; return }
+        assert cat.find_melting(full_hash("absent:sherd")).is_none() && cat.find_melting(stock).is_none()
+        assert cat.find_melting(template).is_none() && !cat.cast_table.contains(CastKey { mold: template, fluid: diamond })
+        assert cat.find_melting(upgrade).is_some() && cat.cast_table.contains(CastKey { mold: upgrade, fluid: diamond })
+        let .Some(price) = cat.find_melting(brick) else { assert false; return }
+        let alias = price
+        alias.item_hash = sherd
+        assert cat.find_melting(sherd) == .Some(alias)
+    }
+}
+
+test "Direct casts refuse unregistered and incompatible template claims in both directions" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let ambiguous = full_hash("arc:ambiguous")
+    let missing = full_hash("absent:trim")
+    let mold = tc_hash("ingot_cast")
+    marrow.sim_set_registry_ids(sim, full_hash("minecraft:item"), ["arc:ambiguous", "bconstruct:ingot_cast"])
+    marrow.sim_add_named_tag(sim, marrow.TAG_KIND_ITEM, "minecraft:trim_templates", [ambiguous, missing, mold])
+    marrow.sim_add_named_tag(sim, marrow.TAG_KIND_ITEM, "minecraft:decorated_pot_sherds", [ambiguous])
+    provide { marrow.SimHost(sim) } {
+        let .Ok(cat) = load_material_catalog() else { assert false; return }
+        assert cat.find_melting(ambiguous).is_none() && cat.find_melting(missing).is_none()
+        for item in [ambiguous, missing, mold] {
+            assert !cat.cast_table.contains(CastKey { mold: item, fluid: tc_hash("molten_diamond") })
+        }
+    }
+}
+
+test "Direct casts reserve the Ancient kit material through cooling and reuse it for a repair" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    provide { marrow.SimHost(sim) } {
+        let cat = TcCatalog.build()
+        let .Some(ancient) = cat.material_index("ancient") else { assert false; return }
+        let .Some(ti) = cat.tool_by_hash.lookup(tc_hash("pickaxe")) else { assert false; return }
+        let .Some(pi) = cat.part_by_hash.lookup(tc_hash("repair_kit")) else { assert false; return }
+        let pos = BlockCoord.new(0i32, 8i32, 64i32, 7i32)
+        let fluid = tc_hash("molten_debris")
+        for mold in ["repair_kit_cast", "repair_kit_sand_cast", "repair_kit_red_sand_cast"] {
+            let stock = TcStack.new(tc_hash(mold), 0u32, 64u16, 1i32)
+            let w = TcWorld.new()
+            let n = w.put(TcNode.new(pos, tc_hash("seared_table"), .CastingTable, 2u8, 0i64, false, false))
+            w.nodes[n].items[0u64] = stock
+            assert fill_from_source(mut w, cat, pos, fluid, 179i64, false, 2u8) == 179i64
+            let offer = w.nodes[n].cast
+            assert offer.result_key == full_hash("ancient") && offer.cool_total == 101i32
+            let reusable = mold == "repair_kit_cast"
+            if reusable {
+                // The earlier table saved only the item and the price.
+                w.nodes[n].cast.kind = 1u8
+                w.nodes[n].cast.result_key = 0u64
+                w.nodes[n].cast.quality = 0u8
+            }
+            let save = encode_world_save(w, Vec.new<(u32, Vec<u8>)>())
+            let .Some(saved) = decode_world_save(save.view_of()) else { assert false; return }
+            assert restore_inventory(cat, mut saved)
+            // A cooler source can lower the grade. It cannot upgrade an old plain pour.
+            let finish = if mold == "repair_kit_sand_cast" { 1u8 } else { 2u8 }
+            assert fill_from_source(mut saved.world, cat, pos, fluid, 90i64, false, finish) == 1i64
+            saved.world.nodes[n].cast.cool_ticks = 100i32
+            let tick = tick_smeltery_world(mut saved.world, cat, TcConfig.defaults(), 101u64)
+            complete_casts(mut saved.world, cat, mut tick)
+            let kit = saved.world.nodes[n].items[1u64]
+            assert kit.item_hash == tc_hash("repair_kit") && kit.count == 1i32
+            assert saved.world.nodes[n].items[0u64] == (if reusable { stock } else { TcStack.empty() })
+            let part = read_part_material(cat, pi, kit.meta_id)
+            assert part.material == ancient && part.quality == (if reusable { 0u8 } else { finish })
+            let td = ToolData.default_for(cat, ti)
+            td.damage = 250i32
+            assert kit_repair(cat, ti, td, 500i32, kit, part.material, 200i32) == 0i32
+            td.mats[cat.tools[ti.to_u64()].primary_part.to_u64()] = ancient
+            assert kit_repair(cat, ti, td, 500i32, kit, part.material, 200i32) > 0i32
+        }
+    }
+}
+
+test "Direct casts consume a pattern and one brick of either stone for Seared Reinforcement" {
+    let cat = TcCatalog.build()
+    let model = TcStack.new(tc_hash("pattern"), 0u32, 64u16, 1i32)
+    let pos = BlockCoord.new(0i32, 8i32, 64i32, 7i32)
+    for liquid in ["seared_stone", "scorched_stone"] {
+        let fluid = tc_hash(liquid)
+        let w = TcWorld.new()
+        let n = w.put(TcNode.new(pos, tc_hash("seared_table"), .CastingTable, 2u8, 0i64, false, false))
+        w.nodes[n].items[0u64] = model
+        assert world_fluid_fill(mut w, cat, pos, fluid, 500i64, false) == 250i64
+        assert w.nodes[n].cast.cool_total == 89i32 && w.nodes[n].items[0u64] == model
+        w.nodes[n].cast.cool_ticks = 88i32
+        let _ = tick_smeltery_world(mut w, cat, TcConfig.defaults(), 89u64)
+        let out = w.nodes[n].items[1u64]
+        assert out.item_hash == tc_hash("seared_reinforcement") && out.count == 1i32
+        assert w.nodes[n].items[0u64].is_empty() && w.nodes[n].tank.total_mb() == 0i64
+    }
+}

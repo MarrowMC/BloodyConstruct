@@ -1,0 +1,308 @@
+namespace bloodyconstruct
+
+priv const PROXY_TEST_STATE: u32 = 816u32
+
+priv fn place_proxy_fixture(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>) -> BlockCoord
+    needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Save, marrow.Data } {
+    mining_fixture(sim)
+    table_block(sim, PROXY_TEST_STATE, "bconstruct:scorched_proxy_tank[facing=north]")
+    reset_live_state()
+    on_init()
+    on_world_load()
+    let p = BlockCoord.new(0i32, 8i32, 64i32, 8i32)
+    place_workshop_item(sim, p, PROXY_TEST_STATE, table_item("bconstruct:scorched_proxy_tank"))
+    p
+}
+
+priv fn proxy_hand_slot(
+    sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, p: BlockCoord, slot: u16, held: TcStack,
+) needs { marrow.WorldWrite } {
+    marrow.sim_set_player_selected_slot(sim, 1u64, slot.to_u32())
+    assert marrow.WorldWrite.set_player_slot(1u32, slot, stack_to_sh(held))
+    marrow.sim_set_event_cancelled(sim, false)
+    marrow.sim_set_event_context(sim, container_use(p, held, false))
+}
+
+priv fn expect_proxy(
+    sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, p: BlockCoord, item: u64, fluid: FluidStack, strength: u8,
+) needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Save, marrow.Net, marrow.Data } {
+    on_server_tick()
+    let .Some(lease) = hk_claim() else { assert false; return }
+    defer marrow.state_release<std.Box<TcLiveState>>(move lease)
+    let st = std.Box.view_of<TcLiveState>(lease.value)
+    let .Some(ni) = st[0u64].world.find(p) else { assert false; return }
+    let node = st[0u64].world.nodes[ni]
+    assert node.kind == .ProxyTank && node.items.len() == 1u64
+    assert node.items[0u64].item_hash == item && node.items[0u64].count == (if item == 0u64 { 0i32 } else { 1i32 })
+    assert node.tank.bottom() == fluid && node.tank.total_mb() == fluid.amount
+    assert node_comparator(node) == strength && marrow.sim_comparator_get(sim, p.dim, p.x, p.y, p.z) == strength
+}
+
+test "Proxy tank hand transfers require permission and a current paid hand before mounting or removing" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    provide { marrow.SimHost(sim) } {
+        let p = place_proxy_fixture(sim)
+        defer reset_live_state()
+        let empty = FluidStack.empty()
+        let bucket = TcStack.new(full_hash("minecraft:bucket"), 0u32, 16u16, 1i32)
+        proxy_hand_slot(sim, p, 0u16, bucket)
+        on_block_interact()
+        assert marrow.WorldRead.player_slot_get(1u32, 0u16) == stack_to_sh(bucket)
+        expect_proxy(sim, p, 0u64, empty, 0u8)
+
+        let tanks = marked_container(tc_hash("seared_fuel_tank"), 2i32)
+        proxy_hand_slot(sim, p, 0u16, tanks)
+        marrow.sim_set_player_may_interact(sim, 1u32, p.dim, p.x, p.y, p.z, false)
+        on_block_interact()
+        assert marrow.WorldRead.player_slot_get(1u32, 0u16) == stack_to_sh(tanks)
+        marrow.sim_set_player_may_interact(sim, 1u32, p.dim, p.x, p.y, p.z, true)
+        marrow.sim_set_faults(sim, marrow.SimFaultConfig.fail_next(marrow.SIM_FAULT_SET_PLAYER_SLOT, 1u16))
+        on_block_interact()
+        assert marrow.WorldRead.player_slot_get(1u32, 0u16) == stack_to_sh(tanks)
+        expect_proxy(sim, p, 0u64, empty, 0u8)
+        on_block_interact()
+        assert marrow.WorldRead.player_slot_get(1u32, 0u16) == stack_to_sh(tanks.with_count(1i32))
+        expect_proxy(sim, p, tanks.item_hash, empty, 1u8)
+
+        let water = FluidStack.new(full_hash("minecraft:water"), MB_BUCKET)
+        let full = TcStack.new(full_hash("minecraft:water_bucket"), 0u32, 1u16, 1i32)
+        proxy_hand_slot(sim, p, 1u16, full)
+        marrow.sim_set_faults(sim, marrow.SimFaultConfig.fail_next(marrow.SIM_FAULT_SET_PLAYER_SLOT, 1u16))
+        on_block_interact()
+        assert marrow.WorldRead.player_slot_get(1u32, 1u16) == stack_to_sh(full)
+        expect_proxy(sim, p, tanks.item_hash, empty, 1u8)
+        on_block_interact()
+        assert marrow.WorldRead.player_slot_get(1u32, 1u16) == stack_to_sh(bucket)
+        // A delayed inventory mirror must not pay for the same pour twice.
+        assert marrow.WorldWrite.set_player_slot(1u32, 1u16, stack_to_sh(full))
+        on_block_interact()
+        assert marrow.WorldRead.player_slot_get(1u32, 1u16) == stack_to_sh(full)
+        assert marrow.WorldWrite.set_player_slot(1u32, 1u16, stack_to_sh(bucket))
+        expect_proxy(sim, p, tanks.item_hash, water, 4u8)
+
+        proxy_hand_slot(sim, p, 2u16, TcStack.empty())
+        marrow.sim_set_faults(sim, marrow.SimFaultConfig.fail_next(marrow.SIM_FAULT_SET_PLAYER_SLOT, 1u16))
+        on_block_interact()
+        assert marrow.stack_handle_is_empty(marrow.WorldRead.player_slot_get(1u32, 2u16))
+        expect_proxy(sim, p, tanks.item_hash, water, 4u8)
+        on_block_interact()
+        let taken = marrow.WorldRead.player_slot_get(1u32, 2u16)
+        assert taken.key.bits == tanks.item_hash && taken.amount == 1i64 && has_container_mark(taken.aux_val.to_u32())
+        let cat = TcCatalog.build()
+        assert read_fluid_item_meta(cat, taken.aux_val.to_u32()) == water
+        expect_proxy(sim, p, 0u64, empty, 0u8)
+        assert marrow.sim_dropped_items_ex(sim).is_empty()
+    }
+}
+
+test "Proxy tank hand hits inspect the corners and retrieve the filled item through the opening" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    provide { marrow.SimHost(sim) } {
+        let p = place_proxy_fixture(sim)
+        defer reset_live_state()
+        let marked = marked_container(tc_hash("seared_fuel_tank"), 1i32)
+        proxy_hand_slot(sim, p, 0u16, marked)
+        on_block_interact()
+        let water = FluidStack.new(full_hash("minecraft:water"), MB_BUCKET)
+        let full = TcStack.new(full_hash("minecraft:water_bucket"), 0u32, 1u16, 1i32)
+        proxy_hand_slot(sim, p, 1u16, full)
+        let pour = container_use(p, full, false)
+        pour.face = 1u8
+        marrow.sim_set_event_context(sim, pour)
+        marrow.sim_set_event_hit(sim, .Some(marrow.event_hit_new(0.2f32, 1.0f32, 0.2f32, false)))
+        on_block_interact()
+        expect_proxy(sim, p, marked.item_hash, water, 4u8)
+        proxy_hand_slot(sim, p, 2u16, TcStack.empty())
+        let inspect = container_use(p, TcStack.empty(), false)
+        inspect.face = 1u8
+        marrow.sim_set_event_context(sim, inspect)
+        marrow.sim_set_event_hit(sim, .Some(marrow.event_hit_new(0.8f32, 1.0f32, 0.2f32, false)))
+        on_block_interact()
+        assert marrow.stack_handle_is_empty(marrow.WorldRead.player_slot_get(1u32, 2u16))
+        expect_proxy(sim, p, marked.item_hash, water, 4u8)
+        let held = TcStack.new(full_hash("minecraft:stick"), 0u32, 64u16, 1i32)
+        proxy_hand_slot(sim, p, 3u16, held)
+        let take = container_use(p, held, false)
+        take.face = 2u8
+        marrow.sim_set_event_context(sim, take)
+        marrow.sim_set_event_hit(sim, .Some(marrow.event_hit_new(0.125f32, 0.251f32, 0.0f32, false)))
+        on_block_interact()
+        expect_proxy(sim, p, marked.item_hash, water, 4u8)
+        marrow.sim_set_event_hit(sim, .Some(marrow.event_hit_new(0.125f32, 0.25f32, 0.0f32, false)))
+        marrow.sim_set_faults(sim, marrow.SimFaultConfig.fail_next(marrow.SIM_FAULT_SET_PLAYER_SLOT, 1u16))
+        on_block_interact()
+        expect_proxy(sim, p, marked.item_hash, water, 4u8)
+        marrow.sim_set_event_hit(sim, .Some(marrow.event_hit_new(0.3125f32, 0.75f32, 0.0f32, false)))
+        on_block_interact()
+        expect_proxy(sim, p, 0u64, FluidStack.empty(), 0u8)
+        let taken = marrow.WorldRead.player_slot_get(1u32, 0u16)
+        assert taken.key.bits == marked.item_hash && taken.amount == 1i64
+        assert has_container_mark(taken.aux_val.to_u32()) && read_fluid_item_meta(TcCatalog.build(), taken.aux_val.to_u32()) == water
+        assert marrow.WorldRead.player_slot_get(1u32, 3u16) == stack_to_sh(held)
+        assert marrow.sim_dropped_items_ex(sim).is_empty()
+    }
+}
+
+test "Proxy tank hand transfers with a held Swasher stop at the lantern capacity and can draw it back" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    provide { marrow.SimHost(sim) } {
+        let p = place_proxy_fixture(sim)
+        defer reset_live_state()
+        let lantern = TcStack.new(tc_hash("seared_lantern"), 0u32, 64u16, 1i32)
+        proxy_hand_slot(sim, p, 0u16, lantern)
+        on_block_interact()
+        assert marrow.stack_handle_is_empty(marrow.WorldRead.player_slot_get(1u32, 0u16))
+        let cat = TcCatalog.build()
+        let .Some(ti) = cat.tool_by_hash.lookup(tc_hash("swasher")) else { assert false; return }
+        let base = intern_tool_meta(cat, ti, ToolData.default_for(cat, ti))
+        let iron = tc_hash("molten_iron")
+        let start = FluidStack.new(iron, 75i64)
+        let tool = TcStack.new(tc_hash("swasher"), with_tool_fluid(cat, base, start), 1u16, 1i32)
+        proxy_hand_slot(sim, p, 1u16, tool)
+        let pour = container_use(p, tool, false)
+        pour.flags |= HK_SNEAK
+        marrow.sim_set_event_context(sim, pour)
+        on_block_interact()
+        let left = sh_to_stack(cat, marrow.WorldRead.player_slot_get(1u32, 1u16))
+        assert read_fluid_item_meta(cat, left.meta_id) == FluidStack.new(iron, 75i64 - CAP_LANTERN)
+        expect_proxy(sim, p, lantern.item_hash, FluidStack.new(iron, CAP_LANTERN), 15u8)
+        marrow.sim_set_event_context(sim, container_use(p, left, false))
+        on_block_interact()
+        let restored = marrow.WorldRead.player_slot_get(1u32, 1u16)
+        assert restored.key.bits == tool.item_hash && read_fluid_item_meta(cat, restored.aux_val.to_u32()) == start
+        expect_proxy(sim, p, lantern.item_hash, FluidStack.empty(), 1u8)
+    }
+}
+
+test "Proxy tank hand refill survives restart and a refused break returns the current tool exactly once" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    provide { marrow.SimHost(sim) } {
+        let p = place_proxy_fixture(sim)
+        defer reset_live_state()
+        let cat = TcCatalog.build()
+        let item = tc_hash("swasher")
+        let .Some(ti) = cat.tool_by_hash.lookup(item) else { assert false; return }
+        let td = ToolData.default_for(cat, ti)
+        td.custom_name = "Quarry"
+        td.mark = MakerMark.flat(42u64)
+        td.damage = 4i32
+        let iron = tc_hash("molten_iron")
+        let start = FluidStack.new(iron, MB_BUCKET - CAP_COPPER_CAN)
+        let mid = with_tool_fluid(cat, intern_tool_meta(cat, ti, td), start)
+        proxy_hand_slot(sim, p, 0u16, TcStack.new(item, mid, 1u16, 1i32))
+        on_block_interact()
+        assert marrow.stack_handle_is_empty(marrow.WorldRead.player_slot_get(1u32, 0u16))
+        expect_proxy(sim, p, item, start, 7u8)
+        let dose = intern_fluid_item_meta(cat, FluidStack.new(iron, CAP_COPPER_CAN), CAP_COPPER_CAN, true)
+        let can = tc_hash("copper_can")
+        proxy_hand_slot(sim, p, 1u16, TcStack.new(can, dose, 16u16, 1i32))
+        on_block_interact()
+        let spent = marrow.WorldRead.player_slot_get(1u32, 1u16)
+        assert spent.key.bits == can && spent.amount == 1i64 && read_fluid_item_meta(cat, spent.aux_val.to_u32()).is_empty()
+        let filled = FluidStack.new(iron, MB_BUCKET)
+        expect_proxy(sim, p, item, filled, 8u8)
+        on_world_save()
+        reset_live_state()
+        // A fresh host must republish the saved signal from the mounted item.
+        marrow.WorldWrite.comparator_set(p.dim, p.x, p.y, p.z, 0u8)
+        on_init()
+        on_world_load()
+        expect_proxy(sim, p, item, filled, 8u8)
+
+        marrow.sim_set_event_cancelled(sim, false)
+        mine_event(sim, PROXY_TEST_STATE, marrow.EV_FLAG_CAN_HARVEST)
+        marrow.sim_set_faults(sim, marrow.SimFaultConfig.fail_next(marrow.SIM_FAULT_DROP_ITEM, 1u16))
+        on_block_break()
+        assert marrow.sim_event_cancelled(sim) && marrow.sim_dropped_items_ex(sim).is_empty()
+        expect_proxy(sim, p, item, filled, 8u8)
+        marrow.sim_set_event_cancelled(sim, false)
+        mine_event(sim, PROXY_TEST_STATE, marrow.EV_FLAG_CAN_HARVEST)
+        on_block_break()
+        assert !marrow.sim_event_cancelled(sim) && marrow.sim_comparator_get(sim, p.dim, p.x, p.y, p.z) == 0u8
+        let drops = marrow.sim_dropped_items_ex(sim)
+        assert drops.len() == 1u64 && drops[0u64].stack.key.bits == item && drops[0u64].stack.amount == 1i64
+        let returned = drops[0u64].stack.aux_val.to_u32()
+        assert read_fluid_item_meta(cat, returned) == filled
+        let result = read_tool_meta(cat, ti, returned)
+        assert result.custom_name == td.custom_name && result.mark == td.mark && result.damage == td.damage
+        let .Some(lease) = hk_claim() else { assert false; return }
+        defer marrow.state_release<std.Box<TcLiveState>>(move lease)
+        assert std.Box.view_of<TcLiveState>(lease.value)[0u64].world.find(p).is_none()
+    }
+}
+
+test "Proxy tank replacement waits for the host to accept its current contents" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    provide { marrow.SimHost(sim) } {
+        let p = place_proxy_fixture(sim)
+        defer reset_live_state()
+        let tank = marked_container(tc_hash("seared_fuel_tank"), 1i32)
+        proxy_hand_slot(sim, p, 0u16, tank)
+        on_block_interact()
+        proxy_hand_slot(sim, p, 1u16, TcStack.new(full_hash("minecraft:water_bucket"), 0u32, 1u16, 1i32))
+        on_block_interact()
+        let water = FluidStack.new(full_hash("minecraft:water"), MB_BUCKET)
+        expect_proxy(sim, p, tank.item_hash, water, 4u8)
+        marrow.sim_clear_interned_components(sim)
+        assert !marrow.sim_has_interned_component(sim, tank.meta_id)
+        // The host can repeat placement for a rotation without a break.
+        table_block(sim, 817u32, "bconstruct:scorched_proxy_tank[facing=east]")
+        place_workshop_item(sim, p, 817u32, table_item("bconstruct:scorched_proxy_tank"))
+        expect_proxy(sim, p, tank.item_hash, water, 4u8)
+        assert marrow.sim_dropped_items_ex(sim).is_empty()
+        let .Some(lease) = hk_claim() else { assert false; return }
+        let v = std.Box.view_of<TcLiveState>(lease.value)
+        let .Some(ni) = v[0u64].world.find(p) else { assert false; return }
+        assert v[0u64].world.nodes[ni].facing == 5u8
+        marrow.state_release<std.Box<TcLiveState>>(move lease)
+
+        table_block(sim, 818u32, "bconstruct:seared_fuel_tank")
+        let block = table_item("bconstruct:seared_fuel_tank")
+        marrow.sim_set_event_cancelled(sim, false)
+        marrow.sim_set_faults(sim, marrow.SimFaultConfig.fail_next(marrow.SIM_FAULT_DROP_ITEM, 1u16))
+        place_workshop_item(sim, p, 818u32, block)
+        assert marrow.sim_event_cancelled(sim) && marrow.sim_dropped_items_ex(sim).is_empty()
+        expect_proxy(sim, p, tank.item_hash, water, 4u8)
+        marrow.sim_set_event_cancelled(sim, false)
+        place_workshop_item(sim, p, 818u32, block)
+        assert !marrow.sim_event_cancelled(sim)
+        let .Some(done) = hk_claim() else { assert false; return }
+        let final = std.Box.view_of<TcLiveState>(done.value)
+        assert final[0u64].world.nodes[ni].block_hash == block.key.bits
+        marrow.state_release<std.Box<TcLiveState>>(move done)
+        let drops = marrow.sim_dropped_items_ex(sim)
+        assert drops.len() == 1u64 && drops[0u64].stack.key.bits == tank.item_hash
+        let mid = drops[0u64].stack.aux_val.to_u32()
+        assert has_container_mark(mid) && read_fluid_item_meta(TcCatalog.build(), mid) == water
+    }
+}
+
+test "Proxy tank port hook refuses stale coordinates before charging the sender" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    provide { marrow.SimHost(sim) } {
+        let p = place_proxy_fixture(sim)
+        defer reset_live_state()
+        let item = marrow.port_io_request_empty()
+        item.x = p.x
+        item.y = p.y
+        item.z = p.z
+        item.domain = marrow.PORT_DOMAIN_ITEM
+        item.op = marrow.PORT_IO_OP_INSERT
+        item.resource_hash = tc_hash("seared_lantern")
+        item.amount = 1i64
+        for state in [0u32, PROXY_TEST_STATE] {
+            marrow.WorldWrite.set_block(p.dim, p.x, p.y, p.z, state)
+            marrow.sim_set_port_io_request(sim, .Some(item))
+            on_port_io()
+            let .Some(reply) = marrow.sim_take_port_io_reply(sim) else { assert false; return }
+            assert reply.amount_or_total == (if state == 0u32 { 0i64 } else { 1i64 })
+        }
+        expect_proxy(sim, p, item.resource_hash, FluidStack.empty(), 1u8)
+    }
+}

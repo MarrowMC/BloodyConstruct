@@ -1,0 +1,102 @@
+namespace bloodyconstruct
+
+priv fn worn_item(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, item: str, meta: u32, damage: u32, life: u32) -> TcStack {
+    let hash = full_hash(item)
+    let info = marrow.sim_item_details_new(1u32, damage, life, 0u64, 0u32, "", "", [], [], "", "", [])
+    marrow.sim_set_item_details_for(sim, hash, meta, move info)
+    TcStack.new(hash, meta, 1u16, 1i32)
+}
+
+test "Melting wear rounds down to gem shards and keeps one unit when almost broken" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let chest = "minecraft:diamond_chestplate"
+    let half = worn_item(sim, chest, 711u32, 264u32, 528u32)
+    let worn = worn_item(sim, chest, 712u32, 527u32, 528u32)
+    let cat = TcCatalog.build()
+    let w = TcWorld.new()
+    let pos = BlockCoord.new(0i32, 1i32, 64i32, 1i32)
+    let i = w.put(TcNode.new(pos, tc_hash("seared_melter"), .Melter, 2u8, 2160i64, false, false))
+    w.nodes[i].items[0u64] = TcStack.new(full_hash(chest), 0u32, 1u16, 1i32)
+    w.nodes[i].items[1u64] = half
+    w.nodes[i].items[2u64] = worn
+    provide { marrow.SimHost(sim) } {
+        assert prepare_melting_inputs(mut w, cat) == 2u64
+        w.revision += 1u64
+        assert prepare_melting_inputs(mut w, cat) == 0u64
+        let .Some(fresh) = melt_recipe(w.nodes[i], cat, 0u64) else { assert false; return }
+        let .Some(used) = melt_recipe(w.nodes[i], cat, 1u64) else { assert false; return }
+        let .Some(last) = melt_recipe(w.nodes[i], cat, 2u64) else { assert false; return }
+        assert fresh.amount == 800i64 && used.amount == 400i64 && last.amount == 25i64
+        assert last.time == 223i32 && last.temp_c == 1450i32
+        assert worn_yield(800i64, 25u8, 1u32, 528u32) == 775i64
+        assert worn_yield(800i64, 25u8, 900u32, 528u32) == 25i64
+        assert worn_yield(800i64, 25u8, 0u32, 0u32) == 800i64
+    }
+}
+
+test "Melting wear invalidates stale item and component quotes and refuses unverified gear" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let pick = worn_item(sim, "minecraft:diamond_pickaxe", 713u32, 50u32, 100u32)
+    let chain = worn_item(sim, "minecraft:chainmail_chestplate", 713u32, 50u32, 100u32)
+    let cat = TcCatalog.build()
+    let w = TcWorld.new()
+    let pos = BlockCoord.new(0i32, 1i32, 64i32, 1i32)
+    let i = w.put(TcNode.new(pos, tc_hash("seared_melter"), .Melter, 2u8, 2160i64, false, false))
+    w.nodes[i].items[0u64] = pick
+    provide { marrow.SimHost(sim) } {
+        assert prepare_melting_inputs(mut w, cat) == 1u64
+        w.nodes[i].items[0u64] = chain
+        assert melt_recipe(w.nodes[i], cat, 0u64).is_none()
+        w.revision += 1u64
+        assert prepare_melting_inputs(mut w, cat) == 1u64
+        let .Some(used) = melt_recipe(w.nodes[i], cat, 0u64) else { assert false; return }
+        assert used.amount == 240i64 && used.bp_amount == 120i64 && used.bp_rate == 0u8
+        let .Some(idx) = cat.melting_by_item.lookup(chain.item_hash) else { assert false; return }
+        cat.melting[idx.to_u64()].amount = 360i64
+        rebind_metallurgy(mut w, cat)
+        let .Some(changed) = melt_recipe(w.nodes[i], cat, 0u64) else { assert false; return }
+        assert changed.amount == 180i64
+        w.nodes[i].items[0u64].meta_id = 714u32
+        w.revision += 1u64
+        let _ = prepare_melting_inputs(mut w, cat)
+        assert melt_recipe(w.nodes[i], cat, 0u64).is_none()
+        assert heat_slots(mut w.nodes[i], cat, TcConfig.defaults(), true)
+        assert w.nodes[i].melt_need[0u64] == -2i32 && w.nodes[i].melt_prog[0u64] == 0i32
+        assert !heat_slots(mut w.nodes[i], cat, TcConfig.defaults(), true)
+        assert w.nodes[i].tank.total_mb() == 0i64
+        assert w.nodes[i].items[0u64].meta_id == 714u32
+    }
+}
+
+test "Melting wear reserves netherite and diamond independently before consuming a foundry input" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let pick = worn_item(sim, "minecraft:netherite_pickaxe", 715u32, 50u32, 100u32)
+    let cat = TcCatalog.build()
+    let cfg = TcConfig.defaults()
+    cfg.foundry_bp_nuggets = 45i32
+    cfg.foundry_bp_shards = 20i32
+    let pos = BlockCoord.new(0i32, 1i32, 64i32, 1i32)
+    let n = TcNode.new(pos, tc_hash("foundry_controller"), .Foundry, 2u8, 189i64, true, false)
+    n.in_structure = true
+    n.fuel_ticks = 100i32
+    n.fuel_temp = 1250i32
+    n.fuel_rate = 740i32
+    let _ = resize_melting_slots(mut n, 1u32)
+    n.items[0u64] = pick
+    let w = TcWorld.new()
+    let i = w.put(move n)
+    provide { marrow.SimHost(sim) } {
+        assert prepare_melting_inputs(mut w, cat) == 1u64
+        let _ = tick_smeltery_world(mut w, cat, cfg, 1u64)
+        assert w.nodes[i].items[0u64] == pick && w.nodes[i].tank.total_mb() == 0i64
+        assert w.nodes[i].melt_prog[0u64] == 740i32
+        w.nodes[i].tank.capacity = 190i64
+        let _ = tick_smeltery_world(mut w, cat, cfg, 5u64)
+        assert w.nodes[i].items[0u64].is_empty()
+        assert w.nodes[i].tank.amount_of(tc_hash("molten_netherite")) == 40i64
+        assert w.nodes[i].tank.amount_of(tc_hash("molten_diamond")) == 150i64
+    }
+}

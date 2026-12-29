@@ -1,0 +1,148 @@
+namespace bloodyconstruct
+
+/// Keep duplicate installed pieces eligible for the second draw, while
+/// displaying each shape once. Five is the equipment record's physical limit.
+@derive(Copy)
+pub struct Recovery {
+    parts: [BuilderProduct; 5]
+    indices: [u64; 5]
+    n: u64
+    shapes: u64
+    remaining: i32
+    life: i32
+    payment: i32
+}
+
+pub fn Recovery.add(mut r: Recovery, part: BuilderProduct) {
+    if r.n >= r.parts.len() { return }
+    let i = 0u64
+    while i < r.n && r.parts[i].item_hash != part.item_hash { i += 1u64 }
+    if i == r.n {
+        r.indices[r.shapes] = i
+        r.shapes += 1u64
+    }
+    r.parts[r.n] = part
+    r.n += 1u64
+}
+
+pub fn Recovery.quote(r: Recovery, choice: u64, seed: u64) -> PartBuilderEval {
+    if choice >= r.shapes { return no_build() }
+    let selected = r.indices[choice]
+    let plan = builder_plan(r.parts[selected], 1i32, r.payment)
+    // Use an independent local stream so a preview never advances the world.
+    let stream = seed
+    let local = rng_next(mut stream)
+    if plan.output.detail == .Plain {
+        // Crafting-table items return a wear-scaled number of ingredients.
+        if r.remaining <= 0i32 { return no_build() }
+        plan.output.count = std.num.min(plan.output.count, r.remaining)
+        if r.n > 1u64 && r.remaining > plan.output.count {
+            plan.leftover = r.alternative(selected, mut local)
+            plan.leftover.count = std.num.min(plan.leftover.count, r.remaining - plan.output.count)
+        }
+    } else if r.n > 1u64 && r.remaining > 0i32 && rng_next(mut local) % r.life.to_u64() < r.remaining.to_u64() {
+        plan.leftover = r.alternative(selected, mut local)
+    }
+    plan
+}
+
+pub fn Recovery.alternative(r: Recovery, selected: u64, mut rng: u64) -> BuilderProduct {
+    let other = rng_next(mut rng) % (r.n - 1u64)
+    r.parts[if other < selected { other } else { other + 1u64 }]
+}
+
+/// Casting can create equipment without a station recipe. Its base may have
+/// a real replacement part, or a repair kit can return the material instead.
+priv fn reclaim_part(cat: TcCatalog, ti: u64, slot: u64, mat: u16) -> Option<u16> {
+    let family = cat.tools[ti].behavior
+    // A relic without a saved material in this slot has no part to recover.
+    if cat.tools[ti].part_count == 0u8 && slot < 3u64 {
+        let (role, shape) = ancient_slot(family, slot)
+        if role != 0u32 {
+            if mat.to_u64() >= cat.materials.len() || (cat.materials[mat.to_u64()].stat_mask & role) == 0u32 { return .None }
+            return cat.part_by_hash.lookup(tc_hash(shape))
+        }
+    }
+    if family == "slime_helmet" && slot == 0u64 { return .None }
+    if slot < 2u64 && (family.starts_with("travelers_") || family == "plate_shield" && slot == 1u64
+        || slime_suit(family) && (slot == 1u64 || family == "slime_wings")) {
+        let .Some(kit) = cat.part_by_hash.lookup(tc_hash("repair_kit")) else { return .None }
+        if family.starts_with("travelers_") {
+            if mat.to_u64() >= cat.materials.len() || (cat.materials[mat.to_u64()].stat_mask & traveler_role(family, slot)) == 0u32 { return .None }
+            if cat.parts[kit.to_u64()].cost > traveler_units(family, slot) { return .None }
+        } else if cat.parts[kit.to_u64()].cost > 1i32 {
+            // A pack can reprice repair kits independently of the casting recipe.
+            for recipe in cat.tool_cast {
+                if recipe.result_hash == cat.tools[ti].item_hash && recipe.item_cost < cat.parts[kit.to_u64()].cost { return .None }
+            }
+        }
+        return .Some(kit)
+    }
+    if family == "plate_shield" && slot == 0u64 { return cat.part_by_hash.lookup(tc_hash("shield_core")) }
+    station_part(cat, ti, slot)
+}
+
+priv fn empty_recovery() -> Recovery {
+    Recovery {
+        parts: [product(0u64, 0i32, .Plain); 5], indices: [0u64; 5], n: 0u64, shapes: 0u64, remaining: 0i32, life: 0i32, payment: 1i32,
+    }
+}
+
+// Round once for the entire item before paying the selected ingredient.
+// Equipment without durability, such as horse armor, returns the full price.
+priv fn scale_ingredients(recipe: Recovery, damage: i64, maximum: i64) -> Recovery {
+    if damage < 0i64 || damage > maximum { return empty_recovery() }
+    let r = recipe
+    let total = 0i32
+    let i = 0u64
+    while i < r.n { total += r.parts[i].count; i += 1u64 }
+    r.remaining = if maximum == 0i64 { total } else { (total.to_i64() * (maximum - damage) / maximum).to_i32() }
+    if r.remaining <= 0i32 { return empty_recovery() }
+    r
+}
+
+priv fn recoverable_parts(cat: TcCatalog, input: TcStack) -> Recovery needs { marrow.WorldRead } {
+    let r = empty_recovery()
+    if input.is_empty() || input.meta_id == META_INVALID { return r }
+    let .Some(t) = cat.tool_by_hash.lookup(input.item_hash) else { return ordinary_returns(cat, input) }
+    let ti = t.to_u64()
+    if !cat.tools[ti].recyclable { return r }
+    if crossbow_family(cat.tools[ti].behavior) && bolt_charge_size(input.meta_id) != -1i64 { return r }
+    let .Some(fluid) = checked_item_fluid(cat, input.meta_id) else { return r }
+    if !fluid.is_empty() { return r }
+    let td = read_tool_meta(cat, t, input.meta_id)
+    if td.unreadable || tool_has_missing_ids(td) || td.mod_count != 0u8 { return r }
+    if cat.tools[ti].part_count == 0u8 && cat.bindings.recovery.lookup(input.item_hash) is .Some(recipe) {
+        let life = compute_tool_stats(cat, t, td).max_dur
+        if td.broken || life <= 0i32 { return empty_recovery() }
+        return scale_ingredients(recipe, td.damage.to_i64(), life.to_i64())
+    }
+    // Uninitialized tools have showcase materials, never real recoverable parts.
+    if input.meta_id == 0u32 { return r }
+    if (cat.tools[ti].flags & 64u32) != 0u32 {
+        r.payment = ammo_batch(cat, ti, td)
+        if input.count < r.payment { return r }
+    }
+    let count = equipment_part_count(cat, ti, td)
+    let i = 0u64
+    while i < count {
+        let mat = td.mats[i]
+        if reclaim_part(cat, ti, i, mat) is .Some(index) && cat.accepts_part(mat, index) {
+            let item = cat.parts[index.to_u64()].item_hash
+            if item == tc_hash("bolt_core") {
+                if td.mat_count != 3u8 || !valid_bolt_cast(cat, td.mats[2u64], mat) { return r }
+                r.add(product(item, 1i32, .Bolt {
+                    index, shaft: installed_part(td, 2u64), head: installed_part(td, i),
+                }))
+            } else {
+                r.add(product(item, 1i32, .Part { index, material: mat, quality: td.qualities[i], variant: td.variants[i] }))
+            }
+        }
+        i += 1u64
+    }
+    if r.n > 1u64 && !td.broken {
+        r.life = if td.damage == 0i32 { 1i32 } else { compute_tool_stats(cat, t, td).max_dur }
+        r.remaining = r.life - td.damage
+    }
+    r
+}

@@ -1,0 +1,142 @@
+namespace bloodyconstruct
+
+// Workshops own ingredients. Each visitor owns the cursor, draft and quote.
+// While a packet runs the lease gives its owner exclusive use of st.screen.
+// Put the integrated client's screen back before releasing that lease.
+priv fn visitor_index(st: TcLiveState, pid: u32) -> Option<u64> {
+    let i = 0u64
+    while i < st.visitors.len() {
+        if st.visitors[i].player_id == pid { return .Some(i) }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn take_visitor(mut st: TcLiveState, i: u64) -> TcScreen {
+    let tail = try { st.visitors.pop()? } catch { NotFound { .. } => return TcScreen.closed() }
+    if i == st.visitors.len() { return tail }
+    std.mem.replace(mut st.visitors[i], move tail)
+}
+
+priv fn restore_local_screen(mut st: TcLiveState, move local: TcScreen) {
+    let visitor = std.mem.replace(mut st.screen, move local)
+    if visitor.kind == .Node { st.visitors.push(move visitor) }
+}
+
+priv fn workshop_access(pid: u32, pos: BlockCoord) -> bool needs { marrow.WorldRead } {
+    in_reach(pid, pos) && marrow.WorldRead.player_may_interact(pid, pos.dim, pos.x, pos.y, pos.z)
+}
+
+priv fn open_node_screen(mut st: TcLiveState, pid: u32, pos: BlockCoord) needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite } {
+    if !workshop_access(pid, pos) { return }
+    if st.local_pid == 0u32 { st.local_pid = pid }
+    if pid == st.local_pid {
+        open_active_node(mut st, pid, pos)
+        return
+    }
+    let sc = if visitor_index(st, pid) is .Some(i) { take_visitor(mut st, i) } else { TcScreen.closed() }
+    let local = std.mem.replace(mut st.screen, move sc)
+    open_active_node(mut st, pid, pos)
+    restore_local_screen(mut st, move local)
+}
+
+priv fn handle_c2s(mut st: TcLiveState, sender: u32, pkt: TcC2s) needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Save, marrow.Net, marrow.Data } {
+    if sender != 0u32 && sender != st.local_pid && visitor_index(st, sender) is .Some(i) {
+        let sc = take_visitor(mut st, i)
+        let local = std.mem.replace(mut st.screen, move sc)
+        handle_active_packet(mut st, sender, pkt)
+        restore_local_screen(mut st, move local)
+        return
+    }
+    handle_active_packet(mut st, sender, pkt)
+}
+
+priv fn close_visitor(mut st: TcLiveState, i: u64) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let sc = take_visitor(mut st, i)
+    let local = std.mem.replace(mut st.screen, move sc)
+    close_screen_server(mut st)
+    restore_local_screen(mut st, move local)
+}
+
+priv fn close_player_workshop(mut st: TcLiveState, pid: u32) needs { marrow.WorldRead, marrow.WorldWrite } {
+    if st.screen.kind == .Node && st.screen.player_id == pid { close_screen_server(mut st) }
+    else if visitor_index(st, pid) is .Some(i) { close_visitor(mut st, i) }
+}
+
+// If a full drop queue prevents refund on disconnect, detach the held
+// item from its transient entity ID before promoting another visitor.
+priv fn depart_workshop(mut st: TcLiveState, pid: u32) needs { marrow.WorldRead, marrow.WorldWrite } {
+    if pid == 0u32 { return }
+    close_player_workshop(mut st, pid)
+    if st.local_pid != pid {
+        if visitor_index(st, pid) is .Some(i) { st.visitors[i].player_id = 0u32 }
+        return
+    }
+    st.local_pid = 0u32
+    if st.screen.kind == .Node {
+        st.screen.player_id = 0u32
+        let held = std.mem.replace(mut st.screen, TcScreen.closed())
+        st.visitors.push(move held)
+    }
+    let i = 0u64
+    while i < st.visitors.len() {
+        if st.visitors[i].player_id != 0u32 {
+            let next = take_visitor(mut st, i)
+            st.local_pid = next.player_id
+            st.screen = move next
+            return
+        }
+        i += 1u64
+    }
+}
+
+// A full drop queue can delay a refund. Retry only after space is free.
+priv fn retry_workshop_closes(mut st: TcLiveState) needs { marrow.WorldRead, marrow.WorldWrite } {
+    if st.world.pending_drops.len() >= TC_SAVE_MAX_DROPS.to_u64() { return }
+    if st.screen.kind == .Node && st.screen.close_req { close_screen_server(mut st) }
+    let i = st.visitors.len()
+    while i > 0u64 {
+        i -= 1u64
+        if st.visitors[i].close_req { close_visitor(mut st, i) }
+    }
+}
+
+priv fn close_workshops(mut st: TcLiveState, target: Option<BlockCoord>) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let i = st.visitors.len()
+    while i > 0u64 {
+        i -= 1u64
+        if target.is_none() || target == .Some(st.visitors[i].pos) { close_visitor(mut st, i) }
+    }
+    if target.is_none() || (st.screen.kind == .Node && target == .Some(st.screen.pos)) { close_screen_server(mut st) }
+}
+
+priv fn refresh_workshops(mut st: TcLiveState) needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite } {
+    if st.screen.kind == .Node { refresh_screen_preview(mut st) }
+    let i = st.visitors.len()
+    while i > 0u64 {
+        i -= 1u64
+        let sc = take_visitor(mut st, i)
+        let local = std.mem.replace(mut st.screen, move sc)
+        refresh_screen_preview(mut st)
+        restore_local_screen(mut st, move local)
+    }
+}
+
+priv fn open_book_screen(mut st: TcLiveState, index: u8, page: u32) {
+    let sc = TcScreen.closed()
+    sc.kind = .Book
+    sc.book_idx = index
+    sc.book_page = page
+    sc.pending_local_open = 1u8
+    sc.pending_local_id = TC_SCREEN_BOOK
+    st.screen = move sc
+}
+
+priv fn show_handbook(mut st: TcLiveState, pid: u32, index: u8, page: u32) needs { marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    close_player_workshop(mut st, pid)
+    if (st.screen.kind == .Node && st.screen.player_id == pid) || visitor_index(st, pid).is_some() { return }
+    if pid == st.local_pid || st.local_pid == 0u32 { open_book_screen(mut st, index, page) }
+    let packet = [S2C_OPEN_BOOK, index, 0u8, 0u8, 0u8, 0u8]
+    wire.put_u32_le(mut packet, 2u64, page)
+    let _ = marrow.Net.send_player(pid, st.net_ch, packet)
+}

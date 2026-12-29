@@ -1,0 +1,139 @@
+namespace bloodyconstruct
+
+test "Shuriken charge exactly one matching item and use the profile quoted by Echo" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    marrow.sim_push_data_resource(sim, marrow.DATA_DOMAIN_SERVER, "arc:bloodyconstruct/equipment/shuriken.json",
+        "{\"id\":\"bconstruct:shuriken\",\"projectile_damage\":200,\"velocity\":175,\"accuracy\":50,\"throw_cooldown\":7}")
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        on_init()
+        on_world_load()
+        defer reset_live_state()
+        let .Ok(cat) = load_material_catalog() else { assert false; return }
+        let star = tc_hash("shuriken")
+        let .Some(ti) = cat.tool_by_hash.lookup(star) else { assert false; return }
+        let .Some(profile) = cat.tools[ti.to_u64()].thrown else { assert false; return }
+        let derived = tool_from_template(cat.tools[ti.to_u64()], "arc:disc", "Disc")
+        let .Some(copy) = derived.thrown else { assert false; return }
+        assert copy.base == profile.base && copy.cooldown == 7u16 && derived.base_vel == 175i32
+        let td = ToolData.default_for(cat, ti)
+        let .Ok(preview) = quote_guide(cat, TcConfig.defaults(), ti, td.mats, false) else { assert false; return }
+        assert preview.ammo == GuideAmmo.Loose { count: 4i32 }
+        assert preview.stats.vel_x100 == 175i32 && preview.stats.acc_x100 == 50i32
+        // The second quartz head adds half a point before the twofold multiplier.
+        assert throw_power(preview.stats) == 500i32
+        let tooltip = 0u8
+        for line in build_tool_tooltip(cat, ti, td, true, false, Progression.defaults()) {
+            if line.0 == "Throw damage 5   Cooldown 7 ticks" { tooltip |= 1u8 }
+            if line.0 == "Speed 1.75 blocks/tick   Accuracy 50%" { tooltip |= 2u8 }
+        }
+        assert tooltip == 3u8
+        let held = TcStack.new(star, intern_tool_meta(cat, ti, td), 64u16, 4i32)
+        assert marrow.WorldWrite.set_player_slot(1u32, 0u16, stack_to_sh(held))
+        let ev = marrow.event_context_empty()
+        ev.player_id = 1u32
+        ev.item_hash = star
+        ev.meta_id = held.meta_id
+        marrow.sim_set_event_context(sim, ev)
+        marrow.sim_set_faults(sim, marrow.SimFaultConfig.fail_next(marrow.SIM_FAULT_SET_PLAYER_SLOT, 1u16))
+        on_item_action()
+        assert marrow.WorldRead.player_slot_get(1u32, 0u16) == stack_to_sh(held)
+        assert marrow.WorldRead.player_item_cooldown(1u32, star) == 0.0f32
+        on_item_action()
+        on_item_action()
+        assert marrow.WorldRead.player_slot_get(1u32, 0u16) == stack_to_sh(held.with_count(3i32))
+        assert marrow.WorldRead.player_item_cooldown(1u32, star) == 1.0f32
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut host: marrow.SimState| {
+            assert host.entity_combat.projectiles.len() == 1u64
+            let spec = host.entity_combat.projectiles[0u64].spec
+            assert spec.pickup_mode == marrow.PROJ_PICKUP_ALLOWED && spec.item_hash == star
+            assert spec.meta_id == held.meta_id && spec.weapon_meta_id == held.meta_id
+            assert spec.base_damage == 5.0f32 && spec.damage_type_hash == full_hash("minecraft:thrown")
+            assert spec.vel.z == 1.75f64 && spec.inaccuracy == 2.0f32
+        })
+    }
+}
+
+test "Shuriken retire on confirmed damage while misses and Reclaim keep the one host pickup" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    let pos = marrow.Vec3d { x: 8.5, y: 65.0, z: 7.5 }
+    let mob = burst_mob(sim, 8.5, 65.0, 7.5)
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        on_init()
+        on_world_load()
+        defer reset_live_state()
+        let cat = TcCatalog.build()
+        let .Some(ti) = cat.tool_by_hash.lookup(tc_hash("shuriken")) else { assert false; return }
+        let .Some(shell) = cat.material_index("shulker") else { assert false; return }
+        for reclaim in [false, true] {
+            let td = ToolData.default_for(cat, ti)
+            if reclaim { td.mats[0u64] = shell }
+            let stack = TcStack.new(tc_hash("shuriken"), intern_tool_meta(cat, ti, td), 64u16, 1i32)
+            let .Some((spec, _)) = thrown_spec(cat, 1u32, stack, false, 0u32, 0i32, pos, 0.0f32, 0.0f32)
+                else { assert false; return }
+            let shot = live_shot(sim, spec, "thrown_shuriken", mob, pos)
+            shot.damage = spec.base_damage
+            marrow.sim_set_damage_out(sim, spec.base_damage)
+            on_projectile_event(shot)
+            assert marrow.sim_damage_out(sim) == spec.base_damage
+            std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut host: marrow.SimState| {
+                let last = host.entity_combat.projectiles.len() - 1u64
+                assert !host.entity_combat.projectiles[last].discarded
+            })
+            shot.kind = marrow.PROJ_EV_POST_HURT
+            on_projectile_event(shot)
+        }
+        let td = ToolData.default_for(cat, ti)
+        let stack = TcStack.new(tc_hash("shuriken"), intern_tool_meta(cat, ti, td), 64u16, 1i32)
+        let .Some((spec, _)) = thrown_spec(cat, 1u32, stack, false, 0u32, 0i32, pos, 0.0f32, 0.0f32)
+            else { assert false; return }
+        let block = live_shot(sim, spec, "thrown_shuriken", ai.ENTITY_NULL, pos)
+        block.kind = marrow.PROJ_EV_HIT_BLOCK
+        on_projectile_event(block)
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut host: marrow.SimState| {
+            assert host.entity_combat.projectiles[0u64].discarded
+            assert !host.entity_combat.projectiles[1u64].discarded && !host.entity_combat.projectiles[2u64].discarded
+            assert host.entity_combat.projectiles[2u64].spec.meta_id == stack.meta_id
+        })
+        let .Some((creative, _)) = thrown_spec(cat, 1u32, stack, true, 0u32, 0i32, pos, 0.0f32, 0.0f32)
+            else { assert false; return }
+        assert creative.pickup_mode == marrow.PROJ_PICKUP_CREATIVE_ONLY
+        assert marrow.WorldRead.player_slot_get(1u32, 0u16).amount == 0i64
+    }
+}
+
+test "Shuriken distinguish flint and quartz knockback on successful contact only" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    let pos = marrow.Vec3d { x: 8.5, y: 65.0, z: 7.5 }
+    let mob = burst_mob(sim, 8.5, 65.0, 7.5)
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        on_init()
+        on_world_load()
+        defer reset_live_state()
+        for id in ["flint_shuriken", "quartz_shuriken"] {
+            let spec = marrow.projectile_spawn_spec_default()
+            spec.owner_eid = marrow.player_entity(1u32).bits
+            spec.entity_type_hash = tc_hash("thrown_shuriken")
+            spec.item_hash = tc_hash(id)
+            let shot = live_shot(sim, spec, "thrown_shuriken", mob, pos)
+            assert marrow.WorldWrite.entity_set_velocity(shot.projectile, 0.0f32, 0.0f32, 1.5f32)
+            on_projectile_event(shot)
+            shot.kind = marrow.PROJ_EV_POST_HURT
+            on_projectile_event(shot)
+        }
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut host: marrow.SimState| {
+            assert host.ei.knockbacks.len() == 2u64
+            assert host.ei.knockbacks[0u64] == (mob.bits, 0.6f32, 0.0f64, -1.5f64)
+            assert host.ei.knockbacks[1u64] == (mob.bits, 0.4f32, 0.0f64, -1.5f64)
+            assert host.entity_combat.projectiles[0u64].discarded && host.entity_combat.projectiles[1u64].discarded
+        })
+    }
+}

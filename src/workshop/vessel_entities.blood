@@ -1,0 +1,111 @@
+namespace bloodyconstruct
+
+// Items entering through the top use the same single-item slots as a chute.
+// Reserve the component patch and space before splitting the live stack.
+priv fn take_vessel_item(mut st: TcLiveState, ni: u64, id: ai.EntityId, cell: BlockCoord, mut next: u64)
+    needs { marrow.WorldRead, marrow.WorldWrite } {
+    let slots = st.world.nodes[ni].items.len()
+    next = next_chamber_slot(st.world.nodes[ni], next, false)
+    while next < slots && !st.world.nodes[ni].items[next].is_empty() { next += 1u64 }
+    if next == slots { return }
+    let raw = marrow.WorldRead.entity_item(id, marrow.ENTITY_HAND_MAIN)
+    if raw.aux_val >= META_INVALID.to_u64() || marrow.stack_handle_is_empty(raw) { return }
+    let offer = sh_to_stack(st.cat, raw)
+    let .Some(patch) = validate_component(st.world, offer.meta_id) else { return }
+    let limit = std.num.min(offer.count, insertion_rows(st.world, ni, patch.len()).to_i32())
+    if limit <= 0i32 { return }
+    let room = 0i32
+    let i = next
+    while i < slots && room < limit {
+        i = next_chamber_slot(st.world.nodes[ni], i, false)
+        if i >= slots { break }
+        if st.world.nodes[ni].items[i].is_empty() { room += 1i32 }
+        i += 1u64
+    }
+    let taken = sh_to_stack(st.cat, marrow.WorldWrite.entity_item_take(id, room.to_u32()))
+    if taken.is_empty() { return }
+    if !taken.same_kind(offer) || taken.count > room {
+        drop_or_queue(mut st, cell, taken)
+        return
+    }
+    remember_component(mut st.world, taken.meta_id, move patch)
+    let left = taken.count
+    while next < slots && left > 0i32 {
+        next = next_chamber_slot(st.world.nodes[ni], next, false)
+        if next >= slots { break }
+        if st.world.nodes[ni].items[next].is_empty() {
+            st.world.nodes[ni].items[next] = taken.with_count(1i32)
+            batch_changed(mut st.world.nodes[ni], next, TcStack.empty())
+            left -= 1i32
+        }
+        next += 1u64
+    }
+    st.world.nodes[ni].state_dirty = true
+    st.world.revision += 1u64
+}
+
+priv fn can_melt_living(id: ai.EntityId, body: marrow.EntityInfo) -> bool needs { marrow.WorldRead } {
+    if body.health <= 0.0f32 || (body.flags & (marrow.ENTITY_FLAG_DEAD | marrow.ENTITY_FLAG_SPECTATOR)) != 0u32 { return false }
+    if (body.flags & marrow.ENTITY_FLAG_PLAYER) != 0u32 {
+        let .Some(pid) = marrow.entity_player_id(id) else { return false }
+        let .Some(v) = marrow.WorldRead.player_vitals(pid) else { return false }
+        if v.game_mode != marrow.GAME_MODE_SURVIVAL && v.game_mode != marrow.GAME_MODE_ADVENTURE { return false }
+    } else if (body.flags & marrow.ENTITY_FLAG_LIVING) == 0u32 { return false }
+    let effects = [marrow.entity_effect_empty(); 64]
+    let n = marrow.WorldRead.entity_effects(id, mut effects).to_u64()
+    if n >= effects.len() { return false }
+    for status in effects[0u64..n] {
+        if status.effect_hash == full_hash("minecraft:fire_resistance") && status.duration_ticks != 0i32 { return false }
+    }
+    true
+}
+
+priv fn tick_vessel_entities(mut st: TcLiveState) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    if st.save_blocked { return false }
+    let before = st.world.revision
+    let ids = [ai.ENTITY_NULL; 64]
+    let i = 0u64
+    while i < st.world.nodes.len() {
+        let ni = i
+        i += 1u64
+        let kind = st.world.nodes[ni].kind
+        if (kind != .Smeltery && kind != .Foundry) || st.world.nodes[ni].unloaded || !st.world.nodes[ni].in_structure { continue }
+        let lo = st.world.nodes[ni].mb_min
+        let hi = st.world.nodes[ni].mb_max
+        let n = marrow.WorldRead.entity_query_box(lo.dim,
+            marrow.Vec3d { x: lo.x.to_f64(), y: lo.y.to_f64(), z: lo.z.to_f64() },
+            marrow.Vec3d { x: hi.x.to_f64() + 1.0, y: hi.y.to_f64() + 1.0, z: hi.z.to_f64() + 1.0 }, mut ids)
+        let next = 0u64
+        let checked = st.world.nodes[ni].fuel_ticks > 0i32
+        let can_heat = checked
+        for id in ids[0u64..std.num.min(n.to_u64(), ids.len())] {
+            let .Some(body) = marrow.WorldRead.entity_get(id) else { continue }
+            if body.dim != lo.dim || !marrow.entity_nav_pos_valid(body.pos) { continue }
+            let cell = BlockCoord.new(body.dim, floor_f64_i32(body.pos.x), floor_f64_i32(body.pos.y), floor_f64_i32(body.pos.z))
+            if !st.world.nodes[ni].contains_cell(cell) { continue }
+            if body.type_hash == full_hash("minecraft:item") {
+                take_vessel_item(mut st, ni, id, cell, mut next)
+                continue
+            }
+            if checked && !can_heat { continue }
+            if !can_melt_living(id, body) { continue }
+            let .Some(recipe) = living_product(st.cat, body.type_hash) else { continue }
+            if st.cat.brew_by_fluid.lookup(recipe.fluid_hash) is .Some(brew)
+                && marrow.WorldRead.potion_id(brew).is_none() { continue }
+            if !checked {
+                checked = true
+                can_heat = available_fuel_source(st.world, st.cat, ni).is_some()
+                if !can_heat { continue }
+            }
+            let damage = if st.cat.fire_immune_types.contains(body.type_hash) { tc_hash("smeltery_magic") } else { tc_hash("smeltery_heat") }
+            if !marrow.WorldWrite.apply_damage_ex(id, damage, recipe.damage.to_f32(), ai.ENTITY_NULL, 0u32, 0u8) { continue }
+            // One burn serves the entire chamber. Overflow from a successful
+            // hit is lost, just like pouring living matter into a full tank.
+            if !ensure_node_fuel(mut st.world, st.cat, ni) { continue }
+            let _ = st.world.nodes[ni].tank.fill(recipe.fluid_hash, recipe.amount, false)
+            st.world.nodes[ni].state_dirty = true
+            st.world.revision += 1u64
+        }
+    }
+    st.world.revision != before
+}

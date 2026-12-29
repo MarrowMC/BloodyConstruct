@@ -1,0 +1,98 @@
+namespace bloodyconstruct
+
+// The three counters have the same cadence on tools and armor. Keep the
+// earned steps as integers so a 0.005 attack step survives a reload.
+@derive(Copy, Eq)
+pub struct AlienGrowth {
+    pub pool: [u16; 3]
+    pub earned: [u16; 3]
+}
+
+priv const ALIEN_POINTS: u16 = 800u16
+priv const ALIEN_PERIOD: u64 = 72u64
+
+@budget(max_heap_allocs: 0)
+priv fn alien_pool(mut rng: u64) -> AlienGrowth {
+    let left = ALIEN_POINTS
+    let pool = [0u16; 3]
+    // Each bit pair independently chooses one of three stats. Discard
+    // 11 so no stat is favored. Limit the final draw to the points left.
+    while left > 0u16 {
+        let word = rng_next(mut rng)
+        let mask = 0x5555_5555_5555_5555u64 >> (64u64 - 2u64 * std.num.min(32u64, left.to_u64()))
+        let lo = word & mask
+        let hi = (word >> 1u64) & mask
+        pool[0u64] += std.u64.popcount(mask & ~(lo | hi)).to_u16()
+        pool[1u64] += std.u64.popcount(lo & ~hi).to_u16()
+        pool[2u64] += std.u64.popcount(hi & ~lo).to_u16()
+        left = ALIEN_POINTS - (pool[0u64] + pool[1u64] + pool[2u64])
+    }
+    AlienGrowth { pool, earned: [0u16; 3] }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn valid_alien(g: AlienGrowth) -> bool {
+    g.pool[0u64].to_u32() + g.pool[1u64].to_u32() + g.pool[2u64].to_u32() == ALIEN_POINTS.to_u32()
+        && g.earned[0u64] <= g.pool[0u64] && g.earned[1u64] <= g.pool[1u64] && g.earned[2u64] <= g.pool[2u64]
+}
+
+// Five ten-bit counts fit in seven bytes. The third pool share is fixed
+// by the other two. Require zero padding and reject overspent categories.
+priv fn write_alien(mut out: std.bytes.Bytes, g: AlienGrowth) {
+    let word = g.pool[0u64].to_u64() | (g.pool[1u64].to_u64() << 10u64) | (g.earned[0u64].to_u64() << 20u64)
+        | (g.earned[1u64].to_u64() << 30u64) | (g.earned[2u64].to_u64() << 40u64)
+    out.push_u32_le((word & 0xFFFF_FFFFu64).to_u32())
+    out.push_u16_le(((word >> 32u64) & 0xFFFFu64).to_u16())
+    out.push_byte((word >> 48u64).to_u8())
+}
+
+@budget(max_heap_allocs: 0)
+priv fn read_alien(raw: [u8], offset: u64) -> Option<AlienGrowth> {
+    let word = wire.get_u32_le(raw, offset).to_u64() | (wire.get_u16_le(raw, offset + 4u64).to_u64() << 32u64)
+        | (raw[offset + 6u64].to_u64() << 48u64)
+    let life = (word & 1023u64).to_u16()
+    let second = ((word >> 10u64) & 1023u64).to_u16()
+    if life + second > ALIEN_POINTS || (word >> 50u64) != 0u64 { return .None }
+    let g = AlienGrowth {
+        pool: [life, second, ALIEN_POINTS - life - second],
+        earned: [((word >> 20u64) & 1023u64).to_u16(), ((word >> 30u64) & 1023u64).to_u16(), (word >> 40u64).to_u16()],
+    }
+    if valid_alien(g) { .Some(g) } else { .None }
+}
+
+// Join age selects the category. Multiples of both two and three always
+// choose the third stat. An exhausted category never spends another one.
+priv fn alien_tick(mut td: ToolData, age: u64, bit: u64, now: u64, busy: bool, mut deadline: EquipmentDeadline, mut rng: u64) -> bool {
+    if td.alien is .Some(done) && done.earned == done.pool { return false }
+    let phase = age % ALIEN_PERIOD
+    schedule_equipment(mut deadline, bit, now + ALIEN_PERIOD - phase)
+    if busy || age == 0u64 || phase != 0u64 { return false }
+    let step = age / ALIEN_PERIOD
+    let i = if step % 3u64 == 0u64 { 2u64 } else if step % 2u64 == 0u64 { 1u64 } else { 0u64 }
+    let g = td.alien ?? alien_pool(mut rng)
+    if g.earned[i] == g.pool[i] {
+        if td.alien.is_some() { return false }
+    } else {
+        g.earned[i] += 1u16
+        // Gaining a use keeps the number already spent. Repricing the
+        // old damage fraction here would consume every new point.
+        if i == 0u64 && !td.broken { td.wear_basis = 0i32 }
+    }
+    td.alien = .Some(g)
+    true
+}
+
+@budget(max_heap_allocs: 0)
+priv fn alien_stats(g: AlienGrowth, armor: bool, mut stats: [i64]) {
+    let second = g.earned[1u64].to_i64()
+    let third = g.earned[2u64].to_i64()
+    stats[0u64] += g.earned[0u64].to_i64() * 100i64
+    if armor {
+        stats[5u64] += second
+        stats[4u64] += third * 2i64
+    } else {
+        // Round the total once at the native hundredth boundary.
+        stats[3u64] += (second * 7i64 + 5i64) / 10i64
+        stats[1u64] += (third * 5i64 + 5i64) / 10i64
+    }
+}

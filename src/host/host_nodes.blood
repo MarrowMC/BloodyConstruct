@@ -1,0 +1,467 @@
+namespace bloodyconstruct
+priv fn state_name_of(sid: u32) -> str needs { marrow.WorldRead } {
+    if sid == 0u32 { return "" }
+    let buf: [u8; 256] = [0u8; 256]
+    let n: i64 = marrow.WorldRead.block_state_name(sid, mut buf)
+    if n <= 0i64 || n > 256i64 { return "" }
+    let raw: [u8] = buf[0u64..n.to_u64()]
+    if !std.bytes.is_valid_utf8(raw) { return "" }
+    std.text.from_utf8_lossy(raw)
+}
+
+priv fn state_block_id(name: str) -> str {
+    let b: [u8] = name
+    let n: u64 = b.len()
+    let end: u64 = std.bytes.find_byte(b, 0u64, n, 91u8)
+    if end < n { name[0u64..end].clone() } else { name.clone() }
+}
+
+pub fn state_block_hash(sid: u32) -> u64 needs { marrow.WorldRead } {
+    if sid == 0u32 { return 0u64 }
+    let buf: [u8; 256] = [0u8; 256]
+    let n: i64 = marrow.WorldRead.block_state_name(sid, mut buf)
+    if n <= 0i64 || n > 256i64 { return 0u64 }
+    let raw: [u8] = buf[0u64..n.to_u64()]
+    if !std.bytes.is_valid_utf8(raw) { return 0u64 }
+    let end: u64 = std.bytes.find_byte(raw, 0u64, raw.len(), 91u8)
+    std.hash.xxh64(raw[0u64..end], 0u64)
+}
+
+priv fn live_workshop_block(node: TcNode) -> bool needs { marrow.WorldRead } {
+    let p = node.pos
+    mining_loaded(p) && state_block_hash(marrow.WorldRead.get_block(p.dim, p.x, p.y, p.z)) == node.block_hash
+}
+
+// A mod block event carries a wire definition, which may equal an
+// unrelated global state number. Only a world read supplies properties.
+priv fn block_target(ev: marrow.EventContext, pos: BlockCoord) -> Option<(u64, u32, str)> needs { marrow.WorldRead } {
+    let sid = marrow.WorldRead.get_block(pos.dim, pos.x, pos.y, pos.z)
+    // An event-only host can publish empty sections without state names.
+    // Never let a delayed event override a known air state.
+    if sid == 0u32 {
+        let probe: [u8; 0] = []
+        if ev.block_state_id == 0u32 || marrow.WorldRead.block_state_name(sid, mut probe) >= 0i64 { return .None }
+    }
+    let name = state_name_of(sid)
+    let block = if name.is_empty() { ev.block_hash } else { full_hash(state_block_id(name)) }
+    if block == 0u64 || (ev.block_hash != 0u64 && ev.block_hash != block) { return .None }
+    .Some((block, sid, move name))
+}
+
+priv fn state_facing_of(name: str, def: u8) -> u8 {
+    if name.contains("facing=down") { return 0u8 }
+    if name.contains("facing=up") { return 1u8 }
+    if name.contains("facing=north") { return 2u8 }
+    if name.contains("facing=south") { return 3u8 }
+    if name.contains("facing=west") { return 4u8 }
+    if name.contains("facing=east") { return 5u8 }
+    def
+}
+
+priv fn ensure_node_from_world(mut st: TcLiveState, pos: BlockCoord) -> Option<u64> needs { marrow.WorldRead, marrow.WorldWrite } {
+    if st.world.find(pos) is .Some(i) {
+        if sealed_slot(st.world.nodes[i].kind) { return .None }
+        return .Some(i)
+    }
+    let sid: u32 = marrow.WorldRead.get_block(pos.dim, pos.x, pos.y, pos.z)
+    let nm: str = state_name_of(sid)
+    if nm.is_empty() { return .None }
+    let bh: u64 = full_hash(state_block_id(nm))
+    let .Some((kind, cap, sc, ft)) = classify_node_block(bh) else { return .None }
+    // A command-placed block has no item record to recover.
+    if kind == .MaterialBlock { return .None }
+    let fac: u8 = state_facing_of(nm, 2u8)
+    let nd: TcNode = TcNode.new(pos, bh, kind, fac, cap, sc, ft)
+    if kind == .Channel { read_channel_faces(mut nd, nm) }
+    if !can_store_node(st.world, nd) { return .None }
+    let idx: u64 = st.world.put(move nd)
+    publish_workshop_ports(mut st, idx)
+    .Some(idx)
+}
+
+priv fn set_block_quiet(mut st: TcLiveState, pos: BlockCoord, state_str: str) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let .Some(sid) = marrow.WorldRead.block_state_id(state_str) else { return }
+    if marrow.WorldRead.get_block(pos.dim, pos.x, pos.y, pos.z) == sid { return }
+    st.suppress_pos.push(pos)
+    marrow.WorldWrite.set_block(pos.dim, pos.x, pos.y, pos.z, sid)
+}
+
+priv fn ch_side_name(v: u8) -> str {
+    if v == 1u8 { "in" } else if v == 2u8 { "out" } else { "none" }
+}
+
+priv fn mb_mark_fail(mut w: TcWorld, ci: u64, err: u8, fault: Option<BlockCoord>) {
+    if !w.nodes[ci].in_structure && w.nodes[ci].mb_error == err && w.nodes[ci].fuel_tanks.is_empty() {
+        if w.nodes[ci].mb_fault != fault {
+            w.nodes[ci].mb_fault = fault
+            w.revision += 1u64
+        }
+        return
+    }
+    let pos = w.nodes[ci].pos
+    if w.nodes[ci].in_structure { w.layout_revision += 1u64 }
+    w.nodes[ci].in_structure = false
+    w.nodes[ci].active = false
+    w.nodes[ci].mb_error = err
+    w.nodes[ci].mb_fault = fault
+    w.nodes[ci].fuel_tanks.clear()
+    w.nodes[ci].fuel_selected = 0u64
+    w.nodes[ci].shape = VesselShape.empty(false)
+    let none = Set.new<BlockCoord>()
+    release_servants(mut w, pos, none)
+    w.revision += 1u64
+    w.nodes[ci].state_dirty = true
+}
+
+priv fn sync_node_state(mut st: TcLiveState, ni: u64) needs { marrow.WorldRead, marrow.WorldWrite } {
+    if ni >= st.world.nodes.len() { return }
+    if st.world.nodes[ni].kind == .CastingTank { process_tray(mut st.world, st.cat, ni) }
+    st.world.nodes[ni].state_dirty = false
+    let pos: BlockCoord = st.world.nodes[ni].pos
+    let k: NodeKind = st.world.nodes[ni].kind
+    let fac: str = dir_name(st.world.nodes[ni].facing)
+    let ins: str = if st.world.nodes[ni].in_structure { "true" } else { "false" }
+    let act: str = if st.world.nodes[ni].active { "true" } else { "false" }
+    let id: str = st.cat.item_id_of(st.world.nodes[ni].block_hash)
+    if !id.is_empty() {
+        if k == .Furnace || k == .Smeltery || k == .Foundry || k == .Melter || k == .Alloyer {
+            set_block_quiet(mut st, pos, "${id}[active=${act},facing=${fac},in_structure=${ins}]")
+        } else if k == .Heater {
+            set_block_quiet(mut st, pos, "${id}[active=${act},facing=${fac}]")
+        } else if k == .TinkerTank || k == .Drain || k == .Duct || k == .Chute {
+            set_block_quiet(mut st, pos, "${id}[facing=${fac},in_structure=${ins}]")
+        } else if (k == .CastingTable || k == .CastingBasin) && st.world.nodes[ni].is_scorched {
+            let hi: str = if !st.world.nodes[ni].items[0u64].is_empty() || !st.world.nodes[ni].items[1u64].is_empty() { "true" } else { "false" }
+            set_block_quiet(mut st, pos, "${id}[facing=${fac},has_item=${hi}]")
+        } else if k == .Channel {
+            let dn: str = if st.world.nodes[ni].ch_down { "true" } else { "false" }
+            let sn: str = ch_side_name(st.world.nodes[ni].ch_sides[0u64])
+            let ss: str = ch_side_name(st.world.nodes[ni].ch_sides[1u64])
+            let sw: str = ch_side_name(st.world.nodes[ni].ch_sides[2u64])
+            let se: str = ch_side_name(st.world.nodes[ni].ch_sides[3u64])
+            set_block_quiet(mut st, pos, "${id}[down=${dn},east=${se},north=${sn},south=${ss},west=${sw}]")
+        }
+    }
+    let cmp: u8 = node_comparator(st.world.nodes[ni])
+    marrow.WorldWrite.comparator_set(pos.dim, pos.x, pos.y, pos.z, cmp)
+}
+
+pub fn invalidate_vessels(mut w: TcWorld, p: BlockCoord) {
+    let i: u64 = 0u64
+    while i < w.controllers.len() {
+        let c = w.controllers[i]
+        if survey_reaches(c, p) && w.find(c) is .Some(ci) {
+            w.nodes[ci].shape.dirty = true
+            w.recheck = true
+        }
+        i += 1u64
+    }
+}
+
+priv fn invalidate_column(mut w: TcWorld, dim: i32, cx: i32, cz: i32, all: bool) {
+    let i: u64 = 0u64
+    while i < w.controllers.len() {
+        let c: BlockCoord = w.controllers[i]
+        let dx: i64 = c.x.to_i64() - cx.to_i64() * 16i64
+        let dz: i64 = c.z.to_i64() - cz.to_i64() * 16i64
+        if all || (c.dim == dim && dx >= -15i64 && dx <= 30i64 && dz >= -15i64 && dz <= 30i64) {
+            if w.find(c) is .Some(ci) {
+                w.nodes[ci].shape.dirty = true
+                w.recheck = true
+            }
+        }
+        i += 1u64
+    }
+}
+
+// Both rings are bounded by the host. Read them before any transfer or
+// machine work. A sequence gap invalidates all previous containment proofs.
+priv fn watch_vessels(mut w: TcWorld) needs { marrow.WorldRead } {
+    let block: [marrow.BlockChange; 64] = [marrow.block_change_empty(); 64]
+    let chunk: [marrow.ChunkEvent; 64] = [marrow.chunk_event_empty(); 64]
+    let missed: bool = false
+    let n: u32 = 0u32
+    while n < marrow.BLOCK_CHANGE_RING_CAP {
+        let count: u32 = marrow.WorldRead.block_changes(w.block_seq, mut block)
+        let i: u64 = 0u64
+        while i < count.to_u64() {
+            let ev: marrow.BlockChange = block[i]
+            if ev.seq != w.block_seq + 1u64 { missed = true }
+            w.block_seq = ev.seq
+            if !missed {
+                let at = BlockCoord.new(ev.dim, ev.x, ev.y, ev.z)
+                invalidate_vessels(mut w, at)
+                gauge_block_changed(mut w, at, ev.state)
+            }
+            i += 1u64
+        }
+        if count < 64u32 { break }
+        n += count
+    }
+    n = 0u32
+    while n < marrow.CHUNK_EVENT_RING_CAP {
+        let count: u32 = marrow.WorldRead.chunk_events(w.chunk_seq, mut chunk)
+        let i: u64 = 0u64
+        while i < count.to_u64() {
+            let ev: marrow.ChunkEvent = chunk[i]
+            if ev.seq != w.chunk_seq + 1u64 { missed = true }
+            w.chunk_seq = ev.seq
+            if !missed && (ev.kind_mask & (marrow.CHUNK_EVENT_LOAD | marrow.CHUNK_EVENT_UNLOAD)) != 0u16 {
+                invalidate_column(mut w, ev.dim, ev.cx, ev.cz, false)
+                machine_chunk_changed(mut w, ev)
+            }
+            i += 1u64
+        }
+        if count < 64u32 { break }
+        n += count
+    }
+    if missed {
+        invalidate_column(mut w, 0i32, 0i32, 0i32, true)
+        rebuild_machine_columns(mut w)
+    }
+    settle_machine_columns(mut w)
+}
+
+/// At most four complete surveys per server tick. Deferred machines pause
+/// until their turn. An idle world reads only the two host change cursors.
+pub fn refresh_multiblocks(mut st: TcLiveState) -> u64 needs { marrow.WorldRead, marrow.WorldWrite } {
+    attach_machine_columns(mut st.world)
+    if st.world.columns.members.is_empty() { return 0u64 }
+    watch_vessels(mut st.world)
+    bind_gauges(mut st.world)
+    if st.world.controllers.is_empty() || !st.world.recheck { return 0u64 }
+    st.world.recheck = false
+    let scans: u64 = 0u64
+    let len: u64 = st.world.controllers.len()
+    let i: u64 = 0u64
+    let start: u64 = st.world.scan_cursor % len
+    while i < len {
+        let c: BlockCoord = st.world.controllers[(i + start) % len]
+        if st.world.find(c) is .Some(ci) {
+            if st.world.nodes[ci].shape.dirty {
+                if st.world.nodes[ci].mb_error == 9u8 && st.server_tick % 20u64 != 0u64 {
+                    // A refused return pauses this controller. Keep other surveys moving.
+                    st.world.recheck = true
+                } else if scans < 4u64 {
+                    scan_multiblock(mut st, c)
+                    scans += 1u64
+                    st.world.scan_cursor = (i + start + 1u64) % len
+                } else {
+                    mb_mark_fail(mut st.world, ci, 7u8, .None)
+                    st.world.nodes[ci].shape.dirty = true
+                    st.world.recheck = true
+                }
+            }
+        }
+        i += 1u64
+    }
+    scans
+}
+
+/// Bind only components touching the retained volume. Capacity is allowed
+/// to fall below current contents. MultiTank then accepts drains only.
+pub fn scan_multiblock(mut st: TcLiveState, ctrl_pos: BlockCoord) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let .Some(ci) = st.world.find(ctrl_pos) else { return }
+    let k: NodeKind = st.world.nodes[ci].kind
+    if !vessel_controller(k) { return }
+    st.world.nodes[ci].shape.dirty = false
+    let storage = k == .TinkerTank
+    let cnm: str = state_name_of(marrow.WorldRead.get_block(ctrl_pos.dim, ctrl_pos.x, ctrl_pos.y, ctrl_pos.z))
+    if cnm.is_empty() || full_hash(state_block_id(cnm)) != st.world.nodes[ci].block_hash {
+        mb_mark_fail(mut st.world, ci, if cnm.is_empty() { 6u8 } else { 2u8 }, .None)
+        return
+    }
+    let fac: u8 = state_facing_of(cnm, st.world.nodes[ci].facing)
+    st.world.nodes[ci].facing = fac
+    let inside: BlockCoord = ctrl_pos.step(dir_opposite(fac))
+    let survey: VesselSurvey = survey_vessel(st.cat, inside, k)
+    if survey.error != 0u8 { mb_mark_fail(mut st.world, ci, survey.error, survey.fault); return }
+
+    let tanks = Vec.new<BlockCoord>()
+    let selected = 0u64
+    let previous = st.world.nodes[ci].fuel_selected
+    let replaced = false
+    let servants: Vec<BlockCoord> = Vec.new<BlockCoord>()
+    let lining: u64 = 0u64
+    let premium: u64 = 0u64
+    let gauge: bool = false
+    let i: u64 = 0u64
+    while i < survey.shell.len() {
+        let (p, h) = survey.shell[i]
+        let grade: u8 = st.cat.machine_grade(h)
+        if classify_node_block(h) is .Some((kind, _cap, _sc, _)) {
+            if vessel_controller(kind) && p != ctrl_pos {
+                mb_mark_fail(mut st.world, ci, 8u8, .Some(p))
+                return
+            }
+            if tank_fuel(st.cat, k, h) {
+                if previous < st.world.nodes[ci].fuel_tanks.len() && st.world.nodes[ci].fuel_tanks[previous] == p {
+                    selected = tanks.len()
+                }
+                if tanks.len() >= st.world.nodes[ci].fuel_tanks.len() || st.world.nodes[ci].fuel_tanks[tanks.len()] != p {
+                    replaced = true
+                }
+                tanks.push(p)
+                if grade == 2u8 { gauge = true }
+            }
+            let port = if kind == .Chute { !storage } else { k != .Furnace && (kind == .Drain || kind == .Duct) }
+            if port { servants.push(p) }
+        } else {
+            lining += 1u64
+            if grade == 1u8 { premium += 1u64 }
+        }
+        i += 1u64
+    }
+    if !storage && tanks.is_empty() { mb_mark_fail(mut st.world, ci, 4u8, .None); return }
+    let shape: VesselShape = pack_shape(survey.cells.view_of(), survey.lo, survey.hi)
+    let size = vessel_size(st.cat.metallurgy, k, shape.volume, survey.shell.len(), lining, premium, gauge)
+    shape.quality = size.quality
+    shape.fuel_cost = size.fuel_cost
+    i = 0u64
+    while i < tanks.len() {
+        let .Some(ti) = ensure_node_from_world(mut st, tanks[i]) else { mb_mark_fail(mut st.world, ci, 6u8, .Some(tanks[i])); return }
+        if st.world.nodes[ti].kind != .Tank || !tank_fuel(st.cat, k, st.world.nodes[ti].block_hash) {
+            mb_mark_fail(mut st.world, ci, 4u8, .None)
+            return
+        }
+        i += 1u64
+    }
+    let slots = size.slots
+    if slots.to_u64() > st.world.nodes[ci].items.len() && !can_expand_vessel(st.world, ci, slots) {
+        mb_mark_fail(mut st.world, ci, 10u8, .None)
+        return
+    }
+    if slots.to_u64() < st.world.nodes[ci].items.len() && !return_block_items(mut st, ci, slots.to_u64(), true) {
+        mb_mark_fail(mut st.world, ci, 9u8, .None)
+        st.world.nodes[ci].shape.dirty = true
+        st.world.recheck = true
+        return
+    }
+    let bound: Set<BlockCoord> = Set.new<BlockCoord>()
+    i = 0u64
+    while i < servants.len() {
+        let _ = bound.insert(servants[i])
+        if ensure_node_from_world(mut st, servants[i]) is .Some(si) {
+            if !st.world.nodes[si].has_master || st.world.nodes[si].master != ctrl_pos || !st.world.nodes[si].in_structure {
+                st.world.nodes[si].master = ctrl_pos
+                st.world.nodes[si].has_master = true
+                st.world.nodes[si].in_structure = true
+                st.world.nodes[si].state_dirty = true
+            }
+        }
+        i += 1u64
+    }
+    release_servants(mut st.world, ctrl_pos, bound)
+    let cap = size.capacity
+    let moved = !st.world.nodes[ci].in_structure || st.world.nodes[ci].mb_min != survey.lo || st.world.nodes[ci].mb_max != survey.hi
+    let changed: bool = moved || st.world.nodes[ci].tank.capacity != cap
+        || replaced || st.world.nodes[ci].fuel_tanks.len() != tanks.len()
+        || st.world.nodes[ci].shape.fuel_cost != shape.fuel_cost
+        || st.world.nodes[ci].shape.quality != shape.quality || st.world.nodes[ci].items.len() != slots.to_u64()
+    if st.world.nodes[ci].items.len() != slots.to_u64() {
+        let _ = resize_melting_slots(mut st.world.nodes[ci], slots)
+    }
+    st.world.nodes[ci].in_structure = true
+    st.world.nodes[ci].mb_error = 0u8
+    st.world.nodes[ci].mb_fault = .None
+    if moved { st.world.layout_revision += 1u64 }
+    st.world.nodes[ci].mb_min = survey.lo
+    st.world.nodes[ci].mb_max = survey.hi
+    st.world.nodes[ci].shape = move shape
+    st.world.nodes[ci].fuel_tanks = move tanks
+    st.world.nodes[ci].fuel_selected = selected
+    st.world.nodes[ci].tank.capacity = cap
+    if changed {
+        st.world.nodes[ci].state_dirty = true
+        st.world.revision += 1u64
+    }
+}
+
+priv fn eval_station_live(st: TcLiveState, ni: u64) -> StationEval needs { marrow.WorldRead } {
+    let k: NodeKind = st.world.nodes[ni].kind
+    let is_anvil: bool = k != .TinkerStation
+    let slots: [TcStack; 6] = [TcStack.empty(); 6]
+    let choice = StationChoice.automatic()
+    choice.target = st.screen.swap_target
+    choice.repair_bonus = practice_bonus(st, st.screen.player_id, 3u64)
+    choice.mark = st.screen.stamp.proposed
+    let pmats: [u16; 6] = [IDX_NONE_U16; 6]
+    let cmods: [u16; 6] = [IDX_NONE_U16; 6]
+    let i: u64 = 0u64
+    while i < 6u64 && i < st.world.nodes[ni].items.len() {
+        let s: TcStack = st.world.nodes[ni].items[i]
+        slots[i] = s
+        if i > 0u64 && s.item_hash == tc_hash("knapsack") {
+            if !empty_knapsack(st.cat, s) { return se_fail("Empty the Knapsack before fitting it") }
+            choice.empty_container[i] = true
+        } else if i > 0u64 && s.meta_id != 0u32 && s.meta_id != META_INVALID && in_modifier_group(st.cat, tc_hash("tanks"), s.item_hash)
+            && checked_item_fluid(st.cat, s.meta_id) is .Some(fs) { choice.empty_container[i] = fs.is_empty() }
+        if s.item_hash == full_hash("minecraft:potion") && i > 0u64 { choice.potion[i] = potion_identity(s) }
+        if i > 0u64 && s.item_hash == full_hash("minecraft:tipped_arrow")
+            && marrow.WorldRead.item_details_for(s.item_hash, s.meta_id) is .Some(details)
+            && tip_supported(details.potion_hash) { choice.potion[i] = details.potion_hash }
+        if !s.is_empty() {
+            if st.cat.part_by_hash.lookup(s.item_hash) is .Some(pi) {
+                let part = read_part_material(st.cat, pi, s.meta_id)
+                pmats[i] = part.material
+                choice.quality[i] = part.quality
+                choice.variant[i] = part.variant
+            } else if i > 0u64 && s.meta_id != 0u32 && banner_color(s.item_hash) is .Some(ground) {
+                choice.banner = read_banner(s.meta_id, ground)
+            } else if s.item_hash == tc_hash("modifier_crystal") {
+                cmods[i] = read_crystal_meta(st.cat, s.meta_id)
+            }
+        }
+        i += 1u64
+    }
+    if quote_bundle(st.cat, st.cfg, slots, if is_anvil { 5u64 } else { 3u64 }, choice.repair_bonus) is .Some(bundle) {
+        return bundle
+    }
+    let ctd: ToolData = if !slots[0u64].is_empty() && (st.cat.tool_by_hash.lookup(slots[0u64].item_hash) is .Some(ti)) {
+        read_tool_meta(st.cat, ti, slots[0u64].meta_id)
+    } else {
+        ToolData.from_mats([IDX_NONE_U16; 5], 0u8)
+    }
+    let result = quote_station(st.cat, st.cfg, is_anvil, slots, ctd, pmats, cmods, st.screen.rename_text, choice)
+    if result.ok && ctd.source_meta != 0u32 && result.tool_idx.to_u64() < st.cat.tools.len()
+        && (st.cat.tools[result.tool_idx.to_u64()].flags & 64u32) != 0u32
+        && (ctd.mats != result.tool_data.mats || ctd.qualities != result.tool_data.qualities || ctd.variants != result.tool_data.variants)
+        && !retains_ammo_payload(st.cat, slots[0u64], result) {
+        return se_fail("Empty the ammunition or preserve its treatment and stack size")
+    }
+    if result.ok && ctd.source_meta != 0u32 && result.tool_idx.to_u64() < st.cat.tools.len()
+        && equipment_edit_error(st.cat, result.tool_idx, ctd, result.tool_data) is .Some(reason) {
+        return se_fail(reason)
+    }
+    if result.ok && slots[0u64].is_empty() {
+        if !finish_composite_parts(st.cat, slots, mut result) { return se_fail("Invalid bolt core") }
+        let actions = if practice_slot(st, st.screen.player_id) is .Some(profile) { st.practice[profile].1.actions } else { 0u32 }
+        if authorize_design(st.cat, st.world, st.world.nodes[ni].pos, result.tool_idx, actions) is .Some(reason) {
+            return se_fail(reason)
+        }
+    }
+    result
+}
+
+// A chest can be replaced while the crafting station is still open.
+// A cached position alone never authorizes access to the replacement.
+priv fn side_chest_index(w: TcWorld, pos: BlockCoord) -> Option<u64> {
+    let .Some(i) = w.find(pos) else { return .None }
+    match w.nodes[i].kind {
+        .TinkersChest | .PartChest | .CastChest => .Some(i),
+        _ => .None,
+    }
+}
+
+// Sealed metal blocks and decorated workshop blocks give the same item to a
+// player and to the host's explosion loot roll.
+priv fn block_drop_meta(cat: TcCatalog, n: TcNode) -> u32 needs { marrow.WorldWrite } {
+    if n.kind == .MaterialBlock { return n.items[0u64].meta_id }
+    if carries_liquid(n.kind) { return stored_liquid_meta(cat, n) }
+    workshop_item_meta(n.block_hash, n.retex_id, n.tool_forge, n.anvil_metal)
+}
+
+priv fn drop_workshop_block(cat: TcCatalog, n: TcNode) -> bool needs { marrow.WorldWrite } {
+    let mid = block_drop_meta(cat, n)
+    mid != 0u32 && mid != META_INVALID && try_drop_at(n.pos, TcStack.new(n.block_hash, mid, cat.max_stack_of(n.block_hash), 1i32))
+}

@@ -1,0 +1,301 @@
+namespace bloodyconstruct
+
+priv fn living_attacker(hit: marrow.LivingDamagedEvent) -> bool needs { marrow.WorldRead } {
+    if hit.attacker.bits == 0u64 || hit.attacker.bits == hit.victim.bits { return false }
+    let .Some(attacker) = marrow.WorldRead.entity_get(hit.attacker) else { return false }
+    attacker.dim == hit.dim && (attacker.flags & (marrow.ENTITY_FLAG_LIVING | marrow.ENTITY_FLAG_PLAYER)) != 0u32
+        && (attacker.flags & (marrow.ENTITY_FLAG_DEAD | marrow.ENTITY_FLAG_SPECTATOR)) == 0u32
+}
+
+// Stage counters and ordinary wear together. Five independent wear rules
+// give 32 possible prices. Equal prices share a single reduction roll.
+@derive(Copy)
+priv struct ArmorPayment {
+    wear: i32
+    groups: [i32; 32]
+    end: u8
+    subterranean: bool
+    autoforge: bool
+    voltaic: bool
+    petravidity: bool
+}
+
+@budget(max_heap_allocs: 0)
+priv fn empty_armor_payment() -> ArmorPayment {
+    ArmorPayment { wear: 0i32, groups: [0i32; 32], end: 0u8, subterranean: false, autoforge: false, voltaic: false, petravidity: false }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn add_armor_wear(mut payment: ArmorPayment, cost: WearCost) {
+    let i = ((cost.policy >> 8u16) & 31u16).to_u8()
+    payment.groups[i.to_u64()] += cost.amount
+    payment.wear += cost.amount
+    payment.end = std.num.max(payment.end, i + 1u8)
+}
+
+// One candidate stack, one Barkskin reservation and a single slot write
+// cover the whole hit. A bypass on one counter does not affect its peers.
+priv fn pay_armor_wear(mut st: TcLiveState, pid: u32, slot: u16, ti: u16, mut td: ToolData,
+    payment: ArmorPayment, mut gift: Option<BarkGift>, mut rng: u64) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    if payment.wear == 0i32 { return false }
+    let stats = compute_tool_stats(st.cat, ti, td)
+    temper_wear(mut stats, pid)
+    let sky = sky_light(pid, stats.wear)
+    gift = reserve_bark(mut st, pid, slot, ti, mut td, payment.wear, mut rng)
+    let changed = gift.is_some()
+    let i = 0u64
+    while i < payment.end.to_u64() && !td.broken {
+        if payment.groups[i] > 0i32 {
+            let cost = WearCost { amount: payment.groups[i], policy: i.to_u16() << 8u16 }
+            changed = charge_wear(stats, mut td, cost, sky, mut rng).0 || changed
+        }
+        i += 1u64
+    }
+    changed
+}
+
+// A hit collects its consequences on a candidate copy of ArmorCounters.
+// Only successful equipment writes reach finish_defense_reactions.
+priv fn defense_reactions(cat: TcCatalog, ti: u16, td: ToolData, hit: marrow.LivingDamagedEvent,
+    mut counters: ArmorCounters, mut rng: u64) -> ArmorPayment needs { marrow.WorldRead } {
+    let payment = empty_armor_payment()
+    if (hit.flags & marrow.COMBAT_FLAG_BYPASSES_INVULN) != 0u32 { return payment }
+    let ranks = [0u8; 17]
+    modifier_ranks(cat, ti, td, [cat.m_recurrent_protection, cat.m_restore, cat.m_rebuff, cat.m_piercing_guard,
+        cat.m_vengeful, cat.m_blessed, cat.m_steady, cat.m_rough, cat.m_subterranean,
+        cat.m_slimey_green, cat.m_slimey_blue, cat.m_autoforge, cat.m_baconlicious, cat.m_enderport, cat.m_voltaic,
+        cat.m_petravidity, cat.m_spiny], mut ranks)
+    counters.recurrent += ranks[0u64].to_u16()
+    let damage = std.num.min(4_000_000.0f32, hit.damage)
+    if ranks[1u64] != 0u8 && damage >= 4.0f32 && rng_fraction(mut rng) < 0.15f32 {
+        counters.regeneration = std.num.max(counters.regeneration, (damage * 0.25f32).to_i32() * 50i32)
+        add_armor_wear(mut payment, modifier_wear(cat, cat.m_restore, ranks[1u64].to_i32()))
+    }
+    if ranks[2u64] != 0u8 && damage >= 2.0f32 {
+        // The source shortens the duration for higher ranks while keeping
+        // the regeneration effect at amplifier zero.
+        let shift = std.num.min(5u8, ranks[2u64] - 1u8).to_u32()
+        let ticks = (damage * 0.5f32).to_i32() * (50u32 >> shift).to_i32()
+        counters.regeneration = std.num.max(counters.regeneration, ticks)
+        add_armor_wear(mut payment, modifier_wear(cat, cat.m_rebuff, ranks[2u64].to_i32()))
+    }
+    if ranks[3u64] != 0u8 && counters.yaw.is_some() && (hit.flags & marrow.COMBAT_FLAG_BYPASSES_ARMOR) == 0u32 {
+        counters.pierce = std.num.max(counters.pierce, ranks[3u64])
+        add_armor_wear(mut payment, modifier_wear(cat, cat.m_piercing_guard, 1i32))
+    }
+    // Armory counts worn pieces once, including a base and trim with the
+    // same trait. Vengeful can reach a shooter, other counters need contact.
+    if cat.tools[ti.to_u64()].armor_slot == 0u8 { return payment }
+    payment.autoforge = ranks[11u64] > 0u8
+    payment.voltaic = ranks[14u64] > 0u8
+    payment.petravidity = ranks[15u64] > 0u8 && (hit.flags & marrow.COMBAT_FLAG_BYPASSES_ARMOR) == 0u32
+    if ranks[12u64] > 0u8 && hit.post_mitigation > 0.0f32 && hit.health_before > 0.0f32 {
+        counters.baconlicious += 1u8
+    }
+    if ranks[13u64] > 0u8 { counters.enderport += 1u8 }
+    if ranks[9u64] != 0u8 { counters.slimey[0u64] += 1u8 }
+    if ranks[10u64] != 0u8 { counters.slimey[1u64] += 1u8 }
+    if (hit.flags & (marrow.COMBAT_FLAG_IS_FIRE | marrow.COMBAT_FLAG_IS_EXPLOSION)) != 0u32
+        && hit.damage_type_hash != tc_hash("firewood")
+        && tool_mod_level(cat, ti, td, find_mod_or_none(cat.mod_by_hash, "combustible")) > 0u8 {
+        counters.combustible += 1u8
+    }
+    if hit.damage == hit.health_before && !counters.dramatic
+        && tool_mod_level(cat, ti, td, find_mod_or_none(cat.mod_by_hash, "dramatic")) > 0u8 {
+        counters.dramatic = rng_fraction(mut rng) <= 0.1f32
+    }
+    if ranks[4u64] > 0u8 && (counters.yaw.is_some() || living_attacker(hit)) && rng_fraction(mut rng) < 0.15f32 {
+        counters.vengeful |= 1u32 << (rng_next(mut rng) % 4u64).to_u32()
+        add_armor_wear(mut payment, modifier_wear(cat, cat.m_vengeful, 3i32))
+    }
+    if counters.yaw.is_some() {
+        if ranks[16u64] > 0u8 && rng_fraction(mut rng) < 0.3f32 {
+            counters.spines = 1u8 + (rng_next(mut rng) % 4u64).to_u8()
+            add_armor_wear(mut payment, modifier_wear(cat, cat.m_spiny, 1i32))
+        }
+        if ranks[5u64] > 0u8 { counters.blessed += 1u8 }
+        if ranks[6u64] > 0u8 { counters.steady += 1u8 }
+        if ranks[7u64] > 0u8 && td.damage > 0i32 {
+            let lost = scaled_damage(td, compute_tool_stats(cat, ti, td).max_dur)
+            let backlash = 2.0f64 * std.f64.ln(1.0f64 + lost.to_f64() / 72.0f64)
+            counters.thorns = std.num.max(counters.thorns, backlash.to_f32())
+        }
+    }
+    payment.subterranean = ranks[8u64] > 0u8
+    payment
+}
+
+priv fn recurrent_reduction(st: TcLiveState, pid: u32) -> u8 needs { marrow.WorldRead } {
+    if st.effect_writes.lookup(pid) is .Some(writes) && writes.recurrent != 0u8 { return writes.recurrent }
+    live_effect_rank(pid, tc_hash("momentum_armor"), 255u8)
+}
+
+priv fn finish_defense_reactions(mut st: TcLiveState, pid: u32, hit: marrow.LivingDamagedEvent,
+    counters: ArmorCounters) needs { marrow.WorldRead, marrow.WorldWrite } {
+    if counters.combustible > 0u8 || counters.discharge > 0u8 || counters.charged {
+        armor_pulse(st.cat, pid, hit.dim, counters.combustible, counters.discharge, counters.charged)
+    }
+    let rolls = counters.baconlicious
+    let bacon = 0i32
+    while rolls > 0u8 {
+        if rng_fraction(mut st.world.rng) < 0.025f32 { bacon += 1i32 }
+        rolls -= 1u8
+    }
+    if bacon > 0i32 { drop_at_player_q(mut st, pid, TcStack.new(tc_hash("bacon"), 0u32, 64u16, bacon)) }
+    let chance = st.cfg.armor_slimey_chance
+    if chance > 0i32 && (counters.slimey[0u64] | counters.slimey[1u64]) != 0u8 {
+        let pos = marrow.WorldRead.player_pos(pid)
+        pos.x += 0.5f64
+        pos.z += 0.5f64
+        release_tiny_slimes(mut st, pid, hit.dim, pos, counters.slimey, chance)
+    }
+    if hit.damage == hit.health_before {
+        let writes = accepted_effects(st, pid)
+        if counters.dramatic || writes.dramatic.is_some() {
+            writes.dramatic = if counters.dramatic {
+                .Some(DramaticSave { cause: hit.damage_type_hash, attacker: hit.attacker.bits,
+                    direct: hit.direct_entity.bits, health: hit.health_before + 2.0f32, dim: hit.dim })
+            } else { .None }
+            st.effect_writes.insert(pid, writes)
+        }
+    }
+    if counters.regeneration > 0i32 {
+        let _ = marrow.WorldWrite.player_effect(pid.to_u64(), full_hash("minecraft:regeneration"), counters.regeneration, 0u8, false, true)
+    }
+    if counters.pierce > 0u8 { status_target(hit.attacker, tc_hash("pierce"), 80i32, counters.pierce.to_u16()) }
+    if counters.vengeful != 0u32 {
+        let bit = 1u32
+        for effect in ["minecraft:poison", "minecraft:slowness", "minecraft:wither", "minecraft:weakness"] {
+            if (counters.vengeful & bit) != 0u32 { status_target(hit.attacker, full_hash(effect), 100i32, 1u16) }
+            bit *= 2u32
+        }
+    }
+    if counters.blessed > 0u8 && holy_target(st.cat, hit.attacker) {
+        status_target(hit.attacker, full_hash("minecraft:weakness"), 100i32 * counters.blessed.to_i32(), counters.blessed.to_u16())
+    }
+    if counters.steady > 0u8 && marrow.WorldRead.player_pose(pid) is .Some((_, yaw, _)) && std.f32.is_finite(yaw) {
+        let angle = yaw.to_f64() * 0.017453292519943295f64
+        let _ = tool_knockback(st, hit.attacker, 0.2f32 * counters.steady.to_f32(), std.f64.sin(angle), -std.f64.cos(angle))
+    }
+    if counters.enderport > 0u8 { escape_hazard(mut st, pid, hit, counters.enderport) }
+    if counters.recurrent == 0u16 || hit.damage < 2.0f32 { return }
+    let level = std.num.min(255.0f32, hit.damage * 0.5f32).to_u8()
+    let current = recurrent_reduction(st, pid)
+    let duration = counters.recurrent.to_i32() * 100i32
+    if marrow.WorldWrite.player_effect(pid.to_u64(), tc_hash("momentum_armor"), duration, level - 1u8, false, false) {
+        let writes = accepted_effects(st, pid)
+        writes.recurrent = std.num.max(level, current)
+        st.effect_writes.insert(pid, writes)
+    }
+}
+
+// Both reactions use the wearer's block as the box center. Query once,
+// then clip each effect to its own reach when the set has both traits.
+priv fn armor_pulse(cat: TcCatalog, pid: u32, dim: i32, pieces: u8, discharge: u8, charged: bool)
+    needs { marrow.WorldRead, marrow.WorldWrite } {
+    let pos = marrow.WorldRead.player_pos(pid)
+    if !marrow.entity_nav_pos_valid(pos) || marrow.WorldRead.player_dim(pid) != dim { return }
+    if discharge > 0u8 { marrow.WorldWrite.play_sound(tc_hash("discharge"), 0u64, dim, pos, 1.0f32, 1.0f32, 0u16) }
+    if charged { marrow.WorldWrite.play_sound(tc_hash("charged"), 0u64, dim, pos, 0.8f32, 0.9f32, 0u16) }
+    if pieces == 0u8 && discharge == 0u8 { return }
+    let x = floor_f64_i32(pos.x).to_f64()
+    let y = floor_f64_i32(pos.y).to_f64()
+    let z = floor_f64_i32(pos.z).to_f64()
+    let heat = 1.5f64 * pieces.to_f64()
+    let shock = 2.0f64 * discharge.to_f64()
+    let radius = std.num.max(heat, shock)
+    let low = marrow.Vec3d { x: x - radius, y: y - radius, z: z - radius }
+    let high = marrow.Vec3d { x: x + radius, y: y + radius, z: z + radius }
+    let ids = [ai.ENTITY_NULL; 64]
+    let count = std.num.min(ids.len(), marrow.WorldRead.entity_query_box(dim, low, high, mut ids).to_u64())
+    let source = marrow.player_entity(pid)
+    for target in ids[0u64..count] {
+        let .Some(e) = permitted_living(pid, dim, target, false) else { continue }
+        if discharge > 0u8 && (shock == radius || intersects_pulse(e, x, y, z, shock)) {
+            let _ = marrow.WorldWrite.apply_damage_ex(target, full_hash("minecraft:lightning_bolt"), shock.to_f32(), source, 0u32, 0u8)
+        }
+        if pieces == 0u8 || cat.fire_immune_types.contains(e.type_hash) || (heat < radius && !intersects_pulse(e, x, y, z, heat)) { continue }
+        // The host exposes only a burning flag. A blind timer assignment
+        // can shorten a longer fire already on the target.
+        if marrow.WorldWrite.apply_damage_ex(target, tc_hash("firewood"), pieces.to_f32(), source, 0u32, 0u8)
+            && (e.flags & marrow.ENTITY_FLAG_ON_FIRE) == 0u32 {
+            let _ = marrow.WorldWrite.entity_set_fire(target, 20i32 * (1i32 + pieces.to_i32()))
+        }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn intersects_pulse(e: marrow.EntityInfo, x: f64, y: f64, z: f64, r: f64) -> bool {
+    e.bb_max.x > x - r && e.bb_min.x < x + r && e.bb_max.y > y - r && e.bb_min.y < y + r
+        && e.bb_max.z > z - r && e.bb_min.z < z + r
+}
+
+priv const VOLTAIC_LIMIT: f32 = 25.0f32
+
+// Keep the original power, rock contact and boosted slots for the exact
+// plates that participated in the pre-mitigation pass.
+@derive(Copy)
+priv struct ArmorImpact {
+    target: u64
+    attacker: u64
+    direct: u64
+    dim: i32
+    cause: u64
+    damage: f32
+    stone: bool
+    prideful: u8
+    plates: [(u64, u32); 4]
+}
+
+@budget(max_heap_allocs: 0)
+priv fn react_plate(st: TcLiveState, hit: marrow.LivingDamagedEvent, slot: u16, ti: u16, mut payment: ArmorPayment,
+    mut td: ToolData, mut counters: ArmorCounters, mut rng: u64) -> bool {
+    if !payment.voltaic && !payment.petravidity && st.armor_impact.is_none() { return false }
+    let damage = hit.damage
+    let repaired = false
+    if st.armor_impact is .Some(prior) {
+        if prior.target != hit.victim.bits || prior.attacker != hit.attacker.bits || prior.direct != hit.direct_entity.bits
+            || prior.dim != hit.dim || prior.cause != hit.damage_type_hash
+            || prior.plates[(slot - 36u16).to_u64()] != (st.cat.tools[ti.to_u64()].item_hash, td.source_meta) { return false }
+        damage = prior.damage
+        if (prior.prideful & (1u8 << (slot - 36u16).to_u8())) != 0u8 {
+            add_armor_wear(mut payment, modifier_wear(st.cat, st.cat.m_prideful, 3i32))
+        }
+        if payment.petravidity && prior.stone && td.damage > 0i32 && rng_fraction(mut rng) < 0.1f32 {
+            repaired = repair_tool(st.cat, ti, mut td, 3i32) > 0i32
+        }
+    }
+    if !payment.voltaic { return repaired }
+    // A full piece releases first. The same hit starts its next charge.
+    let before = td.voltaic
+    if before >= VOLTAIC_LIMIT {
+        counters.discharge += 1u8
+        td.voltaic = 0.0f32
+    }
+    td.voltaic = if hit.damage_type_hash == full_hash("minecraft:lightning_bolt") { VOLTAIC_LIMIT }
+        else { std.num.min(VOLTAIC_LIMIT, td.voltaic + damage * 0.25f32) }
+    if td.voltaic == VOLTAIC_LIMIT { counters.charged = true }
+    repaired || td.voltaic != before
+}
+
+// LivingDamaged observes the exact loss before health changes. Only the
+// subsequent totem check can prevent death. Match and consume the roll in
+// the same tick, before vanilla attempts to spend a real totem.
+@derive(Copy)
+priv struct DramaticSave {
+    cause: u64
+    attacker: u64
+    direct: u64
+    health: f32
+    dim: i32
+}
+
+priv fn dramatic_save(mut st: TcLiveState, ev: marrow.LivingDeathEvent) -> bool needs { marrow.WorldWrite } {
+    let .Some(writes) = st.effect_writes.lookup(ev.player_id) else { return false }
+    let .Some(save) = writes.dramatic else { return false }
+    writes.dramatic = .None
+    st.effect_writes.insert(ev.player_id, writes)
+    save.dim == ev.dim && save.cause == ev.damage_type_hash && save.attacker == ev.attacker_id.bits
+        && save.direct == ev.direct_id.bits && (ev.flags & marrow.LIVING_DEATH_FLAG_BYPASSES_INVULN) == 0u32
+        && marrow.WorldWrite.player_set_health(ev.player_id, save.health)
+}

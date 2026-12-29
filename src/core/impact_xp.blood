@@ -1,0 +1,235 @@
+namespace bloodyconstruct
+
+// Only the projectile's weapon snapshot carries this record. All forms
+// begin with the owner. Tick counts and charge never reach the pickup.
+priv const DRAW_FAST: u8 = 1u8
+priv const DRAW_PORT: u8 = 2u8
+priv const DRAW_HIGH: u8 = 4u8
+priv const DRAW_PUNCH: u8 = 16u8
+priv const DRAW_XP: str = "bconstruct:draw_xp"
+
+// The high bit distinguishes a hand throw from every existing bow and
+// Enderport record. Full charge has an exact representation.
+priv const DRAW_THROW: u16 = 0x8000u16
+priv const THROW_PORT: u16 = 0x4000u16
+priv const THROW_POWER: u16 = 0x3FFFu16
+
+@derive(Copy)
+priv struct ThrowReceipt {
+    owner: u32
+    power: u16
+    port: bool
+}
+
+// Tool Leveling rounds each confirmed contact. Only a Battlesign
+// redirect has a one-point minimum, even when the shot deals no damage.
+@budget(max_heap_allocs: 0)
+priv fn impact_points(damage: f32, minimum: u32) -> u32 {
+    if !std.f32.is_finite(damage) || damage < 0.0f32 { return 0u32 }
+    std.num.max(minimum, std.num.min(2147483647.0f64, damage.to_f64() + 0.5f64).to_u32())
+}
+
+// Offhand weapons reserve wear and furnace inputs before dealing damage.
+// Settle the measured loss on that exact reservation. Unarmed strikes and
+// slow shots may contribute fluid but cannot award weapon experience.
+priv fn settle_contact(mut st: TcLiveState, pid: u32, slot: u16, held: TcStack, ti: u16, mut td: ToolData,
+    target: ai.EntityId, damage: f32, training: bool) -> u32 needs { marrow.WorldRead, marrow.WorldWrite } {
+    if !std.f32.is_finite(damage) || damage <= 0.0f32 || held.count != 1i32 || td.unreadable || tool_has_missing_ids(td) { return held.meta_id }
+    let actual = pending_slot(st, pid, slot) ?? sh_to_stack(st.cat, marrow.WorldRead.player_slot_get(pid, slot))
+    if actual != held { return held.meta_id }
+    let next = held.meta_id
+    if training && st.cfg.progression.damage_xp {
+        let price = st.cfg.progression.for_item(st.cat, ti, td)
+        if credit_use(mut td, price, impact_points(damage, 0u32)) {
+            td.source_meta = next
+            next = intern_tool_meta(st.cat, ti, td)
+            if next == 0u32 || next == META_INVALID { return held.meta_id }
+        }
+    }
+    next = melt_contact(st.cat, ti, td, next, target, damage)
+    if next != held.meta_id && commit_tool_edit(mut st, pid, slot, held, next) { next } else { held.meta_id }
+}
+
+priv fn draw_snapshot(meta: u32, data: [u8; 6]) -> u32 needs { marrow.WorldWrite } {
+    if meta == META_INVALID { return 0u32 }
+    let patch = component.ComponentPatch.new()
+    patch.set_key(DRAW_XP, data)
+    let raw = component.encode_patch(patch)
+    if raw.is_empty() { return 0u32 }
+    let mid = marrow.WorldWrite.component_merge(meta, raw.view_of())
+    if mid == meta || mid == META_INVALID { 0u32 } else { mid }
+}
+
+priv fn record_throw(mut spec: marrow.ProjectileSpawnSpec, pid: u32, charge: f64, port: bool)
+    -> bool needs { marrow.WorldWrite } {
+    if pid == 0u32 || !std.f64.is_finite(charge) || charge <= 0.0f64 || charge > 1.0f64 { return false }
+    let data = [0u8; 6]
+    let power = std.num.max(1u16, (charge * THROW_POWER.to_f64() + 0.5f64).to_u16())
+    let flags = if port { DRAW_THROW | THROW_PORT } else { DRAW_THROW }
+    wire.put_u32_le(mut data, 0u64, pid)
+    wire.put_u16_le(mut data, 4u64, flags | power)
+    let mid = draw_snapshot(spec.meta_id, data)
+    if mid == 0u32 { return false }
+    spec.weapon_meta_id = mid
+    true
+}
+
+priv fn throw_receipt(ev: marrow.ProjectileEvent) -> Option<ThrowReceipt> needs { marrow.WorldRead } {
+    if ev.entity_type_hash != tc_hash("thrown_tool") || ev.item_hash != ev.weapon_hash
+        || ev.weapon_meta_id == ev.item_meta_id || ev.weapon_meta_id == 0u32 { return .None }
+    let data = [0u8; 6]
+    if marrow.WorldRead.component_read(ev.weapon_meta_id, component.component_key_hash(DRAW_XP), mut data) != 6i64 { return .None }
+    let bits = wire.get_u16_le(data, 4u64)
+    if (bits & DRAW_THROW) == 0u16 || (bits & THROW_POWER) == 0u16 { return .None }
+    .Some(ThrowReceipt { owner: wire.get_u32_le(data, 0u64), power: bits & THROW_POWER, port: (bits & THROW_PORT) != 0u16 })
+}
+
+@budget(max_heap_allocs: 0)
+priv fn fast_projectile(v: marrow.Vec3d) -> bool {
+    let speed2 = v.x * v.x + v.y * v.y + v.z * v.z
+    std.f64.is_finite(speed2) && speed2 > 0.4f64 * 0.4f64
+}
+
+priv fn record_draw(mut spec: marrow.ProjectileSpawnSpec, after: u32, pid: u32, ticks: u32, port: bool, punch: u8)
+    -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    if after == 0u32 || after == META_INVALID || ticks > MAX_DRAW_BASE.to_u32() * 10u32 { return false }
+    let base = if punch > 0u8 { punched_weapon(after, punch) } else { after }
+    if ticks == 0u32 && !port {
+        if base == after { return false }
+        spec.weapon_meta_id = base
+        return true
+    }
+    let data = [0u8; 6]
+    wire.put_u32_le(mut data, 0u64, pid)
+    data[4u64] = (ticks & 255u32).to_u8()
+    if fast_projectile(spec.vel) { data[5u64] = DRAW_FAST }
+    if port { data[5u64] |= DRAW_PORT }
+    if ticks >= 256u32 { data[5u64] |= DRAW_HIGH }
+    if base != after { data[5u64] |= DRAW_PUNCH }
+    let mid = draw_snapshot(base, data)
+    if mid == 0u32 { return false }
+    spec.weapon_meta_id = mid
+    true
+}
+
+// Preserve the original six-byte format. The Punch bit distinguishes an
+// effect added to the arrow from one already present on the held weapon.
+priv fn read_draw(meta: u32, pid: u32, mut data: [u8; 6]) -> Option<u32> needs { marrow.WorldRead } {
+    if marrow.WorldRead.component_read(meta, component.component_key_hash(DRAW_XP), mut data) != 6i64
+        || wire.get_u32_le(data, 0u64) != pid || (data[5u64] & ~(DRAW_FAST | DRAW_PORT | DRAW_HIGH | DRAW_PUNCH)) != 0u8 { return .None }
+    let ticks = data[4u64].to_u32() + (if (data[5u64] & DRAW_HIGH) != 0u8 { 256u32 } else { 0u32 })
+    if ticks > MAX_DRAW_BASE.to_u32() * 10u32 || (ticks == 0u32 && (data[5u64] & DRAW_PORT) == 0u8) { return .None }
+    .Some(ticks)
+}
+
+// A host may intern container children separately from the component
+// patch. In that case equal snapshots can have distinct handles.
+priv fn same_draw(expected: u32, candidate: u32) -> bool needs { marrow.WorldRead } {
+    if expected == candidate { return true }
+    let .Some(info) = marrow.WorldRead.item_container_info(expected) else { return false }
+    if info.slot_count > 49u32 || info.non_empty_count == 0u32 || info.non_empty_count > info.slot_count
+        || (info.flags & marrow.CONTAINER_INFO_TRUNCATED) != 0u32
+        || marrow.WorldRead.item_container_info(candidate) != .Some(info) { return false }
+    let .Some(a) = export_component(expected, 0u64, 0u64) else { return false }
+    let .Some(b) = export_component(candidate, 0u64, 0u64) else { return false }
+    if !std.bytes.eq(a.view_of(), b.view_of()) { return false }
+    let lhs = [marrow.container_slot_empty(); 49]
+    let rhs = [marrow.container_slot_empty(); 49]
+    marrow.WorldRead.item_container_slots(expected, 0u32, mut lhs) == info.non_empty_count
+        && marrow.WorldRead.item_container_slots(candidate, 0u32, mut rhs) == info.non_empty_count && lhs == rhs
+}
+
+// Recreate the fired snapshot from each candidate and refuse to choose
+// between two indistinguishable bows.
+priv fn award_draw(mut st: TcLiveState, pid: u32, hit: WeaponImpact, damage: f32) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let .Some(ti) = st.cat.tool_by_hash.lookup(hit.held.item_hash) else { return }
+    if !bow_family(st.cat.tools[ti.to_u64()].behavior) { return }
+    let data = [0u8; 6]
+    let .Some(ticks) = read_draw(hit.held.meta_id, pid, mut data) else { return }
+    if ticks == 0u32 { return }
+    let punch = 0u8
+    if (data[5u64] & DRAW_PUNCH) != 0u8 {
+        punch = native_punch(hit.held.meta_id) ?? 0u8
+        if punch == 0u8 { return }
+    }
+    let .Some(actor) = marrow.WorldRead.player_vitals(pid) else { return }
+    if actor.game_mode == marrow.GAME_MODE_CREATIVE || actor.game_mode == marrow.GAME_MODE_SPECTATOR { return }
+    let fast = (data[5u64] & DRAW_FAST) != 0u8
+    if marrow.WorldRead.entity_get(ai.EntityId { bits: hit.direct }) is .Some(entity) {
+        if entity.dim != hit.dim { return }
+        fast = fast_projectile(entity.vel)
+    }
+    let slot = 0u16
+    let found = TcStack.empty()
+    let i = 0u16
+    while i <= 36u16 {
+        let at = if i == 36u16 { HK_OFFHAND_SLOT } else { i }
+        i += 1u16
+        let raw = marrow.WorldRead.player_slot_get(pid, at)
+        if raw.key.bits != hit.held.item_hash || raw.amount != 1i64 || raw.aux_val >= META_INVALID.to_u64() { continue }
+        let base = raw.aux_val.to_u32()
+        if punch > 0u8 {
+            let projected = punched_weapon(base, punch)
+            if projected == base { continue }
+            base = projected
+        }
+        if !same_draw(hit.held.meta_id, draw_snapshot(base, data)) { continue }
+        if !found.is_empty() { return }
+        found = sh_to_stack(st.cat, raw)
+        slot = at
+    }
+    if found.is_empty() || !current_hand(st, pid, slot, found) { return }
+    let td = read_tool_meta(st.cat, ti, found.meta_id)
+    if td.broken || td.unreadable || tool_has_missing_ids(td) { return }
+    let target = ai.EntityId { bits: hit.target }
+    // Tool Leveling requires speed. Melting requires actual damage.
+    if !fast {
+        let _ = settle_contact(mut st, pid, slot, found, ti, mut td, target, damage, false)
+        return
+    }
+    let points = if st.cfg.progression.damage_xp { (ticks + 3u32) / 4u32 } else { 0u32 }
+    let _ = apply_weapon_use(mut st, pid, slot, found, ti, mut td, 0i32, points, 0u8, damage, target)
+}
+
+// Reborn grants its new rank before charging wear. A blocked hit cannot
+// earn a stack or spend that extra durability.
+priv fn finish_melee_hit(mut st: TcLiveState, pid: u32, hit: WeaponImpact,
+    ev: marrow.LivingDamagedEvent) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let damage = ev.damage
+    let level = if hit.insatiable == .Melee { gain_insatiable(mut st, pid, false) } else { 0u8 }
+    if !hit.deferred_use && hit.slot != 38u16 { return }
+    if !current_hand(st, pid, hit.slot, hit.held) || sh_to_stack(st.cat, marrow.WorldRead.player_slot_get(pid, hit.slot)) != hit.held {
+        return
+    }
+    let .Some(ti) = st.cat.tool_by_hash.lookup(hit.held.item_hash) else { return }
+    let td = read_tool_meta(st.cat, ti, hit.held.meta_id)
+    if td.broken || td.unreadable || tool_has_missing_ids(td) { return }
+    lifesteal(st.cat, pid, ev.victim, hit.necrotic, damage)
+    let full = (ev.flags & marrow.COMBAT_FLAG_FULL_STRENGTH) != 0u32
+    let selected = marrow.WorldRead.player_selected_slot(pid.to_u64())
+    // An unarmed strike never awards XP or inflicts wear on the chestpiece.
+    if hit.slot == 38u16 {
+        if full && selected <= 8u32 && marrow.WorldRead.player_slot_get(pid, selected.to_u16()).amount == 0i64 {
+            let _ = settle_contact(mut st, pid, hit.slot, hit.held, ti, mut td, ev.victim, damage, false)
+        }
+        return
+    }
+    let clearance = tool_mod_level(st.cat, ti, td, st.cat.m_enderclearance)
+    if clearance > 0u8 {
+        enderclearance(pid, ai.EntityId { bits: hit.target }, clearance.to_u16(), mut st.world.rng)
+    }
+    let wear = if st.cfg.reborn_insatiable { 1i32 + level.to_i32() / 3i32 } else { 1i32 }
+    let points = if st.cfg.progression.damage_xp { impact_points(damage, 0u32) } else { 1u32 }
+    let target = if full && selected == hit.slot.to_u32() { ev.victim } else { ai.ENTITY_NULL }
+    let rolls = luck_hit_rolls(st.cfg.progression, damage)
+    let .Some(after) = apply_weapon_use(mut st, pid, hit.slot, hit.held, ti, mut td, wear, points, rolls, damage, target)
+        else { return }
+    // Confirm the updated weapon once. The death hook resolves its active
+    // traits after any last-moment death prevention has had a chance to run.
+    if damage == ev.health_before && selected == hit.slot.to_u32() && !td.broken {
+        let confirmed = hit
+        confirmed.held.meta_id = after
+        confirmed.damage_type = ev.damage_type_hash
+        st.impact = .Some(confirmed)
+    }
+}

@@ -1,0 +1,789 @@
+namespace bc_tools
+
+// Pure Blood asset bloat auditor, dead-lang pruner, and molten-fluid master collapser.
+
+priv fn collect_quoted_field_values(txt: str, field_name: str, mut out: Set<str>) {
+    let needle = "\"${field_name}\""
+    let pos = 0u64
+    while true {
+        let .Some(hit) = find_substr(txt, needle, pos) else { break }
+        let .Some(col) = find_substr(txt, ":", hit + needle.len()) else { break }
+        // Only match when ':' immediately follows whitespace after field key
+        let ok_ws = true
+        let raw: [u8] = txt
+        let k = hit + needle.len()
+        while k < col {
+            let b = raw[k]
+            if b != ' ' && b != '\t' && b != '\n' && b != '\r' { ok_ws = false; break }
+            k += 1u64
+        }
+        if !ok_ws { pos = hit + needle.len(); continue }
+        let .Some(q1) = find_substr(txt, "\"", col + 1u64) else { break }
+        // Skip if non-whitespace between ':' and '"'
+        let ok_val = true
+        k = col + 1u64
+        while k < q1 {
+            let b = raw[k]
+            if b != ' ' && b != '\t' && b != '\n' && b != '\r' { ok_val = false; break }
+            k += 1u64
+        }
+        if !ok_val { pos = col + 1u64; continue }
+        let .Some(q2) = find_substr(txt, "\"", q1 + 1u64) else { break }
+        let val = txt[(q1 + 1u64)..q2].clone()
+        if !val.is_empty() { let _ = out.insert(val) }
+        pos = q2 + 1u64
+    }
+}
+
+priv fn collect_bconstruct_keys_in_blood(txt: str, mut out: Set<str>) {
+    let pos = 0u64
+    while true {
+        let .Some(hit) = find_substr(txt, ".bconstruct.", pos) else { break }
+        let raw: [u8] = txt
+        // Walk backwards to opening quote
+        let start = hit
+        while start > 0u64 && raw[start - 1u64] != '"' && raw[start - 1u64] != '\n' {
+            start -= 1u64
+        }
+        // Walk forwards to closing quote
+        let end = hit + 12u64
+        while end < raw.len() && raw[end] != '"' && raw[end] != '\n' {
+            end += 1u64
+        }
+        if start > 0u64 && raw[start - 1u64] == '"' && end < raw.len() && raw[end] == '"' {
+            let key = txt[start..end].clone()
+            if !key.contains(" ") && !key.contains("$") {
+                let _ = out.insert(key)
+            }
+        }
+        pos = end + 1u64
+    }
+}
+
+priv fn is_live_lang_key(k: str, refs: Set<str>) -> bool {
+    if refs.contains(k) { return true }
+    if k.starts_with("block.bconstruct.") { return true }
+    if k.starts_with("item.bconstruct.") { return true }
+    if k.starts_with("item.minecraft.") { return true }
+    if k.starts_with("fluid.bconstruct.") { return true }
+    if k.starts_with("fluid_type.bconstruct.") { return true }
+    if k.starts_with("entity.bconstruct.") { return true }
+    if k.starts_with("effect.bconstruct.") { return true }
+    if k.starts_with("itemGroup.bconstruct.") { return true }
+    if k.starts_with("enchantment.bconstruct.") { return true }
+    if k.starts_with("trim_material.bconstruct.") { return true }
+    if k.starts_with("advancements.bconstruct.") { return true }
+    if k.starts_with("death.attack.") { return true }
+    if k.starts_with("subtitles.bconstruct.") { return true }
+    if k.starts_with("attribute.bconstruct.") { return true }
+    if k.starts_with("key.bconstruct.") { return true }
+    false
+}
+
+priv fn collect_all_lang_refs(root: str) -> Set<str> needs { std.sys.Fs } fails { ToolError } {
+    let refs = Set.new<str>()
+    let data_jsons = walk_files(path_join(root, "data"), ".json")?
+    let i = 0u64
+    while i < data_jsons.len() {
+        let txt = fs_read_text(data_jsons[i])?
+        collect_quoted_field_values(txt, "translate", mut refs)
+        let msg_ids = Set.new<str>()
+        collect_quoted_field_values(txt, "message_id", mut msg_ids)
+        let mv = msg_ids.items_view()
+        let j = 0u64
+        while j < mv.len() {
+            let _ = refs.insert("death.attack.${mv[j]}")
+            let _ = refs.insert("death.attack.${mv[j]}.player")
+            let _ = refs.insert("death.attack.${mv[j]}.item")
+            j += 1u64
+        }
+        i += 1u64
+    }
+    let sounds_p = path_join(root, "assets/bconstruct/sounds.json")
+    if fs_is_file(sounds_p) {
+        let stxt = fs_read_text(sounds_p)?
+        collect_quoted_field_values(stxt, "subtitle", mut refs)
+    }
+    let src_files = walk_files(path_join(root, "src"), ".blood")?
+    i = 0u64
+    while i < src_files.len() {
+        let btxt = fs_read_text(src_files[i])?
+        collect_bconstruct_keys_in_blood(btxt, mut refs)
+        i += 1u64
+    }
+    refs
+}
+
+pub fn run_prune_lang(root: str, apply: bool) needs { std.sys.Fs, std.sys.Stdio } fails { ToolError } {
+    let refs = collect_all_lang_refs(root)?
+    let lang_dir = path_join(root, "assets/bconstruct/lang")
+    let lang_files = walk_files(lang_dir, ".json")?
+
+    let total_before = 0u64
+    let total_after = 0u64
+    let keys_before = 0u64
+    let keys_after = 0u64
+
+    let fi = 0u64
+    while fi < lang_files.len() {
+        let path = lang_files[fi]
+        let raw = fs_read_bytes(path)?
+        total_before += raw.len()
+        let c = std.json.Cursor.new(raw.view_of())
+
+        let out = std.bytes.Bytes.with_capacity(raw.len())
+        out.push_str("{\n")
+        let kept_here = 0u64
+        let total_here = 0u64
+        let first = true
+        while true {
+            let step = match try c.next_field() {
+                .Ok(v) => v,
+                .Err(_) => fail tool_err("malformed lang JSON: ${path}"),
+            }
+            let .Some(f) = step else { break }
+            let k = match try f.key_str() { .Ok(v) => v, .Err(_) => fail tool_err("bad key in ${path}") }
+            let v = match try f.value.as_str() { .Ok(v) => v, .Err(_) => fail tool_err("bad value in ${path}") }
+            total_here += 1u64
+            if is_live_lang_key(k, refs) {
+                if !first { out.push_str(",\n") }
+                first = false
+                out.push_str("  ")
+                json_push_str(mut out, k)
+                out.push_str(": ")
+                json_push_str(mut out, v)
+                kept_here += 1u64
+            }
+        }
+        out.push_str("\n}\n")
+        keys_before += total_here
+        keys_after += kept_here
+        let new_bytes = std.bytes.Bytes.into_vec(move out)
+        total_after += new_bytes.len()
+        if apply {
+            fs_write_bytes(path, move new_bytes)?
+        }
+        fi += 1u64
+    }
+
+    let mode = if apply { "APPLIED" } else { "DRY-RUN" }
+    let saved = if total_before > total_after { total_before - total_after } else { 0u64 }
+    println("== bc-tools prune-lang (${mode}) ==")
+    println("files: ${lang_files.len()}")
+    println("keys: ${keys_before} -> ${keys_after} (removed ${keys_before - keys_after})")
+    println("bytes: ${total_before} -> ${total_after} (saved ${saved} bytes)")
+}
+
+priv struct FluidMaster {
+    tex_still: str,
+    tex_flow: str,
+    w: u32,
+    h: u32,
+    lum: Vec<f64>,
+    mean: f64,
+    std_dev: f64,
+}
+
+priv fn load_fluid_master(tex_dir: str, rel_dir: str) -> FluidMaster needs { std.sys.Fs } fails { ToolError } {
+    let still_rel = if rel_dir.is_empty() { "block/fluid/molten/still" } else { "block/fluid/molten/${rel_dir}/still" }
+    let flow_rel = if rel_dir.is_empty() { "block/fluid/molten/flowing" } else { "block/fluid/molten/${rel_dir}/flowing" }
+    let im = decode_png_file(path_join(tex_dir, "${still_rel}.png"))?
+    let npix = im.w.to_u64() * im.h.to_u64()
+    let lum = Vec.with_capacity<f64>(npix)
+    let sum = 0.0
+    let i = 0u64
+    while i < npix {
+        let off = i * 4u64
+        let v = (im.pixels[off].to_f64() + im.pixels[off + 1u64].to_f64() + im.pixels[off + 2u64].to_f64()) / 3.0
+        lum.push(v)
+        sum += v
+        i += 1u64
+    }
+    let mean = sum / npix.to_f64()
+    let var = 0.0
+    i = 0u64
+    while i < npix {
+        let d = lum[i] - mean
+        var += d * d
+        i += 1u64
+    }
+    let sd = std.f64.pow(var / npix.to_f64(), 0.5)
+    FluidMaster {
+        tex_still: "bconstruct:${still_rel}",
+        tex_flow: "bconstruct:${flow_rel}",
+        w: im.w, h: im.h, lum, mean, std_dev: sd,
+    }
+}
+
+priv struct FluidMatch {
+    rel_still: str,
+    rel_flow: str,
+    master_still: str,
+    master_flow: str,
+    tint_hex_rgba: str,
+    dir_path: str,
+    corr: f64,
+    bytes_freed: u64,
+}
+
+priv fn hex_u8_lower(v: u8) -> str {
+    let b = std.bytes.Bytes.with_capacity(2u64)
+    let hi = v >> 4u8
+    let lo = v & 15u8
+    b.push_byte(if hi < 10u8 { '0' + hi } else { 'a' + (hi - 10u8) })
+    b.push_byte(if lo < 10u8 { '0' + lo } else { 'a' + (lo - 10u8) })
+    match try b.to_str() { .Ok(s) => s, .Err(_) => "00" }
+}
+
+priv fn eval_fluid_match(im: image.Image, m: FluidMaster) -> (f64, str) {
+    if im.w != m.w || im.h != m.h { return (-1.0, "ffffffff") }
+    let npix = im.w.to_u64() * im.h.to_u64()
+    let sum_l = 0.0
+    let sum_r = 0.0
+    let sum_g = 0.0
+    let sum_b = 0.0
+    let i = 0u64
+    while i < npix {
+        let off = i * 4u64
+        let r = im.pixels[off].to_f64()
+        let g = im.pixels[off + 1u64].to_f64()
+        let b = im.pixels[off + 2u64].to_f64()
+        sum_r += r; sum_g += g; sum_b += b
+        sum_l += (r + g + b) / 3.0
+        i += 1u64
+    }
+    let mean_l = sum_l / npix.to_f64()
+    let cov = 0.0
+    let var_x = 0.0
+    // Least-squares optimal multiplicative tint: tint_c = 255 * sum(c_i * m_i) / sum(m_i * m_i)
+    let dot_r = 0.0
+    let dot_g = 0.0
+    let dot_b = 0.0
+    let dot_mm = 0.0
+    i = 0u64
+    while i < npix {
+        let off = i * 4u64
+        let r = im.pixels[off].to_f64()
+        let g = im.pixels[off + 1u64].to_f64()
+        let b = im.pixels[off + 2u64].to_f64()
+        let lx = (r + g + b) / 3.0
+        let dx = lx - mean_l
+        let mv = m.lum[i]
+        let dy = mv - m.mean
+        cov += dx * dy
+        var_x += dx * dx
+        dot_r += r * mv
+        dot_g += g * mv
+        dot_b += b * mv
+        dot_mm += mv * mv
+        i += 1u64
+    }
+    let sd_x = std.f64.pow(var_x / npix.to_f64(), 0.5)
+    if sd_x < 0.000001 || m.std_dev < 0.000001 { return (0.0, "ffffffff") }
+    let corr = (cov / npix.to_f64()) / (sd_x * m.std_dev)
+    let scale = if dot_mm > 1.0 { 255.0 / dot_mm } else { 1.0 }
+    let tr = std.f64.clamp(std.f64.round_ties_even(dot_r * scale), 0.0, 255.0).to_u8()
+    let tg = std.f64.clamp(std.f64.round_ties_even(dot_g * scale), 0.0, 255.0).to_u8()
+    let tb = std.f64.clamp(std.f64.round_ties_even(dot_b * scale), 0.0, 255.0).to_u8()
+    let hex = "${hex_u8_lower(tr)}${hex_u8_lower(tg)}${hex_u8_lower(tb)}ff"
+    (corr, hex)
+}
+
+priv fn file_size_or_0(path: str) -> u64 needs { std.sys.Fs } {
+    match try std.sys.Fs.stat(path) {
+        .Ok(st) => st.len,
+        .Err(_) => 0u64,
+    }
+}
+
+pub fn run_collapse_fluids(root: str, apply: bool) needs { std.sys.Fs, std.sys.Stdio } fails { ToolError } {
+    let tex_dir = path_join(root, "assets/bconstruct/textures")
+    let molten_dir = path_join(tex_dir, "block/fluid/molten")
+
+    let masters = Vec.new<FluidMaster>()
+    masters.push(load_fluid_master(tex_dir, "")?)
+    masters.push(load_fluid_master(tex_dir, "shiny")?)
+    masters.push(load_fluid_master(tex_dir, "stone")?)
+    masters.push(load_fluid_master(tex_dir, "transparent")?)
+
+    let pngs = walk_files(molten_dir, "still.png")?
+    let matches = Vec.new<FluidMatch>()
+    let by_still = Map.new<str, u64>()
+    let total_bytes = 0u64
+    let total_files = 0u64
+
+    let pi = 0u64
+    while pi < pngs.len() {
+        let p = pngs[pi]
+        let rel = rel_to(p, molten_dir)
+        if rel != "still.png" && rel != "shiny/still.png" && rel != "stone/still.png" && rel != "transparent/still.png" {
+            let im = decode_png_file(p)?
+            let best_idx = 0u64
+            let best_corr = -2.0
+            let best_hex = "ffffffff"
+            let mi = 0u64
+            while mi < masters.len() {
+                let (c, hex) = eval_fluid_match(im, masters[mi])
+                if c > best_corr {
+                    best_corr = c
+                    best_idx = mi
+                    best_hex = hex
+                }
+                mi += 1u64
+            }
+            if best_corr >= 0.90 {
+                let dir_p = parent_dir(p)
+                let still_id = "bconstruct:${strip_suffix(rel_to(p, tex_dir), ".png")}"
+                let flow_id = "${strip_suffix(still_id, "/still")}/flowing"
+                let f1 = path_join(dir_p, "still.png")
+                let f2 = path_join(dir_p, "still.png.mcmeta")
+                let f3 = path_join(dir_p, "flowing.png")
+                let f4 = path_join(dir_p, "flowing.png.mcmeta")
+                let b = file_size_or_0(f1) + file_size_or_0(f2) + file_size_or_0(f3) + file_size_or_0(f4)
+                let cnt = (if fs_is_file(f1) { 1u64 } else { 0u64 })
+                    + (if fs_is_file(f2) { 1u64 } else { 0u64 })
+                    + (if fs_is_file(f3) { 1u64 } else { 0u64 })
+                    + (if fs_is_file(f4) { 1u64 } else { 0u64 })
+                total_bytes += b
+                total_files += cnt
+                let midx = matches.len()
+                by_still.insert(still_id.clone(), midx)
+                matches.push(FluidMatch {
+                    rel_still: still_id,
+                    rel_flow: flow_id,
+                    master_still: masters[best_idx].tex_still.clone(),
+                    master_flow: masters[best_idx].tex_flow.clone(),
+                    tint_hex_rgba: best_hex,
+                    dir_path: dir_p,
+                    corr: best_corr,
+                    bytes_freed: b,
+                })
+            }
+        }
+        pi += 1u64
+    }
+
+    // Rewrite fluid rows in src/catalog/data_catalog.blood
+    let cat_path = path_join(root, "src/catalog/data_catalog.blood")
+    let cat_txt = fs_read_text(cat_path)?
+    let updated_rows = 0u64
+    let new_cat = std.bytes.Bytes.with_capacity(cat_txt.len())
+    // Scan `src/catalog/data_catalog.blood` fluid rows separated by literal "\n" inside raw_fluid_chunks
+    let lines = cat_txt.lines()
+    let li = 0u64
+    while li < lines.len() {
+        let line = lines[li]
+        if li > 0u64 { new_cat.push_byte(10u8) }
+        if line.contains("|bconstruct:block/fluid/molten/") {
+            // Split line by literal `\n` escape inside string literals
+            let segs = line.split("\\n")
+            let si = 0u64
+            while si < segs.len() {
+                if si > 0u64 { new_cat.push_str("\\n") }
+                let seg = segs[si]
+                let fields = seg.split("|")
+                if fields.len() >= 21u64 {
+                    if by_still.lookup(fields[18u64]) is .Some(midx) {
+                        let fm = matches[midx]
+                        let parsed_fl: Option<u64> = try std.num.parse_u64(fields[10u64])
+                        let cur_fl = parsed_fl ?? 1u64
+                        let new_fl = cur_fl | 8u64
+                        let k = 0u64
+                        while k < fields.len() {
+                            if k > 0u64 { new_cat.push_byte('|') }
+                            if k == 5u64 { new_cat.push_str(fm.tint_hex_rgba) }
+                            else if k == 10u64 { new_cat.push_u64(new_fl) }
+                            else if k == 18u64 { new_cat.push_str(fm.master_still) }
+                            else if k == 19u64 { new_cat.push_str(fm.master_flow) }
+                            else { new_cat.push_str(fields[k]) }
+                            k += 1u64
+                        }
+                        updated_rows += 1u64
+                    } else {
+                        new_cat.push_str(seg)
+                    }
+                } else {
+                    new_cat.push_str(seg)
+                }
+                si += 1u64
+            }
+        } else {
+            new_cat.push_str(line)
+        }
+        li += 1u64
+    }
+    if cat_txt.ends_with("\n") { new_cat.push_byte(10u8) }
+
+    if apply {
+        fs_write_bytes(cat_path, std.bytes.Bytes.into_vec(move new_cat))?
+        // Update block/fluid/*.json particle texture references to the shared grayscale masters
+        let fmodels = walk_files(path_join(root, "assets/bconstruct/models/block/fluid"), ".json")?
+        let fmi = 0u64
+        while fmi < fmodels.len() {
+            let mp = fmodels[fmi]
+            let mtxt = fs_read_text(mp)?
+            let changed = false
+            let mi = 0u64
+            while mi < matches.len() {
+                if mtxt.contains(matches[mi].rel_still) {
+                    mtxt = mtxt.replace(matches[mi].rel_still, matches[mi].master_still)
+                    changed = true
+                }
+                mi += 1u64
+            }
+            if changed { fs_write_text(mp, mtxt)? }
+            fmi += 1u64
+        }
+        let di = 0u64
+        while di < matches.len() {
+            let d = matches[di].dir_path
+            let cands: [str; 4] = ["still.png", "still.png.mcmeta", "flowing.png", "flowing.png.mcmeta"]
+            let ci = 0u64
+            while ci < 4u64 {
+                let fp = path_join(d, cands[ci])
+                if fs_is_file(fp) { fs_remove(fp)? }
+                ci += 1u64
+            }
+            // Remove directory once empty
+            if (try std.sys.Fs.list(d)) is .Ok(rem) {
+                if rem.is_empty() { fs_remove(d)? }
+            }
+            let par = parent_dir(d)
+            if !par.is_empty() && par != molten_dir {
+                if (try std.sys.Fs.list(par)) is .Ok(prem) {
+                    if prem.is_empty() { fs_remove(par)? }
+                }
+            }
+            di += 1u64
+        }
+    }
+
+    let mode = if apply { "APPLIED" } else { "DRY-RUN" }
+    println("== bc-tools collapse-fluids (${mode}) ==")
+    println("collapsible_molten_fluids: ${matches.len()}")
+    println("catalog_rows_updated: ${updated_rows}")
+    println("files_removed: ${total_files} (${total_bytes} bytes)")
+}
+
+pub fn run_audit(root: str) needs { std.sys.Fs, std.sys.Stdio } fails { ToolError } {
+    let (a_cnt, a_bytes) = snapshot_dir(path_join(root, "assets"))?
+    let (d_cnt, d_bytes) = snapshot_dir(path_join(root, "data"))?
+    let (s_cnt, s_bytes) = snapshot_dir(path_join(root, "src"))?
+    let (t_cnt, t_bytes) = snapshot_dir(path_join(root, "tools"))?
+    let (l_cnt, l_bytes) = snapshot_dir(path_join(root, "assets/bconstruct/lang"))?
+    let (f_cnt, f_bytes) = snapshot_dir(path_join(root, "assets/bconstruct/textures/block/fluid"))?
+
+    println("== bc-tools repo audit ==")
+    println("assets/: ${a_cnt} files, ${a_bytes / 1024u64} KiB")
+    println("  lang/: ${l_cnt} files, ${l_bytes / 1024u64} KiB")
+    println("  block/fluid/: ${f_cnt} files, ${f_bytes / 1024u64} KiB")
+    println("data/: ${d_cnt} files, ${d_bytes / 1024u64} KiB")
+    println("src/: ${s_cnt} files, ${s_bytes / 1024u64} KiB")
+    println("tools/: ${t_cnt} files, ${t_bytes / 1024u64} KiB")
+}
+
+priv fn collect_bconstruct_refs_in_text(txt: str, mut out: Set<str>) {
+    let raw: [u8] = txt
+    let pos = 0u64
+    while true {
+        let .Some(hit) = find_substr(txt, "bconstruct:", pos) else { break }
+        let end = hit + 11u64
+        while end < raw.len() {
+            let b = raw[end]
+            let ok = (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_' || b == '/' || b == '-' || b == '.'
+            if !ok { break }
+            end += 1u64
+        }
+        if end > hit + 11u64 {
+            let _ = out.insert(txt[(hit + 11u64)..end].clone())
+        }
+        pos = end
+    }
+}
+
+priv fn collect_quoted_strings_in_text(txt: str, mut out: Set<str>) {
+    let raw: [u8] = txt
+    let i = 0u64
+    while i < raw.len() {
+        if raw[i] == '"' {
+            let start = i + 1u64
+            let j = start
+            while j < raw.len() && raw[j] != '"' && raw[j] != '\n' {
+                if raw[j] == '\\' && j + 1u64 < raw.len() { j += 2u64 } else { j += 1u64 }
+            }
+            if j < raw.len() && raw[j] == '"' && j > start && j - start <= 120u64 {
+                let _ = out.insert(txt[start..j].clone())
+            }
+            i = j + 1u64
+        } else {
+            i += 1u64
+        }
+    }
+}
+
+/// Deep item-by-item reachability and bloat audit across every asset category in pure Blood.
+pub fn run_deep_audit(root: str) needs { std.sys.Fs, std.sys.Stdio } fails { ToolError } {
+    let tex_dir = path_join(root, "assets/bconstruct/textures")
+    let models_dir = path_join(root, "assets/bconstruct/models")
+    let bs_dir = path_join(root, "assets/bconstruct/blockstates")
+    let items_dir = path_join(root, "assets/bconstruct/items")
+    let eq_dir = path_join(root, "assets/bconstruct/equipment")
+    let ctm_dir = path_join(root, "assets/bconstruct/marrow_ctm")
+    let part_dir = path_join(root, "assets/bconstruct/particles")
+
+    // 1. Gather ALL bconstruct:* resource paths referenced in assets JSONs (models, items, blockstates, equipment, ctm, particles, atlases) & src/
+    let tc_refs = Set.new<str>()
+    let raw_blobs = Vec.new<str>()
+    let json_dirs: [str; 7] = [models_dir.clone(), bs_dir, items_dir, eq_dir, ctm_dir, part_dir, path_join(root, "assets/minecraft/atlases")]
+    let di = 0u64
+    while di < 7u64 {
+        let fs = walk_files(json_dirs[di], ".json")?
+        let fi = 0u64
+        while fi < fs.len() {
+            let txt = fs_read_text(fs[fi])?
+            collect_bconstruct_refs_in_text(txt, mut tc_refs)
+            fi += 1u64
+        }
+        di += 1u64
+    }
+    let src_files = walk_files(path_join(root, "src"), ".blood")?
+    let si = 0u64
+    while si < src_files.len() {
+        let txt = fs_read_text(src_files[si])?
+        collect_bconstruct_refs_in_text(txt, mut tc_refs)
+        raw_blobs.push(txt)
+        si += 1u64
+    }
+
+    // Also parse armor_avail keys from src/catalog/data_models.blood
+    let armor_avail_tokens = Set.new<str>()
+    let dm_txt = fs_read_text(path_join(root, "src/catalog/data_models.blood"))?
+    let dm_lines = dm_txt.lines()
+    let li = 0u64
+    while li < dm_lines.len() {
+        if dm_lines[li].contains("humanoid") || dm_lines[li].contains("wings/") {
+            collect_quoted_strings_in_text(dm_lines[li], mut armor_avail_tokens)
+        }
+        li += 1u64
+    }
+    // Extract individual material suffixes from raw_armor_avail_chunks ("prefix|m1,m2,...")
+    let armor_png_live = Set.new<str>()
+    let av = armor_avail_tokens.items_view()
+    let ai = 0u64
+    while ai < av.len() {
+        let segs = av[ai].split("\\n")
+        let sgi = 0u64
+        while sgi < segs.len() {
+            let parts = segs[sgi].split("|")
+            if parts.len() == 2u64 {
+                let pfx = parts[0u64]
+                let mats = parts[1u64].split(",")
+                let mi = 0u64
+                while mi < mats.len() {
+                    let _ = armor_png_live.insert("${pfx}_bconstruct_${mats[mi]}")
+                    mi += 1u64
+                }
+            }
+            sgi += 1u64
+        }
+        ai += 1u64
+    }
+
+    // 2. Gather ALL registered IDs from src/catalog/data_catalog.blood + content_rows.blood + defs
+    let reg_ids = Set.new<str>()
+    let dc_txt = fs_read_text(path_join(root, "src/catalog/data_catalog.blood"))?
+    let dc_lines = dc_txt.lines()
+    li = 0u64
+    while li < dc_lines.len() {
+        let segs = dc_lines[li].split("\\n")
+        let sgi = 0u64
+        while sgi < segs.len() {
+            let seg = segs[sgi]
+            if seg.contains("|") {
+                let fields = seg.split("|")
+                let f0 = fields[0u64].clone()
+                // Strip leading `    out.push("`
+                if find_substr(f0, "\"", 0u64) is .Some(q) {
+                    f0 = f0[(q + 1u64)..f0.len()].clone()
+                }
+                if !f0.is_empty() && !f0.contains(" ") { let _ = reg_ids.insert(f0.clone()) }
+            }
+            sgi += 1u64
+        }
+        li += 1u64
+    }
+    // Also grab comma-separated molten fluid block names & any quoted identifier in src/
+    let all_src_ids = Set.new<str>()
+    si = 0u64
+    while si < raw_blobs.len() {
+        collect_quoted_strings_in_text(raw_blobs[si], mut all_src_ids)
+        si += 1u64
+    }
+    // Expand pipe/comma-separated IDs inside raw_blobs for catalog tables
+    let asv = all_src_ids.items_view()
+    let qi = 0u64
+    while qi < asv.len() {
+        let tok = asv[qi]
+        if tok.contains(",") && !tok.contains(" ") && tok.len() <= 120u64 {
+            let cs = tok.split(",")
+            let ci = 0u64
+            while ci < cs.len() { let _ = reg_ids.insert(cs[ci].clone()); ci += 1u64 }
+        } else if !tok.contains(" ") && !tok.contains("|") {
+            let _ = reg_ids.insert(tok.clone())
+        }
+        qi += 1u64
+    }
+
+    // 3. Audit EVERY texture bucket
+    println("== bc-tools deep-audit (pure Blood) ==")
+    let all_pngs = walk_files(tex_dir, ".png")?
+    let unref_block = Vec.new<str>()
+    let unref_gui = Vec.new<str>()
+    let unref_item_other = Vec.new<str>()
+    let unref_tool_base = Vec.new<str>()
+    let unref_eq = Vec.new<str>()
+    let mod_pngs = 0u64
+    let mod_bytes = 0u64
+    let unref_block_b = 0u64
+    let unref_gui_b = 0u64
+    let unref_item_b = 0u64
+    let unref_tool_b = 0u64
+    let unref_eq_b = 0u64
+
+    let pi = 0u64
+    while pi < all_pngs.len() {
+        let p = all_pngs[pi]
+        let rel = strip_suffix(rel_to(p, tex_dir), ".png")
+        let sz = file_size_or_0(p)
+        if rel.starts_with("palettes/") || rel.starts_with("item/overrides/") || rel.starts_with("mob_effect/") || rel.starts_with("particle/") {
+            pi += 1u64
+            continue
+        }
+        if rel.starts_with("block/") {
+            if !tc_refs.contains(rel) {
+                unref_block.push(rel)
+                unref_block_b += sz
+            }
+        } else if rel.starts_with("gui/") {
+            let is_pattern = rel.starts_with("gui/tinker_pattern/")
+            let is_known_ui = rel == "gui/widgets" || rel == "gui/book_cover" || rel == "gui/book_pages" || is_pattern
+            if !is_known_ui && !tc_refs.contains(rel) && !all_src_ids.contains("assets/bconstruct/textures/${rel}.png") {
+                unref_gui.push(rel)
+                unref_gui_b += sz
+            }
+        } else if rel.starts_with("entity/equipment/") {
+            let eq_rel = strip_prefix(rel, "entity/equipment/")
+            let layer_name = basename(eq_rel)
+            let is_eq_ref = tc_refs.contains(layer_name) || armor_png_live.contains(eq_rel) || !layer_name.contains("_bconstruct_")
+            if !is_eq_ref {
+                unref_eq.push(eq_rel)
+                unref_eq_b += sz
+            }
+        } else if rel.starts_with("item/tool/") {
+            if rel.contains("/modifiers/") {
+                mod_pngs += 1u64
+                mod_bytes += sz
+            } else if !tc_refs.contains(rel) {
+                unref_tool_base.push(rel)
+                unref_tool_b += sz
+            }
+        } else if rel.starts_with("item/") {
+            if !tc_refs.contains(rel) {
+                unref_item_other.push(rel)
+                unref_item_b += sz
+            }
+        }
+        pi += 1u64
+    }
+
+    println("1. textures/gui/ unreferenced: ${unref_gui.len()} PNGs (${unref_gui_b / 1024u64} KiB)")
+    let k = 0u64
+    while k < unref_gui.len() && k < 8u64 { println("   - ${unref_gui[k]}"); k += 1u64 }
+
+    println("2. textures/block/ unreferenced: ${unref_block.len()} PNGs (${unref_block_b / 1024u64} KiB)")
+    k = 0u64
+    while k < unref_block.len() && k < 10u64 { println("   - ${unref_block[k]}"); k += 1u64 }
+
+    println("3. textures/item/ (non-tool) unreferenced: ${unref_item_other.len()} PNGs (${unref_item_b / 1024u64} KiB)")
+    k = 0u64
+    while k < unref_item_other.len() && k < 10u64 { println("   - ${unref_item_other[k]}"); k += 1u64 }
+
+    println("4. textures/item/tool/ non-modifier unreferenced: ${unref_tool_base.len()} PNGs (${unref_tool_b / 1024u64} KiB)")
+    k = 0u64
+    while k < unref_tool_base.len() && k < 12u64 { println("   - ${unref_tool_base[k]}"); k += 1u64 }
+
+    println("5. textures/item/tool/**/modifiers/: ${mod_pngs} PNGs (${mod_bytes / 1024u64} KiB)")
+
+    println("6. textures/entity/equipment/ unreferenced baked: ${unref_eq.len()} PNGs (${unref_eq_b / 1024u64} KiB)")
+    k = 0u64
+    while k < unref_eq.len() && k < 10u64 { println("   - ${unref_eq[k]}"); k += 1u64 }
+
+    // 4. Audit models/block/ unreferenced by blockstates or other models
+    let blk_models = walk_files(path_join(models_dir, "block"), ".json")?
+    let unref_bmod = Vec.new<str>()
+    let unref_bmod_b = 0u64
+    let bmi = 0u64
+    while bmi < blk_models.len() {
+        let rel = strip_suffix(rel_to(blk_models[bmi], models_dir), ".json")
+        if !tc_refs.contains(rel) {
+            unref_bmod.push(rel)
+            unref_bmod_b += file_size_or_0(blk_models[bmi])
+        }
+        bmi += 1u64
+    }
+    println("7. models/block/ unreferenced: ${unref_bmod.len()} / ${blk_models.len()} JSONs (${unref_bmod_b / 1024u64} KiB)")
+    k = 0u64
+    while k < unref_bmod.len() && k < 10u64 { println("   - ${unref_bmod[k]}"); k += 1u64 }
+
+    // 5. Audit remaining en_us.json keys: check how many block/item/fluid keys match ANY registered ID in src/
+    let en_raw = fs_read_bytes(path_join(root, "assets/bconstruct/lang/en_us.json"))?
+    let ec = std.json.Cursor.new(en_raw.view_of())
+    let lang_tot = 0u64
+    let lang_orphan_blk = Vec.new<str>()
+    let lang_orphan_itm = Vec.new<str>()
+    let lang_orphan_fld = Vec.new<str>()
+    while true {
+        let step = match try ec.next_field() { .Ok(v) => v, .Err(_) => break }
+        let .Some(f) = step else { break }
+        let key = match try f.key_str() { .Ok(v) => v, .Err(_) => continue }
+        lang_tot += 1u64
+        if key.starts_with("block.bconstruct.") {
+            let id = strip_prefix(key, "block.bconstruct.")
+            let base = if id.contains(".") { id.split(".")[0u64].clone() } else { id.clone() }
+            if !reg_ids.contains(base) && !tc_refs.contains(base) { lang_orphan_blk.push(key) }
+        } else if key.starts_with("item.bconstruct.") {
+            let id = strip_prefix(key, "item.bconstruct.")
+            let base = if id.contains(".") { id.split(".")[0u64].clone() } else { id.clone() }
+            if !reg_ids.contains(base) && !tc_refs.contains(base) { lang_orphan_itm.push(key) }
+        } else if key.starts_with("fluid.bconstruct.") || key.starts_with("fluid_type.bconstruct.") {
+            let id = if key.starts_with("fluid.bconstruct.") { strip_prefix(key, "fluid.bconstruct.") } else { strip_prefix(key, "fluid_type.bconstruct.") }
+            let base = if id.contains(".") { id.split(".")[0u64].clone() } else { id.clone() }
+            if !reg_ids.contains(base) && !tc_refs.contains(base) { lang_orphan_fld.push(key) }
+        }
+    }
+    println("8. en_us.json (${lang_tot} keys): unmatched block=${lang_orphan_blk.len()}, item=${lang_orphan_itm.len()}, fluid=${lang_orphan_fld.len()}")
+    k = 0u64
+    while k < lang_orphan_blk.len() && k < 6u64 { println("   - ${lang_orphan_blk[k]}"); k += 1u64 }
+    k = 0u64
+    while k < lang_orphan_itm.len() && k < 6u64 { println("   - ${lang_orphan_itm[k]}"); k += 1u64 }
+    k = 0u64
+    while k < lang_orphan_fld.len() && k < 6u64 { println("   - ${lang_orphan_fld[k]}"); k += 1u64 }
+
+    // 6. Check duplicate PNGs by content hash (xxh64)
+    let seen_hash = Map.new<u64, str>()
+    let dup_count = 0u64
+    let dup_bytes = 0u64
+    pi = 0u64
+    while pi < all_pngs.len() {
+        let raw = fs_read_bytes(all_pngs[pi])?
+        let h = std.hash.xxh64(raw.view_of(), 0u64)
+        if seen_hash.contains(h) {
+            dup_count += 1u64
+            dup_bytes += raw.len()
+        } else {
+            seen_hash.insert(h, rel_to(all_pngs[pi], tex_dir))
+        }
+        pi += 1u64
+    }
+    println("9. exact duplicate PNGs across textures/: ${dup_count} files (${dup_bytes / 1024u64} KiB)")
+}

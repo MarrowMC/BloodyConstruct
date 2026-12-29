@@ -1,0 +1,141 @@
+namespace bloodyconstruct
+
+priv fn amphibious_wear(mut st: TcLiveState, start: u64, count: u64) needs { marrow.WorldRead, marrow.WorldWrite, marrow.Data } {
+    st.server_tick = start
+    while st.server_tick < start + count {
+        if inventory_turn(st.server_tick, 1u32) { tick_inventory(mut st, 0u64) }
+        tick_passive_equipment(mut st)
+        st.server_tick += 1u64
+    }
+}
+
+priv fn worn_air() -> Option<u16> needs { marrow.WorldRead } {
+    helmet_oxygen(marrow.WorldRead.player_slot_get(1u32, 39u16).aux_val.to_u32())
+}
+
+test "Amphibious needs two glass and one crystal on a helmet and keeps the reserve until removal" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    provide { marrow.SimHost(sim) } {
+        let cat = TcCatalog.build()
+        let .Some(ti) = cat.tool_by_hash.lookup(tc_hash("plate_helmet")) else { assert false; return }
+        let .Some(chest) = cat.tool_by_hash.lookup(tc_hash("plate_chestplate")) else { assert false; return }
+        let ingredients = ["minecraft:glass", "minecraft:prismarine_crystals", "minecraft:glass"]
+        let td = ToolData.default_for(cat, ti)
+        assert !modifier_quote(cat, chest, ToolData.default_for(cat, chest), ingredients).ok
+        assert !modifier_quote(cat, ti, td, ["minecraft:glass", "minecraft:prismarine_crystals"]).ok
+        let paid = modifier_quote(cat, ti, td, ingredients)
+        assert paid.ok && paid.tool_data.used_upg == 1i16
+        assert paid.consume[1u64] == 1i32 && paid.consume[2u64] == 1i32 && paid.consume[3u64] == 1i32
+        assert tool_applied_level(paid.tool_data, cat.m_amphibious) == 1u8
+        assert !modifier_quote(cat, ti, paid.tool_data, ingredients).ok
+        let mid = intern_tool_meta(cat, ti, paid.tool_data)
+        assert helmet_oxygen(mid) == .Some(0u16)
+        let (charged, _) = oxygen_transfer(mid, -1200i32)
+        let edit = read_tool_meta(cat, ti, charged)
+        edit.mark = MakerMark.flat(73u64)
+        edit.disabled_mask = 1u32
+        let changed = intern_tool_meta(cat, ti, edit)
+        assert helmet_oxygen(changed) == .Some(MAX_OXYGEN)
+        let remove = read_tool_meta(cat, ti, changed)
+        assert remove.mark == edit.mark
+        assert detach_modifier(cat, ti, mut remove, cat.m_amphibious, true)
+        assert helmet_oxygen(intern_tool_meta(cat, ti, remove)) == .Some(0u16)
+    }
+}
+
+test "Amphibious counts equipped dry ticks and spends only the live underwater deficit" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    provide { marrow.SimHost(sim) } {
+        let state = TcLiveState.new_boxed()
+        let st = std.Box.view_of_mut<TcLiveState>(mut state)
+        st[0u64].save_blocked = false
+        track_player(mut st[0u64], 1u32)
+        let .Some(ti) = st[0u64].cat.tool_by_hash.lookup(tc_hash("plate_helmet")) else { assert false; return }
+        let td = ToolData.default_for(st[0u64].cat, ti)
+        assert tool_add_mod(mut td, st[0u64].cat.m_amphibious, 1u8)
+        armor_trait_slot(st[0u64].cat, ti, td, 39u16)
+        armor_trait_slot(st[0u64].cat, ti, td, 1u16)
+        let original = marrow.WorldRead.player_slot_get(1u32, 39u16)
+        amphibious_wear(mut st[0u64], 16u64, 19u64)
+        assert marrow.WorldRead.player_slot_get(1u32, 39u16) == original
+        amphibious_wear(mut st[0u64], 35u64, 1u64)
+        assert worn_air() == .Some(40u16)
+        assert marrow.WorldRead.player_slot_get(1u32, 1u16) == original
+        let .Some(v) = marrow.WorldRead.player_vitals(1u32) else { assert false; return }
+        v.flags |= marrow.PLAYER_FLAG_IN_WATER
+        v.max_air = 180i32
+        v.air = 167i32
+        marrow.sim_set_player_vitals(sim, 1u32, .Some(v))
+        amphibious_wear(mut st[0u64], 36u64, 20u64)
+        assert worn_air() == .Some(27u16)
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut host: marrow.SimState| {
+            let actor = marrow.sim_resolve_entity_locked(host, marrow.player_entity(1u32))
+            assert host.world_ops.entity_ctrl.air_supply.lookup(actor.bits) == .Some(180i32)
+        })
+        v.max_air = 400i32
+        v.air = 300i32
+        marrow.sim_set_player_vitals(sim, 1u32, .Some(v))
+        amphibious_wear(mut st[0u64], 56u64, 20u64)
+        assert worn_air() == .Some(27u16)
+        v.air = 1i32
+        marrow.sim_set_player_vitals(sim, 1u32, .Some(v))
+        amphibious_wear(mut st[0u64], 76u64, 1u64)
+        assert worn_air() == .Some(7u16)
+        v.air = 0i32
+        marrow.sim_set_player_vitals(sim, 1u32, .Some(v))
+        amphibious_wear(mut st[0u64], 77u64, 2u64)
+        assert worn_air() == .Some(0u16)
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut host: marrow.SimState| {
+            let actor = marrow.sim_resolve_entity_locked(host, marrow.player_entity(1u32))
+            assert host.world_ops.entity_ctrl.air_supply.lookup(actor.bits) == .Some(7i32)
+        })
+    }
+}
+
+test "Amphibious rejects stale helmets refused payment and malformed reserves" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    provide { marrow.SimHost(sim) } {
+        let state = TcLiveState.new_boxed()
+        let st = std.Box.view_of_mut<TcLiveState>(mut state)
+        st[0u64].save_blocked = false
+        track_player(mut st[0u64], 1u32)
+        let .Some(ti) = st[0u64].cat.tool_by_hash.lookup(tc_hash("plate_helmet")) else { assert false; return }
+        let td = ToolData.default_for(st[0u64].cat, ti)
+        assert tool_add_mod(mut td, st[0u64].cat.m_amphibious, 1u8)
+        let mid = intern_tool_meta(st[0u64].cat, ti, td)
+        let patch = component.ComponentPatch.new()
+        patch.set_key(OXYGEN_KEY, [255u8; 2])
+        let corrupt = marrow.WorldWrite.component_merge(mid, component.encode_patch(patch).view_of())
+        assert helmet_oxygen(corrupt).is_none()
+        assert oxygen_transfer(corrupt, 20i32) == (corrupt, 0i32)
+        armor_trait_slot(st[0u64].cat, ti, td, 39u16)
+        amphibious_wear(mut st[0u64], 16u64, 19u64)
+        td.mark = MakerMark.flat(31u64)
+        armor_trait_slot(st[0u64].cat, ti, td, 39u16)
+        amphibious_wear(mut st[0u64], 35u64, 1u64)
+        assert worn_air() == .Some(0u16) && st[0u64].players[0u64].oxygen.is_none()
+        amphibious_wear(mut st[0u64], 36u64, 20u64)
+        assert worn_air() == .Some(40u16)
+        let .Some(v) = marrow.WorldRead.player_vitals(1u32) else { assert false; return }
+        v.flags |= marrow.PLAYER_FLAG_IN_WATER
+        v.max_air = 300i32
+        v.air = 0i32
+        marrow.sim_set_player_vitals(sim, 1u32, .Some(v))
+        marrow.sim_set_faults(sim, marrow.SimFaultConfig.fail_next(marrow.SIM_FAULT_SET_PLAYER_SLOT, 1u16))
+        amphibious_wear(mut st[0u64], 56u64, 1u64)
+        assert worn_air() == .Some(40u16)
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut host: marrow.SimState| {
+            let actor = marrow.sim_resolve_entity_locked(host, marrow.player_entity(1u32))
+            assert host.world_ops.entity_ctrl.air_supply.lookup(actor.bits).is_none()
+        })
+        td.disabled_mask = 1u32
+        armor_trait_slot(st[0u64].cat, ti, td, 39u16)
+        amphibious_wear(mut st[0u64], 76u64, 1u64)
+        assert st[0u64].players[0u64].oxygen.is_none()
+    }
+}

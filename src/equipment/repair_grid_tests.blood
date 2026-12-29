@@ -1,0 +1,132 @@
+namespace bloodyconstruct
+
+test "Grid repair policy defaults to kits and rejects nonboolean rules and ammunition" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        on_init()
+        defer reset_live_state()
+        let cat = TcCatalog.build()
+        let .Some(ti) = cat.tool_by_hash.lookup(tc_hash("pickaxe")) else { assert false; return }
+        let .Some(iron) = cat.material_index("iron") else { assert false; return }
+        let td = ToolData.from_mats([iron, iron, iron, IDX_NONE_U16, IDX_NONE_U16], 3u8)
+        td.damage = 10i32
+        let tool = stack_to_sh(TcStack.new(tc_hash("pickaxe"), intern_tool_meta(cat, ti, td), 1u16, 1i32))
+        let grid = marrow.CraftInput { recipe_hash: tc_hash("crafting_table_repair"), width: 1u8, height: 2u8,
+            slots: Vec.filled<marrow.StackHandle>(2u64, tool) }
+        grid.slots[1u64] = stack_to_sh(worktable_input("minecraft:iron_ingot", 4i32))
+        assert craft_grid_result(sim, grid).amount == 0i64
+        assert modifier_quote(cat, ti, td, ["minecraft:iron_ingot"]).ok
+    }
+    for row in ["{\"id\":\"bconstruct:pickaxe\",\"grid_repair\":1}", "{\"id\":\"bconstruct:arrow\",\"grid_repair\":true}"] {
+        let bad = marrow.sim_new()
+        defer marrow.sim_close(move bad)
+        marrow.sim_push_data_resource(bad, marrow.DATA_DOMAIN_SERVER, "field:bloodyconstruct/equipment/bad.json", row)
+        provide { marrow.SimHost(bad) } { assert load_material_catalog() is .Err(_) }
+    }
+}
+
+test "Grid repair policy prices full stacks as one item each and preserves surplus cells and components" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    marrow.sim_set_active_state_domain(sim, marrow.STATE_DOMAIN_SERVER)
+    marrow.sim_push_data_resource(sim, marrow.DATA_DOMAIN_SERVER, "field:bloodyconstruct/equipment/pick.json",
+        "{\"id\":\"bconstruct:pickaxe\",\"grid_repair\":true,\"repair_limit\":2}")
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        on_init()
+        on_world_load()
+        defer reset_live_state()
+        let .Ok(cat) = load_material_catalog() else { assert false; return }
+        let .Some(ti) = cat.tool_by_hash.lookup(tc_hash("pickaxe")) else { assert false; return }
+        let .Some(iron) = cat.material_index("iron") else { assert false; return }
+        let td = ToolData.from_mats([iron, iron, iron, IDX_NONE_U16, IDX_NONE_U16], 3u8)
+        td.damage = compute_tool_stats(cat, ti, td).max_dur
+        td.broken = true
+        td.xp = 82u32
+        td.mark = MakerMark.flat(785u64)
+        let tool = TcStack.new(tc_hash("pickaxe"), intern_tool_meta(cat, ti, td), 1u16, 1i32)
+        let bar = worktable_input("minecraft:iron_ingot", 64i32)
+        let block = worktable_input("minecraft:iron_block", 13i32)
+        let named = marrow.WorldWrite.component_intern_snbt(0u32, marrow.SNBT_ITEM_CUSTOM_DATA, "{maker:73}")
+        let spare = TcStack.new(bar.item_hash, named, 64u16, 20i32)
+        let grid = marrow.CraftInput { recipe_hash: tc_hash("crafting_table_repair"), width: 3u8, height: 3u8,
+            slots: Vec.filled<marrow.StackHandle>(9u64, marrow.stack_handle_empty()) }
+        grid.slots[0u64] = stack_to_sh(bar)
+        grid.slots[4u64] = stack_to_sh(tool)
+        grid.slots[7u64] = stack_to_sh(block)
+        grid.slots[8u64] = stack_to_sh(spare)
+        let blank = [IDX_NONE_U16; 6]
+        let slots = [TcStack.empty(); 6]
+        slots[0u64] = tool
+        slots[1u64] = bar.with_count(1i32)
+        slots[2u64] = block.with_count(1i32)
+        let station = eval_tinker_station(cat, TcConfig.defaults(), false, slots, td, blank, blank, "")
+        assert station.ok && station.consume[1u64] == 1i32 && station.consume[2u64] == 1i32
+        let .Some(out) = craft_grid_output(sim, grid) else { assert false; return }
+        assert out.result == craft_grid_result(sim, grid) && out.result.amount == 1i64
+        assert out.remainders.len() == 9u64 && out.remainders[8u64] == stack_to_sh(spare.with_count(1i32))
+        assert out.remainders[0u64].amount == 0i64 && out.remainders[4u64].amount == 0i64 && out.remainders[7u64].amount == 0i64
+        let after = read_tool_meta(cat, ti, out.result.aux_val.to_u32())
+        assert after.repairs == 2u16 && after.damage == station.tool_data.damage && !after.broken
+        assert after.mark == td.mark && after.xp == td.xp
+        assert read_tool_meta(cat, ti, tool.meta_id).broken
+        grid.slots[8u64] = stack_to_sh(worktable_input("minecraft:copper_ingot", 1i32))
+        assert craft_grid_result(sim, grid).amount == 0i64
+        grid.slots[8u64] = stack_to_sh(tool)
+        assert craft_grid_result(sim, grid).amount == 0i64
+        grid.slots[8u64] = stack_to_sh(spare)
+        grid.slots[8u64].amount = 65i64
+        assert craft_grid_result(sim, grid).amount == 0i64
+        let info = marrow.item_container_info_empty()
+        info.flags = marrow.CONTAINER_INFO_HAS_LOOT_TABLE
+        marrow.sim_set_item_container(sim, named, info, [], "")
+        grid.slots[8u64] = stack_to_sh(spare)
+        assert craft_grid_result(sim, grid).amount == 0i64
+    }
+}
+
+test "Grid repair policy uses GTNH history and refuses overpayment without spending a second cell" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    marrow.sim_set_active_state_domain(sim, marrow.STATE_DOMAIN_SERVER)
+    marrow.sim_push_data_resource(sim, marrow.DATA_DOMAIN_SERVER, "field:bloodyconstruct/equipment/pick.json",
+        "{\"id\":\"bconstruct:pickaxe\",\"grid_repair\":true,\"repair_curve\":\"gtnh\",\"repair_limit\":3}")
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        on_init()
+        on_world_load()
+        defer reset_live_state()
+        let .Ok(cat) = load_material_catalog() else { assert false; return }
+        let .Some(ti) = cat.tool_by_hash.lookup(tc_hash("pickaxe")) else { assert false; return }
+        let .Some(iron) = cat.material_index("iron") else { assert false; return }
+        let td = ToolData.from_mats([iron, iron, iron, IDX_NONE_U16, IDX_NONE_U16], 3u8)
+        td.damage = compute_tool_stats(cat, ti, td).max_dur
+        td.broken = true
+        td.repairs = 2u16
+        let bar = stack_to_sh(worktable_input("minecraft:iron_ingot", 31i32))
+        let tool = TcStack.new(tc_hash("pickaxe"), intern_tool_meta(cat, ti, td), 1u16, 1i32)
+        let grid = marrow.CraftInput { recipe_hash: tc_hash("crafting_table_repair"), width: 3u8, height: 1u8,
+            slots: Vec.filled<marrow.StackHandle>(3u64, bar) }
+        grid.slots[0u64] = stack_to_sh(tool)
+        assert craft_grid_result(sim, grid).amount == 0i64
+        grid.slots[1u64] = marrow.stack_handle_empty()
+        let station = modifier_quote(cat, ti, td, ["minecraft:iron_ingot"])
+        assert station.ok && station.tool_data.repairs == 3u16 && station.tool_data.damage > 0i32
+        let done = craft_grid_result(sim, grid)
+        assert done.amount == 1i64
+        let after = read_tool_meta(cat, ti, done.aux_val.to_u32())
+        assert after.repairs == 3u16 && after.damage == station.tool_data.damage
+        grid.slots[0u64] = done
+        assert craft_grid_result(sim, grid).amount == 0i64
+        td.damage = 1i32
+        td.broken = false
+        td.repairs = 0u16
+        grid.slots[0u64] = stack_to_sh(TcStack.new(tool.item_hash, intern_tool_meta(cat, ti, td), 1u16, 1i32))
+        grid.slots[1u64] = bar
+        assert craft_grid_result(sim, grid).amount == 0i64
+        grid.slots[1u64] = marrow.stack_handle_empty()
+        assert craft_grid_result(sim, grid).amount == 1i64
+    }
+}

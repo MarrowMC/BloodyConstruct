@@ -1,0 +1,637 @@
+namespace bloodyconstruct
+
+/// Historical schedules reserve one slot and reward use of the installed modifier.
+@derive(Copy, Eq)
+pub enum LapisCurve {
+    Fixed
+    Gtnh
+    Reborn
+}
+
+pub fn lapis_curve(name: str) -> LapisCurve {
+    if name == "gtnh" { .Gtnh } else if name == "reborn" { .Reborn } else { .Fixed }
+}
+
+/// Shared equipment progression policy. A zero step disables the associated reward.
+@derive(Copy, Eq)
+pub struct Progression {
+    /// XP needed for the first level.
+    pub base_xp: f64
+    /// Zero keeps the linear schedule. Otherwise multiply by this percent per level.
+    pub growth_percent: u16
+    /// Award combat XP for confirmed damage and launcher draw time.
+    pub damage_xp: bool
+    /// Count effective harvests instead of one XP per mining strike.
+    pub effective_harvest_xp: bool
+    /// Zero pays one XP per qualifying hit. Positive values scale health loss.
+    pub armor_xp_percent: u16
+    pub armor_xp_cap: u32
+    /// Highest earnable level, without stripping levels from existing gear.
+    pub max_level: u16
+    /// Number of levels between upgrade slots.
+    pub slot_interval: u16
+    /// Sorted levels, with one entry per slot. An empty list uses the interval.
+    pub milestones: SlotMilestones
+    /// Percent of current level progress lost on a completed part replacement.
+    pub swap_xp_penalty: u8
+    /// Material cost per rank. Zero restores the multi-ingredient Luck recipes.
+    pub lapis_per_rank: u16
+    pub lapis_curve: LapisCurve
+    /// Maximum rank reachable by feeding lapis.
+    pub luck_cap: u8
+    /// Productive actions per personal skill point. Zero disables the tree.
+    pub practice_interval: u32
+    pub perk_cap: u8
+    pub perk_percent: u8
+}
+
+/// Base game defaults, shared by the workshop and handbook.
+pub fn Progression.defaults() -> Progression {
+    Progression {
+        base_xp: 100.0f64, growth_percent: 0u16, damage_xp: false, effective_harvest_xp: false,
+        armor_xp_percent: 0u16, armor_xp_cap: 100u32,
+        max_level: 99u16, slot_interval: 2u16,
+        milestones: SlotMilestones.empty(), swap_xp_penalty: 0u8,
+        lapis_per_rank: 60u16, lapis_curve: .Fixed, luck_cap: 3u8,
+        practice_interval: 250u32, perk_cap: 5u8, perk_percent: 2u8 }
+}
+
+/// An invalid pack value must never turn a typo into a full XP reset.
+pub fn swap_xp_penalty(text: str) -> u8 {
+    let percent = parse_u32_or(text.trim(), 0u32)
+    if percent <= 100u32 { percent.to_u8() } else { 0u8 }
+}
+
+/// Round retained progress to the nearest point, keeping half points.
+/// Only the unfinished level is represented by this counter.
+@budget(max_heap_allocs: 0)
+pub fn Progression.xp_after_swap(rules: Progression, xp: u32) -> u32 {
+    remaining_xp(xp, rules.swap_xp_penalty)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn remaining_xp(xp: u32, penalty: u8) -> u32 {
+    if penalty == 0u8 || penalty > 100u8 { return xp }
+    let keep = 100u64 - penalty.to_u64()
+    ((xp.to_u64() * keep + 50u64) / 100u64).to_u32()
+}
+
+/// Zero keeps the head at its full tier. Scaled prices use the head materials
+/// alone so a temporary speed bonus cannot take away an earned tier.
+@derive(Copy, Eq)
+pub enum MiningGoal {
+    Fixed { xp: u32 }
+    Scaled { tools: u16, boost: u16, growth: u16 }
+}
+
+pub fn MiningGoal.parse(value: std.json.DocNode) -> Option<MiningGoal> {
+    if value.as_u64() is .Some(n) {
+        if n > 1_000_000u64 { return .None }
+        return .Some(.Fixed { xp: n.to_u32() })
+    }
+    if !value.is_object() || value.len() != 3u64 { return .None }
+    let .Some(t) = value.get("tools_percent") else { return .None }
+    let .Some(b) = value.get("boost_percent") else { return .None }
+    let .Some(g) = value.get("tier_percent") else { return .None }
+    let tools = t.as_u64() ?? 0u64
+    let boost = b.as_u64() ?? 0u64
+    let growth = g.as_u64() ?? 0u64
+    if tools < 1u64 || tools > 999u64 || boost < 1u64 || boost > 999u64 || growth < 100u64 || growth > 999u64 { return .None }
+    .Some(.Scaled { tools: tools.to_u16(), boost: boost.to_u16(), growth: growth.to_u16() })
+}
+
+@budget(max_heap_allocs: 0)
+pub fn MiningGoal.required(goal: MiningGoal, family: str, tier: u8, heads: i64, speed: i64) -> u32 {
+    if goal is .Fixed { xp } { return xp }
+    if tier == 0u8 || heads == 0i64 { return 0u32 }
+    let .Scaled { tools, boost, growth } = goal else { return 0u32 }
+    let pending = tier - 1u8
+    let base = head_price(family, pending, heads, speed.to_f64())
+    let multiplier = growth.to_f64() / 100.0
+    if pending == 0u8 { base /= multiplier * multiplier }
+    if pending > 2u8 { base *= multiplier }
+    let xp = base * tools.to_f64() * boost.to_f64() / 10000.0
+    std.num.clamp(xp + 0.5, 1.0, 2147483647.0).to_u32()
+}
+
+/// Convert a fraction of a goal and deduct the penalty with one rounding.
+/// Above-goal progress from an older pack cannot fund an extra tier.
+@budget(max_heap_allocs: 0)
+priv fn transfer_xp(earned: u32, old: u32, next: u32, penalty: u8) -> u32 {
+    if old == 0u32 || next == 0u32 || penalty >= 100u8 { return 0u32 }
+    let product = std.num.min(earned, old).to_u64() * next.to_u64()
+    let denominator = old.to_u64()
+    let keep = 100u64 - penalty.to_u64()
+    // Split before multiplying by the percentage. Two full u32 goals fit
+    // in u64, but multiplying their product by 100 would overflow.
+    let hundredths = product / denominator * keep + (product % denominator) * keep / denominator
+    ((hundredths + 50u64) / 100u64).to_u32()
+}
+
+// Misses and ineffective harvests never advance the head.
+priv fn credit_pick(cat: TcCatalog, ti: u16, mut td: ToolData, ev: marrow.EventContext, slot: u32) -> bool needs { marrow.WorldRead } {
+    if (ev.flags & marrow.EV_FLAG_CAN_HARVEST) == 0u32 { return false }
+    let goal = match cat.tools[ti.to_u64()].pick_boost {
+        .Fixed { xp } => xp,
+        _ => compute_tool_stats(cat, ti, td).mining_goal,
+    }
+    if td.pick_xp >= goal { return false }
+    let check = marrow.WorldRead.block_tool_check(ev.player_id, slot, ev.block_state_id)
+    let required = marrow.TOOL_CHECK_KNOWN | marrow.TOOL_CHECK_CAN_HARVEST
+    if (check & required) != required || (check & (marrow.TOOL_CHECK_FAST_TOOL | marrow.TOOL_CHECK_ITEM_CORRECT)) == 0u32 { return false }
+    td.pick_xp += 1u32
+    true
+}
+
+pub fn luck_limit(rules: Progression) -> u8 {
+    if rules.lapis_per_rank == 0u16 { return 0u8 }
+    if rules.lapis_curve == .Fixed { rules.luck_cap } else { std.num.min(rules.luck_cap, 3u8) }
+}
+
+/// Charge only the difference between adjacent cumulative milestones.
+pub fn lapis_price(rules: Progression, completed: u8) -> u16 {
+    if completed >= luck_limit(rules) { return 0u16 }
+    match rules.lapis_curve {
+        .Fixed => rules.lapis_per_rank,
+        .Gtnh => if completed == 0u8 { 100u16 } else if completed == 1u8 { 200u16 } else { 150u16 },
+        .Reborn => 60u16 * (completed.to_u16() + 1u16),
+    }
+}
+
+priv const LAPIS_PER_BLOCK: i32 = 9i32
+
+priv fn lapis_units(cat: TcCatalog, item: u64) -> u16 {
+    if in_modifier_group(cat, full_hash("c:gems/lapis"), item) { return 1u16 }
+    if in_modifier_group(cat, full_hash("c:storage_blocks/lapis"), item) { return LAPIS_PER_BLOCK.to_u16() }
+    0u16
+}
+
+priv fn lapis_recipe(cat: TcCatalog, item: u64, needed: u16, limit: u8) -> IncModRecipe {
+    let units = lapis_units(cat, item)
+    IncModRecipe {
+        mod_idx: cat.m_luck, slot_kind: SLOT_UPGRADE, slot_cost: 1u8,
+        min_lvl: 1u8, max_lvl: limit, target: cat.luck_target,
+        ing_hash: item, tag: if units == 1u16 { full_hash("c:gems/lapis") } else { full_hash("c:storage_blocks/lapis") },
+        amt_per: units, needed_per_lvl: needed, leftover: 0u64, allow_crystal: true,
+    }
+}
+
+/// The station and Echo use the actual equipment design. Several
+/// upgrades share an ingredient, including both uses of redstone.
+pub fn payment_recipe(cat: TcCatalog, rules: Progression, ti: u16, item: u64) -> Option<IncModRecipe> {
+    if ti.to_u64() >= cat.tools.len() { return .None }
+    let groups = cat.tools[ti.to_u64()].groups
+    if rules.lapis_per_rank > 0u16 && design_matches(cat.luck_target, groups) && lapis_units(cat, item) > 0u16 {
+        let limit = lapis_limit(cat, rules)
+        if limit == 0u8 { return .None }
+        return .Some(lapis_recipe(cat, item, lapis_price(rules, 0u8), limit))
+    }
+    let .Some(candidates) = cat.payments_by_item.get_view(item) else { return .None }
+    for index in candidates.view_of() {
+        let r = cat.inc_mod_recipes[index.to_u64()]
+        if r.max_lvl != 0u8 && design_matches(r.target, groups) { return .Some(r) }
+    }
+    .None
+}
+
+/// The station and Echo both describe a balance in its smallest payable unit.
+/// Prices and block values come from the recipe, independent of these labels.
+@budget(max_heap_allocs: 0)
+priv fn rank_unit(id: str, count: u16) -> str {
+    if id == "luck" || id == "killager" { return "loose lapis" }
+    if id == "haste" || id == "speedy" { return "redstone dust" }
+    if id == "sharpness" { return "nether quartz" }
+    if id == "lightspeed" { return "glowstone dust" }
+    if id == "blasting" { return "gunpowder" }
+    if id == "thorns" { return "cactus" }
+    if id == "smite" { return if count == 1u16 { "glistering melon slice" } else { "glistering melon slices" } }
+    if id == "bane_of_sssss" { return if count == 1u16 { "fermented spider eye" } else { "fermented spider eyes" } }
+    if id == "hydraulic" { return if count == 1u16 { "prismarine shard" } else { "prismarine shards" } }
+    if id == "leaping" { return if count == 1u16 { "sky slime crystal" } else { "sky slime crystals" } }
+    if id == "feather_fall" { return if count == 1u16 { "feather" } else { "feathers" } }
+    if id == "shulkerweight" { return "popped chorus fruit" }
+    if id == "strength" { return if count == 1u16 { "ichor slime crystal" } else { "ichor slime crystals" } }
+    if id == "revitalizing" { return if count == 1u16 { "jeweled apple" } else { "jeweled apples" } }
+    if id == "swiftstrike" { return if count == 1u16 { "amethyst shard" } else { "amethyst shards" } }
+    if count == 1u16 { "unit" } else { "units" }
+}
+
+priv fn payment_balance(cat: TcCatalog, mi: u16, count: u16) -> str {
+    let m = mi.to_u64()
+    let unit = rank_unit(cat.modifiers[m].id, count)
+    if cat.bindings.payments.get_view(mi) is .Some(plan) && plan.replace {
+        unit = if count == 1u16 { "unit" } else { "units" }
+    }
+    "${cat.modifiers[m].name} needs ${count} ${unit}"
+}
+
+/// Count successful actions even when reinforcement prevents durability loss.
+/// Armor credits a confirmed hit before wear can break the piece.
+@budget(max_heap_allocs: 0)
+pub fn Progression.armor_points(rules: Progression, damage: f32) -> u32 {
+    if !std.f32.is_finite(damage) || damage <= 0.0f32 { return 0u32 }
+    if rules.armor_xp_percent == 0u16 { return 1u32 }
+    let xp = damage.to_f64() * rules.armor_xp_percent.to_f64() / 100.0
+    std.num.clamp(xp, 1.0, rules.armor_xp_cap.to_f64()).to_u32()
+}
+
+/// Use the unrounded first price for every exponential goal. Squaring the
+/// factor takes at most ten steps for the configured 1,000 level ceiling.
+@budget(max_heap_allocs: 0)
+pub fn Progression.level_cost(p: Progression, level: u16) -> u32 {
+    if !std.f64.is_finite(p.base_xp) || p.base_xp <= 0.0 { return 0u32 }
+    if p.growth_percent < 100u16 || p.growth_percent > 999u16 {
+        return std.num.clamp(p.base_xp * (level.to_f64() + 1.0) + 0.5, 1.0, 2147483647.0).to_u32()
+    }
+    let factor = p.growth_percent.to_f64() / 100.0
+    let goal = p.base_xp
+    let n = level
+    while n > 0u16 {
+        if (n & 1u16) != 0u16 { goal *= factor }
+        n /= 2u16
+        if goal >= 2147483647.0 || (n > 0u16 && factor >= 2147483647.0) { return 2147483647u32 }
+        factor *= factor
+    }
+    std.num.max(1.0, goal + 0.5).to_u32()
+}
+
+/// Store earned capacity so changing a pack's schedule never revokes a reward.
+@budget(max_heap_allocs: 0)
+pub fn earn_use(mut td: ToolData, rules: Progression, points: u32) -> bool {
+    if td.broken { return false }
+    credit_use(mut td, rules, points)
+}
+
+// A confirmed use may have spent the last point of durability in its
+// reservation. Eligibility was checked while the tool was still intact.
+@budget(max_heap_allocs: 0)
+priv fn credit_use(mut td: ToolData, rules: Progression, points: u32) -> bool {
+    if points == 0u32 || !std.f64.is_finite(rules.base_xp) || rules.base_xp <= 0.0 || td.level >= rules.max_level
+        || td.unreadable || tool_has_missing_ids(td) { return false }
+    let remaining = td.xp.to_u64() + points.to_u64()
+    while td.level < rules.max_level {
+        let cost = rules.level_cost(td.level).to_u64()
+        if remaining < cost { break }
+        remaining -= cost
+        td.level += 1u16
+        if td.bonus_upg < 32000i16 {
+            let award = rules.slots_at(td.level)
+            td.bonus_upg = std.num.min(32000i16, td.bonus_upg + award)
+        }
+    }
+    td.xp = if td.level >= rules.max_level { 0u32 } else { std.num.min(remaining, 4294967295u64).to_u32() }
+    true
+}
+
+/// A disabled or partially funded modifier still occupies its place on the tool.
+pub fn modifier_conflict(cat: TcCatalog, ti: u16, td: ToolData, candidate: u16) -> bool {
+    if candidate.to_u64() < cat.modifiers.len() && ti.to_u64() < cat.tools.len() {
+        let id = cat.modifiers[candidate.to_u64()].id
+        if id == "bulk_quiver" || id == "trick_quiver" || id == "barebow" {
+            return !bow_family(cat.tools[ti.to_u64()].behavior)
+        }
+    }
+    let other = if candidate == cat.m_luck { cat.m_silky } else if candidate == cat.m_silky { cat.m_luck } else { IDX_NONE_U16 }
+    if other == IDX_NONE_U16 { return false }
+    if tool_mod_level(cat, ti, td, other) != 0u8 { return true }
+    let i = 0u64
+    while i < td.mod_count.to_u64() {
+        if td.mods[i].mod_idx == other { return true }
+        i += 1u64
+    }
+    false
+}
+
+/// A reserved rank keeps its quoted price if a pack later changes or
+/// disables the schedule. Standard recipes and crystals cannot overwrite it.
+@budget(max_heap_allocs: 0)
+priv fn pending_payment(td: ToolData, mod_idx: u16) -> Option<u64> {
+    let i = applied_row(td, mod_idx)?
+    if td.mods[i].progress == 0u16 { return .None }
+    .Some(i)
+}
+
+/// A disabled modifier keeps its station credit but contributes no effect.
+@budget(max_heap_allocs: 0)
+priv fn active_deposit(td: ToolData, mi: u16) -> Option<ModEntry> {
+    let .Some(i) = pending_payment(td, mi) else { return .None }
+    if (td.disabled_mask & (1u32 << i.to_u32())) != 0u32 || td.mods[i].needed <= td.mods[i].progress { return .None }
+    .Some(td.mods[i])
+}
+
+// Use the saved price even after a pack changes the cost.
+@budget(max_heap_allocs: 0)
+priv fn paid_level(entry: ModEntry) -> f32 {
+    let level = entry.level.to_f32()
+    if entry.progress == 0u16 || entry.progress >= entry.needed { return level }
+    level + entry.progress.to_f32() / entry.needed.to_f32()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn funded_rank(cat: TcCatalog, ti: u16, td: ToolData, mi: u16) -> f32 {
+    if mi == IDX_NONE_U16 { return 0.0f32 }
+    let rank = tool_mod_level(cat, ti, td, mi).to_f32()
+    if active_deposit(td, mi) is .Some(entry) {
+        return rank + entry.progress.to_f32() / entry.needed.to_f32()
+    }
+    rank
+}
+
+@budget(max_heap_allocs: 0)
+priv fn funded_milli(cat: TcCatalog, ti: u16, td: ToolData, mi: u16) -> u32 {
+    if mi == IDX_NONE_U16 { return 0u32 }
+    funded_rank_milli(td, mi, tool_mod_level(cat, ti, td, mi))
+}
+
+@budget(max_heap_allocs: 0)
+priv fn funded_rank_milli(td: ToolData, mi: u16, rank: u8) -> u32 {
+    let value = rank.to_u32() * 1000u32
+    if active_deposit(td, mi) is .Some(m) {
+        value += m.progress.to_u32() * 1000u32 / m.needed.to_u32()
+    }
+    value
+}
+
+// A disabled upgrade is still installed. Equipment and part traits
+// count only for recipes that explicitly include them in the price.
+@budget(max_heap_allocs: 0)
+priv fn recipe_rank(cat: TcCatalog, ti: u16, td: ToolData, recipe: ModifierRecipe) -> u8 {
+    if recipe.check_traits { return combined_rank(cat, ti, td, recipe.mod_idx, true) }
+    tool_applied_level(td, recipe.mod_idx)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn station_rank_price(cat: TcCatalog, level: u8, recipe: ModifierRecipe) -> ModifierRecipe {
+    let r = recipe
+    if level > 0u8 && resistance_modifier(cat, r.mod_idx) {
+        r.slot_kind = SLOT_NONE
+        r.slot_cost = 0u8
+    }
+    let higher = level > 0u8 && (r.mod_idx == cat.m_reflecting || r.mod_idx == cat.m_returning)
+    let price = quoted_slot(cat, r.mod_idx, level, if higher { SLOT_UPGRADE } else { r.slot_kind }, r.slot_cost)
+    r.slot_kind = price.kind
+    r.slot_cost = price.cost
+    r
+}
+
+// Ingredient quotes and crystals share the catalog's equipment filter.
+// Only requirements that depend on the installed tool remain dynamic.
+@budget(max_heap_allocs: 0)
+priv fn modifier_recipe_fits(cat: TcCatalog, ti: u16, td: ToolData, recipe: ModifierRecipe) -> bool {
+    let tool = cat.tools[ti.to_u64()]
+    if recipe.max_lvl < recipe.min_lvl || !design_matches(recipe.target, tool.groups) { return false }
+    let id = cat.modifiers[recipe.mod_idx.to_u64()].id
+    // These actions need a free use control even when equipment tags overlap.
+    if id == "throwing" { return throwing_family(tool.behavior) }
+    if id == "dual_wielding" { return dual_weapon(tool.behavior) }
+    if id == "embossed" { return modifier_group_available(cat, tc_hash("boss_trophies")) }
+    if recipe.mod_idx == cat.m_armor_embossment { return has_armory_slots(cat, ti.to_u64()) }
+    if recipe.mod_idx == cat.m_slimeball || recipe.mod_idx == cat.m_sliver {
+        let installed = tool_mod_level(cat, ti, td, cat.m_slimeball) > 0u8
+        return if recipe.mod_idx == cat.m_sliver { installed } else { !installed }
+    }
+    if id == "drill_attack" {
+        if tool.behavior == "fishing_rod" {
+            return tool_mod_level(cat, ti, td, find_mod_or_none(cat.mod_by_hash, "grapple")) > 0u8
+        }
+        return tool_mod_level(cat, ti, td, cat.m_flinging) > 0u8 || tool_mod_level(cat, ti, td, cat.m_springing) > 0u8
+    }
+    true
+}
+
+// Pay the existing debt before offering a new recipe. A pack can
+// replace the eligible equipment or the price without stranding a tool
+// or letting an old deposit purchase a second rank.
+priv fn reserved_payment(cat: TcCatalog, item: u64, td: ToolData) -> Option<IncModRecipe> {
+    if td.mod_count == 0u8 { return .None }
+    if lapis_units(cat, item) > 0u16 && pending_payment(td, cat.m_luck) is .Some(i) {
+        let m = td.mods[i]
+        if m.needed <= m.progress || m.level == 255u8 { return .None }
+        return .Some(lapis_recipe(cat, item, m.needed, m.level + 1u8))
+    }
+    let .Some(candidates) = cat.payments_by_item.get_view(item) else { return .None }
+    for index in candidates.view_of() {
+        let r = cat.inc_mod_recipes[index.to_u64()]
+        let .Some(i) = pending_payment(td, r.mod_idx) else { continue }
+        let m = td.mods[i]
+        if m.needed <= m.progress || m.level == 255u8 { return .None }
+        r.max_lvl = m.level + 1u8
+        r.needed_per_lvl = m.needed
+        return .Some(r)
+    }
+    .None
+}
+
+priv fn station_payment(cat: TcCatalog, rules: Progression, ti: u16, item: u64, td: ToolData) -> Option<IncModRecipe> {
+    if reserved_payment(cat, item, td) is .Some(existing) { return .Some(existing) }
+    let .Some(recipe) = payment_recipe(cat, rules, ti, item) else { return .None }
+    .Some(installment_price(cat, rules, ti, td, recipe))
+}
+
+@budget(max_heap_allocs: 0)
+priv fn installment_price(cat: TcCatalog, rules: Progression, ti: u16, td: ToolData, recipe: IncModRecipe) -> IncModRecipe {
+    let r = armor_rank_price(cat, ti, td, recipe)
+    let mi = r.mod_idx
+    if mi == cat.m_luck && shares_luck_slot(cat, rules, td) {
+        r.slot_kind = SLOT_NONE
+        r.slot_cost = 0u8
+    }
+    if !cat.bindings.slot_prices.is_empty() {
+        let price = quoted_slot(cat, mi, tool_applied_level(td, mi), r.slot_kind, r.slot_cost)
+        r.slot_kind = price.kind
+        r.slot_cost = price.cost
+    }
+    r
+}
+
+/// A station deposit and an earned lapis unit settle the same quoted rank.
+priv fn credit_payment(mut me: ModEntry, amount: u16, luck: bool) -> bool {
+    if amount == 0u16 || me.level == 255u8 || me.needed <= me.progress || amount > me.needed - me.progress { return false }
+    me.progress += amount
+    if me.progress == me.needed {
+        me.level += 1u8
+        me.progress = 0u16
+        if luck { me.flags = me.flags & 63u8 }
+    }
+    true
+}
+
+@budget(max_heap_allocs: 0)
+priv fn tracks_rank_slots(cat: TcCatalog, mi: u16) -> bool {
+    variable_armor_cost(cat, mi) || is_tool_belt(cat, mi) || mi == cat.m_soulbound || mi == cat.m_returning
+}
+
+@budget(max_heap_allocs: 0)
+priv fn rank_slot_kind(cat: TcCatalog, mi: u16, rank: u8) -> u8 {
+    if is_tool_belt(cat, mi) { return if rank == 1u8 { SLOT_ABILITY } else { SLOT_NONE } }
+    if (mi == cat.m_leaping && rank == 2u8) || ((mi == cat.m_reflecting || mi == cat.m_returning) && rank == 1u8) { SLOT_ABILITY } else { SLOT_UPGRADE }
+}
+
+// The receipt travels with its modifier. Bits 1 to 4 mark the applied ranks
+// that spent a slot. Legacy ranks without a debit cannot refund another slot.
+// A tool can have Returning I before its first applied rank. Bit 5
+// records the upgrade cost even if that part is later replaced.
+priv const FIRST_RANK_UPGRADE: u8 = 32u8
+
+priv fn record_rank_slot(cat: TcCatalog, mut td: ToolData, mi: u16, kind: u8, cost: u8) {
+    let .Some(i) = applied_row(td, mi) else { return }
+    let m = td.mods[i]
+    let rank = m.level + if m.progress == 0u16 { 0u8 } else { 1u8 }
+    if !cat.bindings.slot_prices.contains(mi) {
+        if tracks_rank_slots(cat, mi) && rank > 0u8 && rank <= 4u8 {
+            let bit = 1u8 << rank
+            m.flags = if cost > 0u8 { m.flags | bit } else { m.flags & ~bit }
+            if rank == 1u8 && mi == cat.m_returning && kind == SLOT_UPGRADE { m.flags |= FIRST_RANK_UPGRADE }
+            td.mods[i].flags = m.flags
+        }
+        // The compact form is enough only when removal recovers this
+        // exact debit. A deposit already owns the rank it started.
+        m.level = rank
+        m.progress = 0u16
+        if rank_receipt(cat, m) is .Some(price) {
+            if price.slot_kind == kind && price.slot_cost == cost { return }
+        } else if cost == 0u8 { return }
+    }
+    td.receipts.push(SlotReceipt { row: i.to_u8(), rank, price: SlotPrice { kind, cost } })
+}
+
+pub fn rank_receipt(cat: TcCatalog, me: ModEntry) -> Option<SalvageRecipe> {
+    if me.level > 1u8 && resistance_modifier(cat, me.mod_idx) {
+        return .Some(SalvageRecipe { mod_idx: me.mod_idx, slot_kind: SLOT_NONE, slot_cost: 0u8 })
+    }
+    if me.mod_idx == cat.m_rebalanced || me.mod_idx == cat.m_embellishment || finish_modifier(cat, me.mod_idx) { return .Some(SalvageRecipe { mod_idx: me.mod_idx, slot_kind: SLOT_NONE, slot_cost: 0u8 }) }
+    if tracks_rank_slots(cat, me.mod_idx) {
+        if me.level == 0u8 || me.progress != 0u16 { return .None }
+        let paid = me.level <= 4u8 && (me.flags & (1u8 << me.level)) != 0u8
+        let kind = if paid { rank_slot_kind(cat, me.mod_idx, me.level) } else { SLOT_NONE }
+        if paid && me.mod_idx == cat.m_returning && me.level == 1u8 && (me.flags & FIRST_RANK_UPGRADE) != 0u8 {
+            kind = SLOT_UPGRADE
+        }
+        return .Some(SalvageRecipe { mod_idx: me.mod_idx, slot_kind: kind, slot_cost: if kind != SLOT_NONE { 1u8 } else { 0u8 } })
+    }
+    if me.mod_idx != cat.m_luck { return cat.find_salvage(me.mod_idx) }
+    if me.level == 0u8 || me.progress > 0u16 { return .None }
+    let cost = luck_receipt(me.flags, me.level)
+    if cost == LUCK_UPGRADE || cost == LUCK_EARNED_UPGRADE {
+        return .Some(SalvageRecipe { mod_idx: me.mod_idx, slot_kind: SLOT_UPGRADE, slot_cost: 1u8 })
+    }
+    if me.level == 1u8 { return .Some(SalvageRecipe { mod_idx: me.mod_idx, slot_kind: SLOT_ABILITY, slot_cost: 1u8 }) }
+    .Some(SalvageRecipe { mod_idx: me.mod_idx, slot_kind: SLOT_NONE, slot_cost: 0u8 })
+}
+
+priv fn record_luck_rank(mut td: ToolData, mi: u16, upgrade: bool) {
+    let .Some(i) = applied_row(td, mi) else { return }
+    td.mods[i].flags = luck_flags(td.mods[i].flags, td.mods[i].level, if upgrade { LUCK_UPGRADE } else { LUCK_BASIC })
+}
+
+priv fn upgrade_error(cat: TcCatalog, ti: u16, td: ToolData, mi: u16) -> Option<str> {
+    if ti.to_u64() >= cat.tools.len() || mi.to_u64() >= cat.modifiers.len() { return .Some("Unknown upgrade") }
+    if mi == cat.m_moss && cat.tools[ti.to_u64()].repairs.mending
+        && (tool_applied_level(td, mi) >= 3u8 || tool_mod_level(cat, ti, td, mi) >= 3u8) {
+        return .Some("Mending Moss has three ranks")
+    }
+    if mi == cat.m_unbreakable {
+        if tool_mod_level(cat, ti, td, mi) > 0u8 { return .Some("Equipment is already Unbreakable") }
+        if cat.tools[ti.to_u64()].unbreakable_requirements && !unbreakable_supported(cat, ti, td, false) {
+            return .Some("Unbreakable requires Netherite and Reinforced V")
+        }
+    }
+    armor_upgrade_error(cat, ti, td, mi)
+}
+
+/// A crystal substitutes for ingredients only. It cannot finish a deposit for free.
+pub fn crystal_cost(cat: TcCatalog, rules: Progression, ti: u16, td: ToolData, mi: u16) -> Option<SalvageRecipe> {
+    if mi == cat.m_rebalanced || mi == cat.m_embellishment || mi == cat.m_armor_embossment
+        || finish_modifier(cat, mi) || upgrade_error(cat, ti, td, mi).is_some() { return .None }
+    let level = 0u8
+    let i = 0u64
+    while i < td.mod_count.to_u64() {
+        if td.mods[i].mod_idx == mi {
+            if td.mods[i].progress > 0u16 { return .None }
+            level = td.mods[i].level
+        }
+        i += 1u64
+    }
+    let groups = cat.tools[ti.to_u64()].groups
+    if mi == cat.m_luck && rules.lapis_per_rank > 0u16 {
+        if level >= lapis_limit(cat, rules) || !design_matches(cat.luck_target, groups)
+            || !(cat.modifiers[mi.to_u64()].terms.crystal ?? true) { return .None }
+        let shared = shares_luck_slot(cat, rules, td)
+        let price = quoted_slot(cat, mi, level, if shared { SLOT_NONE } else { SLOT_UPGRADE }, if shared { 0u8 } else { 1u8 })
+        return .Some(SalvageRecipe { mod_idx: mi, slot_kind: price.kind, slot_cost: price.cost })
+    }
+    i = 0u64
+    while i < cat.mod_recipes.len() {
+        let recipe = cat.mod_recipes[i]
+        i += 1u64
+        if recipe.mod_idx != mi || !recipe.allow_crystal || !modifier_recipe_fits(cat, ti, td, recipe) { continue }
+        if mi == cat.m_crystalshot && level > 0u8 {
+            let previous = crystal_variant(cat, td)
+            if previous == 0u8 || previous > CRYSTAL_COLORS { return .None }
+            return .Some(SalvageRecipe { mod_idx: mi, slot_kind: SLOT_NONE, slot_cost: 0u8 })
+        }
+        let rank = recipe_rank(cat, ti, td, recipe)
+        if rank < recipe.max_lvl && rank.to_u16() + 1u16 >= recipe.min_lvl.to_u16() {
+            let r = station_rank_price(cat, rank, recipe)
+            return .Some(SalvageRecipe { mod_idx: mi, slot_kind: r.slot_kind, slot_cost: r.slot_cost })
+        }
+    }
+    i = 0u64
+    while i < cat.inc_mod_recipes.len() {
+        let r = cat.inc_mod_recipes[i]
+        i += 1u64
+        if r.mod_idx != mi || !r.allow_crystal || !design_matches(r.target, groups) { continue }
+        r = installment_price(cat, rules, ti, td, r)
+        if level < r.max_lvl && level.to_u16() + 1u16 >= r.min_lvl.to_u16() {
+            return .Some(SalvageRecipe { mod_idx: mi, slot_kind: r.slot_kind, slot_cost: r.slot_cost })
+        }
+    }
+    .None
+}
+
+/// A pack can repeat a level to grant several slots on that milestone. A bad
+/// schedule falls back as a unit, never to an accidentally accepted prefix.
+@derive(Copy, Eq)
+pub struct SlotMilestones {
+    levels: [u16; 32]
+    count: u8
+}
+
+pub fn SlotMilestones.empty() -> SlotMilestones {
+    SlotMilestones { levels: [0u16; 32], count: 0u8 }
+}
+
+pub fn SlotMilestones.parse(text: str) -> SlotMilestones {
+    let schedule = SlotMilestones.empty()
+    if text.is_empty() || text.len() > 256u64 { return schedule }
+    let fields = text.split(",")
+    if fields.len() > 32u64 { return schedule }
+    let i = 0u64
+    while i < fields.len() {
+        let level = parse_u32_or(fields[i].trim(), 0u32)
+        if level == 0u32 || level > 1000u32 { return SlotMilestones.empty() }
+        if i > 0u64 && level < schedule.levels[i - 1u64].to_u32() { return SlotMilestones.empty() }
+        schedule.levels[i] = level.to_u16()
+        i += 1u64
+    }
+    schedule.count = fields.len().to_u8()
+    schedule
+}
+
+/// Called on a level boundary only. The hot use path does not scan the list.
+@budget(max_heap_allocs: 0)
+pub fn Progression.slots_at(rules: Progression, level: u16) -> i16 {
+    if level == 0u16 || level > rules.max_level { return 0i16 }
+    if rules.milestones.count == 0u8 {
+        return if rules.slot_interval > 0u16 && level % rules.slot_interval == 0u16 { 1i16 } else { 0i16 }
+    }
+    let i = 0u64
+    let count = 0i16
+    while i < rules.milestones.count.to_u64() {
+        let at = rules.milestones.levels[i]
+        if at > level { break }
+        if at == level { count += 1i16 }
+        i += 1u64
+    }
+    count
+}

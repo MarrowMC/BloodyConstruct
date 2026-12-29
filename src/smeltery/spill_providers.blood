@@ -1,0 +1,158 @@
+namespace bloodyconstruct
+
+// Called only for a fluid present in the host registry. A single descriptor
+// supplies the same tank, display and bucket identity to every recipe.
+priv fn index_host_fluid(mut cat: TcCatalog, name: str, units: u8, fallback: u32) -> Option<u64> needs { marrow.Data } {
+    let h = full_hash(name)
+    let info = marrow.Data.fluid_info(h)?
+    if info.viscosity > 2147483647u32 || info.temp_mk < 1000u32 { return .None }
+    let rgb = marrow.Data.fluid_tint(h) ?? fallback
+    let fi = add_provider_fluid(mut cat, name, name, rgb, (info.temp_mk / 1000u32).to_i32(), units)
+    cat.fluids[fi].density = info.density
+    cat.fluids[fi].bucket_hash = info.bucket_item_hash
+    cat.fluids[fi].viscosity = info.viscosity.to_i32()
+    cat.fluids[fi].light = info.luminosity
+    cat.fluids[fi].flags = 12u32 | (if info.is_gas { 2u32 } else { 0u32 })
+    .Some(fi)
+}
+
+@derive(Copy, Eq)
+priv enum FluidFamily {
+    Reagent { row: u64 }
+    Casting { index: u64 }
+    Conflict
+}
+
+priv fn claim_fluid_tag(mut providers: Map<u64, FluidFamily>, tag: str, family: FluidFamily)
+    -> Option<str> needs { marrow.Data } {
+    let members = [0u64; 512]
+    let n = marrow.Data.tag_entries(marrow.TAG_KIND_FLUID, full_hash(tag), mut members)
+    if n < 0i64 || n > members.len().to_i64() { return .Some("invalid or oversized fluid tag ${tag}") }
+    for hash in members[0u64..n.to_u64()] {
+        let prior = providers.lookup(hash) ?? family
+        providers.insert(hash, if prior == family { family } else { FluidFamily.Conflict })
+    }
+    .None
+}
+
+priv fn claim_fluid_family(mut providers: Map<u64, FluidFamily>, path: str, family: FluidFamily)
+    -> Option<str> needs { marrow.Data } {
+    for ns in ["c", "forge"] {
+        if claim_fluid_tag(mut providers, "${ns}:${path}", family) is .Some(err) { return .Some(err) }
+    }
+    .None
+}
+
+// Read only the families named by casting and alloy recipes. The common
+// slime group denotes Earth Slime. The broader bconstruct:slime tag also
+// contains other slimes and cannot stand in for it.
+priv fn claim_casting_families(cat: TcCatalog, mut providers: Map<u64, FluidFamily>) -> Option<str> needs { marrow.Data } {
+    let index = 0u64
+    while index < cat.fluids.len() {
+        let fi = index
+        index += 1u64
+        let fluid = cat.fluids[fi]
+        let path = fluid.path.clone()
+        if fluid.hash != tc_hash(path) || path == "milk" || path == "powdered_snow" || path.starts_with("potion") { continue }
+        if path.starts_with("molten_") && cat.material_index(path[7u64..path.len()]) is .Some(mi)
+            && cat.bindings.disabled.contains(mi) { continue }
+        let family = FluidFamily.Casting { index: fi }
+        if claim_fluid_tag(mut providers, fluid.id, family) is .Some(err) { return .Some(err) }
+        let common = match path {
+            "earth_slime" => "slime",
+            "molten_ender" => "ender",
+            "honey" | "magma" | "beetroot_soup" | "mushroom_stew" | "rabbit_stew" => path.clone(),
+            _ => if fluid.unit_kind == UNIT_METAL { path.clone() } else { continue },
+        }
+        if claim_fluid_family(mut providers, common, family) is .Some(err) { return .Some(err) }
+    }
+    .None
+}
+
+// The source liquid keeps its own tank, bucket and payment identity.
+// Only casting and named alloy ingredients follow the tag.
+priv fn bind_casting_family(mut cat: TcCatalog, name: str, h: u64, index: u64) needs { marrow.Data } {
+    let primary = cat.fluids[index].hash
+    if h == primary { return }
+    if cat.fluid_by_hash.contains(h) {
+        let family = cat.fluids[index].path.clone()
+        cat.bindings.warnings.push("Keeping the registered identity of ${name} instead of the ${family} tag")
+        return
+    }
+    let color = cat.fluids[index].avg_rgb
+    let unit = cat.fluids[index].unit_kind
+    if index_host_fluid(mut cat, name, unit, color) is .Some(fi) {
+        cat.cast_fluids.insert(h, primary)
+        if primary == tc_hash("molten_ender") { cat.fluids[fi].reaction = .Interact }
+    }
+}
+
+// Resolve all claims before admitting a provider. Conflicting families
+// must be rejected independently of tag iteration order.
+priv fn bind_fluid_providers(mut cat: TcCatalog, mut claims: MeltClaims) -> Option<str> needs { marrow.Data } {
+    let definitions = [
+        ("molten_dawnstone", FluidReaction.Inert, UNIT_METAL),
+        ("redstone", FluidReaction.Blast { recipe: .Redstone }, UNIT_GEM),
+        ("ethanol", FluidReaction.Burn { damage: 2u8, seconds: 6u8, glow: false }, UNIT_BUCKET),
+        ("acetaldehyde", FluidReaction.Burn { damage: 3u8, seconds: 6u8, glow: false }, UNIT_BUCKET),
+        ("glowstone", FluidReaction.UnboundTag { recipe: .Glowstone }, UNIT_GEM),
+        ("herbicide", FluidReaction.Herbicide, UNIT_BUCKET),
+        ("plantoil", FluidReaction.UnboundTag { recipe: .PlantOil }, UNIT_BUCKET),
+        ("concrete", FluidReaction.UnboundTag { recipe: .Concrete }, UNIT_BUCKET),
+        ("creosote", FluidReaction.UnboundTag { recipe: .Creosote }, UNIT_BUCKET),
+        ("biodiesel", FluidReaction.UnboundTag { recipe: .Biodiesel }, UNIT_BUCKET),
+        ("phenolic_resin", FluidReaction.UnboundTag { recipe: .PhenolicResin }, UNIT_BUCKET),
+        ("redstone_acid", FluidReaction.UnboundTag { recipe: .RedstoneAcid }, UNIT_BUCKET),
+    ]
+    let providers = Map.new<u64, FluidFamily>()
+    let index = 0u64
+    while index < definitions.len() {
+        if claim_fluid_family(mut providers, definitions[index].0, .Reagent { row: index }) is .Some(err) { return .Some(err) }
+        index += 1u64
+    }
+    if claim_casting_families(cat, mut providers) is .Some(err) { return .Some(err) }
+    if !providers.is_empty() {
+        let ids = match registry_names("minecraft:fluid") { .Ok(rows) => rows, .Err(err) => return .Some(err) }
+        let i = 0u64
+        while i < ids.len() {
+            let name = ids[i]
+            i += 1u64
+            let h = full_hash(name)
+            let .Some(group) = providers.lookup(h) else { continue }
+            if !content.is_strict_resource_id(name) { continue }
+            if group is .Casting { index } {
+                bind_casting_family(mut cat, name, h, index)
+                continue
+            }
+            let .Reagent { row } = group else {
+                cat.bindings.warnings.push("Ignoring conflicting fluid family tags for ${name}")
+                continue
+            }
+            if cat.fluid_by_hash.contains(h) { continue }
+            let fallback = if definitions[row].0 == "redstone" { 0xB00000u32 } else { 0xFFFFFFu32 }
+            let .Some(fi) = index_host_fluid(mut cat, name, definitions[row].2, fallback) else { continue }
+            cat.fluids[fi].reaction = definitions[row].1
+            let family = definitions[row].0
+            if family == "molten_dawnstone" || family == "creosote" {
+                let primary = if family == "creosote" { claims.creosote } else { claims.dawnstone }
+                if primary != 0u64 { cat.cast_fluids.insert(h, primary) }
+                else if family == "creosote" { claims.creosote = h }
+                else { claims.dawnstone = h }
+            } else { alloy_reagent(mut cat, family, h) }
+        }
+    }
+    // Suppress only the response. Saved layers, casts and containers
+    // keep the same identity, including the active milk provider.
+    let members = [0u64; 512]
+    for path in ["spilling/exclude", "spilling/exclude_blasts"] {
+        let n = marrow.Data.tag_entries(marrow.TAG_KIND_FLUID, tc_hash(path), mut members)
+        if n < 0i64 || n > members.len().to_i64() { return .Some("invalid or oversized fluid tag bconstruct:${path}") }
+        for hash in members[0u64..n.to_u64()] {
+            let .Some(fi) = cat.fluid_by_hash.lookup(hash) else { continue }
+            if path == "spilling/exclude" || (cat.fluids[fi.to_u64()].reaction is .Blast { .. }) {
+                cat.fluids[fi.to_u64()].reaction = .Inert
+            }
+        }
+    }
+    .None
+}

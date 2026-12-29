@@ -1,0 +1,91 @@
+namespace bloodyconstruct
+
+// Marrow can call CraftEval synchronously from match_crafting_3x3. The
+// workshop already owns the live state. Lend its catalog and the configured kit value.
+priv struct CraftScope {
+    priv active: bool
+    priv kit_units: i32
+    priv cat: TcCatalog
+}
+
+priv fn lend_craft_catalog(mut cat: TcCatalog, kit_units: i32) -> Option<u64> needs { marrow.Core } {
+    let .Some(lease) = marrow.state_claim_server<std.Box<CraftScope>>(
+        || std.Box.new<CraftScope>(CraftScope { active: false, kit_units: 0i32, cat: empty_catalog() })
+    ) else { return .None }
+    defer marrow.state_release<std.Box<CraftScope>>(move lease)
+    let slot = std.Box.view_of_mut<CraftScope>(mut lease.value)
+    if slot[0u64].active || lease.handle == 0u64 { return .None }
+    std.mem.swap<TcCatalog>(mut slot[0u64].cat, mut cat)
+    slot[0u64].kit_units = kit_units
+    slot[0u64].active = true
+    .Some(lease.handle)
+}
+
+// The nested hook releases the same box before the synchronous call returns.
+// Restore through its original handle even if the host lookup has changed.
+priv fn restore_craft_catalog(mut cat: TcCatalog, handle: u64) {
+    let holder = std.hot.box_take<std.Box<CraftScope>>(handle)
+    let slot = std.Box.view_of_mut<CraftScope>(mut holder)
+    std.mem.swap<TcCatalog>(mut slot[0u64].cat, mut cat)
+    slot[0u64].active = false
+    std.hot.box_put<std.Box<CraftScope>>(handle, move holder)
+}
+
+priv fn match_server_grid(mut cat: TcCatalog, kit_units: i32, dim: i32, grid: [marrow.StackHandle; 9], mut rems: [marrow.StackHandle; 9])
+    -> Option<marrow.StackHandle> needs { marrow.Core, marrow.WorldRead } {
+    let .Some(handle) = lend_craft_catalog(mut cat, kit_units) else { return .None }
+    defer { restore_craft_catalog(mut cat, handle) }
+    .Some(marrow.match_crafting_3x3(dim, grid, mut rems))
+}
+
+// Preserve a native winner and its exact remainders. A refused lookup is
+// different from a completed search that found no matching recipe.
+priv fn match_workshop_grid(mut cat: TcCatalog, cfg: TcConfig, dim: i32, grid: [marrow.StackHandle; 9], mut rems: [marrow.StackHandle; 9])
+    -> marrow.StackHandle needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite } {
+    let .Some(native) = match_server_grid(mut cat, cfg.repair_kit_amount_x100, dim, grid, mut rems) else { return marrow.stack_handle_empty() }
+    if !marrow.stack_handle_is_empty(native) { return native }
+    match_chisel_grid(cat, cfg, grid, mut rems)
+}
+
+priv fn evaluate_station_recipe(ci: marrow.CraftInput) needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite } {
+    let .Ready { lease } = marrow.state_try_claim_server<std.Box<CraftScope>>() else { return }
+    defer marrow.state_release<std.Box<CraftScope>>(move lease)
+    let slot = std.Box.view_of<CraftScope>(lease.value)
+    if slot[0u64].active { evaluate_craft(slot[0u64].cat, slot[0u64].kit_units, ci) }
+}
+
+// A paid input may carry a finish, but never discard a tank or stored items.
+priv fn dry_crafting_input(cat: TcCatalog, sh: marrow.StackHandle) -> bool needs { marrow.WorldRead } {
+    if sh.amount < 1i64 || sh.aux_val >= META_INVALID.to_u64() { return false }
+    if sh.aux_val == 0u64 { return sh.amount <= cat.max_stack_of(sh.key.bits).to_i64() }
+    let meta = sh.aux_val.to_u32()
+    if sh.amount > projectile_limit(cat, sh.key.bits, meta).to_i64() || !empty_item_storage(meta) { return false }
+    let .Some(fluid) = checked_item_fluid(cat, meta) else { return false }
+    fluid.is_empty()
+}
+
+priv fn craft_loose_part(cat: TcCatalog, sh: marrow.StackHandle, pi: u16) -> Option<PartMaterial> needs { marrow.WorldRead } {
+    if sh.aux_val == 0u64 || !dry_crafting_input(cat, sh) { return .None }
+    let part = read_part_material(cat, pi, sh.aux_val.to_u32())
+    if !cat.accepts_part(part.material, pi) || cat.bindings.disabled.contains(part.material) { return .None }
+    .Some(part)
+}
+
+priv fn evaluate_craft(cat: TcCatalog, kit_units: i32, ci: marrow.CraftInput) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let rh = ci.recipe_hash
+    let kind = if rh == tc_hash("crafting_table_repair") { Care.Repair }
+        else if rh == tc_hash("crafting_overslime") { Care.Slime }
+        else if rh == tc_hash("armor_dyeing") { Care.Dye }
+        else if rh == tc_hash("tasty_crafting_table") { Care.Bacon }
+        else {
+            let compress = rh == tc_hash("fake_ingot_to_block")
+            if compress || rh == tc_hash("fake_block_to_ingots") { craft_material_storage(cat, ci, compress) }
+            else if rh == tc_hash("crafting_table_assembly") { craft_assembly(cat, ci) }
+            else if rh == tc_hash("stencil_part") { craft_stencil_part(cat, ci) }
+            else if rh == tc_hash("alternative_bolt_core") { craft_bolt_core(cat, ci) }
+            else if rh == tc_hash("stone_torch_from_handle") { craft_stone_torch(cat, ci) }
+            else if !craft_traveler(cat, ci) { craft_workshop_block(cat, ci) }
+            return
+        }
+    craft_equipment(cat, kit_units, ci, kind)
+}

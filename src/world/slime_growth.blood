@@ -1,0 +1,169 @@
+namespace bloodyconstruct
+
+priv fn slime_growth_allowed(pid: u32, p: BlockCoord) -> bool needs { marrow.WorldRead } {
+    mining_loaded(p) && (pid == 0u32 || marrow.WorldRead.player_may_interact(pid, p.dim, p.x, p.y, p.z))
+}
+
+priv fn reject_plant(ev: marrow.BlockHookEvent) needs { marrow.WorldWrite } {
+    if ev.kind == marrow.BEV_BONEMEAL_CHECK || ev.kind == marrow.BEV_PLACE_CHECK {
+        let _ = marrow.WorldWrite.block_event_reply(marrow.BEV_REPLY_CANCEL, 0u32, 0u32)
+    }
+}
+
+priv fn drop_unsupported_block(p: BlockCoord, state: u32) needs { marrow.WorldRead, marrow.WorldWrite } {
+    detach_with_loot(p, state, 0u32)
+}
+
+priv fn detach_with_loot(p: BlockCoord, state: u32, after: u32) needs { marrow.WorldRead, marrow.WorldWrite } {
+    // Use the original state and native loot rules, including pack edits.
+    let edit = FieldEdit { pos: p, before: state, after }
+    if set_field(edit, false) && !marrow.WorldWrite.drop_block_loot(
+        p.dim, p.x, p.y, p.z, state, 0u32, marrow.TOOL_SLOT_NONE, 0u64, 0u32, 0u32
+    ) { let _ = set_field(edit, true) }
+}
+
+priv fn growth_event_actor(ev: marrow.BlockHookEvent, p: BlockCoord) -> Option<u32> needs { marrow.WorldRead, marrow.WorldWrite } {
+    let pid = if ev.entity_id == 0u64 { 0u32 } else { marrow.entity_player_id(ai.EntityId { bits: ev.entity_id }) ?? 0u32 }
+    if (ev.entity_id != 0u64 && pid == 0u32) || !slime_growth_allowed(pid, p)
+        || (ev.kind != marrow.BEV_PLACE_CHECK && (ev.state == 0u32 || ev.state == marrow.BLOCK_UNLOADED
+            || marrow.WorldRead.get_block(p.dim, p.x, p.y, p.z) != ev.state)) {
+        reject_plant(ev)
+        return .None
+    }
+    .Some(pid)
+}
+
+priv fn grow_slime_block(pid: u32, p: BlockCoord, before: u32, after: u32) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    if after == before || after == 0u32 || after == marrow.BLOCK_UNLOADED || !slime_growth_allowed(pid, p) { return false }
+    let required = marrow.BLOCK_CHECK_LOADED | marrow.BLOCK_CHECK_IN_BOUNDS | marrow.BLOCK_CHECK_CAN_SURVIVE
+    if (marrow.WorldRead.block_can_survive(p.dim, p.x, p.y, p.z, after) & required) != required { return false }
+    set_field(FieldEdit { pos: p, before, after }, false)
+}
+
+priv fn slime_cover_light(above: u32, nylium: bool, spreading: bool) -> Option<bool> needs { marrow.WorldRead } {
+    if above == 0u32 { return .Some(true) }
+    if above == marrow.BLOCK_UNLOADED { return .None }
+    let facts = [marrow.block_facts_empty()]
+    if marrow.WorldRead.block_facts([above], mut facts) != 1u32 { return .None }
+    let flags = facts[0u64].flags
+    if (flags & marrow.BLOCK_KNOWN) == 0u32 { return .None }
+    if !nylium && (flags & marrow.BLOCK_FLUID_SOURCE) != 0u32 { return .Some(false) }
+    if spreading && (flags & marrow.BLOCK_FLUID_WATER) != 0u32 { return .Some(false) }
+    let opaque = marrow.BLOCK_OCCLUDES | marrow.BLOCK_FULL_CUBE
+    .Some((flags & opaque) != opaque)
+}
+
+// Vanilla grass checks a three-block margin before spreading. At chunk
+// edges all four corners must remain loaded, including the diagonal.
+priv fn slime_patch_loaded(p: BlockCoord) -> bool needs { marrow.WorldRead } {
+    if (p.x & 15i32) >= 3i32 && (p.x & 15i32) <= 12i32 && (p.z & 15i32) >= 3i32 && (p.z & 15i32) <= 12i32 { return true }
+    for dx in [-3i32, 3i32] {
+        for dz in [-3i32, 3i32] {
+            if !mining_loaded(p.offset(dx, 0i32, dz)) { return false }
+        }
+    }
+    true
+}
+
+priv fn tick_slime_cover(cat: TcCatalog, p: BlockCoord, state: u32, soil: u8, foliage: str, nylium: bool, mut rng: u64)
+    needs { marrow.WorldRead, marrow.WorldWrite } {
+    if !nylium && !slime_patch_loaded(p) { return }
+    let above = marrow.WorldRead.get_block(p.dim, p.x, p.y + 1i32, p.z)
+    let .Some(lit) = slime_cover_light(above, nylium, false) else { return }
+    if !lit {
+        if marrow.WorldRead.block_state_id(slime_dirt_name(soil)) is .Some(dirt) {
+            let _ = grow_slime_block(0u32, p, state, dirt)
+        }
+        return
+    }
+    if nylium { return }
+    let (light, sky) = marrow.WorldRead.light_at(p.dim, p.x, p.y + 1i32, p.z)
+    if std.num.max(light, sky) < 9u8 { return }
+    let i = 0u32
+    while i < 4u32 {
+        i += 1u32
+        let dx = (rng_next(mut rng) % 3u64).to_i32() - 1i32
+        let dy = (rng_next(mut rng) % 5u64).to_i32() - 3i32
+        let dz = (rng_next(mut rng) % 3u64).to_i32() - 1i32
+        let target = p.offset(dx, dy, dz)
+        let before = marrow.WorldRead.get_block(p.dim, target.x, target.y, target.z)
+        let .Some(surface) = surface_of(cat, before) else { continue }
+        let .Bare { soil: substrate } = surface.cover else { continue }
+        let top = marrow.WorldRead.get_block(p.dim, target.x, target.y + 1i32, target.z)
+        if slime_cover_light(top, false, true) != .Some(true) { continue }
+        let snowy = top != 0u32 && state_block_hash(top) == full_hash("minecraft:snow")
+        let .Some(next) = slime_grass_state(foliage, SLIME_SOILS[substrate.to_u64()], snowy) else { continue }
+        let _ = grow_slime_block(0u32, target, before, next)
+    }
+}
+
+// The longest walk is seven steps. Read its full footprint once, including
+// the soil layer, and mark accepted writes so two attempts cannot overlap.
+priv fn fertilize_slime_cover(cat: TcCatalog, pid: u32, p: BlockCoord, foliage: str, nylium: bool, mut rng: u64)
+    needs { marrow.WorldRead, marrow.WorldWrite } {
+    let cells = [0u32; 3600]
+    if marrow.WorldRead.get_blocks(p.dim, p.x - 7i32, p.y - 7i32, p.z - 7i32, 15u32, 16u32, 15u32, mut cells) != 3600u32 { return }
+    let grass = marrow.WorldRead.block_state_id("bconstruct:${foliage}_slime_tall_grass") ?? 0u32
+    let fern = marrow.WorldRead.block_state_id("bconstruct:${foliage}_slime_fern") ?? 0u32
+    let sapling = if nylium { marrow.WorldRead.block_state_id("bconstruct:${foliage}_slime_sapling") ?? 0u32 } else { 0u32 }
+    let role = if nylium { SLIMY_NYLIUM } else { SLIMY_GRASS }
+    let attempt = 0u32
+    while attempt < 128u32 {
+        let steps = attempt / 16u32
+        attempt += 1u32
+        let target = p.step(1u8)
+        let index = 1912i32 // (8 * 15 + 7) * 15 + 7
+        let valid = true
+        let step = 0u32
+        while step < steps {
+            step += 1u32
+            let dx = (rng_next(mut rng) % 3u64).to_i32() - 1i32
+            let slope = (rng_next(mut rng) % 3u64).to_i32() - 1i32
+            let dy = slope * (rng_next(mut rng) % 3u64).to_i32() / 2i32
+            let dz = (rng_next(mut rng) % 3u64).to_i32() - 1i32
+            target = target.offset(dx, dy, dz)
+            index += dy * 225i32 + dz * 15i32 + dx
+            let top = cells[index.to_u64()]
+            if top == marrow.BLOCK_UNLOADED { valid = false; break }
+            if top != 0u32 {
+                let facts = [marrow.block_facts_empty()]
+                if marrow.WorldRead.block_facts([top], mut facts) != 1u32
+                    || (facts[0u64].flags & (marrow.BLOCK_FULL_CUBE | marrow.BLOCK_KNOWN)) != marrow.BLOCK_KNOWN {
+                    valid = false
+                    break
+                }
+            }
+            let lower = index.to_u64() - 225u64
+            let .Some(base) = surface_of(cat, cells[lower]) else { valid = false; break }
+            if nylium && base.cover is .Bare { soil } {
+                if slime_grass_state(foliage, SLIME_SOILS[soil.to_u64()], false) is .Some(after)
+                    && grow_slime_block(pid, target.step(0u8), cells[lower], after) { cells[lower] = after }
+                valid = false
+                break
+            }
+            if (base.roles & role) == 0u8 { valid = false; break }
+        }
+        if !valid || cells[index.to_u64()] != 0u32 { continue }
+        let roll = rng_next(mut rng) % 32u64
+        let plant = if nylium && roll == 0u64 { sapling } else if roll < 6u64 { fern } else { grass }
+        if grow_slime_block(pid, target, 0u32, plant) { cells[index.to_u64()] = plant }
+    }
+}
+
+priv fn slime_cover_event(mut st: TcLiveState, ev: marrow.BlockHookEvent, p: BlockCoord, soil: u8, plant: u8) -> bool
+    needs { marrow.WorldRead, marrow.WorldWrite } {
+    let check = ev.kind == marrow.BEV_BONEMEAL_CHECK
+    let random = ev.kind == marrow.BEV_RANDOM_TICK
+    if !check && !random && ev.kind != marrow.BEV_BONEMEAL_APPLY { return false }
+    let .Some(pid) = growth_event_actor(ev, p) else { return true }
+    if !random && marrow.WorldRead.get_block(p.dim, p.x, p.y + 1i32, p.z) != 0u32 {
+        reject_plant(ev)
+        return true
+    }
+    if check { return true }
+    let foliage = SLIME_FOLIAGE[plant.to_u64()]
+    let nylium = foliage == "ichor" || foliage == "blood"
+    if random { tick_slime_cover(st.cat, p, ev.state, soil, foliage, nylium, mut st.world.rng) }
+    else { fertilize_slime_cover(st.cat, pid, p, foliage, nylium, mut st.world.rng) }
+    true
+}

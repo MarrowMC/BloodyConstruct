@@ -1,0 +1,239 @@
+namespace bloodyconstruct
+
+/// A smithing finish has its own identity. Slot two remains available
+/// for a physical Armory part, with its original grade and return value.
+@derive(Copy, Eq)
+pub enum EquipmentArt {
+    Plain
+    Trim { pattern: u64, material: u64 }
+    Banner { design: BannerDesign }
+    // During a merge only. Clear the old native component once.
+    ClearTrim
+    ClearBanner
+}
+
+@budget(max_heap_allocs: 0)
+priv fn finish_modifier(cat: TcCatalog, mi: u16) -> bool {
+    mi != IDX_NONE_U16 && (mi == cat.m_trim || mi == cat.m_banner)
+}
+
+priv fn erase_finish(mut td: ToolData) {
+    if td.art is .Trim { .. } { td.art = .ClearTrim }
+    else if td.art is .Banner { .. } { td.art = .ClearBanner }
+}
+
+priv fn quote_finish(cat: TcCatalog, ti: u16, td: ToolData, slots: [TcStack; 6], max_in: u64,
+    used: u64, rename: str, banner: Option<BannerDesign>) -> Option<StationEval> {
+    let flags = cat.tools[ti.to_u64()].flags
+    let art = EquipmentArt.Plain
+    let mi = IDX_NONE_U16
+    if used == 2u64 && (flags & (CAN_TRIM | TRIM_NO_PATTERN)) != 0u32 {
+        if quote_trim_inputs(cat.trim_rules, slots, max_in) is .Some(finish) {
+            art = finish
+            mi = cat.m_trim
+            if (flags & TRIM_NO_PATTERN) != 0u32 && art is .Trim { material, .. } {
+                art = .Trim { pattern: 0u64, material }
+            }
+        }
+    }
+    let output = StationOutput.Tool
+    if mi == IDX_NONE_U16 && used <= 2u64 && (flags & CAN_BANNER) != 0u32 {
+        match quote_banner(slots, max_in, banner) {
+            .Ok(.Some(design)) => {
+                mi = cat.m_banner
+                art = .Banner { design }
+                if design.ground == CLEAR_BANNER {
+                    output = .Exchange { ingredient: tc_hash("sky_slime_bottle"),
+                        container: TcStack.new(full_hash("minecraft:glass_bottle"), 0u32, 64u16, 1i32) }
+                }
+            },
+            .Ok(.None) => return .None,
+            .Err(reason) => return .Some(se_fail(reason)),
+        }
+    }
+    if mi == IDX_NONE_U16 { return .None }
+    if (mi == cat.m_trim && td.art is .Banner { .. }) || (mi == cat.m_banner && td.art is .Trim { .. }) {
+        return .Some(se_fail("Remove the other finish first"))
+    }
+    if td.art == art { return .Some(se_fail("This finish is already installed")) }
+    let next = ToolData.clone_of(td)
+    if tool_applied_level(next, mi) == 0u8 && !tool_add_mod(mut next, mi, 1u8) {
+        return .Some(se_fail("No space for another modifier"))
+    }
+    next.art = art
+    if !rename.is_empty() { next.custom_name = rename.clone() }
+    let consume = [1i32, 0i32, 0i32, 0i32, 0i32, 0i32]
+    let i = 1u64
+    while i <= max_in {
+        if !slots[i].is_empty() { consume[i] = 1i32 }
+        i += 1u64
+    }
+    .Some(StationEval {
+        ok: true, tool_idx: ti, tool_data: next, out_count: 1i32, output, consume,
+        swap_return_part: IDX_NONE_U16, swap_return_mat: IDX_NONE_U16, swap_return_quality: 0u8,
+        message: if mi == cat.m_trim { "Apply armor trim" } else { "Transfer banner" },
+    })
+}
+
+priv fn write_finish(mut patch: component.ComponentPatch, cat: TcCatalog, td: ToolData) {
+    if td.art is .Trim { pattern, material } {
+        if pattern != 0u64 && enabled_rank(td, cat.m_trim) > 0i32 {
+            write_trim(mut patch, cat.trim_rules, pattern, material)
+            return
+        }
+        component.ComponentPatch.remove_key(mut patch, component.KEY_TRIM)
+    } else if td.art == .ClearTrim {
+        component.ComponentPatch.remove_key(mut patch, component.KEY_TRIM)
+    } else if td.art is .Banner { design } {
+        if enabled_rank(td, cat.m_banner) > 0i32 { write_banner(mut patch, design) }
+        else { clear_banner(mut patch) }
+    } else if td.art == .ClearBanner { clear_banner(mut patch) }
+}
+
+// Equipment settings precede the unmodified body. Keep a single prefix
+// so that older records have one unambiguous canonical representation.
+@budget(max_heap_allocs: 0)
+priv fn equipment_settings(td: ToolData, keep_fuel: bool) -> (u8, u64) {
+    let flags = if td.hidden_mask == 0u32 { 0u8 } else { 1u8 }
+    let bytes = if flags == 0u8 { 0u64 } else { 4u64 }
+    if td.art is .Trim { .. } { flags |= 2u8; bytes += 16u64 }
+    if td.art is .Banner { .. } { flags |= 4u8; bytes += 13u64 }
+    if td.buttons != 0u16 { flags |= 8u8; bytes += 2u64 }
+    if keep_fuel { flags |= 16u8; bytes += 10u64 }
+    if !td.receipts.is_empty() { flags |= 32u8; bytes += 2u64 + 3u64 * td.receipts.len() }
+    if td.repairs > 0u16 { flags |= 64u8; bytes += 2u64 }
+    if td.mark.mixed() { flags |= 128u8; bytes += 8u64 }
+    if flags != 0u8 { bytes += 2u64 }
+    (flags, bytes)
+}
+
+priv fn put_settings(mut b: std.bytes.Bytes, flags: u8, td: ToolData) {
+    if flags == 0u8 { return }
+    b.push_byte(6u8)
+    b.push_byte(flags)
+    if td.hidden_mask != 0u32 { b.push_u32_le(td.hidden_mask) }
+    if td.art is .Trim { pattern, material } {
+        b.push_u64_le(pattern)
+        b.push_u64_le(material)
+    } else if td.art is .Banner { design } {
+        b.push_byte(design.ground)
+        for layer in design.layers { b.push_u16_le(layer) }
+    }
+    if td.buttons != 0u16 { b.push_u16_le(td.buttons) }
+    if (flags & 16u8) != 0u8 {
+        b.push_u64_le(td.burn.expires)
+        b.push_u16_le(td.burn.rate)
+    }
+    if (flags & 32u8) != 0u8 {
+        b.push_u16_le(td.receipts.len().to_u16())
+        for d in td.receipts.view_of() {
+            b.push_byte((d.row << 3u8) | d.price.kind)
+            b.push_byte(d.rank)
+            b.push_byte(d.price.cost)
+        }
+    }
+    if (flags & 64u8) != 0u8 { b.push_u16_le(td.repairs) }
+    if (flags & 128u8) != 0u8 { b.push_u64_le(td.mark.relief) }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn valid_finish(cat: TcCatalog, td: ToolData, kind: ToolRecord) -> bool {
+    if td.art is .Trim { material, .. } {
+        return kind == .Equipment && material != 0u64 && cat.m_trim != IDX_NONE_U16
+            && tool_applied_level(td, cat.m_trim) == 1u8
+    } else if td.art is .Banner { design } {
+        return kind == .Equipment && valid_banner(design) && cat.m_banner != IDX_NONE_U16
+            && tool_applied_level(td, cat.m_banner) == 1u8
+    }
+    true
+}
+
+priv fn read_settings(cat: TcCatalog, raw: [u8], expected: ToolRecord) -> Option<ToolData> {
+    if raw.len() < 3u64 || raw[1u64] == 0u8 || (raw[1u64] & 6u8) == 6u8 { return .None }
+    let flags = raw[1u64]
+    let off = 2u64
+    let hidden = 0u32
+    if (flags & 1u8) != 0u8 {
+        if raw.len() <= off + 4u64 { return .None }
+        hidden = wire.get_u32_le(raw, off)
+        if hidden == 0u32 { return .None }
+        off += 4u64
+    }
+    let art = EquipmentArt.Plain
+    if (flags & 2u8) != 0u8 {
+        if raw.len() <= off + 16u64 { return .None }
+        art = .Trim { pattern: wire.get_u64_le(raw, off), material: wire.get_u64_le(raw, off + 8u64) }
+        off += 16u64
+    } else if (flags & 4u8) != 0u8 {
+        if raw.len() <= off + 13u64 { return .None }
+        let design = BannerDesign { ground: raw[off], layers: [0u16; 6] }
+        off += 1u64
+        let i = 0u64
+        while i < 6u64 {
+            design.layers[i] = wire.get_u16_le(raw, off)
+            off += 2u64
+            i += 1u64
+        }
+        art = .Banner { design }
+    }
+    let buttons = 0u16
+    if (flags & 8u8) != 0u8 {
+        if raw.len() <= off + 2u64 { return .None }
+        buttons = wire.get_u16_le(raw, off)
+        if buttons == 0u16 || (buttons & ~DUAL_ACTIONS) != 0u16 { return .None }
+        off += 2u64
+    }
+    let fuel = empty_coating_fuel()
+    if (flags & 16u8) != 0u8 {
+        if expected != .Equipment || raw.len() <= off + 10u64 { return .None }
+        fuel = CoatingFuel { expires: wire.get_u64_le(raw, off), rate: wire.get_u16_le(raw, off + 8u64) }
+        if !valid_coating_fuel(fuel) { return .None }
+        off += 10u64
+    }
+    let start = off
+    if (flags & 32u8) != 0u8 {
+        if raw.len() <= off + 2u64 { return .None }
+        let count = wire.get_u16_le(raw, off).to_u64()
+        if count == 0u64 || count > MAX_RECEIPTS { return .None }
+        start += 2u64
+        off = start + count * 3u64
+        if raw.len() <= off { return .None }
+    }
+    let end = off
+    let repairs = 0u16
+    if (flags & 64u8) != 0u8 {
+        if expected != .Equipment || raw.len() <= off + 2u64 { return .None }
+        repairs = wire.get_u16_le(raw, off)
+        if repairs == 0u16 || repairs > MAX_REPAIRS { return .None }
+        off += 2u64
+    }
+    let relief = 0u64
+    if (flags & 128u8) != 0u8 {
+        if raw.len() <= off + 8u64 { return .None }
+        relief = wire.get_u64_le(raw, off)
+        off += 8u64
+    }
+    if raw[off] == 1u8 { return .None }
+    let .Some(td) = decode_base_record(cat, raw[off..raw.len()], expected) else { return .None }
+    if (flags & 128u8) != 0u8 {
+        if td.mark.relief != 0u64 { return .None }
+        td.mark = mixed_mark(td.mark.bits, relief)?
+    }
+    if (hidden >> td.mod_count.to_u32()) != 0u32 { return .None }
+    td.hidden_mask = hidden
+    td.art = art
+    td.buttons = buttons
+    td.burn = fuel
+    td.repairs = repairs
+    while start < end {
+        let first = raw[start]
+        td.receipts.push(SlotReceipt {
+            row: first >> 3u8, rank: raw[start + 1u64],
+            price: SlotPrice { kind: first & 7u8, cost: raw[start + 2u64] },
+        })
+        start += 3u64
+    }
+    if !valid_receipts(td) { return .None }
+    if !valid_finish(cat, td, expected) { return .None }
+    .Some(td)
+}

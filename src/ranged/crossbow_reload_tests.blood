@@ -1,0 +1,309 @@
+namespace bloodyconstruct
+
+priv fn start_preload(mut st: TcLiveState, ev: marrow.EventContext, stock: TcStack) -> u16
+    needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Data } {
+    let .Some(ti) = st.cat.tool_by_hash.lookup(ev.item_hash) else { assert false; return IDX_NONE_U16 }
+    st.save_blocked = false
+    st.cat.tools[ti.to_u64()].launch.preload_bolts = true
+    assert marrow.WorldWrite.set_player_slot(1u32, 2u16, stack_to_sh(stock))
+    let press = ev
+    press.flags = 0u32
+    bow_action(mut st, press, ti, .None)
+    assert st.players.len() == 1u64 && st.players[0u64].reload.is_some()
+    ti
+}
+
+priv fn finish_preload(mut st: TcLiveState) needs { marrow.WorldRead, marrow.WorldWrite, marrow.Data } {
+    let .Some(load) = st.players[0u64].reload else { assert false; return }
+    st.server_tick = load.ready
+    tick_passive_equipment(mut st)
+    assert st.players[0u64].reload.is_none()
+}
+
+priv fn stock_count(st: TcLiveState) -> i32 needs { marrow.WorldRead } {
+    let stack = sh_to_stack(st.cat, marrow.WorldRead.player_slot_get(1u32, 2u16))
+    let .Some(bundle) = load_bundle(st.cat, stack) else { return -1i32 }
+    bundle.shots
+}
+
+test "Bolt preload pays at the deadline, fires once and reloads from remaining stock" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    marrow.sim_push_data_resource(sim, marrow.DATA_DOMAIN_SERVER, "field:bloodyconstruct/equipment/loader.json",
+        "{\"id\":\"bconstruct:crossbow\",\"draw_ticks\":31,\"preload_bolts\":true}")
+    provide { marrow.SimHost(sim) } {
+        let state = TcLiveState.new_boxed()
+        let st = std.Box.view_of_mut<TcLiveState>(mut state)
+        let .Ok(cat) = load_material_catalog() else { assert false; return }
+        st[0u64].cat = move cat
+        let ev = armed_use(sim, st[0u64].cat, "crossbow")
+        let .Some(ti) = st[0u64].cat.tool_by_hash.lookup(ev.item_hash) else { assert false; return }
+        assert st[0u64].cat.tools[ti.to_u64()].launch.preload_bolts
+        let stock = launch_supply(st[0u64].cat, "bolt", 2i32)
+        assert marrow.WorldWrite.set_player_slot(1u32, 2u16, stack_to_sh(stock))
+        ev.flags = 0u32
+        bow_action(mut st[0u64], ev, ti, .None)
+        assert st[0u64].players.is_empty() && stock_count(st[0u64]) == 2i32
+        st[0u64].save_blocked = false
+        bow_action(mut st[0u64], ev, ti, .None)
+        assert st[0u64].players.len() == 1u64
+        let .Some(load) = st[0u64].players[0u64].reload else { assert false; return }
+        let stats = draw_stats(st[0u64].cat, ti, read_tool_meta(st[0u64].cat, ti, ev.meta_id), 1u32)
+        let profile = st[0u64].cat.tools[ti.to_u64()].launch
+        assert profile.ticks(100i32) == 31u32 && load.ready == profile.ticks(stats.draw_x100).to_u64()
+        st[0u64].server_tick = load.ready - 1u64
+        tick_passive_equipment(mut st[0u64])
+        bow_action(mut st[0u64], ev, ti, .None)
+        assert stock_count(st[0u64]) == 2i32 && marrow.WorldRead.player_slot_get(1u32, 0u16).aux_val == ev.meta_id.to_u64()
+        st[0u64].server_tick = load.ready
+        tick_passive_equipment(mut st[0u64])
+        assert stock_count(st[0u64]) == 1i32
+        ev.meta_id = marrow.WorldRead.player_slot_get(1u32, 0u16).aux_val.to_u32()
+        assert crossbow_drawn(ev.meta_id) && bolt_charge_size(ev.meta_id) > 9i64
+        let .Some(ammo) = loaded_bolt(st[0u64].cat, ev.meta_id, bolt_charge_size(ev.meta_id)) else { assert false; return }
+        assert read_tool_meta(st[0u64].cat, ammo.tool, ammo.stack.meta_id).qualities[0u64] == 1u8
+        let expected = ammo.stack
+        bow_action(mut st[0u64], ev, ti, .None)
+        let used = marrow.WorldRead.player_slot_get(1u32, 0u16).aux_val.to_u32()
+        assert !crossbow_drawn(used) && bolt_charge_size(used) == -1i64 && stock_count(st[0u64]) == 1i32
+        let td = read_tool_meta(st[0u64].cat, ti, used)
+        assert td.damage == 1i32 && td.xp == 1u32
+        finish_preload(mut st[0u64])
+        assert stock_count(st[0u64]) == 0i32
+        ev.meta_id = marrow.WorldRead.player_slot_get(1u32, 0u16).aux_val.to_u32()
+        ev.flags = HK_SNEAK
+        bow_action(mut st[0u64], ev, ti, .None)
+        assert stock_count(st[0u64]) == 1i32
+        assert !crossbow_drawn(marrow.WorldRead.player_slot_get(1u32, 0u16).aux_val.to_u32())
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut host: marrow.SimState| {
+            assert host.entity_combat.projectiles.len() == 1u64
+            let shot = host.entity_combat.projectiles[0u64].spec
+            assert shot.item_hash == expected.item_hash && shot.meta_id == expected.meta_id
+            assert shot.pickup_mode == marrow.PROJ_PICKUP_ALLOWED
+        })
+    }
+}
+
+test "Bolt preload survives a rejected supply debit or launcher publication and cancels on change" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    provide { marrow.SimHost(sim) } {
+        let state = TcLiveState.new_boxed()
+        let st = std.Box.view_of_mut<TcLiveState>(mut state)
+        let ev = armed_use(sim, st[0u64].cat, "crossbow")
+        let stock = launch_supply(st[0u64].cat, "bolt", 3i32)
+        let bow = marrow.WorldRead.player_slot_get(1u32, 0u16)
+        let ti = start_preload(mut st[0u64], ev, stock)
+        let rng = st[0u64].world.rng
+        marrow.sim_set_faults(sim, marrow.SimFaultConfig.fail_next(marrow.SIM_FAULT_SET_PLAYER_SLOT, 1u16))
+        finish_preload(mut st[0u64])
+        assert marrow.WorldRead.player_slot_get(1u32, 2u16) == stack_to_sh(stock)
+        assert marrow.WorldRead.player_slot_get(1u32, 0u16) == bow
+        ev.flags = 0u32
+        bow_action(mut st[0u64], ev, ti, .None)
+        marrow.sim_set_faults(sim, marrow.SimFaultConfig.fail_after(marrow.SIM_FAULT_SET_PLAYER_SLOT, 1u16, 1u16))
+        finish_preload(mut st[0u64])
+        assert marrow.WorldRead.player_slot_get(1u32, 2u16) == stack_to_sh(stock)
+        assert marrow.WorldRead.player_slot_get(1u32, 0u16) == bow
+        assert st[0u64].world.pending_drops.is_empty() && st[0u64].world.rng == rng
+        bow_action(mut st[0u64], ev, ti, .None)
+        ev.flags = HK_SNEAK
+        bow_action(mut st[0u64], ev, ti, .None)
+        assert st[0u64].players[0u64].reload.is_none()
+        ev.flags = 0u32
+        bow_action(mut st[0u64], ev, ti, .None)
+        assert marrow.WorldWrite.set_player_slot(1u32, 0u16, marrow.stack_handle_empty())
+        tick_passive_equipment(mut st[0u64])
+        assert st[0u64].players[0u64].reload.is_none() && stock_count(st[0u64]) == 3i32
+        assert marrow.sim_dropped_items_ex(sim).is_empty()
+    }
+}
+
+test "Bolt preload keeps the paid shot through a part change and policy reload and refuses recycling" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    provide { marrow.SimHost(sim) } {
+        let state = TcLiveState.new_boxed()
+        let st = std.Box.view_of_mut<TcLiveState>(mut state)
+        let ev = armed_use(sim, st[0u64].cat, "crossbow")
+        let stock = launch_supply(st[0u64].cat, "bolt", 1i32)
+        let ti = start_preload(mut st[0u64], ev, stock)
+        finish_preload(mut st[0u64])
+        let loaded = sh_to_stack(st[0u64].cat, marrow.WorldRead.player_slot_get(1u32, 0u16))
+        assert recoverable_parts(st[0u64].cat, loaded).n == 0u64
+        let size = bolt_charge_size(loaded.meta_id)
+        let .Some(original) = loaded_bolt(st[0u64].cat, loaded.meta_id, size) else { assert false; return }
+        let td = read_tool_meta(st[0u64].cat, ti, loaded.meta_id)
+        let .Some(iron) = st[0u64].cat.material_index("iron") else { assert false; return }
+        td.mats[0u64] = iron
+        td.qualities[0u64] = 2u8
+        ev.meta_id = intern_tool_meta(st[0u64].cat, ti, td)
+        assert ev.meta_id != loaded.meta_id && bolt_charge_size(ev.meta_id) == size
+        let .Some(changed) = loaded_bolt(st[0u64].cat, ev.meta_id, size) else { assert false; return }
+        assert changed.stack == original.stack
+        assert commit_tool_edit(mut st[0u64], 1u32, 0u16, loaded, ev.meta_id)
+        st[0u64].cat.tools[ti.to_u64()].launch.preload_bolts = false
+        assert marrow.WorldWrite.set_player_slot(1u32, 2u16, marrow.stack_handle_empty())
+        ev.flags = HK_SNEAK
+        marrow.sim_set_faults(sim, marrow.SimFaultConfig.fail_next(marrow.SIM_FAULT_SET_PLAYER_SLOT, 1u16))
+        bow_action(mut st[0u64], ev, ti, .None)
+        assert marrow.WorldRead.player_slot_get(1u32, 0u16).aux_val == ev.meta_id.to_u64()
+        assert marrow.stack_handle_is_empty(marrow.WorldRead.player_slot_get(1u32, 1u16))
+        bow_action(mut st[0u64], ev, ti, .None)
+        assert marrow.WorldRead.player_slot_get(1u32, 1u16) == stack_to_sh(original.stack)
+        assert marrow.stack_handle_is_empty(marrow.WorldRead.player_slot_get(1u32, 2u16))
+        assert !crossbow_drawn(marrow.WorldRead.player_slot_get(1u32, 0u16).aux_val.to_u32())
+    }
+}
+
+test "Bolt preload preserves creative provenance when a survival player later fires the weapon" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    provide { marrow.SimHost(sim) } {
+        let state = TcLiveState.new_boxed()
+        let st = std.Box.view_of_mut<TcLiveState>(mut state)
+        let ev = armed_use(sim, st[0u64].cat, "crossbow")
+        let stock = launch_supply(st[0u64].cat, "bolt", 2i32)
+        let ti = start_preload(mut st[0u64], ev, stock)
+        let vit = marrow.player_vitals_empty()
+        vit.health = 20.0f32
+        vit.game_mode = marrow.GAME_MODE_CREATIVE
+        marrow.sim_set_player_vitals(sim, 1u32, .Some(vit))
+        finish_preload(mut st[0u64])
+        assert stock_count(st[0u64]) == 2i32
+        vit.game_mode = marrow.GAME_MODE_SURVIVAL
+        marrow.sim_set_player_vitals(sim, 1u32, .Some(vit))
+        ev.flags = 0u32
+        ev.meta_id = marrow.WorldRead.player_slot_get(1u32, 0u16).aux_val.to_u32()
+        bow_action(mut st[0u64], ev, ti, .None)
+        assert stock_count(st[0u64]) == 2i32
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut host: marrow.SimState| {
+            assert host.entity_combat.projectiles.len() == 1u64
+            assert host.entity_combat.projectiles[0u64].spec.pickup_mode == marrow.PROJ_PICKUP_DISALLOWED
+        })
+    }
+}
+
+test "Bolt preload spends only the matching extra bolts in a Multishot volley" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    provide { marrow.SimHost(sim) } {
+        let state = TcLiveState.new_boxed()
+        let st = std.Box.view_of_mut<TcLiveState>(mut state)
+        let ev = arm_volley(sim, st[0u64].cat, "crossbow", 1u8)
+        let stock = launch_supply(st[0u64].cat, "bolt", 4i32)
+        let ti = start_preload(mut st[0u64], ev, stock)
+        finish_preload(mut st[0u64])
+        assert stock_count(st[0u64]) == 3i32
+        ev.meta_id = marrow.WorldRead.player_slot_get(1u32, 0u16).aux_val.to_u32()
+        let .Some(paid) = loaded_bolt(st[0u64].cat, ev.meta_id, bolt_charge_size(ev.meta_id)) else { assert false; return }
+        let stack = sh_to_stack(st[0u64].cat, marrow.WorldRead.player_slot_get(1u32, 2u16))
+        let .Some(bundle) = load_bundle(st[0u64].cat, stack) else { assert false; return }
+        let .Some((projected, _)) = bundle_shot(st[0u64].cat, bundle) else { assert false; return }
+        assert projected.meta_id == paid.stack.meta_id
+        ev.flags = 0u32
+        bow_action(mut st[0u64], ev, ti, .None)
+        assert stock_count(st[0u64]) == 1i32
+        let used = marrow.WorldRead.player_slot_get(1u32, 0u16).aux_val.to_u32()
+        let td = read_tool_meta(st[0u64].cat, ti, used)
+        assert td.damage == 3i32 && td.xp == 1u32 && bolt_charge_size(used) == -1i64
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut host: marrow.SimState| {
+            assert host.entity_combat.projectiles.len() == 3u64
+            let mid = host.entity_combat.projectiles[0u64].spec.meta_id
+            assert mid != 0u32 && host.entity_combat.projectiles[2u64].spec.meta_id == mid
+        })
+    }
+}
+
+test "Bolt preload publishes the quiver debit and charge in one write and restores both on spawn failure" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        on_init()
+        defer reset_live_state()
+        let state = TcLiveState.new_boxed()
+        let st = std.Box.view_of_mut<TcLiveState>(mut state)
+        let ev = quiver_bow(sim, st[0u64].cat, "crossbow", false, true)
+        let item = tc_hash("bolt")
+        bag_fixture(sim, item, 0u32, 64u32, 0u32)
+        let .Some(fill) = bag_action(sim, gear_click(ev.item_hash, ev.meta_id, item, 2u32)) else { assert false; return }
+        ev.meta_id = fill.self_meta_id
+        let bow = TcStack.new(ev.item_hash, ev.meta_id, 1u16, 1i32)
+        assert marrow.WorldWrite.set_player_slot(1u32, 0u16, stack_to_sh(bow))
+        let stock = launch_supply(st[0u64].cat, "bolt", 3i32)
+        let ti = start_preload(mut st[0u64], ev, stock)
+        marrow.sim_set_faults(sim, marrow.SimFaultConfig.fail_next(marrow.SIM_FAULT_SET_PLAYER_SLOT, 1u16))
+        finish_preload(mut st[0u64])
+        assert marrow.WorldRead.player_slot_get(1u32, 0u16) == stack_to_sh(bow)
+        ev.flags = 0u32
+        bow_action(mut st[0u64], ev, ti, .None)
+        finish_preload(mut st[0u64])
+        let loaded = sh_to_stack(st[0u64].cat, marrow.WorldRead.player_slot_get(1u32, 0u16))
+        assert bolt_charge_size(loaded.meta_id) == 9i64
+        let ctx = marrow.tooltip_context_empty()
+        ctx.item_hash = loaded.item_hash
+        ctx.meta_id = loaded.meta_id
+        ctx.count = 1u32
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut host: marrow.SimState| {
+            marrow.sim_set_tooltip_context(mut host, .Some(ctx))
+        })
+        on_item_tooltip()
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut host: marrow.SimState| {
+            assert host.tooltip.lines[0u64].text == "item.bconstruct.crossbow.loaded"
+        })
+        let rows = [marrow.container_slot_empty(); 25]
+        assert marrow.WorldRead.item_container_slots(loaded.meta_id, 0u32, mut rows) == 1u32
+        assert rows[0u64].count == 1u32
+        let td = read_tool_meta(st[0u64].cat, ti, loaded.meta_id)
+        let .Ready { ammo } = bow_ammo(st[0u64].cat, 1u32, 0u16, ti, td) else { assert false; return }
+        let stats = draw_stats(st[0u64].cat, ti, td, 1u32)
+        let .Some((shot, _)) = launch_spec(st[0u64].cat, 1u32, ti, loaded, td, stats, ammo, 1.0f32, false) else { assert false; return }
+        shot.inaccuracy = std.f32.NAN
+        let clear = set_drawn(loaded.meta_id, false)
+        assert !commit_shot(mut st[0u64], 1u32, 0u16, loaded, clear, ammo, shot, false, 91u64)
+        assert marrow.WorldRead.player_slot_get(1u32, 0u16) == stack_to_sh(loaded)
+        assert stock_count(st[0u64]) == 3i32 && st[0u64].world.pending_drops.is_empty()
+        assert marrow.sim_dropped_items_ex(sim).is_empty()
+    }
+}
+
+test "Bolt preload refuses a malformed paid flag instead of falling back to the next supply" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    provide { marrow.SimHost(sim) } {
+        let state = TcLiveState.new_boxed()
+        let st = std.Box.view_of_mut<TcLiveState>(mut state)
+        st[0u64].save_blocked = false
+        let ev = armed_use(sim, st[0u64].cat, "crossbow")
+        let .Some(ti) = st[0u64].cat.tool_by_hash.lookup(ev.item_hash) else { assert false; return }
+        let stock = launch_supply(st[0u64].cat, "bolt", 2i32)
+        assert marrow.WorldWrite.set_player_slot(1u32, 2u16, stack_to_sh(stock))
+        let patch = component.ComponentPatch.new()
+        let raw = [0u8; 9]
+        wire.put_u64_le(mut raw, 0u64, tc_hash("bolt"))
+        raw[8u64] = 2u8
+        component.ComponentPatch.set_key(mut patch, DRAWN_CROSSBOW, [1u8])
+        component.ComponentPatch.set_key(mut patch, LOADED_BOLT, raw)
+        let data = component.encode_patch(patch)
+        ev.meta_id = marrow.WorldWrite.component_merge(ev.meta_id, data.view_of())
+        let bow = TcStack.new(ev.item_hash, ev.meta_id, 1u16, 1i32)
+        assert marrow.WorldWrite.set_player_slot(1u32, 0u16, stack_to_sh(bow))
+        ev.flags = 0u32
+        bow_action(mut st[0u64], ev, ti, .None)
+        ev.flags = HK_SNEAK
+        bow_action(mut st[0u64], ev, ti, .None)
+        assert marrow.WorldRead.player_slot_get(1u32, 0u16) == stack_to_sh(bow)
+        assert stock_count(st[0u64]) == 2i32
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut host: marrow.SimState| {
+            assert host.entity_combat.projectiles.is_empty()
+        })
+    }
+}

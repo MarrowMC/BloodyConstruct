@@ -1,0 +1,221 @@
+namespace bloodyconstruct
+
+/// Resolve a stencil by the stable item key of its output. A pack may reorder the menu.
+pub fn builder_shape(cat: TcCatalog, key: u64) -> Option<u32> {
+    let i = 0u64
+    while i < cat.part_builder.len() {
+        if cat.part_builder[i].result_hash == key { return .Some(i.to_u32()) }
+        i += 1u64
+    }
+    .None
+}
+
+pub const STENCIL_KEY: str = "bconstruct:stencil"
+
+/// Return zero for a blank, a malformed component or an unrelated item.
+pub fn stencil_key(s: TcStack) -> u64 needs { marrow.WorldRead } {
+    if s.is_empty() || s.item_hash != tc_hash("pattern") || s.meta_id == 0u32 { return 0u64 }
+    let bytes = [0u8; 8]
+    if marrow.WorldRead.component_read(s.meta_id, component.component_key_hash(STENCIL_KEY), mut bytes) != 8i64 {
+        return 0u64
+    }
+    wire.get_u64_le(bytes, 0u64)
+}
+
+pub fn intern_stencil(key: u64, label: str) -> u32 needs { marrow.WorldWrite } {
+    if key == 0u64 { return 0u32 }
+    let raw = [0u8; 8]
+    wire.put_u64_le(mut raw, 0u64, key)
+    let patch = component.ComponentPatch.new()
+    component.ComponentPatch.set_key(mut patch, STENCIL_KEY, raw)
+    let name = escape_snbt_str(label)
+    let snbt = "{\"minecraft:item_name\":{\"text\":\"${name} Stencil\"}}"
+    let base = marrow.WorldWrite.component_intern_snbt(0u32, marrow.SNBT_ITEM_COMPONENTS, snbt)
+    let encoded = component.encode_patch(patch)
+    let id = marrow.WorldWrite.component_merge(if base == META_INVALID { 0u32 } else { base }, encoded.view_of())
+    if id == META_INVALID { 0u32 } else { id }
+}
+
+/// Resolve physical stock at the time of the action. No per-player unlock or cached entitlement.
+pub fn workshop_has_stencil(w: TcWorld, at: BlockCoord, key: u64) -> bool needs { marrow.WorldRead } {
+    if key == 0u64 { return false }
+    let connected = find_connected_stations(w, at)
+    let i = 0u64
+    while i < connected.len() {
+        let k = connected[i].2
+        if k == .PartChest || k == .TinkersChest || k == .PartBuilder {
+            if w.find(connected[i].0) is .Some(ni) {
+                let count = if k == .PartBuilder { 1u64 } else { w.nodes[ni].items.len() }
+                let j = 0u64
+                while j < count {
+                    if stencil_key(w.nodes[ni].items[j]) == key { return true }
+                    j += 1u64
+                }
+            }
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn can_cut_stencil(w: TcWorld, at: BlockCoord) -> bool {
+    let connected = find_connected_stations(w, at)
+    let i = 0u64
+    while i < connected.len() {
+        let k = connected[i].2
+        if k == .TinkerStation || k == .TinkersAnvil || k == .ScorchedAnvil { return true }
+        i += 1u64
+    }
+    false
+}
+
+/// Stations and anvils have the same six physical slots. Preserve the node,
+/// connected inventory and selection while unlocking the last two inputs.
+pub fn upgrade_station(mut w: TcWorld, ni: u64, block: u64) -> bool {
+    if ni >= w.nodes.len() || w.nodes[ni].kind != .TinkerStation || w.nodes[ni].items.len() != 6u64 { return false }
+    let .Some((kind, _, scorched, _)) = classify_node_block(block) else { return false }
+    if kind != .TinkersAnvil && kind != .ScorchedAnvil { return false }
+    w.nodes[ni].kind = kind
+    w.nodes[ni].block_hash = block
+    w.nodes[ni].is_scorched = scorched
+    // The new anvil supplies its own metal top. Never inherit old wooden legs.
+    w.nodes[ni].retex_id = ""
+    w.finish_revision += 1u64
+    w.nodes[ni].state_dirty = true
+    w.revision += 1u64
+    true
+}
+
+/// Station results and worktable edits share an input snapshot.
+/// The nine-slot crafting grid is the largest. Never copy a storage inventory.
+pub struct WorkshopQuote {
+    pub id: u16
+    pub kind: NodeKind
+    pub selection: u32
+    pub inputs: [TcStack; 9]
+    /// A compact machine may also expose the fuel slot immediately below it.
+    pub heater: Option<TcStack>
+    /// A revised price can produce the same item from fewer ingredients.
+    pub consume: [i32; 6]
+    /// A new ingredient rule can change a return without changing the tool.
+    pub output: StationOutput
+    pub count: u8
+}
+
+pub fn WorkshopQuote.empty() -> WorkshopQuote {
+    WorkshopQuote { id: 0u16, kind: .PartBuilder, selection: 0u32,
+        inputs: [TcStack.empty(); 9], heater: .None, consume: [0i32; 6], output: .Tool, count: 0u8 }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn WorkshopQuote.capture(mut q: WorkshopQuote, node: TcNode) {
+    q.kind = node.kind
+    q.selection = node.sel_idx
+    q.heater = .None
+    q.count = 0u8
+    q.id = if q.id == 65535u16 { 1u16 } else { q.id + 1u16 }
+    // Large vessels still need a fresh cursor token after every exchange.
+    if node.items.len() > 9u64 { return }
+    while q.count.to_u64() < node.items.len() {
+        q.inputs[q.count.to_u64()] = node.items[q.count.to_u64()]
+        q.count += 1u8
+    }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn WorkshopQuote.matches(q: WorkshopQuote, node: TcNode) -> bool {
+    if q.kind != node.kind || q.selection != node.sel_idx || q.count.to_u64() != node.items.len() { return false }
+    let i = 0u64
+    while i < node.items.len() {
+        if q.inputs[i] != node.items[i] { return false }
+        i += 1u64
+    }
+    true
+}
+
+// A spent input slot can hold the return. Overflow follows the same
+// rollback path as a recovered part or the station result.
+priv fn return_remainder(mut slot: TcStack, stack: TcStack,
+    mut inv: [TcStack; 36], mut dirty: u64, mut drops: Vec<TcStack>) {
+    if stack.is_empty() { return }
+    let left = stack.count
+    if slot.is_empty() {
+        slot = stack.with_count(std.num.min(left, stack.max_stack.to_i32()))
+        left -= slot.count
+    }
+    if left <= 0i32 { return }
+    let rem = inv_insert(mut inv, stack.with_count(left), mut dirty)
+    left = rem.count
+    while left > 0i32 {
+        let n = std.num.min(left, stack.max_stack.to_i32())
+        drops.push(stack.with_count(n))
+        left -= n
+    }
+}
+
+/// Accept the whole batch into the cursor or the pending player inventory.
+/// A partial shift-click never publishes its writes or dirty bits.
+@budget(max_heap_allocs: 0)
+pub fn receive_result(mut inv: [TcStack; 36], mut dirty: u64, mut cursor: TcStack, out: TcStack, action: u8) -> bool {
+    if out.is_empty() { return false }
+    if action == CLICK_SHIFT {
+        let pending = inv
+        let writes = dirty
+        if !inv_insert(mut pending, out, mut writes).is_empty() { return false }
+        inv = pending
+        dirty = writes
+    } else if cursor.is_empty() {
+        cursor = out
+    } else if cursor.same_kind(out) && out.count <= cursor.max_stack.to_i32() - cursor.count {
+        cursor = cursor.with_count(cursor.count + out.count)
+    } else { return false }
+    true
+}
+
+/// A commutative sum narrows the search. It is never proof of a match.
+/// The station still checks the exact parts, their multiplicity and their roles.
+pub struct AssemblyIndex {
+    first: Map<u64, u16>
+    next: Vec<u16>
+    grid: bool
+}
+
+pub fn AssemblyIndex.empty() -> AssemblyIndex {
+    AssemblyIndex { first: Map.new<u64, u16>(), next: Vec.new<u16>(), grid: false }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn assembly_term(item: u64) -> u64 {
+    // Five 61-bit terms fit without overflow.
+    item >> 3u32
+}
+
+/// Build backwards to preserve the catalog order even when keys collide.
+priv fn index_assemblies(mut cat: TcCatalog) {
+    let index = AssemblyIndex.empty()
+    cat.mending_enabled = false
+    index.next = Vec.filled<u16>(cat.tools.len(), IDX_NONE_U16)
+    let i = cat.tools.len()
+    while i > 0u64 {
+        i -= 1u64
+        if cat.tools[i].repairs.mending { cat.mending_enabled = true }
+        let count = cat.tools[i].part_count.to_u64()
+        if count == 0u64 { continue }
+        if cat.tools[i].grid_assembly { index.grid = true }
+        let key = 0u64
+        let p = 0u64
+        while p < count {
+            let pi = cat.tools[i].parts[p]
+            key += assembly_term(cat.parts[pi.to_u64()].item_hash)
+            let mi = cat.tools[i].def_mats[p]
+            if !accepts_installation(cat, i, mi, pi) || (cat.materials[mi.to_u64()].flags & 2u32) != 0u32 {
+                let fallback = fitting_material(cat, i, pi, IDX_NONE_U16, true)
+                cat.tools[i].def_mats[p] = fallback
+            }
+            p += 1u64
+        }
+        index.next[i] = index.first.lookup(key) ?? IDX_NONE_U16
+        index.first.insert(key, i.to_u16())
+    }
+    cat.assembly = move index
+}

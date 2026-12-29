@@ -1,0 +1,229 @@
+namespace bloodyconstruct
+
+priv fn strike_slowness(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, victim: ai.EntityId, amplifier: u8) -> i32 {
+    std.sync.Shared.with_mutex<marrow.SimState, i32>(sim, |mut host: marrow.SimState| -> i32 {
+        let ticks = 0i32
+        let i = 0u64
+        while i < host.entity_combat.entity_effects_ex.len() {
+            let effect = host.entity_combat.entity_effects_ex[i]
+            if effect.entity_id == victim.bits && effect.effect_hash == full_hash("minecraft:slowness") {
+                assert ticks == 0i32 && effect.amplifier == amplifier
+                ticks = effect.duration_ticks
+            }
+            i += 1u64
+        }
+        ticks
+    })
+}
+
+test "Creature damage gives Bane its charged Slowness only on a matching entity type" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    let insect = full_hash("arc:tick")
+    let creeper = full_hash("arc:powderling")
+    let other = full_hash("arc:buttercup")
+    marrow.sim_add_named_tag(sim, marrow.TAG_KIND_ENTITY_TYPE, "minecraft:sensitive_to_bane_of_arthropods", [insect])
+    marrow.sim_add_named_tag(sim, marrow.TAG_KIND_ENTITY_TYPE, "forge:creepers", [creeper, insect])
+    marrow.sim_add_named_tag(sim, marrow.TAG_KIND_ITEM, "forge:creepers", [other])
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        on_init()
+        on_world_load()
+        defer reset_live_state()
+        let cat = TcCatalog.build()
+        let .Some(ti) = cat.tool_by_hash.lookup(tc_hash("pickaxe")) else { assert false; return }
+        let paid = offer_payment(cat, TcConfig.defaults(), ToolData.default_for(cat, ti), "minecraft:fermented_spider_eye", 6i32)
+        assert paid.ok && paid.tool_data.mods[0u64].mod_idx == cat.m_bane
+        assert guide_rank_price(cat, TcConfig.defaults().progression, cat.m_bane).contains("Slowness IV")
+        armor_trait_slot(cat, ti, paid.tool_data, 0u16)
+        let full = marrow.COMBAT_FLAG_DIRECT | marrow.COMBAT_FLAG_FULL_STRENGTH
+        for species in ["arc:buttercup", "arc:tick", "arc:powderling", "minecraft:creeper"] {
+            let damage = hit_creature(sim, species, full)
+            let hit = melee_loss()
+            let expected = if species == "arc:buttercup" { 5.0f32 } else { 7.8f32 }
+            assert std.f32.abs(damage - expected) < 0.001f32
+            hit.damage = 0.0f32
+            on_living_damaged(hit)
+            hit.damage = damage
+            hit.flags = marrow.COMBAT_FLAG_DIRECT
+            on_living_damaged(hit)
+            assert strike_slowness(sim, hit.victim, 3u8) == 0i32
+            hit.flags = full
+            on_living_damaged(hit)
+            let ticks = strike_slowness(sim, hit.victim, 3u8)
+            if species == "arc:buttercup" { assert ticks == 0i32 }
+            else { assert ticks >= 20i32 && ticks < 24i32 }
+        }
+    }
+}
+
+test "Melee traits add Charge Attack bonus only on a direct sprint attack" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        on_init()
+        defer reset_live_state()
+        let cat = TcCatalog.build()
+        let .Some(ti) = cat.tool_by_hash.lookup(tc_hash("hand_axe")) else { assert false; return }
+        let .Some(charge) = cat.mod_by_hash.lookup(full_hash("charge_attack")) else { assert false; return }
+        let td = ToolData.default_for(cat, ti)
+        td.mods[0u64] = ModEntry { mod_idx: charge, level: 1u8, flags: 0u8, progress: 0u16, needed: 0u16 }
+        td.mod_count = 1u8
+        armor_trait_slot(cat, ti, td, 0u16)
+        let direct = marrow.COMBAT_FLAG_DIRECT
+        assert hit_creature(sim, "minecraft:cow", direct) == 5.0f32
+        let .Some(actor) = marrow.WorldRead.player_vitals(1u32) else { assert false; return }
+        actor.flags = marrow.PLAYER_FLAG_SPRINTING
+        marrow.sim_set_player_vitals(sim, 1u32, .Some(actor))
+        assert hit_creature(sim, "minecraft:cow", direct | marrow.COMBAT_FLAG_PROJECTILE) == 5.0f32
+        assert hit_creature(sim, "minecraft:cow", direct) == 12.0f32
+    }
+}
+
+test "Melee traits count both full health bonuses independently and cap Raging below one heart" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let ev = offhand_zombie(sim)
+    provide { marrow.SimHost(sim) } {
+        let cat = TcCatalog.build()
+        let .Some(ti) = cat.tool_by_hash.lookup(tc_hash("hand_axe")) else { assert false; return }
+        let .Some(head) = cat.material_index("manyullyn") else { assert false; return }
+        let .Some(handle) = cat.material_index("pewter") else { assert false; return }
+        let td = ToolData.default_for(cat, ti)
+        td.mats[0u64] = head
+        td.mats[1u64] = handle
+        let fx = melee_traits(cat, ti, td)
+        assert fx.ambush == 1u8 && fx.raging == 1u8
+        let .Some(actor) = marrow.WorldRead.player_vitals(1u32) else { assert false; return }
+        actor.health = 19.01f32
+        assert melee_bonus(cat, ti, fx, 1u32, actor, ev.target_id, 5.0f32) == 1.6f32
+        actor.health = 19.0f32
+        assert melee_bonus(cat, ti, fx, 1u32, actor, ev.target_id, 5.0f32) == 0.6f32
+        let .Some(target) = marrow.WorldRead.entity_details(ev.target_id) else { assert false; return }
+        target.health = 18.9f32
+        marrow.sim_set_entity_details(sim, ev.target_id, .Some(target))
+        actor.health = 11.0f32
+        assert melee_bonus(cat, ti, fx, 1u32, actor, ev.target_id, 5.0f32) == 0.0f32
+        actor.health = 8.0f32
+        assert melee_bonus(cat, ti, fx, 1u32, actor, ev.target_id, 5.0f32) == 0.75f32
+        actor.health = 0.5f32
+        assert melee_bonus(cat, ti, fx, 1u32, actor, ev.target_id, 5.0f32) == 2.5f32
+        let .Some(hammer) = cat.tool_by_hash.lookup(tc_hash("sledge_hammer")) else { assert false; return }
+        let many = melee_traits(cat, hammer, ToolData.default_for(cat, hammer))
+        actor.health = 20.0f32
+        assert std.f32.abs(melee_bonus(cat, hammer, many, 1u32, actor, ev.target_id, 5.0f32) - 1.35f32) < 0.0001f32
+    }
+}
+
+test "Melee traits distinguish wet feet from rain and covered armor slots from defense points" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let ev = offhand_zombie(sim)
+    provide { marrow.SimHost(sim) } {
+        let cat = TcCatalog.build()
+        let .Some(ti) = cat.tool_by_hash.lookup(tc_hash("hand_axe")) else { assert false; return }
+        let .Some(head) = cat.material_index("electrum") else { assert false; return }
+        let .Some(handle) = cat.material_index("knightmetal") else { assert false; return }
+        let td = ToolData.default_for(cat, ti)
+        td.mats[0u64] = head
+        td.mats[1u64] = handle
+        let fx = melee_traits(cat, ti, td)
+        assert fx.shock == 1u8 && fx.valiant == 1u8
+        let .Some(actor) = marrow.WorldRead.player_vitals(1u32) else { assert false; return }
+        let .Some(target) = marrow.WorldRead.entity_details(ev.target_id) else { assert false; return }
+        target.armor = 20u32
+        marrow.sim_set_entity_details(sim, ev.target_id, .Some(target))
+        assert melee_bonus(cat, ti, fx, 1u32, actor, ev.target_id, 5.0f32) == 0.0f32
+        let iron = stack_to_sh(TcStack.new(full_hash("minecraft:iron_helmet"), 0u32, 1u16, 1i32))
+        marrow.sim_set_entity_item(sim, ev.target_id, marrow.ENTITY_ARMOR_HEAD, iron)
+        marrow.sim_set_entity_item(sim, ev.target_id, marrow.ENTITY_HAND_OFF, iron)
+        assert melee_bonus(cat, ti, fx, 1u32, actor, ev.target_id, 5.0f32) == 0.4f32
+        target.flags |= marrow.ED_FLAG_IN_WATER_OR_RAIN
+        marrow.sim_set_entity_details(sim, ev.target_id, .Some(target))
+        assert melee_bonus(cat, ti, fx, 1u32, actor, ev.target_id, 5.0f32) == 1.4f32
+        marrow.sim_set_entity_flags(sim, ev.target_id, marrow.ENTITY_FLAG_LIVING | marrow.ENTITY_FLAG_IN_WATER)
+        assert melee_bonus(cat, ti, fx, 1u32, actor, ev.target_id, 5.0f32) == 2.4f32
+        marrow.sim_set_entity_flags(sim, ev.target_id, marrow.ENTITY_FLAG_LIVING | marrow.ENTITY_FLAG_UNDER_WATER)
+        assert melee_bonus(cat, ti, fx, 1u32, actor, ev.target_id, 5.0f32) == 2.4f32
+    }
+}
+
+test "Melee traits multiply damage after Smite when burning and halve Conducting with Fire Resistance" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    marrow.sim_add_named_tag(sim, marrow.TAG_KIND_ENTITY_TYPE, "minecraft:sensitive_to_smite", [full_hash("minecraft:zombie")])
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        on_init()
+        on_world_load()
+        defer reset_live_state()
+        let cat = TcCatalog.build()
+        let .Some(ti) = cat.tool_by_hash.lookup(tc_hash("hand_axe")) else { assert false; return }
+        let .Some(head) = cat.material_index("blazing_bone") else { assert false; return }
+        let td = ToolData.default_for(cat, ti)
+        td.mats[0u64] = head
+        assert tool_add_mod(mut td, cat.m_smite, 1u8)
+        armor_trait_slot(cat, ti, td, 0u16)
+        let direct = marrow.COMBAT_FLAG_DIRECT
+        assert hit_creature(sim, "minecraft:zombie", direct) == 12.0f32
+        marrow.sim_set_entity_flags(sim, marrow.player_entity(1u32), marrow.ENTITY_FLAG_LIVING | marrow.ENTITY_FLAG_ON_FIRE)
+        assert std.f32.abs(hit_creature(sim, "minecraft:zombie", direct) - 14.4f32) < 0.0001f32
+        marrow.sim_set_player_effects(sim, 1u32, [marrow.ActiveEffect {
+            effect_hash: full_hash("minecraft:fire_resistance"), amplifier: 0u32, duration_ticks: 7i32,
+        }])
+        assert std.f32.abs(hit_creature(sim, "minecraft:zombie", direct) - 13.2f32) < 0.0001f32
+    }
+}
+
+test "Melee traits give Ram Attack to a horn ribcage and play the instrument on confirmed contact" {
+    check_ram_sound("", 0u64)
+    check_ram_sound("yearn", full_hash("minecraft:item.goat_horn.sound.6"))
+}
+
+priv fn check_ram_sound(instrument: str, sound: u64) {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        on_init()
+        defer reset_live_state()
+        let cat = TcCatalog.build()
+        let .Some(ti) = cat.tool_by_hash.lookup(tc_hash("slimy_chestplate")) else { assert false; return }
+        let .Some(horn) = cat.material_index("horn") else { assert false; return }
+        let .Some(skin) = cat.material_index("skyslime") else { assert false; return }
+        let td = ToolData.default_for(cat, ti)
+        td.mats[0u64] = horn
+        td.mats[1u64] = skin
+        if !instrument.is_empty() {
+            td.variants[0u64] = cat.horn_instruments.lookup(full_hash("minecraft:${instrument}_goat_horn")) ?? 0u16
+            assert td.variants[0u64] > 0u16
+        }
+        let fx = melee_traits(cat, ti, td)
+        assert fx.ram == 1u8 && fx.instrument == sound
+        armor_trait_slot(cat, ti, td, 38u16)
+        let .Some(actor) = marrow.WorldRead.player_vitals(1u32) else { assert false; return }
+        actor.flags = marrow.PLAYER_FLAG_SPRINTING
+        marrow.sim_set_player_vitals(sim, 1u32, .Some(actor))
+        let direct = marrow.COMBAT_FLAG_DIRECT | marrow.COMBAT_FLAG_FULL_STRENGTH
+        assert hit_creature(sim, "minecraft:cow", direct) == 8.0f32
+        let hit = armor_hit()
+        hit.victim = ai.EntityId { bits: marrow.Core.combat_info().target_id }
+        hit.attacker = marrow.player_entity(1u32)
+        hit.direct_entity = hit.attacker
+        hit.flags = direct
+        hit.damage_type_hash = full_hash("minecraft:player_attack")
+        on_living_damaged(hit)
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut host: marrow.SimState| {
+            assert host.sounds.len() == 1u64
+            let horn_sound = host.sounds[0u64].sound_hash
+            if sound != 0u64 { assert horn_sound == sound; return }
+            assert horn_sound == full_hash("minecraft:item.goat_horn.sound.0") || horn_sound == full_hash("minecraft:item.goat_horn.sound.1")
+                || horn_sound == full_hash("minecraft:item.goat_horn.sound.2") || horn_sound == full_hash("minecraft:item.goat_horn.sound.3")
+        })
+    }
+}

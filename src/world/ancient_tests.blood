@@ -1,0 +1,208 @@
+namespace bloodyconstruct
+
+priv fn spawn_with_gear(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, mob: ai.EntityId,
+    kind: u64, reason: u8, flags: u8) needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite } {
+    marrow.sim_set_entity_spawn_event(sim, .Some(marrow.EntitySpawnEvent {
+        kind: marrow.SPAWN_KIND_FINALIZE, reason, category: marrow.MOB_CAT_MONSTER, flags, dim: 0i32,
+        player_id: ai.EntityId.index(mob), pad: 0u32, entity_type_hash: kind, x: 1.5, y: 80.0, z: 1.5,
+    }))
+    on_entity_spawn()
+}
+
+// SimHost records accepted equipment writes separately from the hand snapshot.
+priv fn spawn_writes(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>) -> Vec<marrow.SimEntityEquipWrite> {
+    std.sync.Shared.with_mutex<marrow.SimState, Vec<marrow.SimEntityEquipWrite>>(sim, |mut st: marrow.SimState| {
+        st.wearables.equip_writes.clone()
+    })
+}
+
+priv fn spawn_item(writes: [marrow.SimEntityEquipWrite], mob: ai.EntityId, hand: u8) -> TcStack {
+    for w in writes {
+        if w.entity_bits == mob.bits && w.equip_slot == hand { return TcStack.new(w.item_hash, w.meta_id, 1u16, w.count.to_i32()) }
+    }
+    TcStack.empty()
+}
+
+test "Ancient equipment verifies a pending spawn against the saved entity and its actual occupied slots" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let piglin = full_hash("minecraft:piglin")
+    let pending = ai.EntityId { bits: (1u64 << 32u64) | 713u64 }
+    marrow.sim_add_named_tag(sim, marrow.TAG_KIND_ENTITY_TYPE, "bconstruct:spawns_with/battle_sign", [piglin])
+    marrow.sim_push_data_resource(sim, marrow.DATA_DOMAIN_SERVER, "field:bloodyconstruct/equipment/battlesign.json",
+        "{\"id\":\"bconstruct:battlesign\",\"mob_chance\":100}")
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        defer reset_live_state()
+        on_init()
+        on_world_load()
+        assert marrow.entity_type(pending).is_none()
+        for raw in [
+            "",
+            "{id:\"minecraft:piglin\",equipment:",
+            "{id:\"minecraft:zombie\",equipment:{mainhand:{id:\"minecraft:golden_axe\"}}}",
+            "{id:\"minecraft:piglin\",equipment:{mainhand:{count:1}}}",
+            "{id:\"minecraft:piglin\",equipment:{mainhand:{id:\"minecraft:crossbow\"},offhand:{id:\"minecraft:golden_axe\"}}}",
+        ] {
+            marrow.sim_set_entity_nbt(sim, pending, raw)
+            spawn_with_gear(sim, pending, piglin, marrow.SPAWN_REASON_NATURAL, 0u8)
+        }
+        assert spawn_writes(sim).is_empty()
+        let saved = "{id:\"minecraft:piglin\",Health:16.0f,equipment:{mainhand:{id:\"minecraft:golden_axe\",count:1},head:{id:\"minecraft:golden_helmet\"}}}"
+        marrow.sim_set_entity_nbt(sim, pending, saved)
+        let .Some(slots) = spawn_slots(pending, piglin) else { assert false; return }
+        assert slots.head == full_hash("minecraft:golden_helmet") && slots.hands[1u64] == 0u64
+        spawn_with_gear(sim, pending, piglin, marrow.SPAWN_REASON_NATURAL, 0u8)
+        let writes = spawn_writes(sim)
+        assert writes.len() == 1u64
+        let sign = spawn_item(writes.view_of(), pending, marrow.ENTITY_HAND_MAIN)
+        assert sign.item_hash == tc_hash("battlesign") && sign.meta_id != 0u32
+    }
+}
+
+test "Ancient equipment equips both hands of an eligible new mob and survives recovery" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let pos = marrow.Vec3d { x: 1.5, y: 80.0, z: 1.5 }
+    let _ = marrow.sim_add_entity(sim, "minecraft:zombie", 0i32, pos, 0.6f32, 1.8f32, 20.0f32)
+    let mob = marrow.sim_add_entity(sim, "minecraft:zombie_villager", 0i32, pos, 0.6f32, 1.8f32, 20.0f32)
+    let hash = full_hash("minecraft:zombie_villager")
+    for family in ["war_pick", "melting_pan"] {
+        marrow.sim_add_named_tag(sim, marrow.TAG_KIND_ENTITY_TYPE, "bconstruct:spawns_with/${family}", [hash])
+        marrow.sim_push_data_resource(sim, marrow.DATA_DOMAIN_SERVER, "field:bloodyconstruct/equipment/${family}.json",
+            "{\"id\":\"bconstruct:${family}\",\"mob_chance\":100}")
+    }
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        defer reset_live_state()
+        on_init()
+        on_world_load()
+        spawn_with_gear(sim, mob, hash, marrow.SPAWN_REASON_LOAD, 0u8)
+        spawn_with_gear(sim, mob, hash, marrow.SPAWN_REASON_DIMENSION_TRAVEL, 0u8)
+        spawn_with_gear(sim, mob, hash, marrow.SPAWN_REASON_NATURAL, marrow.SPAWN_FLAG_CANCELLED)
+        assert spawn_writes(sim).is_empty()
+        spawn_with_gear(sim, mob, hash, marrow.SPAWN_REASON_NATURAL, 0u8)
+        let cat = TcCatalog.build()
+        let writes = spawn_writes(sim)
+        assert writes.len() == 2u64
+        let pick = spawn_item(writes.view_of(), mob, 0u8)
+        let pan = spawn_item(writes.view_of(), mob, 1u8)
+        assert pick.item_hash == tc_hash("war_pick") && pan.item_hash == tc_hash("melting_pan")
+        let .Some(ti) = cat.tool_by_hash.lookup(pick.item_hash) else { assert false; return }
+        let td = read_tool_meta(cat, ti, pick.meta_id)
+        assert td.mat_count == 3u8 && !td.unreadable && !tool_has_missing_ids(td)
+        assert compute_tool_stats(cat, ti, td).max_dur > 0i32
+        let pieces = recoverable_parts(cat, pick)
+        assert pieces.shapes == 3u64 && pieces.quote(0u64, 5u64).output.item_hash == tc_hash("pick_head")
+        assert pieces.quote(1u64, 5u64).output.item_hash == tc_hash("bow_limb")
+        assert pieces.quote(2u64, 5u64).output.item_hash == tc_hash("bowstring")
+        assert recoverable_parts(cat, pan).shapes == 2u64
+    }
+}
+
+test "Ancient equipment checks actual hand contents and draws Swasher fluid from the matching mob tag" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let pos = marrow.Vec3d { x: 1.5, y: 80.0, z: 1.5 }
+    let _ = marrow.sim_add_entity(sim, "minecraft:zombie", 0i32, pos, 0.6f32, 1.8f32, 20.0f32)
+    let piglin = marrow.sim_add_entity(sim, "minecraft:piglin", 0i32, pos, 0.6f32, 1.8f32, 20.0f32)
+    let drowned = marrow.sim_add_entity(sim, "minecraft:drowned", 0i32, pos, 0.6f32, 1.8f32, 20.0f32)
+    let skeleton = marrow.sim_add_entity(sim, "minecraft:wither_skeleton", 0i32, pos, 0.6f32, 1.8f32, 20.0f32)
+    let p = full_hash("minecraft:piglin")
+    let d = full_hash("minecraft:drowned")
+    let s = full_hash("minecraft:wither_skeleton")
+    let glass = tc_hash("molten_glass")
+    let soul = tc_hash("liquid_soul")
+    marrow.sim_add_named_tag(sim, marrow.TAG_KIND_ENTITY_TYPE, "bconstruct:spawns_with/battle_sign", [p])
+    marrow.sim_add_named_tag(sim, marrow.TAG_KIND_ENTITY_TYPE, "bconstruct:spawns_with/swasher/drowned", [d])
+    marrow.sim_add_named_tag(sim, marrow.TAG_KIND_ENTITY_TYPE, "bconstruct:spawns_with/swasher/wither_skeleton", [s])
+    marrow.sim_add_named_tag(sim, marrow.TAG_KIND_FLUID, "bconstruct:swasher/drowned", [glass])
+    marrow.sim_add_named_tag(sim, marrow.TAG_KIND_FLUID, "bconstruct:swasher/wither_skeleton", [soul])
+    for name in ["battlesign", "swasher"] {
+        marrow.sim_push_data_resource(sim, marrow.DATA_DOMAIN_SERVER, "field:bloodyconstruct/equipment/${name}.json",
+            "{\"id\":\"bconstruct:${name}\",\"mob_chance\":100}")
+    }
+    let bow = stack_to_sh(TcStack.new(full_hash("minecraft:crossbow"), 43u32, 1u16, 1i32))
+    let trident = stack_to_sh(TcStack.new(full_hash("minecraft:trident"), 77u32, 1u16, 1i32))
+    marrow.sim_set_entity_item(sim, piglin, 0u8, bow)
+    marrow.sim_set_entity_item(sim, drowned, 0u8, trident)
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        defer reset_live_state()
+        on_init()
+        on_world_load()
+        spawn_with_gear(sim, piglin, p, marrow.SPAWN_REASON_NATURAL, 0u8)
+        spawn_with_gear(sim, drowned, d, marrow.SPAWN_REASON_NATURAL, 0u8)
+        assert spawn_writes(sim).is_empty()
+        let gold = stack_to_sh(TcStack.new(full_hash("minecraft:golden_sword"), 0u32, 1u16, 1i32))
+        marrow.sim_set_entity_item(sim, piglin, 0u8, gold)
+        marrow.sim_set_entity_item(sim, drowned, 0u8, marrow.stack_handle_empty())
+        spawn_with_gear(sim, piglin, p, marrow.SPAWN_REASON_NATURAL, 0u8)
+        spawn_with_gear(sim, drowned, d, marrow.SPAWN_REASON_NATURAL, 0u8)
+        spawn_with_gear(sim, skeleton, s, marrow.SPAWN_REASON_NATURAL, 0u8)
+        let cat = TcCatalog.build()
+        let writes = spawn_writes(sim)
+        assert writes.len() == 3u64
+        let sign = spawn_item(writes.view_of(), piglin, 0u8)
+        assert sign.item_hash == tc_hash("battlesign") && recoverable_parts(cat, sign).shapes == 2u64
+        for mob in [drowned, skeleton] {
+            let stack = spawn_item(writes.view_of(), mob, 0u8)
+            assert stack.item_hash == tc_hash("swasher") && stack.count == 1i32
+            let fluid = read_fluid_item_meta(cat, stack.meta_id)
+            assert fluid.fluid_hash == (if mob.bits == drowned.bits { glass } else { soul })
+            let .Some(ti) = cat.tool_by_hash.lookup(stack.item_hash) else { assert false; return }
+            let td = read_tool_meta(cat, ti, stack.meta_id)
+            assert td.mat_count == 3u8 && !td.unreadable
+            assert fluid.amount > 0i64 && fluid.amount <= tool_tank_capacity(cat, ti, td)
+            assert read_fluid_item_meta(cat, intern_tool_meta(cat, ti, td)) == fluid
+            assert recoverable_parts(cat, stack).shapes == 0u64
+            let dry = with_tool_fluid(cat, stack.meta_id, FluidStack.empty())
+            assert recoverable_parts(cat, TcStack.new(stack.item_hash, dry, 1u16, 1i32)).shapes == 3u64
+        }
+    }
+}
+
+test "Ancient equipment excludes absent providers and follows pack loot overrides on reload" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    marrow.sim_add_named_tag(sim, marrow.TAG_KIND_ENTITY_TYPE, "bconstruct:spawns_with/war_pick", [full_hash("minecraft:vindicator")])
+    marrow.sim_add_named_tag(sim, marrow.TAG_KIND_ENTITY_TYPE, "bconstruct:spawns_with/swasher/drowned", [full_hash("minecraft:drowned")])
+    marrow.sim_add_named_tag(sim, marrow.TAG_KIND_FLUID, "bconstruct:swasher/drowned", [full_hash("field:unknown"), tc_hash("molten_glass")])
+    provide { marrow.SimHost(sim) } {
+        let .Ok(bare) = load_material_catalog() else { assert false; return }
+        let .Some(osmium) = bare.material_index("osmium") else { assert false; return }
+        assert bare.spawn_equipment.rules.len() == 2u64
+        assert bare.spawn_equipment.rules[0u64].fluids.len() == 1u64
+        assert bare.spawn_equipment.rules[0u64].fluids[0u64] == tc_hash("molten_glass")
+        assert (bare.materials[osmium.to_u64()].flags & MATERIAL_NO_LOOT) != 0u32
+        for mi in bare.spawn_equipment.rules[1u64].gear.choices[0u64] { assert mi != osmium }
+        marrow.sim_set_registry_ids(sim, full_hash("minecraft:item"), ["mekanism:ingot_osmium"])
+        let .Ok(loaded) = load_material_catalog() else { assert false; return }
+        let seen = 0u64
+        for mi in loaded.spawn_equipment.rules[1u64].gear.choices[0u64] { if mi == osmium { seen += 1u64 } }
+        assert seen == 1u64
+        marrow.sim_push_data_resource(sim, marrow.DATA_DOMAIN_SERVER, "field:bloodyconstruct/materials/osmium.json",
+            "{\"id\":\"bconstruct:osmium\",\"loot\":false}")
+        marrow.sim_push_data_resource(sim, marrow.DATA_DOMAIN_SERVER, "field:bloodyconstruct/equipment/swasher.json",
+            "{\"id\":\"bconstruct:swasher\",\"mob_chance\":0}")
+        let .Ok(filtered) = load_material_catalog() else { assert false; return }
+        assert filtered.spawn_equipment.rules.len() == 1u64
+        assert filtered.spawn_equipment.masks.lookup(full_hash("minecraft:drowned")).is_none()
+        for mi in filtered.spawn_equipment.rules[0u64].gear.choices[0u64] { assert mi != osmium }
+        assert filtered.mat_item_by_hash.contains(full_hash("mekanism:ingot_osmium"))
+    }
+}
+
+test "Minotaur Axe is pruned and all four remaining ancient relics have vanilla recovery slots" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    provide { marrow.SimHost(sim) } {
+        let cat = TcCatalog.build()
+        assert cat.tool_by_hash.lookup(tc_hash("minotaur_axe")).is_none()
+        assert !has_spawn_rule("minotaur_axe")
+        for family in ["battlesign", "melting_pan", "swasher", "war_pick"] {
+            assert cat.tool_by_hash.lookup(tc_hash(family)).is_some()
+            assert has_spawn_rule(family)
+        }
+    }
+}

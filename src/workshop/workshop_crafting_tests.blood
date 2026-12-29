@@ -1,0 +1,354 @@
+namespace bloodyconstruct
+
+test "Crafting callback uses pack material identity during a station match only" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    marrow.sim_set_active_state_domain(sim, marrow.STATE_DOMAIN_SERVER)
+    marrow.sim_set_registry_ids(sim, full_hash("minecraft:item"), ["arc:star"])
+    marrow.sim_set_registry_ids(sim, full_hash("minecraft:fluid"), ["arc:liquid_star"])
+    marrow.sim_push_data_resource(sim, marrow.DATA_DOMAIN_SERVER, "arc:bloodyconstruct/materials/star.json",
+        "{\"id\":\"arc:star\",\"template\":\"bconstruct:iron\",\"name\":\"Star Steel\",\"ingots\":[\"arc:star\"],\"fluid\":\"arc:liquid_star\",\"temperature\":920}")
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        on_init()
+        on_world_load()
+        defer reset_live_state()
+        let .Some(lease) = hk_claim() else { assert false; return }
+        let st = std.Box.view_of_mut<TcLiveState>(mut lease.value)
+        let .Some(star) = st[0u64].cat.material_index("arc:star") else { assert false; return }
+        let mid = intern_material_block(st[0u64].cat, star, 2u8)
+        let block = stack_to_sh(TcStack.new(tc_hash("fake_storage_block"), mid, 64u16, 1i32))
+        let ci = marrow.CraftInput { recipe_hash: tc_hash("fake_block_to_ingots"), width: 1u8, height: 1u8,
+            slots: Vec.filled<marrow.StackHandle>(1u64, block) }
+        assert craft_grid_result(sim, ci).amount == 0i64
+        // SimHost matches fixture grids directly. Invoke the real callback at
+        // the point where the live host evaluates the trimmed recipe input.
+        let .Some(handle) = lend_craft_catalog(mut st[0u64].cat, st[0u64].cfg.repair_kit_amount_x100) else { assert false; return }
+        assert st[0u64].cat.materials.is_empty()
+        assert lend_craft_catalog(mut st[0u64].cat, st[0u64].cfg.repair_kit_amount_x100).is_none()
+        let nested = craft_grid_result(sim, ci)
+        assert nested.key.bits == tc_hash("fake_ingot") && nested.amount == 9i64
+        marrow.sim_set_active_state_domain(sim, marrow.STATE_DOMAIN_CLIENT)
+        assert marrow.Core.state_handle_get_domain(marrow.STATE_DOMAIN_SERVER) == 0u64
+        assert craft_grid_result(sim, ci).amount == 0i64
+        marrow.sim_set_active_state_domain(sim, marrow.STATE_DOMAIN_SERVER)
+        restore_craft_catalog(mut st[0u64].cat, handle)
+        assert st[0u64].cat.material_index("arc:star") == .Some(star)
+        assert read_loose_id(st[0u64].cat, nested.aux_val.to_u32(), false) == (star, 2u8)
+        assert craft_grid_result(sim, ci).amount == 0i64
+        marrow.state_release<std.Box<TcLiveState>>(move lease)
+        assert craft_grid_result(sim, ci) == nested
+    }
+}
+
+test "Crafting callback restores the catalog on misses and leaves native matches and remainders first" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        on_init()
+        defer reset_live_state()
+        let .Some(lease) = hk_claim() else { assert false; return }
+        defer marrow.state_release<std.Box<TcLiveState>>(move lease)
+        let st = std.Box.view_of_mut<TcLiveState>(mut lease.value)
+        let .Some(pi) = st[0u64].cat.part_by_hash.lookup(tc_hash("fake_ingot")) else { assert false; return }
+        set_part_cost(mut st[0u64].cat, pi, 7i32)
+        let grid = [marrow.stack_handle_empty(); 9]
+        let rems = [marrow.stack_handle_empty(); 9]
+        grid[0u64] = stack_to_sh(TcStack.new(tc_hash("chisel"), 0u32, 1u16, 1i32))
+        grid[1u64] = stack_to_sh(TcStack.new(full_hash("minecraft:sandstone"), 0u32, 64u16, 1i32))
+        let .Some(miss) = match_server_grid(mut st[0u64].cat, st[0u64].cfg.repair_kit_amount_x100, 0i32, grid, mut rems) else { assert false; return }
+        assert marrow.stack_handle_is_empty(miss)
+        assert st[0u64].cat.parts[pi.to_u64()].cost == 7i32
+        let handle = marrow.Core.state_handle_get_domain(marrow.STATE_DOMAIN_SERVER)
+        let result = stack_to_sh(TcStack.new(full_hash("arc:cut_stone"), 0u32, 64u16, 2i32))
+        let expected = [marrow.stack_handle_empty(); 9]
+        expected[0u64] = grid[0u64]
+        marrow.sim_add_crafting_recipe(sim, 3u8, 3u8, grid, result, expected)
+        let found = match_workshop_grid(mut st[0u64].cat, st[0u64].cfg, 0i32, grid, mut rems)
+        assert found == result && rems[0u64] == grid[0u64]
+        assert st[0u64].cat.parts[pi.to_u64()].cost == 7i32
+        assert handle != 0u64 && marrow.Core.state_handle_get_domain(marrow.STATE_DOMAIN_SERVER) == handle
+        marrow.sim_set_active_state_domain(sim, marrow.STATE_DOMAIN_CLIENT)
+        assert match_server_grid(mut st[0u64].cat, st[0u64].cfg.repair_kit_amount_x100, 0i32, grid, mut rems).is_none()
+        assert st[0u64].cat.parts[pi.to_u64()].cost == 7i32
+        marrow.sim_set_active_state_domain(sim, marrow.STATE_DOMAIN_SERVER)
+    }
+}
+
+test "Workshop click keeps the whole recipe until its last remainder can be saved" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let _ = marrow.sim_add_player(sim, 1u32, 0i32, marrow.Vec3d { x: 0.5, y: 64.0, z: 0.5 })
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        on_init()
+        on_world_load()
+        defer reset_live_state()
+        let .Some(lease) = hk_claim() else { assert false; return }
+        defer marrow.state_release<std.Box<TcLiveState>>(move lease)
+        let st = std.Box.view_of_mut<TcLiveState>(mut lease.value)
+        let at = BlockCoord.new(0i32, 0i32, 64i32, 0i32)
+        let ni = st[0u64].world.put(TcNode.new(at, tc_hash("crafting_station"), .CraftingStation, 2u8, 0i64, false, false))
+        let stone = TcStack.new(full_hash("minecraft:sandstone"), 0u32, 64u16, 1i32)
+        let chisel = TcStack.new(tc_hash("chisel"), 0u32, 1u16, 1i32)
+        let cut = TcStack.new(full_hash("minecraft:cut_sandstone"), 0u32, 64u16, 1i32)
+        let grid = [marrow.stack_handle_empty(); 9]
+        let rems = [marrow.stack_handle_empty(); 9]
+        grid[0u64] = stack_to_sh(stone)
+        grid[1u64] = stack_to_sh(chisel)
+        let mid = 0x12345678u32
+        rems[1u64] = grid[1u64]
+        rems[1u64].aux_val = mid.to_u64()
+        marrow.sim_add_crafting_recipe(sim, 3u8, 3u8, grid, stack_to_sh(cut), rems)
+        st[0u64].world.nodes[ni].items[0u64] = stone
+        st[0u64].world.nodes[ni].items[1u64] = chisel
+        open_node_screen(mut st[0u64], 1u32, at)
+        assert st[0u64].screen.craft_preview == cut
+        let sid = st[0u64].screen.session_id
+        let id = st[0u64].screen.quote.id
+        let rev = st[0u64].world.revision
+        handle_c2s(mut st[0u64], 1u32, .Click { session_id: sid, zone: ZONE_RESULT, slot: id, action: CLICK_LEFT, arg: 0u8 })
+        assert st[0u64].screen.carried.is_empty() && st[0u64].world.revision == rev
+        assert st[0u64].world.nodes[ni].items[0u64] == stone && st[0u64].world.nodes[ni].items[1u64] == chisel
+        assert st[0u64].world.pending_drops.is_empty() && marrow.sim_dropped_items_ex(sim).is_empty()
+
+        let patch = component.ComponentPatch.new()
+        patch.set_key("field:maker", [7u8, 9u8])
+        marrow.sim_set_component_bytes(sim, mid, 0u64, component.encode_patch(patch).view_of())
+        handle_c2s(mut st[0u64], 1u32, .Click { session_id: sid, zone: ZONE_RESULT, slot: id, action: CLICK_LEFT, arg: 0u8 })
+        assert st[0u64].screen.carried == cut && st[0u64].world.nodes[ni].items[0u64].is_empty()
+        assert st[0u64].world.nodes[ni].items[1u64].meta_id == mid
+        marrow.sim_clear_interned_components(sim)
+        let .Some(kept) = live_stack(st[0u64].world.components, st[0u64].world.nodes[ni].items[1u64]) else { assert false; return }
+        assert kept.item_hash == chisel.item_hash && kept.count == 1i32 && has_container_mark(kept.meta_id)
+    }
+}
+
+test "Workshop click changes the duct filter only after a successful inventory write" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let _ = marrow.sim_add_player(sim, 1u32, 0i32, marrow.Vec3d { x: 0.5, y: 64.0, z: 0.5 })
+    provide { marrow.SimHost(sim) } {
+        let box = TcLiveState.new_boxed()
+        let st = std.Box.view_of_mut<TcLiveState>(mut box)
+        let at = BlockCoord.new(0i32, 0i32, 64i32, 0i32)
+        let ni = st[0u64].world.put(TcNode.new(at, tc_hash("seared_duct"), .Duct, 2u8, 0i64, false, false))
+        let bucket = TcStack.new(full_hash("minecraft:water_bucket"), 0u32, 1u16, 1i32)
+        assert marrow.WorldWrite.set_player_slot(1u32, 0u16, stack_to_sh(bucket))
+        open_node_screen(mut st[0u64], 1u32, at)
+        let sid = st[0u64].screen.session_id
+        handle_c2s(mut st[0u64], 1u32, .Click { session_id: sid, zone: ZONE_PLAYER, slot: 0u16, action: CLICK_SHIFT, arg: 0u8 })
+        assert st[0u64].world.nodes[ni].filter_fluid == full_hash("minecraft:water")
+        let rev = st[0u64].world.revision
+        marrow.sim_set_faults(sim, marrow.SimFaultConfig.fail_next(marrow.SIM_FAULT_SET_PLAYER_SLOT, 1u16))
+        handle_c2s(mut st[0u64], 1u32, .Click { session_id: sid, zone: ZONE_NODE, slot: 0u16, action: CLICK_SHIFT, arg: 0u8 })
+        assert st[0u64].world.revision == rev && st[0u64].world.nodes[ni].items[0u64] == bucket
+        assert st[0u64].world.nodes[ni].filter_fluid == full_hash("minecraft:water")
+        assert marrow.stack_handle_is_empty(marrow.WorldRead.player_slot_get(1u32, 0u16))
+        handle_c2s(mut st[0u64], 1u32, .Click { session_id: sid, zone: ZONE_NODE, slot: 0u16, action: CLICK_SHIFT, arg: 0u8 })
+        assert st[0u64].world.nodes[ni].items[0u64].is_empty() && st[0u64].world.nodes[ni].filter_fluid == 0u64
+        assert marrow.WorldRead.player_slot_get(1u32, 0u16) == stack_to_sh(bucket)
+    }
+}
+
+test "Crafting repair requires a matching kit and honors the same pack price in both grids" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        on_init()
+        defer reset_live_state()
+        let cat = TcCatalog.build()
+        let .Some(ti) = cat.tool_by_hash.lookup(tc_hash("pickaxe")) else { assert false; return }
+        let .Some(pi) = cat.part_by_hash.lookup(tc_hash("repair_kit")) else { assert false; return }
+        let .Some(iron) = cat.material_index("iron") else { assert false; return }
+        let .Some(wood) = cat.material_index("wood") else { assert false; return }
+        let td = ToolData.default_for(cat, ti)
+        td.mats[cat.tools[ti.to_u64()].primary_part.to_u64()] = iron
+        td.damage = compute_tool_stats(cat, ti, td).max_dur
+        td.broken = true
+        td.xp = 43u32
+        td.custom_name = "Keepsake"
+        let tool = stack_to_sh(TcStack.new(tc_hash("pickaxe"), intern_tool_meta(cat, ti, td), 1u16, 1i32))
+        let grid = marrow.CraftInput { recipe_hash: tc_hash("crafting_table_repair"), width: 2u8, height: 1u8,
+            slots: Vec.filled<marrow.StackHandle>(2u64, tool) }
+        assert craft_grid_result(sim, grid).amount == 0i64
+        grid.slots[0u64] = stack_to_sh(TcStack.new(tc_hash("repair_kit"), 0u32, 64u16, 8i32))
+        assert craft_grid_result(sim, grid).amount == 0i64
+        grid.slots[0u64].aux_val = intern_part_meta(cat, pi, wood).to_u64()
+        assert craft_grid_result(sim, grid).amount == 0i64
+        grid.slots[0u64].aux_val = intern_part_meta(cat, pi, iron).to_u64()
+        let .Some(lease) = hk_claim() else { assert false; return }
+        let st = std.Box.view_of_mut<TcLiveState>(mut lease.value)
+        st[0u64].cfg.repair_kit_amount_x100 = 100i32
+        let .Some(handle) = lend_craft_catalog(mut st[0u64].cat, st[0u64].cfg.repair_kit_amount_x100) else { assert false; return }
+        let nested = craft_grid_result(sim, grid)
+        restore_craft_catalog(mut st[0u64].cat, handle)
+        marrow.state_release<std.Box<TcLiveState>>(move lease)
+        assert nested.amount == 1i64 && nested.key == tool.key && craft_grid_result(sim, grid) == nested
+        let after = read_tool_meta(cat, ti, nested.aux_val.to_u32())
+        assert tool_mod_level(cat, ti, td, cat.m_cultivated) == 1u8
+        assert !after.broken && after.damage == td.damage - (td.damage / 4i32) * 3i32 / 2i32
+        assert after.custom_name == td.custom_name && after.xp == td.xp
+        assert read_tool_meta(cat, ti, tool.aux_val.to_u32()).broken
+        grid.slots[1u64].amount = 2i64
+        assert craft_grid_result(sim, grid).amount == 0i64
+        grid.slots[1u64] = tool
+        let cfg = TcConfig.defaults()
+        cfg.repair_kit_amount_x100 = 0i32
+        save_tc_config(cfg)
+        on_config_reload()
+        assert craft_grid_result(sim, grid).amount == 0i64
+    }
+}
+
+test "Crafting repair refills an existing coating and returns every unused slime to its original slot" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        on_init()
+        defer reset_live_state()
+        let cat = TcCatalog.build()
+        let .Some(ti) = cat.tool_by_hash.lookup(tc_hash("pickaxe")) else { assert false; return }
+        let td = ToolData.default_for(cat, ti)
+        let tool = TcStack.new(tc_hash("pickaxe"), intern_tool_meta(cat, ti, td), 1u16, 1i32)
+        let ball = TcStack.new(full_hash("minecraft:slime_ball"), 0u32, 64u16, 64i32)
+        let grid = marrow.CraftInput { recipe_hash: tc_hash("crafting_overslime"), width: 2u8, height: 2u8,
+            slots: Vec.filled<marrow.StackHandle>(4u64, stack_to_sh(ball)) }
+        grid.slots[1u64] = stack_to_sh(tool)
+        assert craft_grid_result(sim, grid).amount == 0i64
+        let slots = [TcStack.empty(); 6]
+        slots[0u64] = tool
+        slots[1u64] = ball.with_count(1i32)
+        let blank = [IDX_NONE_U16; 6]
+        let coat = eval_tinker_station(cat, TcConfig.defaults(), false, slots, td, blank, blank, "")
+        assert coat.ok && coat.tool_data.overslime == 20i32 && tool_applied_level(coat.tool_data, cat.m_overslime) == 1u8
+        grid.slots[1u64].aux_val = intern_tool_meta(cat, ti, coat.tool_data).to_u64()
+        let .Some(out) = craft_grid_output(sim, grid) else { assert false; return }
+        let filled = read_tool_meta(cat, ti, out.result.aux_val.to_u32())
+        assert filled.overslime == 50i32 && out.remainders.len() == 4u64
+        assert out.remainders[0u64].amount == 0i64 && out.remainders[2u64].amount == 0i64
+        assert out.remainders[3u64] == stack_to_sh(ball.with_count(1i32))
+        grid.slots[1u64] = out.result
+        assert craft_grid_result(sim, grid).amount == 0i64
+        slots[3u64] = ball
+        let batch = eval_tinker_station(cat, TcConfig.defaults(), false, slots, td, blank, blank, "")
+        assert batch.ok && batch.consume[1u64] == 1i32 && batch.consume[3u64] == 2i32
+        assert batch.tool_data.overslime == 50i32 && tool_applied_level(batch.tool_data, cat.m_overslime) == 1u8
+        assert tool_add_mod(mut td, find_mod_or_none(cat.mod_by_hash, "overworked"), 1u8)
+        let boosted = eval_tinker_station(cat, TcConfig.defaults(), false, slots, td, blank, blank, "")
+        assert boosted.ok && boosted.consume[3u64] == 1i32
+        assert restoration(2_000_000i32, 1_500_000_000i64, 64i32) == (1i32, 2_000_000i32)
+    }
+}
+
+test "Crafting repair scales bacon with Tasty and keeps surplus portions" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        on_init()
+        defer reset_live_state()
+        let cat = TcCatalog.build()
+        let .Some(ti) = cat.tool_by_hash.lookup(tc_hash("pickaxe")) else { assert false; return }
+        let td = ToolData.default_for(cat, ti)
+        td.damage = 120i32
+        let bacon = stack_to_sh(TcStack.new(tc_hash("bacon"), 0u32, 64u16, 8i32))
+        let grid = marrow.CraftInput { recipe_hash: tc_hash("tasty_crafting_table"), width: 2u8, height: 2u8,
+            slots: Vec.filled<marrow.StackHandle>(4u64, bacon) }
+        grid.slots[2u64] = stack_to_sh(TcStack.new(tc_hash("pickaxe"), intern_tool_meta(cat, ti, td), 1u16, 1i32))
+        assert craft_grid_result(sim, grid).amount == 0i64
+        assert tool_add_mod(mut td, cat.m_tasty, 2u8)
+        grid.slots[2u64].aux_val = intern_tool_meta(cat, ti, td).to_u64()
+        let .Some(out) = craft_grid_output(sim, grid) else { assert false; return }
+        assert read_tool_meta(cat, ti, out.result.aux_val.to_u32()).damage == 0i32
+        assert out.remainders[3u64].key == bacon.key && out.remainders[3u64].amount == 1i64
+        assert out.remainders[0u64].amount == 0i64 && out.remainders[1u64].amount == 0i64
+        grid.slots[0u64] = marrow.stack_handle_empty()
+        grid.slots[1u64] = marrow.stack_handle_empty()
+        let one = craft_grid_result(sim, grid)
+        assert read_tool_meta(cat, ti, one.aux_val.to_u32()).damage == 45i32
+    }
+}
+
+test "Crafting repair rounds Cultivated once across Tasty cells but prices surplus by portion" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        on_init()
+        defer reset_live_state()
+        let cat = TcCatalog.build()
+        let .Some(ti) = cat.tool_by_hash.lookup(tc_hash("pickaxe")) else { assert false; return }
+        let td = ToolData.default_for(cat, ti)
+        td.damage = 120i32
+        assert tool_add_mod(mut td, cat.m_tasty, 1u8)
+        assert tool_mod_level(cat, ti, td, cat.m_cultivated) == 1u8
+        let bacon = stack_to_sh(TcStack.new(tc_hash("bacon"), 0u32, 64u16, 8i32))
+        let grid = marrow.CraftInput { recipe_hash: tc_hash("tasty_crafting_table"), width: 2u8, height: 2u8,
+            slots: Vec.filled<marrow.StackHandle>(4u64, bacon) }
+        grid.slots[0u64] = stack_to_sh(TcStack.new(tc_hash("pickaxe"), intern_tool_meta(cat, ti, td), 1u16, 1i32))
+        // Each occupied cell provides one portion, regardless of stack size.
+        for row in [(3u64, 8i32), (2u64, 45i32), (1u64, 83i32)] {
+            let (cells, remaining) = row
+            let .Some(out) = craft_grid_output(sim, grid) else { assert false; return }
+            assert read_tool_meta(cat, ti, out.result.aux_val.to_u32()).damage == remaining
+            assert out.remainders.is_empty()
+            grid.slots[cells] = marrow.stack_handle_empty()
+        }
+        let ordinary = ToolData.clone_of(td)
+        assert repair_stack(cat, ti, mut ordinary, 120i32, 25i32, 2i32) == (2i32, 74i32)
+
+        grid.slots[1u64] = bacon
+        grid.slots[2u64] = bacon
+        grid.slots[3u64] = bacon
+        td.damage = 74i32
+        grid.slots[0u64].aux_val = intern_tool_meta(cat, ti, td).to_u64()
+        let .Some(spare) = craft_grid_output(sim, grid) else { assert false; return }
+        assert spare.remainders.len() == 4u64 && spare.remainders[3u64].amount == 1i64
+        assert spare.remainders[3u64].key == bacon.key
+        td.damage = 75i32
+        grid.slots[0u64].aux_val = intern_tool_meta(cat, ti, td).to_u64()
+        let .Some(exact) = craft_grid_output(sim, grid) else { assert false; return }
+        assert exact.remainders.is_empty() && read_tool_meta(cat, ti, exact.result.aux_val.to_u32()).damage == 0i32
+
+        assert tool_add_mod(mut td, cat.m_cultivated, 1u8)
+        td.damage = 120i32
+        grid.slots[0u64].aux_val = intern_tool_meta(cat, ti, td).to_u64()
+        grid.slots[3u64] = marrow.stack_handle_empty()
+        let two = craft_grid_result(sim, grid)
+        assert read_tool_meta(cat, ti, two.aux_val.to_u32()).damage == 20i32
+    }
+}
+
+test "Crafting dyes combine existing pigment and multiple slots with the same brightness at both stations" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        on_init()
+        defer reset_live_state()
+        let cat = TcCatalog.build()
+        let .Some(ti) = cat.tool_by_hash.lookup(tc_hash("travelers_boots")) else { assert false; return }
+        let td = ToolData.default_for(cat, ti)
+        let slots = [TcStack.empty(); 6]
+        slots[0u64] = TcStack.new(tc_hash("travelers_boots"), intern_tool_meta(cat, ti, td), 1u16, 1i32)
+        slots[1u64] = TcStack.new(full_hash("minecraft:red_dye"), 0u32, 64u16, 12i32)
+        slots[3u64] = TcStack.new(full_hash("minecraft:blue_dye"), 0u32, 64u16, 4i32)
+        let blank = [IDX_NONE_U16; 6]
+        let dyed = eval_tinker_station(cat, TcConfig.defaults(), false, slots, td, blank, blank, "")
+        assert dyed.ok && dyed.consume[1u64] == 1i32 && dyed.consume[3u64] == 1i32
+        assert dyed.tool_data.dye_rgb == 0x01AD5398u32
+        let grid = marrow.CraftInput { recipe_hash: tc_hash("armor_dyeing"), width: 2u8, height: 1u8,
+            slots: Vec.filled<marrow.StackHandle>(2u64, stack_to_sh(slots[0u64])) }
+        grid.slots[1u64] = stack_to_sh(slots[1u64])
+        grid.slots[0u64] = craft_grid_result(sim, grid)
+        assert grid.slots[0u64].amount == 1i64
+        grid.slots[1u64] = stack_to_sh(slots[3u64])
+        let second = craft_grid_result(sim, grid)
+        let tinted = read_tool_meta(cat, ti, second.aux_val.to_u32())
+        assert tinted.dye_rgb == dyed.tool_data.dye_rgb && tool_applied_level(tinted, cat.m_dyed) == 1u8
+    }
+}

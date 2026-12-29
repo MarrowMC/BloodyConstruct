@@ -1,0 +1,446 @@
+namespace bloodyconstruct
+
+// Derive a new family from the same descriptor that drives station assembly,
+// stats, modifiers, damage and rendering for built-in equipment.
+priv fn tool_from_template(t: ToolSpec, id: str, name: str) -> ToolSpec {
+    let boosts = Vec.with_capacity<(u64, u8)>(t.pick_boost_items.len())
+    for entry in t.pick_boost_items { boosts.push(entry) }
+    ToolSpec {
+        pick_boost_items: move boosts,
+        launch: t.launch,
+        // A provider's existing javelin can be an ordinary instant-use
+        // item. Its registration must support held use before opting in.
+        charge_throw: t.charge_throw && t.behavior != "javelin",
+        repairs: t.repairs,
+        grid_assembly: t.grid_assembly,
+        unbreakable_requirements: t.unbreakable_requirements,
+        mob_chance: 0u8, recyclable: t.recyclable, pick_boost: t.pick_boost, pick_boost_penalty: t.pick_boost_penalty,
+        level_base_xp: t.level_base_xp, level_growth_percent: t.level_growth_percent,
+        charge_limit: t.charge_limit, boost_interval: t.boost_interval, guard_ticks: t.guard_ticks,
+        critical_chance: t.critical_chance, bypass_percent: t.bypass_percent,
+        dash: t.dash, access: DesignAccess.open(), id: id.clone(), item_hash: full_hash(id), behavior: t.behavior.clone(), name: name.clone(),
+        parts: t.parts, replaced_parts: .Some([IDX_NONE_U16; 5]), part_count: t.part_count, primary_part: t.primary_part, def_mats: t.def_mats,
+        base_dur: t.base_dur, base_atk: t.base_atk, base_aspd: t.base_aspd, base_mspd: t.base_mspd,
+        base_arm: t.base_arm, base_tgh: t.base_tgh, base_kb: t.base_kb, base_draw: t.base_draw,
+        base_vel: t.base_vel, thrown: t.thrown, base_acc: t.base_acc, base_blk: t.base_blk, mul_dur: t.mul_dur,
+        mul_atk: t.mul_atk, mul_aspd: t.mul_aspd, mul_mspd: t.mul_mspd,
+        slot_upg: t.slot_upg, slot_abl: t.slot_abl, slot_def: t.slot_def, slot_soul: t.slot_soul,
+        traits: t.traits, trait_count: t.trait_count, eff_mask: t.eff_mask, aoe_kind: t.aoe_kind, tree_limit: t.tree_limit,
+        flags: t.flags, groups: t.groups, armor_slot: t.armor_slot,
+        service_topic: t.service_topic, behavior_id: t.behavior_id,
+    }
+}
+
+// The station accepts unordered parts. Reject a second recipe for the same
+// multiset, even when the schematic happens to draw those inputs differently.
+priv fn same_station_recipe(a: ToolSpec, b: ToolSpec) -> bool {
+    if a.part_count != b.part_count { return false }
+    let used = [false; 5]
+    let i = 0u64
+    while i < a.part_count.to_u64() {
+        let j = 0u64
+        while j < b.part_count.to_u64() && (used[j] || a.parts[i] != b.parts[j]) { j += 1u64 }
+        if j == b.part_count.to_u64() { return false }
+        used[j] = true
+        i += 1u64
+    }
+    true
+}
+
+priv fn read_tool_parts(mut cat: TcCatalog, ti: u64, parts: std.json.DocNode) -> Option<str> {
+    let expected = cat.tools[ti].part_count.to_u64()
+    let plate = has_armory_slots(cat, ti)
+    let count = parts.len()
+    if !parts.is_array() || expected == 0u64 || (count != expected && !(plate && (count == 2u64 || count == 3u64))) {
+        return .Some("expected ${expected} part slots")
+    }
+    // Compare the final recipe to the embedded layout, even after several
+    // patches. A stats-only patch must leave an ordinary save readable.
+    let original = cat.tools[ti].replaced_parts ?? cat.tools[ti].parts
+    let resolved = [IDX_NONE_U16; 5]
+    let i = 0u64
+    while i < count {
+        let .Some(node) = parts.at(i) else { return .Some("missing part in slot ${i}") }
+        let id = node.as_str() ?? ""
+        let .Some(pi) = cat.part_by_hash.lookup(full_hash(id)) else { return .Some("unknown part ${id}") }
+        // A polishing kit also exposes plating stats. Neither that kit nor
+        // a cheaper armor shape can stand in for the actual required shell.
+        if plate && count == 3u64 {
+            let shells = ["helmet_plating", "chestplate_plating", "leggings_plating", "boots_plating"]
+            let key = if i == 0u64 { shells[(cat.tools[ti].armor_slot - 1u8).to_u64()] }
+                else if i == 1u64 { "maille" } else { "armor_trim" }
+            if cat.parts[pi.to_u64()].item_hash != tc_hash(key) { return .Some("expected ${key} in slot ${i}") }
+        } else if cat.parts[pi.to_u64()].stat_bit != cat.parts[cat.tools[ti].parts[i].to_u64()].stat_bit {
+            return .Some("incompatible role for ${id} in slot ${i}")
+        }
+        resolved[i] = pi
+        i += 1u64
+    }
+    cat.tools[ti].parts = resolved
+    cat.tools[ti].part_count = count.to_u8()
+    if count < expected { cat.tools[ti].def_mats[count] = IDX_NONE_U16 }
+    cat.tools[ti].replaced_parts = if resolved != original { .Some(original) } else { .None }
+    i = 0u64
+    while i < cat.tools.len() {
+        if i != ti && same_station_recipe(cat.tools[ti], cat.tools[i]) {
+            return .Some("ambiguous station inputs shared with ${cat.tools[i].id}")
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn update_family_layout(mut cat: TcCatalog, ti: u64, fresh: bool, custom_sort: Option<i32>) {
+    let count = cat.tools[ti].part_count
+    if count == 0u8 { return }
+    let slots = [LayoutSlot { x: 0i16, y: 0i16, icon_hash: 0u64, icon_sprite: 0u64 }; 5]
+    let i = 0u64
+    while i < count.to_u64() {
+        slots[i].x = 15i16 + (i % 3u64).to_i16() * 18i16
+        slots[i].y = 24i16 + (i / 3u64).to_i16() * 18i16
+        i += 1u64
+    }
+    let source = if fresh { cat.tools[ti].behavior.clone() } else { cat.tools[ti].id.clone() }
+    i = 0u64
+    while i < cat.layouts.len() {
+        if cat.layouts[i].id == source {
+            if cat.layouts[i].slot_count == count { slots = cat.layouts[i].slots }
+            break
+        }
+        i += 1u64
+    }
+    let p = 0u64
+    while p < count.to_u64() {
+        let part_i = cat.tools[ti].parts[p].to_u64()
+        let p_hash = cat.parts[part_i].item_hash
+        slots[p].icon_hash = p_hash
+        slots[p].icon_sprite = cat.bindings.part_stencils.lookup(p_hash)
+            ?? std.hash.xxh64("assets/bconstruct/textures/gui/tinker_pattern/${cat.parts[part_i].id}.png", 0u64)
+        p += 1u64
+    }
+    let sidx = custom_sort ?? (800i32 + cat.layouts.len().to_i32())
+    if fresh || (i == cat.layouts.len() && requires_trim(cat, ti)) {
+        cat.layouts.push(StationLayout {
+            id: cat.tools[ti].id.clone(), sort_idx: sidx,
+            icon_hash: cat.tools[ti].item_hash, tool_idx: ti.to_u16(), slots, slot_count: count,
+            name: cat.tools[ti].name.clone(),
+        })
+    } else if i < cat.layouts.len() {
+        cat.layouts[i].slots = slots
+        cat.layouts[i].slot_count = count
+        if custom_sort is .Some(cs) { cat.layouts[i].sort_idx = cs }
+        cat.layouts[i].name = cat.tools[ti].name.clone()
+    }
+}
+
+priv fn mining_family(id: str) -> bool {
+    id == "pickaxe" || id == "sledge_hammer" || id == "vein_hammer"
+}
+
+priv fn read_mining_offers(mut cat: TcCatalog, ti: u64, items: Map<u64, str>, obj: std.json.DocNode) -> Option<str> {
+    if !mining_family(cat.tools[ti].behavior) || !obj.is_object() || obj.len() > 16u64 {
+        return .Some("pick_boost_items needs a pick or hammer and up to 16 items")
+    }
+    let offers = Vec.with_capacity<(u64, u8)>(obj.len())
+    let seen = Set.new<u64>()
+    let entries = obj.fields()
+    loop {
+        let .Some(entry) = entries.next(obj) else { break }
+        let id = entry.key_str()
+        let h = full_hash(id)
+        if !content.is_strict_resource_id(id) || (!items.contains(h) && !cat.item_max_stack.contains(h)) {
+            return .Some("unknown mining boost item ${id}")
+        }
+        if cat.part_by_hash.contains(h) || cat.tool_by_hash.contains(h) || !seen.insert(h) {
+            return .Some("duplicate or reserved mining boost item ${id}")
+        }
+        let tier = entry.value.as_u64() ?? 0u64
+        if tier == 0u64 || tier > 4u64 { return .Some("mining boost tier outside 1..4 for ${id}") }
+        offers.push((h, tier.to_u8()))
+        cat.item_id_by_hash.insert(h, id.clone())
+    }
+    cat.tools[ti].pick_boost_items = move offers
+    .None
+}
+
+priv fn set_equipment_stat(mut t: ToolSpec, field: str, value: std.json.DocNode) -> bool {
+    if field == "charged_javelin" && t.behavior == "javelin" {
+        let .Some(flag) = value.as_bool() else { return false }
+        t.charge_throw = flag
+        return true
+    }
+    if field == "grid_assembly" && t.part_count >= 2u8 && t.part_count <= 5u8 {
+        let .Some(flag) = value.as_bool() else { return false }
+        t.grid_assembly = flag
+        return true
+    }
+    if field == "repair_curve" || field == "repair_limit" || field == "grid_repair" || field == "moss" {
+        if (t.flags & 64u32) != 0u32 { return false }
+        if field == "moss" {
+            let .Some(profile) = value.as_str() else { return false }
+            if profile != "gtnh" && profile != "mending" { return false }
+            t.repairs.mending = profile == "mending"
+        } else if field == "grid_repair" {
+            let .Some(flag) = value.as_bool() else { return false }
+            t.repairs.grid = flag
+        } else if field == "repair_limit" {
+            let .Some(n) = value.as_i64() else { return false }
+            if n < -1i64 || n > MAX_REPAIRS.to_i64() { return false }
+            t.repairs.limit = n.to_i16()
+        } else {
+            let .Some(curve) = value.as_str() else { return false }
+            t.repairs.curve = match curve {
+                "standard" => .Standard,
+                "gtnh" => .GTNH,
+                "armory" => .Armory,
+                _ => return false,
+            }
+        }
+        return true
+    }
+    if field == "preload_bolts" && t.behavior == "crossbow" {
+        let .Some(flag) = value.as_bool() else { return false }
+        t.launch.preload_bolts = flag
+        return true
+    }
+    if field == "pick_boost_xp" || field == "pick_boost_penalty" {
+        if !mining_family(t.behavior) { return false }
+        if field == "pick_boost_penalty" {
+            let penalty = value.as_u64() ?? 101u64
+            if penalty > 100u64 { return false }
+            t.pick_boost_penalty = penalty.to_u8()
+        } else {
+            let .Some(goal) = MiningGoal.parse(value) else { return false }
+            t.pick_boost = goal
+        }
+        return true
+    }
+    if field == "level_base_xp" {
+        let .Some(price) = parse_level_price(value) else { return false }
+        t.level_base_xp = price
+        return true
+    }
+    let .Some(n) = value.as_u64() else { return false }
+    if field == "level_growth_percent" && (n == 0u64 || (n >= 100u64 && n <= 999u64)) {
+        t.level_growth_percent = .Some(n.to_u16())
+        return true
+    }
+    if field == "mob_chance" && has_spawn_rule(t.id) && n <= 100u64 {
+        t.mob_chance = n.to_u8()
+        return true
+    }
+    if field == "tree_limit" && t.aoe_kind == TREE_AREA && n <= VOLUME_LIMIT {
+        t.tree_limit = n.to_u8()
+        return true
+    }
+    if field == "draw_ticks" || field == "minimum_draw_ticks" || field == "launch_speed" || field == "aim_zoom" {
+        return t.launch.set(field, n)
+    }
+    if t.thrown is .Some(profile) && (field == "projectile_damage" || field == "throw_cooldown") {
+        let next = profile
+        if field == "projectile_damage" && n <= 10_000u64 { next.base = n.to_i32() }
+        else if field == "throw_cooldown" && n <= 1200u64 { next.cooldown = n.to_u16() }
+        else { return false }
+        t.thrown = .Some(next)
+        return true
+    }
+    let draws = bow_family(t.behavior) || t.behavior == "javelin"
+    if draws || t.behavior == "bolt" || t.behavior == "arrow" || t.thrown.is_some() {
+        if field == "draw_speed" && draws && n >= 10u64 && n <= 1000u64 { t.base_draw = n.to_i32(); return true }
+        if field == "velocity" && n >= 10u64 && n <= 1000u64 { t.base_vel = n.to_i32(); return true }
+        if field == "accuracy" && n >= 10u64 && n <= 100u64 { t.base_acc = n.to_i32(); return true }
+    }
+    if field == "dash_speed" || field == "dash_cooldown_ticks" {
+        return t.dash.set(field, n)
+    }
+    if field == "charge_limit" && t.behavior == "battleaxe" && n <= WEAPON_USE_TICKS.to_u64() {
+        t.charge_limit = n.to_u32()
+        return true
+    }
+    if field == "boost_interval" && t.behavior == "battleaxe" && n > 0u64 && n <= 36_000u64 {
+        t.boost_interval = n.to_u16()
+        return true
+    }
+    if field == "guard_ticks" && t.behavior == "cutlass" && n <= 1200u64 {
+        t.guard_ticks = n.to_u16()
+        return true
+    }
+    if field == "critical_chance" && n <= 100u64 { t.critical_chance = n.to_u8(); return true }
+    if field == "bypass_percent" && t.behavior == "rapier" && n <= 100u64 { t.bypass_percent = n.to_u8(); return true }
+    if field == "practice" && n <= 4294967295u64 { t.access.practice = n.to_u32(); return true }
+    if n > 50_000u64 { return false }
+    let amount = n.to_i32()
+    match field {
+        "damage" => { t.base_atk = amount },
+        "attack_speed" => { t.base_aspd = amount },
+        "mining_speed" => { t.base_mspd = amount },
+        "durability" => { t.base_dur = amount },
+        "armor" => { t.base_arm = amount },
+        "toughness" => { t.base_tgh = amount },
+        "primary" => {
+            if n >= t.part_count.to_u64() { return false }
+            t.primary_part = n.to_u8()
+        },
+        "upgrades" | "abilities" | "defense" | "souls" => {
+            if n > 24u64 { return false }
+            if field == "upgrades" { t.slot_upg = n.to_i16() }
+            if field == "abilities" { t.slot_abl = n.to_i16() }
+            if field == "defense" { t.slot_def = n.to_i16() }
+            if field == "souls" { t.slot_soul = n.to_i16() }
+        },
+        _ => return false,
+    }
+    true
+}
+
+priv fn apply_equipment_rule(mut cat: TcCatalog, items: Map<u64, str>, fluids: Map<u64, str>, mut env: ActivationEnv, mut writers: Map<str, str>, r: MaterialRule) -> Option<str> needs { marrow.Core, marrow.Data } {
+    let root = r.doc.root()
+    let id = rule_string(root, "id")
+    if !content.is_strict_resource_id(id) { return .Some("invalid equipment id") }
+    let optional = false
+    if root.get("optional") is .Some(opt) {
+        let .Some(flag) = opt.as_bool() else { return .Some("expected boolean optional") }
+        optional = flag
+    }
+    let h = full_hash(id)
+    let fresh = !cat.tool_by_hash.contains(h)
+    if fresh {
+        if !items.contains(h) || cat.item_max_stack.contains(h) || h == 0u64 {
+            if optional {
+                cat.bindings.warnings.push("${r.source} skipped because equipment item ${id} is absent")
+                return .None
+            }
+            return .Some("expected a registered provider item ${id}")
+        }
+        let template = rule_string(root, "template")
+        let .Some(base) = cat.tool_by_hash.lookup(full_hash(template)) else {
+            if optional {
+                cat.bindings.warnings.push("${r.source} skipped because equipment template ${template} is absent")
+                return .None
+            }
+            return .Some("unknown equipment template ${template}")
+        }
+        if !root.get("parts").is_some() { return .Some("new equipment requires parts") }
+        if optional {
+            if root.get("parts") is .Some(plist) && plist.is_array() {
+                let pi = 0u64
+                while pi < plist.len() {
+                    if plist.at(pi) is .Some(pn) {
+                        let pid = pn.as_str() ?? ""
+                        if cat.part_by_hash.lookup(full_hash(pid)).is_none() {
+                            cat.bindings.warnings.push("${r.source} skipped because part ${pid} is absent")
+                            return .None
+                        }
+                    }
+                    pi += 1u64
+                }
+            }
+        }
+        let name = rule_string(root, "name")
+        if name.is_empty() || cat.tools.len() >= IDX_NONE_U16.to_u64() { return .Some("invalid equipment name or capacity") }
+        let t = tool_from_template(cat.tools[base.to_u64()], id, name)
+        let idx = cat.tools.len().to_u16()
+        cat.tools.push(move t)
+        cat.tool_by_hash.insert(h, idx)
+        cat.item_id_by_hash.insert(h, id.clone())
+        cat.item_max_stack.insert(h, 1u16)
+        if cat.tool_models.lookup(base) is .Some(model) { cat.tool_models.insert(idx, model) }
+    } else if root.get("template").is_some() {
+        return .Some("duplicate equipment definition for ${id}, omit template to patch")
+    }
+    let .Some(index) = cat.tool_by_hash.lookup(h) else { return .Some("missing tool ${id}") }
+    let ti = index.to_u64()
+    // Resolve the layout before validating any slot references, independent
+    // of the order in which the pack wrote its JSON fields.
+    if root.get("parts") is .Some(parts) {
+        if read_tool_parts(mut cat, ti, parts) is .Some(err) { return .Some(err) }
+    }
+    let replace = false
+    if root.get("replace_traits") is .Some(value) {
+        let .Some(flag) = value.as_bool() else { return .Some("expected boolean replace_traits") }
+        if root.get("traits").is_none() { return .Some("replace_traits requires traits") }
+        replace = flag
+    }
+    let custom_sort: Option<i32> = .None
+    let seen = Set.new<str>()
+    let iter = root.fields()
+    loop {
+        let .Some(entry) = iter.next(root) else { break }
+        let field = entry.key_str()
+        if !seen.insert(field.clone()) { return .Some("duplicate field ${field}") }
+        if field == "id" || field == "priority" || field == "layer" || field == "replace_traits" || field == "optional" { continue }
+        if record_rule(mut cat, mut writers, r, id, field) is .Some(err) { return .Some(err) }
+        if field == "template" || field == "parts" || field == "requires" || field == "enabled" { continue }
+        if field == "sort_idx" {
+            let .Some(n) = entry.value.as_u64() else { return .Some("expected unsigned sort_idx") }
+            if n > 10_000u64 { return .Some("sort_idx outside 0..10000") }
+            custom_sort = .Some(n.to_i32())
+        } else if field == "service_topic" || field == "behavior_id" {
+            let .Some(val) = entry.value.as_str() else { return .Some("expected string ${field}") }
+            if !val.is_empty() && !content.is_strict_resource_id(val) { return .Some("invalid ${field} ${val}") }
+            let kh = if val.is_empty() { 0u64 } else { full_hash(val) }
+            if field == "service_topic" { cat.tools[ti].service_topic = kh } else { cat.tools[ti].behavior_id = kh }
+        } else if field == "name" {
+            let name = entry.value.as_str() ?? ""
+            if name.is_empty() || !content.is_safe_mcnt_text(name, 96u64) { return .Some("invalid equipment name") }
+            cat.item_name_by_hash.insert(h, name.clone())
+            cat.tools[ti].name = move name
+        } else if field == "recyclable" {
+            let .Some(flag) = entry.value.as_bool() else { return .Some("expected boolean recyclable") }
+            cat.tools[ti].recyclable = flag
+        } else if field == "unbreakable_requirements" {
+            let .Some(flag) = entry.value.as_bool() else { return .Some("expected boolean unbreakable_requirements") }
+            cat.tools[ti].unbreakable_requirements = flag
+        } else if field == "traits" {
+            let traits = if replace { [empty_mod_entry(); 4] } else { cat.tools[ti].traits }
+            let count = if replace { 0u64 } else { cat.tools[ti].trait_count.to_u64() }
+            if read_trait_entries(cat.mod_by_hash, entry.value, mut traits, mut count) is .Some(err) { return .Some(err) }
+            cat.tools[ti].traits = traits
+            cat.tools[ti].trait_count = count.to_u8()
+        } else if field == "repair_item" {
+            if cat.tools[ti].repairs.travel_item == 0u64 { return .Some("repair_item requires Traveler armor") }
+            let item = entry.value.as_str() ?? ""
+            let key = full_hash(item)
+            if !content.is_strict_resource_id(item) || (!items.contains(key) && !cat.item_max_stack.contains(key))
+                || cat.part_by_hash.contains(key) || cat.tool_by_hash.contains(key) {
+                return .Some("expected a registered repair item")
+            }
+            cat.item_id_by_hash.insert(key, item.clone())
+            cat.tools[ti].repairs.travel_item = key
+        } else if field == "pick_boost_items" {
+            if read_mining_offers(mut cat, ti, items, entry.value) is .Some(err) { return .Some(err) }
+        } else if field == "stencil_item" || field == "stencil_loot" {
+            let .Some(value) = entry.value.as_str() else { return .Some("expected a stencil source ID") }
+            if !value.is_empty() && !content.is_strict_resource_id(value) { return .Some("invalid stencil source ${value}") }
+            let key = if value.is_empty() { 0u64 } else { full_hash(value) }
+            if field == "stencil_item" {
+                if key != 0u64 && !items.contains(key) && !cat.item_max_stack.contains(key) { return .Some("unknown stencil item ${value}") }
+                if key != 0u64 { cat.item_id_by_hash.insert(key, value.clone()) }
+                cat.tools[ti].access.ingredient = key
+            } else { cat.tools[ti].access.loot = key }
+        } else if field == "station" {
+            let value = entry.value.as_str() ?? ""
+            if value == "anvil" { cat.tools[ti].flags |= 1u32 }
+            else if value == "station" { cat.tools[ti].flags &= 0xFFFF_FFFEu32 }
+            else { return .Some("unknown station ${value}") }
+        } else if !set_equipment_stat(mut cat.tools[ti], field, entry.value) {
+            return .Some("unknown or out-of-range equipment field ${field}")
+        }
+    }
+    if cat.tools[ti].part_count > 0u8 && cat.tools[ti].primary_part >= cat.tools[ti].part_count {
+        return .Some("primary slot is outside the equipment layout")
+    }
+    if cat.tools[ti].repairs.curve == .Armory && (!requires_trim(cat, ti) || cat.tools[ti].primary_part != 0u8) {
+        return .Some("armory repairs require a three-part plate layout with the core as primary")
+    }
+    if cat.tools[ti].part_count > 3u8 && (cat.tools[ti].flags & 1u32) == 0u32 {
+        return .Some("large equipment needs an anvil")
+    }
+    match eval_activation_gate(cat, items, fluids, mut env, root) {
+        .Ok(.Some(active)) => set_tool_disabled(mut cat, index, !active),
+        .Ok(.None) => {},
+        .Err(err) => return .Some(err.clone()),
+    }
+    update_family_layout(mut cat, ti, fresh, custom_sort)
+    .None
+}

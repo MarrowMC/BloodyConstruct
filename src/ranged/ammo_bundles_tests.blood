@@ -1,0 +1,349 @@
+namespace bloodyconstruct
+
+test "Bundle records distinguish paid shots from durability and restore loose metadata on firing" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    provide { marrow.SimHost(sim) } {
+        let cat = TcCatalog.build()
+        let item = tc_hash("arrow")
+        let .Some(ti) = cat.tool_by_hash.lookup(item) else { assert false; return }
+        let td = ToolData.default_for(cat, ti)
+        let extra = component.ComponentPatch.new()
+        extra.set_key("example:owner", [7u8, 9u8])
+        let owner = component.encode_patch(extra)
+        for xp in [0u32, 9u32] {
+            td.pick_xp = xp
+            let loose = intern_tool_meta(cat, ti, td)
+            let mid = marrow.WorldWrite.component_merge(loose, owner.view_of())
+            let carrier = TcStack.new(bundle_hash(item), mid, 1u16, 1i32)
+            assert load_bundle(cat, carrier).is_none()
+            let original = read_tool_meta(cat, ti, mid)
+            carrier.meta_id = bind_bundle(cat, ti, original, 2i32)
+            assert read_tool_meta(cat, ti, carrier.meta_id).unreadable
+            let .Some(full) = load_bundle(cat, carrier) else { assert false; return }
+            let .Some((shot, stats)) = bundle_shot(cat, full) else { assert false; return }
+            assert stats == compute_tool_stats(cat, ti, full.td)
+            assert shot.meta_id == intern_tool_meta(cat, ti, full.td)
+            let detail = read_tool_meta(cat, ti, shot.meta_id)
+            assert shot.item_hash == item && same_ammo(original, detail) && detail.pick_xp == xp
+            let bytes = [0u8; 2]
+            assert marrow.WorldRead.component_read(shot.meta_id, full_hash("example:owner"), mut bytes) == 2i64
+            assert bytes[0u64] == 7u8 && bytes[1u64] == 9u8
+            let wrong = component.ComponentPatch.new()
+            let raw = encode_bound_record(cat, ti, original, .BoltBundle)
+            wrong.set_key(KEY_TC_TOOL, raw.view_of())
+            let patch = component.encode_patch(wrong)
+            carrier.meta_id = marrow.WorldWrite.component_merge(carrier.meta_id, patch.view_of())
+            assert carrier.meta_id != META_INVALID && load_bundle(cat, carrier).is_none()
+            original.damage = 1i32
+            let worn = encode_bound_record(cat, ti, original, .ArrowBundle)
+            wrong.set_key(KEY_TC_TOOL, worn.view_of())
+            let damaged = component.encode_patch(wrong)
+            carrier.meta_id = marrow.WorldWrite.component_merge(carrier.meta_id, damaged.view_of())
+            assert carrier.meta_id != META_INVALID && load_bundle(cat, carrier).is_none()
+            carrier.meta_id = shot.meta_id
+            assert load_bundle(cat, carrier).is_none()
+        }
+    }
+}
+
+test "Bundle station refuses filled and malformed projectile tanks on either side of the quote" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    provide { marrow.SimHost(sim) } {
+        let cat = TcCatalog.build()
+        let cfg = TcConfig.defaults()
+        let item = tc_hash("arrow")
+        let .Some(ti) = cat.tool_by_hash.lookup(item) else { assert false; return }
+        let td = ToolData.default_for(cat, ti)
+        let loose = intern_tool_meta(cat, ti, td)
+        let packed = bind_bundle(cat, ti, td, 1i32)
+        let tank = component.ComponentPatch.new()
+        patch_item_fluid(mut tank, FluidStack.new(tc_hash("molten_iron"), 90i64))
+        for malformed in [false, true] {
+            if malformed { tank.set_key(KEY_TC_FLUID, [1u8; 17]) }
+            let patch = component.encode_patch(tank)
+            let mid = marrow.WorldWrite.component_merge(loose, patch.view_of())
+            assert mid != 0u32 && mid != META_INVALID
+            assert bind_bundle(cat, ti, read_tool_meta(cat, ti, mid), 1i32) == 0u32
+            let slots = [TcStack.empty(); 6]
+            slots[0u64] = TcStack.new(item, mid, 64u16, 1i32)
+            slots[1u64] = TcStack.new(full_hash("minecraft:string"), 0u32, 64u16, 1i32)
+            let .Some(binding) = quote_bundle(cat, cfg, slots, 3u64, 0u8) else { assert false; return }
+            assert !binding.ok
+            slots[1u64] = slots[0u64]
+            slots[0u64] = TcStack.new(bundle_hash(item), packed, 1u16, 1i32)
+            let .Some(refill) = quote_bundle(cat, cfg, slots, 3u64, 0u8) else { assert false; return }
+            assert !refill.ok
+            slots[0u64].meta_id = marrow.WorldWrite.component_merge(packed, patch.view_of())
+            assert slots[0u64].meta_id != META_INVALID && load_bundle(cat, slots[0u64]).is_none()
+        }
+    }
+}
+
+test "Bundle binding spends string and only the shots that fit after the server checks the grid again" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let _ = marrow.sim_add_player(sim, 1u32, 0i32, marrow.Vec3d { x: 0.5, y: 64.0, z: 0.5 })
+    provide { marrow.SimHost(sim) } {
+        let state = TcLiveState.new_boxed()
+        let v = std.Box.view_of_mut<TcLiveState>(mut state)
+        let at = BlockCoord.new(0i32, 0i32, 64i32, 0i32)
+        let n = v[0u64].world.put(TcNode.new(at, tc_hash("tinker_station"), .TinkerStation, 2u8, 0i64, false, false))
+        let .Some(ti) = v[0u64].cat.tool_by_hash.lookup(tc_hash("arrow")) else { assert false; return }
+        let td = ToolData.default_for(v[0u64].cat, ti)
+        td.qualities[0u64] = 1u8
+        td.custom_name = "Blackbird"
+        let mid = intern_tool_meta(v[0u64].cat, ti, td)
+        let arrows = TcStack.new(tc_hash("arrow"), mid, 64u16, 12i32)
+        let string = TcStack.new(full_hash("minecraft:string"), 0u32, 64u16, 3i32)
+        v[0u64].world.nodes[n].items[0u64] = arrows
+        v[0u64].world.nodes[n].items[2u64] = string
+        open_node_screen(mut v[0u64], 1u32, at)
+        let sid = v[0u64].screen.session_id
+        let old = v[0u64].screen.quote.id
+        assert v[0u64].screen.station_preview.item_hash == tc_hash("arrow_bundle")
+        v[0u64].world.nodes[n].items[0u64].count = 2i32
+        handle_c2s(mut v[0u64], 1u32, .Click { session_id: sid, zone: ZONE_RESULT, slot: old, action: CLICK_LEFT, arg: 0u8 })
+        assert v[0u64].screen.carried.is_empty() && v[0u64].world.nodes[n].items[2u64] == string
+        close_screen_server(mut v[0u64])
+        v[0u64].world.nodes[n].items[0u64] = arrows
+        let packed = collect_workshop_result(mut v[0u64], at, "")
+        assert packed.item_hash == tc_hash("arrow_bundle") && packed.count == 1i32
+        assert v[0u64].world.nodes[n].items[0u64] == arrows.with_count(4i32)
+        assert v[0u64].world.nodes[n].items[2u64] == string.with_count(2i32)
+        let .Some(full) = load_bundle(v[0u64].cat, packed) else { assert false; return }
+        assert full.shots == 8i32 && full.limit.shots == 8i32 && full.td.custom_name == td.custom_name
+        let .Some((shot, _)) = bundle_shot(v[0u64].cat, full) else { assert false; return }
+        assert shot.item_hash == arrows.item_hash && shot.count == 1i32
+        assert same_ammo(td, read_tool_meta(v[0u64].cat, ti, shot.meta_id))
+        assert set_bundle_count(v[0u64].cat, full, 9i32) == 0u32
+        let low = packed
+        low.meta_id = set_bundle_count(v[0u64].cat, full, 6i32)
+        v[0u64].world.nodes[n].items[0u64] = low
+        v[0u64].world.nodes[n].items[2u64] = arrows.with_count(4i32)
+        let topped = collect_workshop_result(mut v[0u64], at, "")
+        let .Some(again) = load_bundle(v[0u64].cat, topped) else { assert false; return }
+        assert again.shots == 8i32 && again.td.qualities[0u64] == 1u8
+        assert v[0u64].world.nodes[n].items[2u64] == arrows.with_count(2i32)
+    }
+}
+
+test "Bundle repairs match the actual bolt head and preserve paid units through pack changes" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    provide { marrow.SimHost(sim) } {
+        let cat = TcCatalog.build()
+        let .Some(ti) = cat.tool_by_hash.lookup(tc_hash("bolt")) else { assert false; return }
+        let .Some(pi) = cat.part_by_hash.lookup(tc_hash("repair_kit")) else { assert false; return }
+        let .Some(iron) = cat.material_index("iron") else { assert false; return }
+        let .Some(wood) = cat.material_index("wood") else { assert false; return }
+        let td = ToolData.default_for(cat, ti)
+        td.mats[2u64] = wood
+        td.mat_count = 3u8
+        let slots = [TcStack.empty(); 6]
+        slots[0u64] = TcStack.new(tc_hash("bolt_bundle"), bind_bundle(cat, ti, td, 0i32), 1u16, 1i32)
+        let .Some(empty) = load_bundle(cat, slots[0u64]) else { assert false; return }
+        assert empty.shots == 0i32 && empty.limit.shots == 20i32 && bundle_shot(cat, empty).is_none()
+        slots[1u64] = TcStack.new(tc_hash("repair_kit"), intern_part_meta(cat, pi, wood), 64u16, 4i32)
+        let cfg = TcConfig.defaults()
+        let .Some(wrong) = quote_bundle(cat, cfg, slots, 3u64, 0u8) else { assert false; return }
+        assert !wrong.ok
+        slots[1u64].meta_id = intern_part_meta(cat, pi, iron)
+        cfg.repair_kit_amount_x100 = 0i32
+        let .Some(off) = quote_bundle(cat, cfg, slots, 3u64, 0u8) else { assert false; return }
+        assert !off.ok
+        cfg.repair_kit_amount_x100 = 200i32
+        let .Some(refill) = quote_bundle(cat, cfg, slots, 3u64, 0u8) else { assert false; return }
+        assert refill.ok && refill.consume[1u64] == 2i32 && refill.output == StationOutput.Bundle { shots: 20i32 }
+        let packed = station_product(cat, refill, 0u32)
+        cat.materials[iron.to_u64()].hd_dur = 125i32
+        let .Some(over) = load_bundle(cat, packed) else { assert false; return }
+        assert over.shots == 20i32 && over.limit.shots == 10i32
+        let .Some((bolt, stats)) = bundle_shot(cat, over) else { assert false; return }
+        assert stats == compute_tool_stats(cat, ti, over.td)
+        assert bolt.meta_id == intern_tool_meta(cat, ti, over.td)
+        assert set_bundle_count(cat, over, 21i32) == 0u32
+        let saved = packed
+        saved.meta_id = set_bundle_count(cat, over, 19i32)
+        cat.materials[iron.to_u64()].hd_dur = 500i32
+        let .Some(room) = load_bundle(cat, saved) else { assert false; return }
+        assert room.shots == 19i32 && room.limit.shots == 40i32
+    }
+}
+
+test "Bundle repair policies price a flint head once and preserve the selected profile" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    provide { marrow.SimHost(sim) } {
+        let cat = TcCatalog.build()
+        let .Some(ti) = cat.tool_by_hash.lookup(tc_hash("arrow")) else { assert false; return }
+        let td = ToolData.default_for(cat, ti)
+        let slots = [TcStack.empty(); 6]
+        slots[0u64] = TcStack.new(tc_hash("arrow_bundle"), bind_bundle(cat, ti, td, 0i32), 1u16, 1i32)
+        slots[1u64] = TcStack.new(full_hash("minecraft:flint"), 0u32, 64u16, 1i32)
+        let .Some(simple) = quote_bundle(cat, load_tc_config(), slots, 3u64, 0u8) else { assert false; return }
+        assert simple.ok && simple.output == StationOutput.Bundle { shots: 2i32 } && simple.tool_data.ammo_repairs == 0u8
+        marrow.Save.cfg_set("bloodyconstruct.ammo_repair", "gtnh")
+        let .Some(classic) = quote_bundle(cat, load_tc_config(), slots, 3u64, 0u8) else { assert false; return }
+        // (5 + 8.5 * 0.4) * 0.70 = 5.88, truncated once.
+        assert classic.ok && classic.output == StationOutput.Bundle { shots: 5i32 } && classic.tool_data.ammo_repairs == 1u8
+        // Two inputs at half efficiency grant five shots together, four separately.
+        let (used, added) = classic_restock(85i32, 1.0f32, 0i16, 50u8, 2i32, 8i32)
+        assert used == 2i32 && added == 5i32
+        marrow.Save.cfg_set("bloodyconstruct.ammo_repair", "reborn")
+        let .Some(reborn) = quote_bundle(cat, load_tc_config(), slots, 3u64, 0u8) else { assert false; return }
+        // ceil(85 * 0.85) gives seven shots and three points of the next one.
+        assert reborn.ok && reborn.output == StationOutput.Bundle { shots: 7i32 }
+        assert reborn.tool_data.ammo_repairs == 1u8 && reborn.tool_data.ammo_credit == 3u8
+        let product = station_product(cat, reborn, 0u32)
+        let .Some(paid) = load_bundle(cat, product) else { assert false; return }
+        assert paid.td.ammo_credit == 3u8 && paid.td.ammo_repairs == 1u8
+        let .Some((shot, _)) = bundle_shot(cat, paid) else { assert false; return }
+        let loose = read_tool_meta(cat, ti, shot.meta_id)
+        assert same_ammo(loose, paid.td) && loose.ammo_credit == 0u8 && loose.ammo_repairs == 0u8
+        slots[0u64] = product
+        slots[0u64].meta_id = set_bundle_count(cat, paid, 6i32)
+        slots[1u64] = shot
+        let .Some(loaded) = quote_bundle(cat, load_tc_config(), slots, 3u64, 0u8) else { assert false; return }
+        assert loaded.ok && loaded.output == StationOutput.Bundle { shots: 7i32 }
+        assert loaded.tool_data.ammo_credit == 3u8 && loaded.tool_data.ammo_repairs == 1u8
+        marrow.Save.cfg_set("bloodyconstruct.ammo_repair", "unknown")
+        assert load_tc_config().ammo_repair == .Standard
+    }
+}
+
+test "Bundle repair carries partial points between visits without creating a shot" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    provide { marrow.SimHost(sim) } {
+        let cat = TcCatalog.build()
+        let .Some(ti) = cat.tool_by_hash.lookup(tc_hash("arrow")) else { assert false; return }
+        let .Some(pi) = cat.part_by_hash.lookup(tc_hash("repair_kit")) else { assert false; return }
+        let td = ToolData.default_for(cat, ti)
+        let slots = [TcStack.empty(); 6]
+        slots[0u64] = TcStack.new(tc_hash("arrow_bundle"), bind_bundle(cat, ti, td, 0i32), 1u16, 1i32)
+        slots[1u64] = TcStack.new(tc_hash("repair_kit"), intern_part_meta(cat, pi, td.mats[0u64]), 64u16, 1i32)
+        let cfg = TcConfig.defaults()
+        cfg.ammo_repair = .Reborn
+        cfg.repair_kit_amount_x100 = 4i32
+        let .Some(first) = quote_bundle(cat, cfg, slots, 3u64, 0u8) else { assert false; return }
+        assert first.ok && first.consume[1u64] == 1i32 && first.message == "0 / 8 shots, 2 / 10 toward next"
+        slots[0u64] = station_product(cat, first, 0u32)
+        let .Some(empty) = load_bundle(cat, slots[0u64]) else { assert false; return }
+        assert empty.shots == 0i32 && empty.td.ammo_credit == 2u8 && bundle_shot(cat, empty).is_none()
+        slots[1u64].count = 4i32
+        let .Some(next) = quote_bundle(cat, cfg, slots, 3u64, 0u8) else { assert false; return }
+        assert next.ok && next.consume[1u64] == 4i32 && next.output == StationOutput.Bundle { shots: 1i32 }
+        assert next.tool_data.ammo_credit == 0u8 && next.tool_data.ammo_repairs == 5u8
+    }
+}
+
+test "Bundle repair kits use the Reborn multiplier and wear stops at half efficiency" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    provide { marrow.SimHost(sim) } {
+        let cat = TcCatalog.build()
+        let .Some(ti) = cat.tool_by_hash.lookup(tc_hash("arrow")) else { assert false; return }
+        let .Some(pi) = cat.part_by_hash.lookup(tc_hash("repair_kit")) else { assert false; return }
+        let .Some(bone) = cat.material_index("bone") else { assert false; return }
+        let .Some(leaves) = cat.material_index("leaves") else { assert false; return }
+        let td = ToolData.default_for(cat, ti)
+        td.mats[1u64] = bone
+        td.mats[2u64] = leaves
+        let slots = [TcStack.empty(); 6]
+        slots[0u64] = TcStack.new(tc_hash("arrow_bundle"), bind_bundle(cat, ti, td, 0i32), 1u16, 1i32)
+        slots[1u64] = TcStack.new(tc_hash("repair_kit"), intern_part_meta(cat, pi, td.mats[0u64]), 64u16, 1i32)
+        let cfg = TcConfig.defaults()
+        cfg.ammo_repair = .Reborn
+        let .Some(kit) = quote_bundle(cat, cfg, slots, 3u64, 0u8) else { assert false; return }
+        // floor(170 * 8/9) = 151 points. ceil(151 * 0.85) = 129.
+        assert kit.ok && kit.output == StationOutput.Bundle { shots: 12i32 } && kit.tool_data.ammo_credit == 9u8
+        cfg.repair_kit_amount_x100 = 0i32
+        let .Some(disabled) = quote_bundle(cat, cfg, slots, 3u64, 0u8) else { assert false; return }
+        assert !disabled.ok
+        td.ammo_repairs = 100u8
+        td.bonus_upg = 4i16
+        slots[0u64].meta_id = bind_bundle(cat, ti, td, 0i32)
+        slots[1u64] = TcStack.new(full_hash("minecraft:flint"), 0u32, 64u16, 1i32)
+        let .Some(worn) = quote_bundle(cat, cfg, slots, 3u64, 0u8) else { assert false; return }
+        assert worn.ok && worn.output == StationOutput.Bundle { shots: 4i32 } && worn.tool_data.ammo_credit == 3u8
+        assert worn.tool_data.ammo_repairs == 100u8
+        slots[1u64].count = 64i32
+        let .Some(full) = quote_bundle(cat, cfg, slots, 3u64, 0u8) else { assert false; return }
+        assert full.ok && full.output == StationOutput.Bundle { shots: 16i32 } && full.consume[1u64] == 4i32
+        assert full.tool_data.ammo_credit == 0u8 && full.tool_data.ammo_repairs == 100u8
+    }
+}
+
+test "Bundle quote rejects a changed kit price even when the result is still a full bundle" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let _ = marrow.sim_add_player(sim, 1u32, 0i32, marrow.Vec3d { x: 0.5, y: 64.0, z: 0.5 })
+    provide { marrow.SimHost(sim) } {
+        let state = TcLiveState.new_boxed()
+        let v = std.Box.view_of_mut<TcLiveState>(mut state)
+        let at = BlockCoord.new(0i32, 0i32, 64i32, 0i32)
+        let ni = v[0u64].world.put(TcNode.new(at, tc_hash("tinker_station"), .TinkerStation, 2u8, 0i64, false, false))
+        let .Some(ti) = v[0u64].cat.tool_by_hash.lookup(tc_hash("arrow")) else { assert false; return }
+        let .Some(pi) = v[0u64].cat.part_by_hash.lookup(tc_hash("repair_kit")) else { assert false; return }
+        let td = ToolData.default_for(v[0u64].cat, ti)
+        let packed = TcStack.new(tc_hash("arrow_bundle"), bind_bundle(v[0u64].cat, ti, td, 0i32), 1u16, 1i32)
+        let kits = TcStack.new(tc_hash("repair_kit"), intern_part_meta(v[0u64].cat, pi, td.mats[0u64]), 64u16, 6i32)
+        v[0u64].world.nodes[ni].items[0u64] = packed
+        v[0u64].world.nodes[ni].items[2u64] = kits
+        open_node_screen(mut v[0u64], 1u32, at)
+        let sid = v[0u64].screen.session_id
+        let old = v[0u64].screen.quote.id
+        let preview = v[0u64].screen.station_preview
+        assert !preview.is_empty() && v[0u64].screen.quote.consume[2u64] == 2i32
+        v[0u64].cfg.repair_kit_amount_x100 = 100i32
+        handle_c2s(mut v[0u64], 1u32, .Click { session_id: sid, zone: ZONE_RESULT, slot: old, action: CLICK_LEFT, arg: 0u8 })
+        assert v[0u64].screen.carried.is_empty() && v[0u64].screen.station_preview == preview
+        assert v[0u64].world.nodes[ni].items[0u64] == packed && v[0u64].world.nodes[ni].items[2u64] == kits
+        let fresh = v[0u64].screen.quote.id
+        assert fresh != old && v[0u64].screen.quote.consume[2u64] == 4i32
+        handle_c2s(mut v[0u64], 1u32, .Click { session_id: sid, zone: ZONE_RESULT, slot: fresh, action: CLICK_LEFT, arg: 0u8 })
+        assert v[0u64].screen.carried == preview && v[0u64].world.nodes[ni].items[0u64].is_empty()
+        assert v[0u64].world.nodes[ni].items[2u64] == kits.with_count(2i32)
+    }
+}
+
+test "Bundle repair for bolts matches the cast head, accumulates points and rejects malformed history" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    provide { marrow.SimHost(sim) } {
+        let cat = TcCatalog.build()
+        let .Some(ti) = cat.tool_by_hash.lookup(tc_hash("bolt")) else { assert false; return }
+        let .Some(wood) = cat.material_index("wood") else { assert false; return }
+        let td = ToolData.default_for(cat, ti)
+        td.mats[2u64] = wood
+        td.mat_count = 3u8
+        td.pick_xp = 1u32
+        td.mark = MakerMark.raised(42u64)
+        let slots = [TcStack.empty(); 6]
+        slots[0u64] = TcStack.new(tc_hash("bolt_bundle"), bind_bundle(cat, ti, td, 0i32), 1u16, 1i32)
+        slots[1u64] = TcStack.new(full_hash("minecraft:iron_nugget"), 0u32, 64u16, 2i32)
+        let cfg = TcConfig.defaults()
+        cfg.ammo_repair = .Reborn
+        let .Some(repaired) = quote_bundle(cat, cfg, slots, 3u64, 0u8) else { assert false; return }
+        // Two separately rounded repairs grant 23 points each.
+        assert repaired.ok && repaired.consume[1u64] == 2i32 && repaired.output == StationOutput.Bundle { shots: 4i32 }
+        let .Some(supply) = load_bundle(cat, station_product(cat, repaired, 0u32)) else { assert false; return }
+        assert supply.td.ammo_repairs == 2u8 && supply.td.ammo_credit == 6u8
+        let .Some((shot, _)) = bundle_shot(cat, supply) else { assert false; return }
+        let loose = read_tool_meta(cat, ti, shot.meta_id)
+        assert loose.mark == td.mark && loose.ammo_repairs == 0u8 && loose.ammo_credit == 0u8
+        let raw = encode_bound_record(cat, ti, supply.td, .BoltBundle)
+        assert raw[49u64] == 0x22u8 && raw[68u64] == 2u8 && raw[69u64] == 6u8
+        assert decode_bound_record(cat, ti, raw.view_of(), .ArrowBundle).is_none()
+        raw[69u64] = 10u8
+        assert decode_bound_record(cat, ti, raw.view_of(), .BoltBundle).is_none()
+        raw[69u64] = 0u8
+        raw[68u64] = 101u8
+        assert decode_bound_record(cat, ti, raw.view_of(), .BoltBundle).is_none()
+        raw[68u64] = 2u8
+        raw[70u64] = 1u8
+        assert decode_bound_record(cat, ti, raw.view_of(), .BoltBundle).is_none()
+    }
+}

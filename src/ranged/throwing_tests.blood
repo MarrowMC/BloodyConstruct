@@ -1,0 +1,344 @@
+namespace bloodyconstruct
+
+test "Throwing charges only supported tool families for station ingredients and crystals" {
+    let cat = TcCatalog.build()
+    let cfg = TcConfig.defaults()
+    assert modifier_target("melee").required == MELEE_GROUP
+    assert modifier_target("melee/weapon").required == MELEE_WEAPON_GROUP
+    let mi = find_mod_or_none(cat.mod_by_hash, "throwing")
+    let slots = [TcStack.empty(); 6]
+    let blank = [IDX_NONE_U16; 6]
+    slots[1u64] = TcStack.new(tc_hash("bow_limb"), 1u32, 64u16, 1i32)
+    slots[2u64] = TcStack.new(tc_hash("cinderslime_ingot"), 0u32, 64u16, 1i32)
+    slots[3u64] = TcStack.new(tc_hash("bow_grip"), 1u32, 64u16, 1i32)
+    for family in ["pickaxe", "sword", "longbow", "plate_helmet", "arrow", "sky_staff"] {
+        let item = tc_hash(family)
+        let .Some(ti) = cat.tool_by_hash.lookup(item) else { assert false; return }
+        let td = ToolData.default_for(cat, ti)
+        slots[0u64] = TcStack.new(item, 1u32, 1u16, 1i32)
+        let result = eval_tinker_station(cat, cfg, true, slots, td, blank, blank, "")
+        let fits = family == "pickaxe" || family == "sword"
+        assert result.ok == fits && crystal_cost(cat, cfg.progression, ti, td, mi).is_some() == fits
+        if fits {
+            assert result.tool_data.used_abl == 1i16 && tool_applied_level(result.tool_data, mi) == 1u8
+            let stats = compute_tool_stats(cat, ti, td)
+            stats.draw_x100 = 100i32
+            stats.aspd_x100 = 50i32
+            assert throw_ticks(cat, ti, stats) == 40u32
+            cat.tools[ti.to_u64()].groups &= ~MELEE_WEAPON_GROUP
+            assert throw_ticks(cat, ti, stats) == 20u32
+            stats.draw_x100 = 300i32
+            assert throw_ticks(cat, ti, stats) == 11u32
+        }
+    }
+}
+
+test "Throwing needs a paid start and eleven observed ticks before a recoverable release" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        on_init()
+        on_world_load()
+        defer reset_live_state()
+        let cat = TcCatalog.build()
+        let ev = armed_use(sim, cat, "pickaxe")
+        let .Some(ti) = cat.tool_by_hash.lookup(ev.item_hash) else { assert false; return }
+        ev.flags = 0u32
+        ev.block_state_id = 0u32
+        assert !staff_use(sim, ev)
+        let td = ToolData.default_for(cat, ti)
+        td.custom_name = "Crosswind"
+        assert tool_add_mod(mut td, find_mod_or_none(cat.mod_by_hash, "throwing"), 1u8)
+        assert tool_add_mod(mut td, cat.m_returning, 2u8)
+        ev.meta_id = intern_tool_meta(cat, ti, td)
+        let held = stack_to_sh(TcStack.new(ev.item_hash, ev.meta_id, 1u16, 1i32))
+        assert marrow.WorldWrite.set_player_slot(1u32, 0u16, held)
+        for run in [0u8, 1u8, 2u8, 3u8, 4u8] {
+            ev.flags = 0u32
+            ev.block_state_id = 0u32
+            if run != 0u8 { assert staff_use(sim, ev) }
+            ev.flags = marrow.EV_FLAG_ITEM_USE_TICK
+            ev.block_state_id = WEAPON_USE_TICKS
+            hold_weapon(sim, mut ev, if run == 1u8 { 10u32 } else { 11u32 })
+            ev.flags = marrow.EV_FLAG_ITEM_RELEASE_USE
+            if run == 2u8 { assert marrow.WorldWrite.set_player_slot(1u32, 0u16, marrow.stack_handle_empty()) }
+            if run == 3u8 { marrow.sim_set_faults(sim, marrow.SimFaultConfig.fail_next(marrow.SIM_FAULT_SET_PLAYER_SLOT, 1u16)) }
+            assert staff_use(sim, ev) == (run == 4u8)
+            if run == 2u8 { assert marrow.WorldWrite.set_player_slot(1u32, 0u16, held) }
+            if run != 4u8 { assert marrow.WorldRead.player_slot_get(1u32, 0u16) == held }
+            assert !staff_use(sim, ev)
+        }
+        assert marrow.WorldRead.player_slot_get(1u32, 0u16).amount == 0i64
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut host: marrow.SimState| {
+            assert host.entity_combat.projectiles.len() == 1u64
+            let shot = host.entity_combat.projectiles[0u64].spec
+            assert shot.item_hash == ev.item_hash && shot.meta_id == ev.meta_id && shot.loyalty_level == 2u8
+            assert shot.pickup_mode == marrow.PROJ_PICKUP_ALLOWED && shot.vel.z > 0.0f64 && shot.vel.z < 2.0f64
+        })
+    }
+}
+
+test "Throwing uses the Javelin's innate charge from either hand and rejects a switched hand" {
+    let raw = build_content_defs()
+    let item = tc_hash("javelin")
+    let .Ok(view) = content.ContentPackView.open(raw.view_of()) else { assert false; return }
+    let .Some(idx) = content.find_index(raw.view_of(), content.TBL_ITEM, item) else { assert false; return }
+    let .Some(ex) = view.item_extras(raw.view_of(), idx) else { assert false; return }
+    assert ex.continuous_use_ticks == WEAPON_USE_TICKS && ex.use_anim == content.USE_ANIM_TRIDENT
+    assert (ex.flags & content.MITX_FLAG_EXPLICIT_START_USE) != 0u32
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        on_init()
+        on_world_load()
+        defer reset_live_state()
+        let cat = TcCatalog.build()
+        let .Some(ti) = cat.tool_by_hash.lookup(item) else { assert false; return }
+        let ev = armed_use(sim, cat, "javelin")
+        let td = read_tool_meta(cat, ti, ev.meta_id)
+        assert has_throwing(cat, ti, td) && !instant_throw(cat, item)
+        let held = marrow.WorldRead.player_slot_get(1u32, 0u16)
+        let stats = draw_stats(cat, ti, td, 1u32)
+        let ticks = throw_ticks(cat, ti, stats)
+        let .Some(lease) = hk_claim() else { assert false; return }
+        let sl = std.Box.view_of_mut<TcLiveState>(mut lease.value)
+        sl[0u64].local_pid = 1u32
+        let indicator = marrow.player_use_state_empty()
+        indicator.item_hash = item
+        assert draw_duration(mut sl[0u64], indicator) == ticks.to_f32()
+        marrow.state_release<std.Box<TcLiveState>>(move lease)
+        let .Ok(quote) = quote_guide(cat, TcConfig.defaults(), ti, td.mats, false) else { assert false; return }
+        let forecast = throw_forecast(cat, ti, quote.stats)
+        let shown = 0u8
+        for line in build_tool_tooltip(cat, ti, td, true, false, Progression.defaults()) {
+            if line.0 == forecast { shown |= 1u8 }
+            if line.0 == thrown_attack_line(quote.stats) { shown |= 2u8 }
+        }
+        assert shown == 3u8
+        for run in [0u8, 1u8, 2u8] {
+            if run == 2u8 {
+                assert marrow.WorldWrite.set_player_slot(1u32, 0u16, marrow.stack_handle_empty())
+                assert marrow.WorldWrite.set_player_slot(1u32, HK_OFFHAND_SLOT, held)
+                ev.hand = marrow.USE_HAND_OFF
+            }
+            ev.flags = 0u32
+            ev.block_state_id = 0u32
+            assert staff_use(sim, ev)
+            ev.flags = marrow.EV_FLAG_ITEM_USE_TICK
+            ev.block_state_id = WEAPON_USE_TICKS
+            hold_weapon(sim, mut ev, if run == 0u8 { 10u32 } else { ticks })
+            ev.flags = marrow.EV_FLAG_ITEM_RELEASE_USE
+            if run == 1u8 { ev.hand = marrow.USE_HAND_OFF }
+            assert staff_use(sim, ev) == (run == 2u8)
+            if run != 2u8 { assert marrow.WorldRead.player_slot_get(1u32, 0u16) == held }
+        }
+        assert marrow.WorldRead.player_slot_get(1u32, HK_OFFHAND_SLOT).amount == 0i64
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut host: marrow.SimState| {
+            assert host.entity_combat.projectiles.len() == 1u64
+            let shot = host.entity_combat.projectiles[0u64].spec
+            assert shot.entity_type_hash == tc_hash("thrown_tool") && shot.meta_id == ev.meta_id
+            assert shot.vel.z == stats.vel_x100.to_f64() / 50.0f64
+            assert shot.inaccuracy == 3.0f32 * (100.0f32 / stats.acc_x100.to_f32() - 1.0f32)
+            assert shot.water_inertia == 0.6f32
+        })
+    }
+}
+
+test "Throwing an unbound dagger uses one recoverable main hand weapon and leaves paid actions in control" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        on_init()
+        on_world_load()
+        defer reset_live_state()
+        let cat = TcCatalog.build()
+        let ti = mining_equip(cat, "dagger", 0i32)
+        let held = marrow.WorldRead.player_slot_get(1u32, 0u16)
+        let ev = marrow.event_context_empty()
+        ev.player_id = 1u32
+        ev.item_hash = held.key.bits
+        ev.meta_id = held.aux_val.to_u32()
+        let td = read_tool_meta(cat, ti, ev.meta_id)
+        assert quick_dagger(cat, ti, td) && !instant_throw(cat, ev.item_hash)
+        let shown = false
+        for line in build_tool_tooltip(cat, ti, td, true, false, Progression.defaults()) {
+            if line.0 == "Throw from main hand at 1.5 blocks/tick" { shown = true }
+        }
+        assert shown
+        marrow.sim_set_faults(sim, marrow.SimFaultConfig.fail_next(marrow.SIM_FAULT_SET_PLAYER_SLOT, 1u16))
+        assert !staff_use(sim, ev) && marrow.WorldRead.player_slot_get(1u32, 0u16) == held
+        assert staff_use(sim, ev) && marrow.WorldRead.player_slot_get(1u32, 0u16).amount == 0i64
+        assert !staff_use(sim, ev)
+        let .Some(lease) = hk_claim() else { assert false; return }
+        let sl = std.Box.view_of_mut<TcLiveState>(mut lease.value)
+        sl[0u64].server_tick += 5u64
+        marrow.state_release<std.Box<TcLiveState>>(move lease)
+        for name in ["parrying", "throwing"] {
+            let bound = ToolData.clone_of(td)
+            assert tool_add_mod(mut bound, find_mod_or_none(cat.mod_by_hash, name), 1u8)
+            assert !quick_dagger(cat, ti, bound)
+            armor_trait_slot(cat, ti, bound, 0u16)
+            ev.meta_id = marrow.WorldRead.player_slot_get(1u32, 0u16).aux_val.to_u32()
+            assert staff_use(sim, ev) == (name == "throwing")
+            assert marrow.WorldRead.player_slot_get(1u32, 0u16).amount == 1i64
+        }
+        let expected = compute_tool_stats(cat, ti, td).atk_x100.to_f32() / 100.0f32
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut host: marrow.SimState| {
+            assert host.entity_combat.projectiles.len() == 1u64
+            let shot = host.entity_combat.projectiles[0u64].spec
+            assert shot.entity_type_hash == tc_hash("thrown_tool") && shot.meta_id == held.aux_val.to_u32()
+            assert shot.pickup_mode == marrow.PROJ_PICKUP_ALLOWED && shot.weapon_meta_id != shot.meta_id
+            assert shot.base_damage == expected && shot.inaccuracy == 0.0f32
+            assert std.f64.abs(shot.pos.x - 8.34f64) < 0.0001f64
+            assert std.f64.abs(shot.vel.y - 0.51303f64) < 0.0001f64 && std.f64.abs(shot.vel.z - 1.40954f64) < 0.0001f64
+        })
+    }
+}
+
+test "Throwing preserves provider javelin choice and propagates draw and speed overrides" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    marrow.sim_set_registry_ids(sim, full_hash("minecraft:item"), ["field:harpoon"])
+    marrow.sim_push_data_resource(sim, marrow.DATA_DOMAIN_SERVER, "field:bloodyconstruct/equipment/harpoon.json",
+        "{\"id\":\"field:harpoon\",\"name\":\"Harpoon\",\"template\":\"bconstruct:javelin\",\"parts\":[\"bconstruct:broad_blade\",\"bconstruct:tool_handle\",\"bconstruct:tough_binding\",\"bconstruct:counterweight\"],\"charged_javelin\":true,\"velocity\":125,\"draw_speed\":50,\"accuracy\":50}")
+    provide { marrow.SimHost(sim) } {
+        let .Ok(cat) = load_material_catalog() else { assert false; return }
+        let item = full_hash("field:harpoon")
+        let .Some(ti) = cat.tool_by_hash.lookup(item) else { assert false; return }
+        let td = ToolData.default_for(cat, ti)
+        let stack = TcStack.new(item, intern_tool_meta(cat, ti, td), 1u16, 1i32)
+        assert cat.tools[ti.to_u64()].base_vel == 125i32 && !instant_throw(cat, item)
+        assert cat.tools[ti.to_u64()].base_draw == 50i32 && cat.tools[ti.to_u64()].base_acc == 50i32
+        let stats = draw_stats(cat, ti, td, 1u32)
+        let pos = marrow.Vec3d { x: 8.5, y: 65.0, z: 7.5 }
+        assert thrown_spec(cat, 1u32, stack, false, 0u32, 0i32, pos, 0.0f32, 0.0f32).is_none()
+        let .Some((partial, _)) = thrown_spec(cat, 1u32, stack, false, 11u32, 0i32, pos, 0.0f32, 0.0f32)
+            else { assert false; return }
+        let .Some((full, _)) = thrown_spec(cat, 1u32, stack, false, throw_ticks(cat, ti, stats), 0i32, pos, 0.0f32, 0.0f32)
+            else { assert false; return }
+        assert partial.vel.z > 0.0f64 && partial.vel.z < full.vel.z
+        assert full.item_hash == item && full.meta_id == stack.meta_id
+        assert full.vel.z == stats.vel_x100.to_f64() / 50.0f64
+        assert full.inaccuracy == 3.0f32 * (100.0f32 / stats.acc_x100.to_f32() - 1.0f32)
+    }
+}
+
+test "Throwing applies the release charge to melee damage once and awards a confirmed melee streak" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    marrow.sim_push_data_resource(sim, marrow.DATA_DOMAIN_SERVER, "arc:bloodyconstruct/equipment/slow.json",
+        "{\"id\":\"bconstruct:javelin\",\"draw_speed\":50,\"velocity\":125}")
+    let pos = marrow.Vec3d { x: 8.5, y: 64.0, z: 7.0 }
+    let victim = marrow.sim_add_entity(sim, "minecraft:creeper", 0i32, pos, 0.4f32, 1.9f32, 40.0f32)
+    let details = marrow.entity_details_empty()
+    details.type_hash = full_hash("minecraft:creeper")
+    details.flags = marrow.ED_FLAG_LIVING
+    details.health = 40.0f32
+    marrow.sim_set_entity_details(sim, victim, .Some(details))
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        on_init()
+        on_world_load()
+        defer reset_live_state()
+        let .Ok(cat) = load_material_catalog() else { assert false; return }
+        let item = tc_hash("javelin")
+        let .Some(ti) = cat.tool_by_hash.lookup(item) else { assert false; return }
+        let td = ToolData.default_for(cat, ti)
+        assert tool_add_mod(mut td, cat.m_bane, 1u8)
+        assert tool_add_mod(mut td, cat.m_enderference, 1u8)
+        assert tool_add_mod(mut td, cat.m_insatiable, 1u8)
+        let held = TcStack.new(item, intern_tool_meta(cat, ti, td), 1u16, 1i32)
+        let stats = draw_stats(cat, ti, td, 1u32)
+        let ticks = throw_ticks(cat, ti, stats)
+        assert ticks > 15u32
+        let melee = tc_hash("insatiable_melee")
+        let buf = [0u8; 6]
+        for elapsed in [11u32, ticks] {
+            let .Some((spec, _)) = thrown_spec(cat, 1u32, held, false, elapsed, 0i32, pos, 0.0f32, 0.0f32)
+                else { assert false; return }
+            assert spec.damage_type_hash == full_hash("minecraft:trident")
+            assert spec.base_damage == stats.atk_x100.to_f32() * stats.vel_x100.to_f32() / 10000.0f32
+            assert spec.meta_id == held.meta_id && spec.weapon_meta_id != held.meta_id
+            assert read_draw(spec.weapon_meta_id, 1u32, mut buf).is_none()
+            assert marrow.WorldRead.component_read(spec.meta_id, component.component_key_hash(DRAW_XP), mut buf) == -1i64
+            let hit = shot_hit(spec, victim, pos)
+            hit.damage = spec.base_damage
+            let .Some(receipt) = throw_receipt(hit) else { assert false; return }
+            assert receipt.owner == 1u32 && !receipt.port
+            let time = elapsed.to_f32() / ticks.to_f32()
+            let charge = time * (time + 2.0f32) / 3.0f32
+            let expected = (spec.base_damage + 7.0f32) * (0.2f32 + charge * charge * 0.8f32)
+            marrow.sim_set_damage_out(sim, hit.damage)
+            on_projectile_event(hit)
+            assert std.f32.abs(marrow.sim_damage_out(sim) - expected) < 0.002f32
+            assert marrow.sim_player_effect_get(sim, 1u64, melee).is_none()
+            let loss = shot_damage(hit)
+            loss.damage_type_hash = spec.damage_type_hash
+            loss.damage = marrow.sim_damage_out(sim)
+            loss.health_before = 40.0f32
+            on_living_damaged(loss)
+            on_living_damaged(loss)
+            assert strike_slowness(sim, victim, 3u8) == 0i32
+            hit.kind = marrow.PROJ_EV_POST_HURT
+            on_projectile_event(hit)
+            let slow = strike_slowness(sim, victim, 3u8)
+            assert teleport_lock_count(sim, victim) == (if elapsed < ticks { 0u32 } else { 1u32 })
+            if elapsed < ticks { assert slow == 0i32 }
+            else { assert slow >= 20i32 && slow < 30i32 }
+            if elapsed < ticks { assert marrow.sim_player_effect_get(sim, 1u64, melee).is_none() }
+        }
+        let .Some(gain) = marrow.sim_player_effect_get(sim, 1u64, melee) else { assert false; return }
+        assert gain.duration_ticks == 100i32 && gain.amplifier == 0u8
+        assert marrow.sim_player_effect_get(sim, 1u64, tc_hash("insatiable_ranged")).is_none()
+    }
+}
+
+test "Throwing separates charged weapon records from arrow, Ballista and legacy Enderport releases" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    let pos = marrow.Vec3d { x: 8.5, y: 64.0, z: 7.0 }
+    let mob = marrow.sim_add_entity(sim, "minecraft:cow", 0i32, pos, 0.4f32, 1.9f32, 20.0f32)
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        on_init()
+        on_world_load()
+        defer reset_live_state()
+        let cat = TcCatalog.build()
+        let item = tc_hash("javelin")
+        let .Some(ti) = cat.tool_by_hash.lookup(item) else { assert false; return }
+        let td = ToolData.default_for(cat, ti)
+        assert tool_add_mod(mut td, find_mod_or_none(cat.mod_by_hash, "blunted"), 1u8)
+        assert tool_add_mod(mut td, cat.m_enderporting, 1u8)
+        assert tool_add_mod(mut td, cat.m_fiery, 1u8)
+        let held = TcStack.new(item, intern_tool_meta(cat, ti, td), 1u16, 1i32)
+        let .Some((spec, _)) = thrown_spec(cat, 1u32, held, false, 100u32, 0i32, pos, 0.0f32, 0.0f32)
+            else { assert false; return }
+        let hit = shot_hit(spec, mob, pos)
+        let .Some(receipt) = throw_receipt(hit) else { assert false; return }
+        assert receipt.power == THROW_POWER && receipt.port && spec.fire_secs == 0u16
+        marrow.sim_set_damage_out(sim, hit.damage)
+        on_projectile_event(hit)
+        assert marrow.sim_damage_out(sim) == 0.0f32
+        let old = spec
+        assert record_draw(mut old, held.meta_id, 1u32, 0u32, true, 0u8)
+        let legacy = shot_hit(old, mob, pos)
+        let buf = [0u8; 6]
+        assert throw_receipt(legacy).is_none() && read_draw(legacy.weapon_meta_id, 1u32, mut buf) == .Some(0u32)
+        legacy.weapon_meta_id = held.meta_id
+        assert throw_receipt(legacy).is_none()
+        hit.weapon_hash = tc_hash("longbow")
+        assert throw_receipt(hit).is_none()
+        hit.weapon_hash = item
+        hit.entity_type_hash = tc_hash("arrow")
+        assert throw_receipt(hit).is_none()
+    }
+}

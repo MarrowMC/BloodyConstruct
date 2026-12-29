@@ -1,0 +1,113 @@
+namespace bloodyconstruct
+
+test "Kinetic combines armor ranks into one streak per entity hit and expires with the live effect" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let ev = offhand_zombie(sim)
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        on_init()
+        on_world_load()
+        defer reset_live_state()
+        let cat = TcCatalog.build()
+        let .Some(metal) = cat.material_index("nicrosil") else { assert false; return }
+        let .Some(helmet) = cat.tool_by_hash.lookup(tc_hash("plate_helmet")) else { assert false; return }
+        let .Some(legs) = cat.tool_by_hash.lookup(tc_hash("plate_leggings")) else { assert false; return }
+        let helm = ToolData.default_for(cat, helmet)
+        helm.mats[0u64] = metal
+        assert tool_mod_level(cat, helmet, helm, cat.m_kinetic) == 1u8
+        let plate = ToolData.default_for(cat, legs)
+        plate.mats[0u64] = metal
+        armor_trait_slot(cat, helmet, helm, 39u16)
+        armor_trait_slot(cat, legs, plate, 37u16)
+        let attr = full_hash("minecraft:attack_damage")
+        let key = tc_hash("insatiable_armor")
+        let hit = armor_hit()
+        on_living_damaged(hit)
+        assert marrow.sim_player_effect_get(sim, 1u64, key).is_none()
+        hit.flags = marrow.COMBAT_FLAG_PROJECTILE
+        hit.attacker = ev.target_id
+        on_living_damaged(hit)
+        let .Some(first) = marrow.sim_player_effect_get(sim, 1u64, key) else { assert false; return }
+        assert first.amplifier == 0u8 && first.duration_ticks == 200i32
+        assert marrow.WorldRead.entity_attr_value(hit.victim, attr) == .Some(2.0f64)
+        hit.flags = marrow.COMBAT_FLAG_DIRECT
+        hit.direct_entity = hit.attacker
+        on_living_damaged(hit)
+        on_living_damaged(hit)
+        let .Some(second) = marrow.sim_player_effect_get(sim, 1u64, key) else { assert false; return }
+        assert second.amplifier == 1u8 && second.duration_ticks == 200i32
+        assert marrow.WorldRead.entity_attr_value(hit.victim, attr) == .Some(3.0f64)
+        assert marrow.sim_player_effect_get(sim, 1u64, tc_hash("insatiable_melee")).is_none()
+        assert marrow.sim_player_effect_get(sim, 1u64, tc_hash("insatiable_ranged")).is_none()
+
+        // The stack belongs to the wearer. Changing equipment keeps the
+        // current bonus until Marrow expires or removes the effect.
+        assert marrow.WorldWrite.set_player_slot(1u32, 37u16, marrow.stack_handle_empty())
+        assert marrow.WorldWrite.set_player_slot(1u32, 39u16, marrow.stack_handle_empty())
+        let effect = marrow.ActiveEffect { effect_hash: key, amplifier: 1u32, duration_ticks: 1i32 }
+        marrow.sim_set_player_effects(sim, 1u32, [effect])
+        let .Some(lease) = hk_claim() else { assert false; return }
+        let live = std.Box.view_of_mut<TcLiveState>(mut lease.value)
+        tick_kinetic(mut live[0u64])
+        assert live[0u64].kinetic.len() == 1u64
+        assert marrow.WorldRead.entity_attr_value(hit.victim, attr) == .Some(3.0f64)
+        effect.duration_ticks = 0i32
+        marrow.sim_set_player_effects(sim, 1u32, [effect])
+        tick_kinetic(mut live[0u64])
+        assert live[0u64].kinetic.is_empty()
+        assert marrow.WorldRead.entity_attr_value(hit.victim, attr) == .Some(1.0f64)
+        marrow.state_release<std.Box<TcLiveState>>(move lease)
+    }
+}
+
+test "Kinetic rejects failed armor wear and restores a saved stack without doubling offhand damage" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let ev = offhand_zombie(sim)
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        on_init()
+        on_world_load()
+        defer reset_live_state()
+        let cat = TcCatalog.build()
+        let .Some(helmet) = cat.tool_by_hash.lookup(tc_hash("plate_helmet")) else { assert false; return }
+        let helm = ToolData.default_for(cat, helmet)
+        assert tool_add_mod(mut helm, cat.m_kinetic, 2u8)
+        armor_trait_slot(cat, helmet, helm, 39u16)
+        let hit = armor_hit()
+        hit.flags = marrow.COMBAT_FLAG_DIRECT
+        hit.attacker = ev.target_id
+        hit.direct_entity = ev.target_id
+        marrow.sim_set_faults(sim, marrow.SimFaultConfig.fail_next(marrow.SIM_FAULT_SET_PLAYER_SLOT, 1u16))
+        on_living_damaged(hit)
+        let key = tc_hash("insatiable_armor")
+        let attr = full_hash("minecraft:attack_damage")
+        assert marrow.sim_player_effect_get(sim, 1u64, key).is_none()
+        assert marrow.WorldRead.entity_attr_value(hit.victim, attr) == .Some(1.0f64)
+        marrow.sim_set_player_effects(sim, 1u32, [marrow.ActiveEffect { effect_hash: key, amplifier: 1u32, duration_ticks: 92i32 }])
+        let join = marrow.event_context_empty()
+        join.player_id = 1u32
+        marrow.sim_set_event_context(sim, join)
+        on_player_join()
+        assert marrow.WorldRead.entity_attr_value(hit.victim, attr) == .Some(3.0f64)
+        let .Some(ti) = cat.tool_by_hash.lookup(tc_hash("pickaxe")) else { assert false; return }
+        let td = ToolData.default_for(cat, ti)
+        assert tool_add_mod(mut td, find_mod_or_none(cat.mod_by_hash, "dual_wielding"), 1u8)
+        armor_trait_slot(cat, ti, td, HK_OFFHAND_SLOT)
+        let raw = marrow.WorldRead.player_slot_get(1u32, HK_OFFHAND_SLOT)
+        ev.item_hash = raw.key.bits
+        ev.item_count = 1i32
+        ev.item_meta_id = raw.aux_val.to_u32()
+        assert try_offhand_use(sim, ev)
+        let expected = 3.0f32 + compute_tool_stats(cat, ti, td).atk_x100.to_f32() / 100.0f32
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut host: marrow.SimState| {
+            assert host.automation.damage_ex_calls.len() == 1u64
+            assert host.automation.damage_ex_calls[0u64].amount == expected
+            assert host.wearables.attr_mods.len() == 1u64 && !host.wearables.attr_mods[0u64].permanent
+        })
+        marrow.sim_set_event_context(sim, join)
+        on_player_leave()
+        assert marrow.WorldRead.entity_attr_value(hit.victim, attr) == .Some(1.0f64)
+    }
+}

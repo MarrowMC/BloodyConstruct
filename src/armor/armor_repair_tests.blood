@@ -1,0 +1,103 @@
+namespace bloodyconstruct
+
+test "Armory repairs price one core material at a time across reloads and shared limits" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    iron_layers(sim)
+    marrow.sim_push_data_resource(sim, marrow.DATA_DOMAIN_SERVER, "field:bloodyconstruct/equipment/helm.json",
+        "{\"id\":\"bconstruct:plate_helmet\",\"repair_curve\":\"armory\",\"repair_limit\":4,\"parts\":[\"bconstruct:helmet_plating\",\"bconstruct:maille\",\"bconstruct:armor_trim\"]}")
+    provide { marrow.SimHost(sim) } {
+        let .Ok(cat) = load_material_catalog() else { assert false; return }
+        let .Some(ti) = cat.tool_by_hash.lookup(tc_hash("plate_helmet")) else { assert false; return }
+        let .Some(iron) = cat.material_index("iron") else { assert false; return }
+        let .Some(kit) = cat.part_by_hash.lookup(tc_hash("repair_kit")) else { assert false; return }
+        let td = ToolData.from_mats([iron, iron, iron, IDX_NONE_U16, IDX_NONE_U16], 3u8)
+        td.damage = 200i32
+        td.broken = true
+        td.mark = MakerMark.flat(991u64)
+        let slots = [TcStack.empty(); 6]
+        let blank = [IDX_NONE_U16; 6]
+        let cfg = TcConfig.defaults()
+        slots[0u64] = TcStack.new(tc_hash("plate_helmet"), intern_tool_meta(cat, ti, td), 1u16, 1i32)
+        slots[1u64] = worktable_input("minecraft:iron_ingot", 1i32)
+        let first = eval_tinker_station(cat, cfg, false, slots, td, blank, blank, "")
+        assert first.ok && first.tool_data.damage == 68i32 && !first.tool_data.broken
+        assert first.tool_data.repairs == 1u16 && first.consume[1u64] == 1i32
+        slots[1u64].count = 19i32
+        let batch = eval_tinker_station(cat, cfg, false, slots, td, blank, blank, "")
+        assert batch.ok && batch.tool_data.damage == 0i32
+        assert batch.consume[1u64] == 2i32 && batch.tool_data.repairs == 2u16
+        assert td.repairs == 0u16 && td.damage == 200i32
+        let done = station_product(cat, batch, 0u32)
+        let .Ok(reloaded) = load_material_catalog() else { assert false; return }
+        let again = read_tool_meta(reloaded, ti, done.meta_id)
+        assert again.mark == td.mark && again.repairs == 2u16
+        again.damage = 180i32
+        slots[0u64].meta_id = intern_tool_meta(reloaded, ti, again)
+        slots[1u64].count = 1i32
+        let next = eval_tinker_station(reloaded, cfg, false, slots, again, blank, blank, "")
+        assert next.ok && next.tool_data.damage == 49i32 && next.tool_data.repairs == 3u16
+        // Kits keep the quarter-durability rate per material unit.
+        again.repairs = 3u16
+        slots[0u64].meta_id = intern_tool_meta(reloaded, ti, again)
+        slots[1u64] = TcStack.new(tc_hash("repair_kit"), intern_part_meta(reloaded, kit, iron), 64u16, 2i32)
+        let mats = [IDX_NONE_U16; 6]
+        mats[1u64] = iron
+        let patch = eval_tinker_station(reloaded, cfg, false, slots, again, mats, blank, "")
+        assert patch.ok && patch.consume[1u64] == 1i32 && patch.tool_data.damage == 80i32
+        assert patch.tool_data.repairs == 4u16
+        slots[0u64] = station_product(reloaded, patch, 0u32)
+        slots[1u64] = worktable_input("minecraft:iron_ingot", 2i32)
+        assert !eval_tinker_station(reloaded, cfg, false, slots, patch.tool_data, blank, blank, "").ok
+    }
+}
+
+test "Armory repairs use slot, history, paid modifiers and the ingredient ratio before rounding" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    iron_layers(sim)
+    require_armor_trim(sim, "helmet")
+    marrow.sim_push_data_resource(sim, marrow.DATA_DOMAIN_SERVER, "field:bloodyconstruct/equipment/price.json",
+        "{\"id\":\"bconstruct:plate_helmet\",\"priority\":1,\"repair_curve\":\"armory\"}")
+    provide { marrow.SimHost(sim) } {
+        let .Ok(cat) = load_material_catalog() else { assert false; return }
+        let .Some(ti) = cat.tool_by_hash.lookup(tc_hash("plate_helmet")) else { assert false; return }
+        let .Some(iron) = cat.material_index("iron") else { assert false; return }
+        let .Some(cobalt) = cat.material_index("cobalt") else { assert false; return }
+        let td = ToolData.from_mats([iron, cobalt, iron, IDX_NONE_U16, IDX_NONE_U16], 3u8)
+        let stats = compute_tool_stats(cat, ti, td)
+        let .Some(row) = cat.mat_item_by_hash.lookup(full_hash("minecraft:iron_ingot")) else { assert false; return }
+        let input = cat.mat_items[row.to_u64()]
+        td.damage = 150i32
+        td.used_def = 4i16
+        td.repairs = 100u16
+        // ceil(132 * .85 * .5) = 57
+        assert repair_core(cat, ti, mut td, stats, input, 0i32, 1i32, 0u8) == 1i32
+        assert td.damage == 93i32
+        td.used_def = 0i16
+        td.repairs = 1u16
+        input.needed = 5i32
+        // floor(132 / 5) = 26. Cap actual / original at ten.
+        stats.max_dur = stats.assembly_dur * 20i32
+        td.damage = 600i32
+        assert repair_core(cat, ti, mut td, stats, input, 0i32, 2i32, 0u8) == 2i32
+        assert td.damage == 82i32
+        let slots = [worktable_input("bconstruct:cobalt_ingot", 1i32)]
+        let paid = [0i32; 1]
+        assert pay_materials(cat, ti, mut td, stats, slots[0u64..1u64], mut paid[0u64..1u64], 0u8) is .Ok(0i32)
+        assert td.damage == 82i32 && paid[0u64] == 0i32
+    }
+}
+
+test "Armory repairs reject a missing core or a shifted primary" {
+    for row in [
+        "{\"id\":\"bconstruct:plate_helmet\",\"repair_curve\":\"armory\"}",
+        "{\"id\":\"bconstruct:pickaxe\",\"repair_curve\":\"armory\"}",
+        "{\"id\":\"bconstruct:plate_helmet\",\"repair_curve\":\"armory\",\"primary\":1,\"parts\":[\"bconstruct:helmet_plating\",\"bconstruct:maille\",\"bconstruct:armor_trim\"]}",
+    ] {
+        let sim = marrow.sim_new()
+        defer marrow.sim_close(move sim)
+        marrow.sim_push_data_resource(sim, marrow.DATA_DOMAIN_SERVER, "field:bloodyconstruct/equipment/rules.json", row)
+        provide { marrow.SimHost(sim) } { assert load_material_catalog() is .Err(_) }
+    }
+}

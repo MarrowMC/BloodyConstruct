@@ -1,0 +1,1406 @@
+namespace bloodyconstruct
+
+// Data-driven modular tool, part, armor, and modifier engine:
+// - Unwrapped canonical `MCP1` codecs (`bconstruct:tool`, `part`, `fluid`, `crystal`, `slot`, `bar_*`)
+// - Exact `26.4.1` `DataComponentPatch` SNBT builder (`custom_model_data`, `tool`, `attribute_modifiers`,
+//   `item_name`, `custom_name`, `enchantments`, `tooltip_display`, `equippable`, `blocks_attacks`,
+//   `glider`, `damage_resistant`, `dyed_color`, `enchantment_glint_override`)
+// - `compute_tool_stats` (part averaging, handle/grip multipliers, plating, traits, modifier `stat_boost`s)
+// - Broken-at-0-durability (never destroyed; overslime shield + reinforced + unbreakable)
+// - Tinker Station / Anvil, Part Builder, and Modifier Worktable recipe evaluators (zero-dupe)
+// - Rich colored Tinkers' tooltips
+/// Maximum applied modifiers stored on one modular tool.
+pub const MAX_TOOL_MODS: u64 = 24u64
+
+/// Maximum custom tool rename length in bytes.
+pub const MAX_TOOL_NAME_BYTES: u64 = 48u64
+
+/// Overslime bar RGB color (iconic Tinkers' cyan-green).
+pub const OVERSLIME_BAR_RGB: u32 = 0x71AC63u32
+
+/// Decoded modular tool state stored under `KEY_TC_TOOL`.
+@derive(Eq)
+pub struct ToolData {
+    /// Material indices into `TcCatalog.materials` (`IDX_NONE_U16` when unused).
+    pub mats: [u16; 5]
+    /// Occupied material span (`0..=5`). Polished plate may omit its trim.
+    pub mat_count: u8
+    /// Quality by material slot. Zero is standard workmanship.
+    pub qualities: [u8; 5]
+    /// One-based variant indices. A zero slot uses its base material.
+    pub variants: [u16; 5]
+    /// Progress earned by this item, independent of its bearer.
+    pub xp: u32
+    /// Effective blocks mined under a pack-enabled pick boost.
+    pub pick_xp: u32
+    /// Levels already awarded, including any earned slot bonuses.
+    pub level: u16
+    /// Artisan's mark. Zero selects the default Blood drop.
+    pub mark: MakerMark
+    /// Unresolved IDs retained in their original material or modifier slot.
+    pub missing: Vec<(u8, u64)>
+    /// A malformed or newer record cannot be edited by this reader.
+    pub unreadable: bool
+    /// Host patch to preserve unrelated components on the next write.
+    pub source_meta: u32
+    /// Durability maximum for the current damage, recovered from the saved bar.
+    pub wear_basis: i32
+    /// True when durability reached `0` (tool is broken, never destroyed).
+    pub broken: bool
+    /// Historical ammunition prices saturate after 100 paid inputs.
+    pub ammo_repairs: u8
+    /// Paid durability points toward the next complete shot.
+    pub ammo_credit: u8
+    /// Materials and kits paid under an equipment repair policy.
+    pub repairs: u16
+    /// Accumulated durability damage (`0..=max_dur`).
+    pub damage: i32
+    /// Current overslime shield points (`0..=overslime_cap`).
+    pub overslime: i32
+    /// The paid Overburn dose stays with the item through moves and reloads.
+    pub burn: CoatingFuel
+    /// Consumable layers applied before overslime.
+    pub shields: ToolShields
+    /// Armory charge saved on this piece until the next damaging hit.
+    pub voltaic: f32
+    /// The original allocation and earned stats survive a temporary part swap.
+    pub alien: Option<AlienGrowth>
+    /// Bonus/spent slot deltas from `creative_slot`, commands, and applied modifiers.
+    pub bonus_upg: i16
+    /// Bonus ability slots.
+    pub bonus_abl: i16
+    /// Bonus defense slots.
+    pub bonus_def: i16
+    /// Bonus soul slots.
+    pub bonus_soul: i16
+    /// Spent upgrade slots (from applied modifier recipes).
+    pub used_upg: i16
+    /// Spent ability slots.
+    pub used_abl: i16
+    /// Spent defense slots.
+    pub used_def: i16
+    /// Spent soul slots.
+    pub used_soul: i16
+    /// Optional dye RGB (`0` = undyed, else `0x01RRGGBB` with bit 24 set).
+    pub dye_rgb: u32
+    /// Bitmask of toggled-off applied modifier slots (`0..23`).
+    pub disabled_mask: u32
+    /// Invisible ink suppresses an overlay without changing the modifier's effect.
+    pub hidden_mask: u32
+    pub art: EquipmentArt
+    /// Modifier choices relative to the tool family's default attack and use buttons.
+    pub buttons: u16
+    /// Applied (non-trait) modifiers.
+    pub mods: [ModEntry; 24]
+    /// Pack-priced ranks retain their debit after a pack or recipe change.
+    pub receipts: Vec<SlotReceipt>
+    /// Operator-applied per-item stat overrides (`/bconstruct stats`).
+    pub stat_overrides: Vec<StatOverride>
+    /// Count of valid `mods` (`0..=24`).
+    pub mod_count: u8
+    /// Optional player-chosen custom name (empty = auto material-prefixed name).
+    pub custom_name: str
+}
+
+/// Returns a copy of `td`.
+pub fn ToolData.clone_of(td: ToolData) -> ToolData {
+    ToolData {
+        qualities: td.qualities, variants: td.variants, xp: td.xp, pick_xp: td.pick_xp, level: td.level, mark: td.mark,
+        missing: td.missing.clone(), unreadable: td.unreadable, source_meta: td.source_meta, wear_basis: td.wear_basis,
+        mats: td.mats, mat_count: td.mat_count, broken: td.broken,
+        ammo_repairs: td.ammo_repairs, ammo_credit: td.ammo_credit, repairs: td.repairs,
+        damage: td.damage, overslime: td.overslime, burn: td.burn, shields: td.shields, voltaic: td.voltaic, alien: td.alien,
+        bonus_upg: td.bonus_upg, bonus_abl: td.bonus_abl, bonus_def: td.bonus_def, bonus_soul: td.bonus_soul,
+        used_upg: td.used_upg, used_abl: td.used_abl, used_def: td.used_def, used_soul: td.used_soul,
+        dye_rgb: td.dye_rgb, disabled_mask: td.disabled_mask, hidden_mask: td.hidden_mask, art: td.art, buttons: td.buttons,
+        mods: td.mods, mod_count: td.mod_count, receipts: td.receipts.clone(),
+        stat_overrides: td.stat_overrides.clone(),
+        custom_name: td.custom_name.clone(),
+    }
+}
+
+/// Constructs a fresh `ToolData` from explicit part materials.
+pub fn ToolData.from_mats(mats: [u16; 5], mat_count: u8) -> ToolData {
+    let empty_m = empty_mod_entry()
+    ToolData {
+        qualities: [0u8; 5], variants: [0u16; 5], xp: 0u32, pick_xp: 0u32, level: 0u16, mark: MakerMark.flat(0u64),
+        missing: Vec.new<(u8, u64)>(), unreadable: false, source_meta: 0u32, wear_basis: 0i32,
+        mats, mat_count: if mat_count > 5u8 { 5u8 } else { mat_count },
+        broken: false, damage: 0i32, overslime: 0i32, burn: empty_coating_fuel(), shields: empty_shields(), voltaic: 0.0f32, alien: .None,
+        ammo_repairs: 0u8, ammo_credit: 0u8, repairs: 0u16,
+        bonus_upg: 0i16, bonus_abl: 0i16, bonus_def: 0i16, bonus_soul: 0i16,
+        used_upg: 0i16, used_abl: 0i16, used_def: 0i16, used_soul: 0i16,
+        dye_rgb: 0u32, disabled_mask: 0u32, hidden_mask: 0u32, art: .Plain, buttons: 0u16,
+        mods: [empty_m; 24], mod_count: 0u8, receipts: Vec.new<SlotReceipt>(),
+        stat_overrides: Vec.new<StatOverride>(),
+        custom_name: "",
+    }
+}
+
+/// Constructs the default showcase `ToolData` for `tool_idx`.
+pub fn ToolData.default_for(cat: TcCatalog, tool_idx: u16) -> ToolData {
+    if tool_idx.to_u64() >= cat.tools.len() {
+        return ToolData.from_mats([IDX_NONE_U16; 5], 0u8)
+    }
+    let ts_pc: u8 = cat.tools[tool_idx.to_u64()].part_count
+    let dm: [u16; 5] = cat.tools[tool_idx.to_u64()].def_mats
+    let limit = if ts_pc > 0u8 { ts_pc } else { 5u8 }
+    let count = 0u8
+    while count < limit && dm[count.to_u64()] != IDX_NONE_U16 { count += 1u8 }
+    let td = ToolData.from_mats(dm, count)
+    // A pack can remove every option for a required part. Such an example
+    // cannot be issued as equipment. Intrinsic tools have no required parts.
+    if count < ts_pc { td.unreadable = true; td.broken = true }
+    td
+}
+
+/// Computed final stats for a modular tool or armor piece.
+@derive(Copy, Eq)
+pub struct ToolStats {
+    /// Maximum durability (`>= 1`).
+    pub max_dur: i32
+    /// Durability before modifier boosts, used by historical repairs.
+    pub assembly_dur: i32
+    /// Attack damage (`x100`, includes base `1.0` player fist when displayed, raw bonus = `atk_x100`).
+    pub atk_x100: i32
+    /// Attack speed (`x100`, e.g. `120` = `1.2`).
+    pub aspd_x100: i32
+    /// Mining speed (`x100`, e.g. `650` = `6.5`).
+    pub mspd_x100: i32
+    /// Extra mining speed on effective, meltable blocks only (`x100`).
+    pub searing_x100: i32
+    /// Extra mining speed on blocks with no tool requirement (`x100`).
+    pub crumbling_x100: i32
+    /// Conditional speed, accuracy and damage from the surrounding world.
+    pub climate: ClimateStats
+    /// Active Momentum ranks for effective mining and ranged draws.
+    pub momentum: u8
+    /// Harvest tier (`0=wood, 1=stone, 2=iron, 3=diamond, 4=netherite`).
+    pub harvest_tier: u8
+    /// Effective harvests needed for the installed head materials.
+    pub mining_goal: u32
+    /// Unrounded first level price for stat-dependent equipment, before tier adjustment.
+    pub scaled_level_xp: f64
+    /// Armor points (`x100`).
+    pub armor_x100: i32
+    /// Armor toughness (`x100`).
+    pub tough_x100: i32
+    /// Knockback resistance (`x100`, `0..=100`).
+    pub kb_x100: i32
+    /// Draw speed (`x100`).
+    pub draw_x100: i32
+    /// Projectile velocity (`x100`).
+    pub vel_x100: i32
+    /// Accuracy (`x100`).
+    pub acc_x100: i32
+    /// Per-shot bonus damage supplied by the launcher's limbs.
+    pub limb_damage_x100: i32
+    /// Projectile damage from material traits and installed modifiers.
+    pub projectile_x100: i32
+    /// Shooter-dependent contributions before and after release.
+    pub shooter: ShooterStats
+    /// Conditional power against undead targets (`x100`).
+    pub holy_x100: i32
+    /// Horizontal aim restriction. Four ranks limit shots to the cardinal directions.
+    pub crystalbound: u8
+    /// Self damage for each accepted projectile or sling launch.
+    pub spiny: u8
+    /// Shield block amount (`x100`).
+    pub block_x100: i32
+    /// Extra reach in blocks (`x100`).
+    pub reach_x100: i32
+    /// Overslime capacity (`0` if tool lacks overslime).
+    pub overslime_cap: i32
+    /// Free upgrade slots.
+    pub free_upg: i16
+    /// Free ability slots.
+    pub free_abl: i16
+    /// Free defense slots.
+    pub free_def: i16
+    /// Free soul slots.
+    pub free_soul: i16
+    /// Damage reduction from the current parts and enabled modifiers.
+    pub wear: ToolWear
+    /// Shield limits after applying the durability multiplier.
+    pub shield_capacity: ToolShields
+    /// True if tool has `unbreakable`.
+    pub unbreakable: bool
+    /// Protects the dropped stack from fire and ordinary incoming damage.
+    pub fireproof: bool
+    /// Bitmask of active visual modifier overlays (`bit (vis_idx - 1)` for `1..=16`).
+    pub vis_mask: u32
+}
+
+// A part can change its traits with its position, trim or installed upgrades.
+// Keep only the current part. Consumers can see the source of each modifier
+// without building a per-item list or walking the parts again for every rank.
+priv struct TraitCursor {
+    innate: u8
+    part: u8
+    parts: u8
+    row: [ModEntry; 4]
+    index: u8
+    count: u8
+    applied: bool
+    include_disabled: bool
+}
+
+@budget(max_heap_allocs: 0)
+priv fn trait_cursor() -> TraitCursor {
+    TraitCursor { innate: 0u8, part: 0u8, parts: 255u8, row: [empty_mod_entry(); 4],
+        index: 0u8, count: 0u8, applied: false, include_disabled: false }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn next_trait(cat: TcCatalog, tool_idx: u16, td: ToolData, mut cursor: TraitCursor) -> Option<ModEntry> {
+    let ti = tool_idx.to_u64()
+    if cursor.parts == 255u8 {
+        if td.unreadable || tool_has_missing_ids(td) { return .None }
+        cursor.parts = if ti < cat.tools.len() { equipment_part_count(cat, ti, td).to_u8() } else { 0u8 }
+        // Both kinds of slime trim expose the same extra core trait. A
+        // physical part takes precedence, so the bonus cannot stack twice.
+        if td.art is .Trim { .. } && cursor.parts > 0u8 && cursor.parts < 3u8
+            && slime_suit(cat.tools[ti].behavior)
+            && (cursor.include_disabled || enabled_rank(td, cat.m_trim) > 0i32) {
+            cursor.parts = 3u8
+        }
+    }
+    if !cursor.applied {
+        if ti < cat.tools.len() && cursor.innate < cat.tools[ti].trait_count {
+            let i = cursor.innate
+            cursor.innate += 1u8
+            return .Some(installed_tool_trait(cat, ti, td, i.to_u64()))
+        }
+        while cursor.index == cursor.count && cursor.part < cursor.parts {
+            let pi = cursor.part.to_u64()
+            cursor.part += 1u8
+            if pi != 2u64 && (pi >= td.mat_count.to_u64() || td.mats[pi].to_u64() >= cat.materials.len()) { continue }
+            let (row, count) = installed_material_traits(cat, ti, td, pi)
+            cursor.row = row
+            cursor.count = count
+            cursor.index = 0u8
+        }
+        // An imprint contributes a single material row, never an additional
+        // physical part. Visit it before switching to paid modifier ranks.
+        if cursor.index == cursor.count && cursor.part == cursor.parts && td.mat_count == 5u8
+            && has_armory_slots(cat, ti) {
+            cursor.part += 1u8
+            if armor_imprint(cat, ti, td, cursor.include_disabled) is .Some(part) {
+                let (row, count) = imprint_traits(cat, ti, td.mats[4u64], part)
+                cursor.row = row
+                cursor.count = count
+                cursor.index = 0u8
+            }
+        }
+        if cursor.index < cursor.count {
+            let i = cursor.index
+            cursor.index += 1u8
+            return .Some(cursor.row[i.to_u64()])
+        }
+        cursor.applied = true
+        cursor.index = 0u8
+    }
+    while cursor.index < td.mod_count && cursor.index.to_u64() < MAX_TOOL_MODS {
+        let i = cursor.index
+        cursor.index += 1u8
+        if cursor.include_disabled || (td.disabled_mask & (1u32 << i.to_u32())) == 0u32 {
+            return .Some(td.mods[i.to_u64()])
+        }
+    }
+    .None
+}
+
+/// Returns the combined level of innate, material and enabled applied modifiers.
+@budget(max_heap_allocs: 0)
+pub fn tool_mod_level(cat: TcCatalog, tool_idx: u16, td: ToolData, mod_idx: u16) -> u8 {
+    combined_rank(cat, tool_idx, td, mod_idx, false)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn combined_rank(cat: TcCatalog, tool_idx: u16, td: ToolData, mod_idx: u16, include_disabled: bool) -> u8 {
+    if mod_idx == IDX_NONE_U16 { return 0u8 }
+    let total = 0u32
+    let cursor = trait_cursor()
+    cursor.include_disabled = include_disabled
+    while true {
+        let .Some(entry) = next_trait(cat, tool_idx, td, mut cursor) else { break }
+        if entry.mod_idx == mod_idx { total += entry.level.to_u32() }
+    }
+    std.num.min(total, 255u32).to_u8()
+}
+
+// Resolve a group in one pass over the actual installed parts. A disabled
+// upgrade leaves any matching innate or material rank intact.
+@budget(max_heap_allocs: 0)
+priv fn modifier_ranks(cat: TcCatalog, ti: u16, td: ToolData, indices: [u16], mut ranks: [u8]) {
+    let cursor = trait_cursor()
+    while true {
+        let .Some(entry) = next_trait(cat, ti, td, mut cursor) else { break }
+        if entry.level == 0u8 || entry.mod_idx == IDX_NONE_U16 { continue }
+        let i = 0u64
+        while i < indices.len() {
+            if indices[i] == entry.mod_idx {
+                ranks[i] = std.num.min(255u16, ranks[i].to_u16() + entry.level.to_u16()).to_u8()
+                break
+            }
+            i += 1u64
+        }
+    }
+}
+
+// Material hooks can inspect installed modifiers without recursively
+// resolving the same material traits.
+@budget(max_heap_allocs: 0)
+priv fn enabled_rank(td: ToolData, mod_idx: u16) -> i32 {
+    let total = 0i32
+    let i = 0u64
+    while i < td.mod_count.to_u64() && i < MAX_TOOL_MODS {
+        if (td.disabled_mask & (1u32 << i.to_u32())) == 0u32 && td.mods[i].mod_idx == mod_idx {
+            total += td.mods[i].level.to_i32()
+        }
+        i += 1u64
+    }
+    total
+}
+
+@budget(max_heap_allocs: 0)
+priv fn applied_row(td: ToolData, mi: u16) -> Option<u64> {
+    if mi == IDX_NONE_U16 { return .None }
+    let i = 0u64
+    while i < td.mod_count.to_u64() && i < MAX_TOOL_MODS {
+        if td.mods[i].mod_idx == mi { return .Some(i) }
+        i += 1u64
+    }
+    .None
+}
+
+/// Returns the applied (non-trait) level of `mod_idx` on `td`.
+@budget(max_heap_allocs: 0)
+pub fn tool_applied_level(td: ToolData, mod_idx: u16) -> u8 {
+    let .Some(i) = applied_row(td, mod_idx) else { return 0u8 }
+    td.mods[i].level
+}
+
+/// Adds `delta` levels of `mod_idx` to `td.mods` (returns `false` if full).
+@budget(max_heap_allocs: 0)
+pub fn tool_add_mod(mut td: ToolData, mod_idx: u16, delta: u8) -> bool {
+    if td.unreadable || tool_has_missing_ids(td) || mod_idx == IDX_NONE_U16 || delta == 0u8 { return false }
+    let i: u64 = 0u64
+    while i < td.mod_count.to_u64() && i < MAX_TOOL_MODS {
+        if td.mods[i].mod_idx == mod_idx {
+            let nv: i32 = td.mods[i].level.to_i32() + delta.to_i32()
+            td.mods[i].level = std.num.clamp(nv, 1i32, 255i32).to_u8()
+            td.mods[i].progress = 0u16
+            return true
+        }
+        i += 1u64
+    }
+    if td.mod_count.to_u64() >= MAX_TOOL_MODS { return false }
+    td.mods[td.mod_count.to_u64()] = ModEntry { mod_idx, level: delta, flags: 0u8, progress: 0u16, needed: 0u16 }
+    td.mod_count += 1u8
+    true
+}
+
+@budget(max_heap_allocs: 0)
+priv fn remove_row_bit(mask: u32, row: u32) -> u32 {
+    let lower = (1u32 << row) - 1u32
+    (mask & lower) | ((mask >> (row + 1u32)) << row)
+}
+
+/// Removes 1 level (or all when `all == true`) of `mod_idx` from `td.mods`.
+@budget(max_heap_allocs: 0)
+pub fn tool_remove_mod(mut td: ToolData, mod_idx: u16, all: bool) -> bool {
+    if td.unreadable || tool_has_missing_ids(td) { return false }
+    let i: u64 = 0u64
+    while i < td.mod_count.to_u64() && i < MAX_TOOL_MODS {
+        if td.mods[i].mod_idx == mod_idx {
+            if !td.receipts.is_empty() { remove_receipts(mut td, i.to_u8(), all || td.mods[i].level <= 1u8) }
+            if !all && td.mods[i].level > 1u8 {
+                td.mods[i].level -= 1u8
+                td.mods[i].progress = 0u16
+                return true
+            }
+            let last: u64 = td.mod_count.to_u64() - 1u64
+            let j: u64 = i
+            while j < last {
+                td.mods[j] = td.mods[j + 1u64]
+                j += 1u64
+            }
+            td.mods[last] = ModEntry { mod_idx: IDX_NONE_U16, level: 0u8, flags: 0u8, progress: 0u16, needed: 0u16 }
+            td.mod_count -= 1u8
+            td.disabled_mask = remove_row_bit(td.disabled_mask, i.to_u32())
+            td.hidden_mask = remove_row_bit(td.hidden_mask, i.to_u32())
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+// Keep enough room in the signed counter to record every slot that we offer.
+// A valid legacy bonus may be at either edge of the wire format.
+@budget(max_heap_allocs: 0)
+priv fn available_slots(free: i32, used: i16) -> i16 {
+    let room = 32767i32 - std.num.max(0i32, used.to_i32())
+    std.num.clamp(free, -32768i32, room).to_i16()
+}
+
+// Collect effects that need the completed stat or the combined rank.
+// Each installed modifier visits the same pass as its ordinary stat boosts.
+priv struct StatEffects {
+    wear: ToolWear
+    stone: i32
+    frost: i32
+    upgrades: i32
+    abilities: i32
+    defenses: i32
+    reach: i32
+    jagged: i32
+    stonebound: i32
+    maintained: i32
+    searing: i32
+    crumbling: i32
+    holy: i32
+    airborne: bool
+    dragonshot: i32
+    ambush: i32
+    raging: i32
+    crystalbound: i32
+    spiny: i32
+    dwarven: i32
+    momentum: i32
+    hydraulic: f32
+    lightspeed: f32
+    blasting: f32
+    aridiculous: bool
+    temperate: i32
+    invariant: i32
+    flamestance: bool
+    overcast: i32
+    overlord: i32
+    overforced_milli: i32
+    overwield: i32
+    coating: u8
+    unbreakable: bool
+    fireproof: bool
+    dual: bool
+}
+
+@budget(max_heap_allocs: 0)
+priv fn apply_condition(fx: StatEffects, damage: i32, maximum: i32, armor: bool, mul: [i64; 12], mut fin: [i64; 12]) {
+    if fx.maintained > 0i32 && damage < maximum {
+        let remaining = std.num.max(0i64, maximum.to_i64() - 2i64 * damage.to_i64()) * fx.maintained.to_i64()
+        if armor {
+            fin[5u64] += 200i64 * remaining / maximum.to_i64()
+        } else {
+            fin[3u64] += 6i64 * mul[3u64] * remaining / maximum.to_i64()
+            fin[8u64] += 8i64 * mul[8u64] * remaining / (100i64 * maximum.to_i64())
+        }
+    }
+    if armor || damage <= 0i32 || (fx.jagged == 0i32 && fx.stonebound == 0i32) { return }
+    // Normalize wear by the durability multiplier. Resolve each percentage
+    // separately so a mixed head and handle retain both tradeoffs.
+    let wear = std.f64.sqrt(damage.to_f64() * 100.0f64 / std.num.max(1i64, mul[0u64]).to_f64())
+    let teeth = wear * fx.jagged.to_f64()
+    let stone = wear * fx.stonebound.to_f64()
+    let attack = (1.0f64 + teeth / 200.0f64) * std.num.max(0.0f64, 1.0f64 - stone / 200.0f64)
+    let speed = (1.0f64 + stone / 100.0f64) * std.num.max(0.0f64, 1.0f64 - teeth / 100.0f64)
+    fin[1u64] = (fin[1u64].to_f64() * attack).to_i64()
+    fin[3u64] = (fin[3u64].to_f64() * speed).to_i64()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn protects_drop(cat: TcCatalog, id: u16) -> bool {
+    id == cat.m_netherite || id == cat.m_worldbound || cat.modifiers[id.to_u64()].id == "reclaim"
+}
+
+priv fn apply_one_mod_boosts(
+    cat: TcCatalog,
+    mod_idx: u16,
+    eff_lvl_x100: i32,
+    whole_lvl: i32,
+    scope: BoostScope,
+    mut add: [i64; 12],
+    mut pct: [i64; 12],
+    mut mul: [i64; 12],
+    mut tier: u8,
+    mut fx: StatEffects,
+    overlay: bool,
+    mut vis: u32,
+) {
+    if mod_idx.to_u64() >= cat.modifiers.len() || eff_lvl_x100 <= 0i32 { return }
+    let mu: u64 = mod_idx.to_u64()
+    fx.coating = fx.coating | cat.modifiers[mu].coating
+    let vi: u8 = cat.modifiers[mu].vis_idx
+    if overlay && vi >= 1u8 && vi <= 16u8 {
+        vis = vis | (1u32 << (vi - 1u8).to_u32())
+    }
+    if cat.modifiers[mu].tier_set > tier { tier = cat.modifiers[mu].tier_set }
+    if whole_lvl > 0i32 {
+        match cat.modifiers[mu].stat_kind {
+            .None => {},
+            .Reach => fx.reach += whole_lvl,
+            .Overwield => fx.overwield += whole_lvl,
+            .Overcast => fx.overcast += whole_lvl,
+            .Overlord => fx.overlord += whole_lvl,
+            .Temperate => fx.temperate += whole_lvl,
+            .Aridiculous => fx.aridiculous = true,
+            .Dwarven => fx.dwarven += whole_lvl,
+            .Momentum => fx.momentum += whole_lvl,
+            .Invariant => fx.invariant += whole_lvl,
+            .Flamestance => fx.flamestance = true,
+            .Airborne => fx.airborne = true,
+            .Dragonshot => fx.dragonshot += whole_lvl,
+            .Stoneshield => fx.stone += whole_lvl,
+            .Frostshield => fx.frost += whole_lvl,
+            .Duritos => fx.wear.duritos = true,
+            .Dense => fx.wear.dense = std.num.min(255i32, fx.wear.dense.to_i32() + whole_lvl).to_u8(),
+            .DenseLegacy => fx.wear.dense_legacy = true,
+            .Tanned => fx.wear.tanned = true,
+            .SolarPowered => fx.wear.solar_rank = std.num.min(255i32, fx.wear.solar_rank.to_i32() + whole_lvl).to_u8(),
+            .Jagged => fx.jagged += whole_lvl,
+            .Stonebound => fx.stonebound += whole_lvl,
+            .Unbreakable => fx.unbreakable = true,
+            .Fireproof => fx.fireproof = true,
+            .Maintained => fx.maintained += whole_lvl,
+            .Searing => fx.searing += whole_lvl,
+            .Crumbling => fx.crumbling += whole_lvl,
+            .Holy => fx.holy += whole_lvl,
+            .Ambush => fx.ambush += whole_lvl,
+            .Raging => fx.raging += whole_lvl,
+            .Crystalbound => fx.crystalbound += whole_lvl,
+            .Spiny => fx.spiny += whole_lvl,
+            .DualWielding => fx.dual = true,
+        }
+    }
+    fx.upgrades += cat.modifiers[mu].add_upg.to_i32() * whole_lvl
+    fx.abilities += cat.modifiers[mu].add_abl.to_i32() * whole_lvl
+    fx.defenses += cat.modifiers[mu].add_def.to_i32() * whole_lvl
+    let off: u64 = cat.modifiers[mu].boost_off.to_u64()
+    let len: u64 = cat.modifiers[mu].boost_len.to_u64()
+    let k: u64 = 0u64
+    while k < len {
+        let sb: StatBoost = cat.stat_boosts[off + k]
+        if sb.scope == .Any || sb.scope == scope || (sb.scope == .Ammo && scope == .ThrownAmmo) {
+            let si: u64 = sb.stat.to_u64()
+            if si < 12u64 {
+                let val: i64 = sb.flat_x100.to_i64() + (sb.each_x100.to_i64() * eff_lvl_x100.to_i64()) / 100i64
+                if sb.op == 0u8 {
+                    add[si] += val
+                } else if sb.op == 4u8 || sb.op == 1u8 {
+                    pct[si] += val
+                } else {
+                    // multiply_conditional / multiply_all (stored as e.g. 25 for +25% or 125)
+                    let f: i64 = if val >= 0i64 && val < 100i64 { 100i64 + val } else if val < 0i64 { std.num.max(10i64, 100i64 + val) } else { val }
+                    mul[si] = (mul[si] * f) / 100i64
+                }
+            }
+        }
+        k += 1u64
+    }
+}
+
+/// Computes the exact final `ToolStats` for `(tool_idx, td)` without heap allocation.
+@budget(max_heap_allocs: 0)
+pub fn compute_tool_stats(cat: TcCatalog, tool_idx: u16, td: ToolData) -> ToolStats {
+    if tool_idx.to_u64() >= cat.tools.len() {
+        return ToolStats {
+            max_dur: 100i32, assembly_dur: 100i32, atk_x100: 100i32, aspd_x100: 100i32, mspd_x100: 100i32, searing_x100: 0i32,
+            climate: plain_climate(), momentum: 0u8, crumbling_x100: 0i32, holy_x100: 0i32, crystalbound: 0u8, spiny: 0u8,
+            harvest_tier: 0u8, mining_goal: 0u32, scaled_level_xp: 0.0, armor_x100: 0i32, tough_x100: 0i32, kb_x100: 0i32,
+            draw_x100: 100i32, vel_x100: 100i32, acc_x100: 75i32, block_x100: 0i32,
+            limb_damage_x100: 0i32, projectile_x100: 0i32, shooter: plain_shooter(),
+            reach_x100: 0i32, overslime_cap: 0i32,
+            free_upg: 0i16, free_abl: 0i16, free_def: 0i16, free_soul: 0i16,
+            wear: plain_wear(), shield_capacity: empty_shields(), unbreakable: false, fireproof: false, vis_mask: 0u32,
+        }
+    }
+    let ti: u64 = tool_idx.to_u64()
+    let is_arm: bool = (cat.tools[ti].flags & 2u32) != 0u32
+    let scope: BoostScope = if is_arm { .Armor }
+        else if cat.tools[ti].thrown.is_some() { .ThrownAmmo }
+        else if (cat.tools[ti].flags & 64u32) != 0u32 || cat.tools[ti].behavior == "throwing_knife" { .Ammo }
+        else if (cat.tools[ti].flags & 40u32) != 0u32 || cat.tools[ti].behavior == "swasher" { .Ranged }
+        else { .Any }
+    let is_sh: bool = (cat.tools[ti].flags & 4u32) != 0u32
+    let aslot: u8 = cat.tools[ti].armor_slot
+    let part_count = equipment_part_count(cat, ti, td)
+    let suit = is_arm && slime_suit(cat.tools[ti].behavior)
+    let skin = if suit { suit_durability(cat, ti, td) } else { 0i32 }
+    let layered = is_arm && requires_trim(cat, ti)
+    // Required trim contributes before the reinforcement multiplier. All
+    // required parts share workmanship. Optional trim keeps its own grade.
+    let trim = if layered { IDX_NONE_U16 } else { armor_trim(cat, ti, td) }
+    let polish = armor_polish(cat, ti, td)
+
+    // Aggregate part stats (average across matching part types, matching upstream MaterialStatsModule)
+    let hd_n: i64 = 0i64; let hd_dur: i64 = 0i64; let hd_spd: i64 = 0i64; let hd_atk: i64 = 0i64
+    let hn_n: i64 = 0i64; let hn_dur: i64 = 0i64; let hn_spd: i64 = 0i64; let hn_atk: i64 = 0i64; let hn_aspd: i64 = 0i64
+    let handle_bonus = 0i64
+    let extra_n = 0i64
+    let extra_dur = 0i64
+    let lm_n: i64 = 0i64; let lm_dur: i64 = 0i64; let lm_draw: i64 = 0i64; let lm_vel: i64 = 0i64; let lm_acc: i64 = 0i64
+    let limb_damage = 0i64
+    let fletching = 100i64
+    let gr_n: i64 = 0i64; let gr_dur: i64 = 0i64; let gr_acc: i64 = 0i64; let gr_atk: i64 = 0i64
+    let pl_dur: i64 = 0i64; let pl_arm: i64 = 0i64; let pl_tgh: i64 = 0i64; let pl_kb: i64 = 0i64
+    let tier: u8 = 0u8
+    let weights = LevelWeights { product: 1.0, count: 0u8 }
+
+    let pi: u64 = 0u64
+    while pi < part_count {
+        let mi: u16 = td.mats[pi]
+        if mi.to_u64() < cat.materials.len() {
+            let mu: u64 = mi.to_u64()
+            let sbit: u32 = if pi < cat.tools[ti].part_count.to_u64() && cat.tools[ti].parts[pi].to_u64() < cat.parts.len() {
+                installed_role(cat.tools[ti], cat.parts[cat.tools[ti].parts[pi].to_u64()].stat_bit)
+            } else if is_arm && !suit && pi == 0u64 { 64u32 }
+            else if is_sh && pi == 1u64 { 64u32 }
+            else { ancient_slot(cat.tools[ti].behavior, pi).0 }
+
+            weigh_level_part(mut weights, cat.tools[ti].level_base_xp, sbit, cat.materials[mu].level_xp_percent)
+            if sbit == 4u32 || sbit == 16u32 {
+                extra_n += 1i64
+                extra_dur += cat.materials[mu].extra_durability.to_i64()
+            }
+            if sbit == 1u32 || (sbit == 512u32 && cat.materials[mu].ranged.arrow_head_stats) {
+                hd_n += 1i64
+                hd_dur += cat.materials[mu].hd_dur.to_i64()
+                hd_spd += cat.materials[mu].hd_spd.to_i64()
+                hd_atk += cat.materials[mu].hd_atk.to_i64()
+                if cat.materials[mu].hd_tier > tier { tier = cat.materials[mu].hd_tier }
+            } else if sbit == 2u32 {
+                hn_n += 1i64
+                hn_dur += cat.materials[mu].hn_dur.to_i64()
+                handle_bonus += cat.materials[mu].handle_bonus.to_i64()
+                hn_spd += cat.materials[mu].hn_spd.to_i64()
+                hn_atk += cat.materials[mu].hn_atk.to_i64()
+                hn_aspd += cat.materials[mu].hn_aspd.to_i64()
+            } else if sbit == 8u32 {
+                lm_n += 1i64
+                lm_dur += cat.materials[mu].lm_dur.to_i64()
+                lm_draw += cat.materials[mu].lm_draw.to_i64()
+                lm_vel += cat.materials[mu].lm_vel.to_i64()
+                lm_acc += cat.materials[mu].lm_acc.to_i64()
+                limb_damage += cat.materials[mu].ranged.limb_damage.to_i64()
+            } else if sbit == 2048u32 {
+                fletching = cat.materials[mu].ranged.fletching_accuracy.to_i64()
+            } else if sbit == 16u32 {
+                gr_n += 1i64
+                gr_dur += cat.materials[mu].gr_dur.to_i64()
+                gr_acc += cat.materials[mu].gr_acc.to_i64()
+                gr_atk += cat.materials[mu].gr_atk.to_i64()
+            } else if sbit == 64u32 {
+                let psi: u64 = if aslot >= 1u8 && aslot <= 4u8 { (aslot - 1u8).to_u64() } else { 4u64 }
+                let ps = if layered { assembled_plating(cat, td, aslot) } else { cat.materials[mu].plating[psi] }
+                pl_dur += ps.dur.to_i64()
+                pl_arm += ps.armor_x100.to_i64()
+                pl_tgh += ps.tough_x100.to_i64()
+                pl_kb += ps.kb_x100.to_i64()
+            }
+        }
+        pi += 1u64
+    }
+
+    // Base stats stored in x100 (durability also x100 to match StatBoost.flat_x100)
+    let base: [i64; 12] = [0i64; 12]
+    let dur0: i64 = cat.tools[ti].base_dur.to_i64()
+        + (if hd_n > 0i64 { hd_dur / hd_n } else { 0i64 })
+        + (if lm_n > 0i64 { lm_dur / lm_n } else { 0i64 })
+        + (if extra_n > 0i64 { (extra_dur + extra_n / 2i64) / extra_n } else { 0i64 })
+        + pl_dur + skin.to_i64()
+    if dur0 <= 0i64 { dur0 = if is_arm { 220i64 } else if is_sh { 300i64 } else { 100i64 } }
+    // Each grade adds five percent, weighted by the part's share of the layout.
+    let grade = 0i64
+    let qi = 0u64
+    // A new trim has its own workmanship. It cannot dilute a masterwork shell.
+    let graded = if trim == IDX_NONE_U16 { part_count }
+        else if cat.tools[ti].behavior == "slime_wings" { 1u64 } else { 2u64 }
+    while qi < graded {
+        grade += td.qualities[qi].to_i64()
+        qi += 1u64
+    }
+    base[0u64] = dur0 * 100i64 + (if grade > 0i64 { dur0 * 5i64 * grade / qi.to_i64() } else { 0i64 })
+    if trim.to_u64() < cat.materials.len() {
+        let extra = armor_slot_durability(cat.materials[trim.to_u64()].trim_durability_x100, aslot)
+        base[0u64] += extra * (100i64 + 5i64 * td.qualities[2u64].to_i64())
+    }
+    if polish.to_u64() < cat.materials.len() {
+        pl_tgh = plate_toughness(cat.materials[polish.to_u64()], aslot, layered).to_i64()
+    }
+    base[1u64] = cat.tools[ti].base_atk.to_i64() + (if hd_n > 0i64 { hd_atk / hd_n } else { 0i64 }) + (if gr_n > 0i64 { gr_atk / gr_n } else { 0i64 })
+    base[2u64] = cat.tools[ti].base_aspd.to_i64()
+    base[3u64] = cat.tools[ti].base_mspd.to_i64() + (if hd_n > 0i64 { hd_spd / hd_n } else { 0i64 })
+    base[4u64] = cat.tools[ti].base_arm.to_i64() + pl_arm
+    base[5u64] = cat.tools[ti].base_tgh.to_i64() + pl_tgh
+    base[6u64] = cat.tools[ti].base_kb.to_i64() + pl_kb
+    base[7u64] = cat.tools[ti].base_draw.to_i64() + (if lm_n > 0i64 { lm_draw / lm_n } else { 0i64 })
+    base[8u64] = cat.tools[ti].base_vel.to_i64() + (if lm_n > 0i64 { lm_vel / lm_n } else { 0i64 })
+    base[9u64] = cat.tools[ti].base_acc.to_i64() + (if lm_n > 0i64 { lm_acc / lm_n } else { 0i64 }) + (if gr_n > 0i64 { gr_acc / gr_n } else { 0i64 })
+    base[9u64] = (base[9u64] * fletching + 50i64) / 100i64
+
+    let add: [i64; 12] = [0i64; 12]
+    let pct: [i64; 12] = [0i64; 12]
+    let mul: [i64; 12] = [100i64; 12]
+    if cat.tools[ti].thrown is .Some(profile) {
+        base[10u64] = profile.base.to_i64()
+        mul[10u64] = profile.multiplier.to_i64() * 100i64
+    }
+
+    // Handle & grip multipliers
+    if hn_n > 0i64 {
+        mul[0u64] = (mul[0u64] * std.num.max(10i64, 100i64 + hn_dur / hn_n)) / 100i64
+        mul[3u64] = (mul[3u64] * std.num.max(10i64, 100i64 + hn_spd / hn_n)) / 100i64
+        mul[1u64] = (mul[1u64] * std.num.max(10i64, 100i64 + hn_atk / hn_n)) / 100i64
+        mul[2u64] = (mul[2u64] * std.num.max(10i64, 100i64 + hn_aspd / hn_n)) / 100i64
+    }
+    if gr_n > 0i64 {
+        mul[0u64] = (mul[0u64] * std.num.max(10i64, 100i64 + gr_dur / gr_n)) / 100i64
+    }
+    // Restrict only the material tier. Explicit tier modifiers still apply.
+    let mining_goal = cat.tools[ti].pick_boost.required(cat.tools[ti].behavior, tier, hd_n, hd_spd)
+    if tier > 0u8 && td.pick_xp < mining_goal { tier -= 1u8 }
+    // Tool-definition multipliers
+    mul[0u64] = (mul[0u64] * cat.tools[ti].mul_dur.to_i64()) / 100i64
+    let assembly = base[0u64] * mul[0u64] / 100i64
+    mul[1u64] = (mul[1u64] * cat.tools[ti].mul_atk.to_i64()) / 100i64
+    mul[2u64] = (mul[2u64] * cat.tools[ti].mul_aspd.to_i64()) / 100i64
+    mul[3u64] = (mul[3u64] * cat.tools[ti].mul_mspd.to_i64()) / 100i64
+
+    let fx = StatEffects {
+        upgrades: cat.tools[ti].slot_upg.to_i32() + td.bonus_upg.to_i32() - td.used_upg.to_i32(),
+        abilities: cat.tools[ti].slot_abl.to_i32() + td.bonus_abl.to_i32() - td.used_abl.to_i32(),
+        defenses: cat.tools[ti].slot_def.to_i32() + td.bonus_def.to_i32() - td.used_def.to_i32(),
+        reach: 0i32, jagged: 0i32, stonebound: 0i32, maintained: 0i32, searing: 0i32,
+        crumbling: 0i32, holy: 0i32, crystalbound: 0i32, spiny: 0i32,
+        airborne: false, dragonshot: 0i32, ambush: 0i32, raging: 0i32,
+        temperate: 0i32, invariant: 0i32, flamestance: false, aridiculous: false,
+        dwarven: 0i32, momentum: 0i32, hydraulic: 0.0f32, lightspeed: 0.0f32, blasting: 0.0f32,
+        overcast: 0i32, overlord: 0i32, overforced_milli: 0i32, overwield: 0i32, coating: 0u8,
+        wear: plain_wear(), stone: 0i32, frost: 0i32, unbreakable: false, fireproof: false, dual: false,
+    }
+    let ss = cat.tools[ti].slot_soul.to_i32() + td.bonus_soul.to_i32() - td.used_soul.to_i32()
+    let vis: u32 = 0u32
+
+    let reverted = false
+    let indomitable = false
+    let skeletal = false
+    let cheapskate = false
+    let alien = false
+    let cursor = trait_cursor()
+    while true {
+        let .Some(me) = next_trait(cat, tool_idx, td, mut cursor) else { break }
+        if me.mod_idx == cat.m_cheapskate && me.level > 0u8 { cheapskate = true }
+        if me.mod_idx == cat.m_alien && me.level > 0u8 { alien = true }
+        if is_arm && me.level > 0u8 {
+            if me.mod_idx == cat.m_indomitable { indomitable = true }
+            if me.mod_idx == cat.m_skeletal { skeletal = true }
+        }
+        // Historical slot counts are a fixed adjustment, even on trimmed
+        // or rebalanced armor. The wings lost only one upgrade.
+        if me.mod_idx == cat.m_reverted {
+            if !reverted && me.level > 0u8 {
+                reverted = true
+                fx.upgrades += 1i32
+                if cat.tools[ti].behavior != "slime_wings" {
+                    fx.upgrades += 1i32
+                    fx.abilities -= 1i32
+                }
+            }
+            continue
+        }
+        if cursor.applied && me.mod_idx == cat.m_trim && slime_suit(cat.tools[ti].behavior) { continue }
+        if cursor.applied && me.mod_idx == cat.m_rebalanced && me.level > 0u8 {
+            balance_slots(cat.tools[ti].behavior, me.flags, mut fx.upgrades, mut fx.abilities, mut fx.defenses)
+        }
+        let deposit = if me.progress > 0u16 && me.progress < me.needed {
+            me.progress.to_i32() * 1000i32 / me.needed.to_i32()
+        } else { 0i32 }
+        let funded = me.level.to_i32() * 1000i32 + deposit
+        if me.mod_idx == cat.m_overforced { fx.overforced_milli += funded }
+        if me.mod_idx == cat.m_reinforced { fx.wear.reinforced_milli += funded }
+        if me.mod_idx == cat.m_hydraulic { fx.hydraulic += paid_level(me) }
+        if me.mod_idx == cat.m_lightspeed { fx.lightspeed += paid_level(me) }
+        if me.mod_idx == cat.m_blasting { fx.blasting += paid_level(me) }
+        let eff = funded / 10i32
+        // The part texture already identifies material traits.
+        let overlay = cursor.applied || cursor.part == 0u8
+        apply_one_mod_boosts(cat, me.mod_idx, eff, me.level.to_i32(), scope, mut add, mut pct, mut mul, mut tier, mut fx, overlay, mut vis)
+    }
+
+    if fx.coating == COATED { plain_coating(cat.tools[ti], scope, mut add, mut mul) }
+    // Cheapskate acts once on the assembled body, before flat upgrades.
+    if cheapskate { base[0u64] = std.num.max(100i64, base[0u64] * 4i64 / 5i64) }
+    // Both bonuses use the original piece, including any polishing kit.
+    // Neither duplicate parts nor flat upgrade points increase the basis.
+    if indomitable { add[4u64] += base[4u64] / 5i64 }
+    if indomitable || skeletal {
+        let percent = (if indomitable { 20i64 } else { 0i64 }) + (if skeletal { 50i64 } else { 0i64 })
+        add[5u64] += base[5u64] * percent / 100i64
+    }
+    // Harvest tier already comes from each modifier's tier_set.
+    let resolved = !td.unreadable && !tool_has_missing_ids(td)
+    if cat.tools[ti].behavior == "glaive" { base[11u64] += 50i64 }
+    if resolved && fx.reach > 0i32 && add[11u64] == 0i64 { add[11u64] = fx.reach.to_i64() * 100i64 }
+
+    if td.overslime > 0i32 { vis = vis | (1u32 << 9u32) } // overslime is VISUAL_MODS[9] (flag 10)
+    if resolved && !td.stat_overrides.is_empty() {
+        apply_stat_override_pre(td, mut add, mut mul, mut tier)
+    }
+
+    let fin: [i64; 12] = [0i64; 12]
+    let si: u64 = 0u64
+    while si < 12u64 {
+        let v: i64 = base[si] + add[si]
+        let vp: i64 = (v * std.num.max(0i64, 100i64 + pct[si])) / 100i64
+        fin[si] = (vp * std.num.max(0i64, mul[si])) / 100i64
+        si += 1u64
+    }
+    // A flat handle bonus already accounts for the handle. Round to
+    // nearest with ties toward positive infinity, including penalties.
+    if handle_bonus != 0i64 {
+        let rounded = if handle_bonus > 0i64 { (handle_bonus + hn_n / 2i64) / hn_n }
+            else { (handle_bonus - (hn_n - 1i64) / 2i64) / hn_n }
+        let extra = rounded * cat.tools[ti].mul_dur.to_i64()
+        assembly += extra
+        fin[0u64] = std.num.max(100i64, fin[0u64] + extra)
+    }
+    if resolved && alien && td.alien is .Some(growth) { alien_stats(growth, is_arm, mut fin) }
+    // Copy the assembled durability once, before Overlord reduces it. Its
+    // two rank ranges are alternatives, even when several parts contribute.
+    let os_cap = overslime_capacity(fx, td.overslime, skin, mul[0u64], fin[0u64])
+    if fx.overlord >= 7i32 { fin[0u64] /= 100_000i64 }
+    else if fx.overlord > 0i32 { fin[0u64] = fin[0u64] * (100i64 - 15i64 * fx.overlord.to_i64()) / 100i64 }
+    let scaled_level_xp = scaled_level_price(cat.tools[ti], weights, tier, hd_n, hd_spd, fin)
+    let max_dur: i32 = std.num.clamp(fin[0u64] / 100i64, 1i64, 1_000_000i64).to_i32()
+    if resolved {
+        apply_condition(fx, scaled_damage(td, max_dur), max_dur, is_arm, mul, mut fin)
+        if fx.overwield > 0i32 && td.overslime > 0i32 && !is_arm {
+            apply_overwield(fx.overwield, td.overslime, broad_tool(cat.tools[ti].behavior), mul, mut fin)
+        }
+        if fx.dual { dual_penalty(cat.tools[ti].behavior, mut fin) }
+        if !td.stat_overrides.is_empty() {
+            apply_stat_override_post(td, mut fin, mut tier)
+            max_dur = std.num.clamp(fin[0u64] / 100i64, 1i64, 1_000_000i64).to_i32()
+        }
+    }
+    ToolStats {
+        max_dur,
+        assembly_dur: std.num.clamp(assembly / 100i64, 1i64, 1_000_000i64).to_i32(),
+        atk_x100: std.num.clamp(fin[1u64], 0i64, 100_000i64).to_i32(),
+        aspd_x100: std.num.clamp(fin[2u64], 10i64, 2_000i64).to_i32(),
+        mspd_x100: std.num.clamp(fin[3u64], 100i64, 100_000i64).to_i32(),
+        searing_x100: if resolved { std.num.clamp(6i64 * fx.searing.to_i64() * mul[3u64], 0i64, 100_000i64).to_i32() } else { 0i32 },
+        crumbling_x100: if resolved { std.num.clamp(fx.crumbling.to_i64() * mul[3u64], 0i64, 100_000i64).to_i32() } else { 0i32 },
+        holy_x100: if resolved { std.num.clamp(75i64 * fx.holy.to_i64() * mul[10u64] / 100i64, 0i64, 100_000i64).to_i32() } else { 0i32 },
+        crystalbound: if resolved { std.num.min(4i32, fx.crystalbound).to_u8() } else { 0u8 },
+        spiny: if resolved { std.num.min(255i32, fx.spiny).to_u8() } else { 0u8 },
+        climate: if resolved { climate_stats(fx, mul) } else { plain_climate() },
+        momentum: if resolved { std.num.min(255i32, fx.momentum).to_u8() } else { 0u8 },
+        harvest_tier: tier, mining_goal, scaled_level_xp,
+        armor_x100: std.num.clamp(fin[4u64], 0i64, 5_000i64).to_i32(),
+        tough_x100: std.num.clamp(fin[5u64], 0i64, 5_000i64).to_i32(),
+        kb_x100: std.num.clamp(fin[6u64], 0i64, 100i64).to_i32(),
+        draw_x100: std.num.clamp(fin[7u64], 10i64, 1_000i64).to_i32(),
+        vel_x100: std.num.clamp(fin[8u64], 10i64, 1_000i64).to_i32(),
+        acc_x100: std.num.clamp(fin[9u64], 10i64, 100i64).to_i32(),
+        limb_damage_x100: if lm_n > 0i64 { (limb_damage / lm_n).to_i32() } else { 0i32 },
+        projectile_x100: std.num.clamp(fin[10u64], -10_000i64, 100_000i64).to_i32(),
+        shooter: if resolved { shooter_stats(fx, mul) } else { plain_shooter() },
+        block_x100: guard_amount(cat, tool_idx, td),
+        reach_x100: std.num.clamp(fin[11u64], 0i64, 1_600i64).to_i32(),
+        overslime_cap: os_cap,
+        free_upg: available_slots(fx.upgrades, td.used_upg),
+        free_abl: available_slots(fx.abilities, td.used_abl),
+        free_def: available_slots(fx.defenses, td.used_def),
+        free_soul: available_slots(ss, td.used_soul),
+        shield_capacity: shield_limits(fx.stone, fx.frost, mul[0u64]),
+        wear: fx.wear, unbreakable: resolved && fx.unbreakable, fireproof: resolved && fx.fireproof, vis_mask: vis,
+    }
+}
+
+/// Special outputs retain the exact treatment or container used by the quote.
+@derive(Copy, Eq)
+pub enum StationOutput {
+    Tool
+    Exchange { ingredient: u64, container: TcStack }
+    Change { paid_slot: u64, stack: TcStack }
+    Bundle { shots: i32 }
+    Tipped { id: u64 }
+}
+
+/// Result of evaluating a Tinker Station / Anvil operation (pure, zero side effects).
+pub struct StationEval {
+    /// True when a valid output is produced.
+    pub ok: bool
+    /// Output tool index.
+    pub tool_idx: u16
+    /// Output `ToolData`.
+    pub tool_data: ToolData
+    /// The component payload to issue with the finished item.
+    pub output: StationOutput
+    /// Physical output count, including material-dependent projectile batches.
+    pub out_count: i32
+    /// Count consumed from each of the 6 station slots (`0` = center tool, `1..=5` = inputs).
+    pub consume: [i32; 6]
+    /// Optional returned old part on part-swap (`(part_hash, part_idx, old_mat_idx)`).
+    pub swap_return_part: u16
+    /// Old material index for `swap_return_part`.
+    pub swap_return_mat: u16
+    /// Workmanship stored on the returned part.
+    pub swap_return_quality: u8
+    pub swap_return_variant: u16 = 0u16
+    /// Short status/error message for the right-hand info panel.
+    pub message: str
+}
+
+priv fn se_fail(msg: str) -> StationEval {
+    StationEval {
+        ok: false, tool_idx: IDX_NONE_U16,
+        tool_data: ToolData.from_mats([IDX_NONE_U16; 5], 0u8),
+        out_count: 0i32, output: .Tool, consume: [0i32; 6],
+        swap_return_part: IDX_NONE_U16, swap_return_mat: IDX_NONE_U16, swap_return_quality: 0u8,
+        message: msg.clone(),
+    }
+}
+
+priv fn has_free_slot(st: ToolStats, kind: u8, cost: u8) -> bool {
+    if kind == SLOT_NONE || cost == 0u8 { return true }
+    let c: i16 = cost.to_i16()
+    match kind {
+        1u8 => st.free_upg >= c,
+        2u8 => st.free_abl >= c,
+        3u8 => st.free_def >= c,
+        4u8 => st.free_soul >= c,
+        _ => true,
+    }
+}
+
+priv fn spend_slot(mut td: ToolData, kind: u8, cost: u8) {
+    let c: i16 = cost.to_i16()
+    if kind == SLOT_UPGRADE { td.used_upg += c }
+    else if kind == SLOT_ABILITY { td.used_abl += c }
+    else if kind == SLOT_DEFENSE { td.used_def += c }
+    else if kind == SLOT_SOUL { td.used_soul += c }
+}
+
+/// Refunds `cost` of `kind` slot on `td` (clamped so `used_*` stays `>= 0`).
+@budget(max_heap_allocs: 0)
+pub fn refund_slot(mut td: ToolData, kind: u8, cost: u8) {
+    let c: i16 = cost.to_i16()
+    if kind == SLOT_UPGRADE { td.used_upg = std.num.max(0i16, td.used_upg - c) }
+    else if kind == SLOT_ABILITY { td.used_abl = std.num.max(0i16, td.used_abl - c) }
+    else if kind == SLOT_DEFENSE { td.used_def = std.num.max(0i16, td.used_def - c) }
+    else if kind == SLOT_SOUL { td.used_soul = std.num.max(0i16, td.used_soul - c) }
+}
+
+/// Evaluates a Tinker Station (`is_anvil = false`, 3 input slots) or Anvil (`is_anvil = true`, 5 input slots).
+/// `slots[0]` is the center tool slot; `slots[1..=5]` are the surrounding input slots.
+/// `part_mats[i]` is the decoded material index of `slots[i]` if it is a tool part, else `IDX_NONE_U16`.
+/// `crystal_mods[i]` is the decoded modifier index of `slots[i]` if it is a `modifier_crystal`, else `IDX_NONE_U16`.
+pub fn eval_tinker_station(
+    cat: TcCatalog,
+    cfg: TcConfig,
+    is_anvil: bool,
+    slots: [TcStack; 6],
+    center_td: ToolData,
+    part_mats: [u16; 6],
+    crystal_mods: [u16; 6],
+    rename: str,
+) -> StationEval {
+    quote_station(cat, cfg, is_anvil, slots, center_td, part_mats, crystal_mods, rename, StationChoice.automatic())
+}
+
+/// Slot zero is the center item. A target of 255 accepts only unambiguous changes.
+@derive(Copy, Eq)
+pub struct StationChoice {
+    /// Server-resolved base potion identity for each input slot.
+    pub potion: [u64; 6]
+    /// Verified empty fluid or item containers, bound to these exact inputs.
+    pub empty_container: [bool; 6]
+    pub banner: Option<BannerDesign>
+    pub quality: [u8; 6]
+    pub variant: [u16; 6] = [0u16; 6]
+    pub target: u8
+    pub repair_bonus: u8
+    /// None preserves the existing mark. An empty flat mark restores the default.
+    pub mark: Option<MakerMark>
+}
+
+pub fn StationChoice.automatic() -> StationChoice {
+    StationChoice { potion: [0u64; 6], empty_container: [false; 6], banner: .None, quality: [0u8; 6], target: 255u8, repair_bonus: 0u8, mark: .None }
+}
+
+/// Evaluate the requested operation without spending the inputs.
+pub fn quote_station(
+    cat: TcCatalog,
+    cfg: TcConfig,
+    is_anvil: bool,
+    slots: [TcStack; 6],
+    center_td: ToolData,
+    part_mats: [u16; 6],
+    crystal_mods: [u16; 6],
+    rename: str,
+    choice: StationChoice,
+) -> StationEval {
+    let result = station_recipe(cat, cfg, is_anvil, slots, center_td, part_mats, crystal_mods, rename, choice)
+    if result.ok && choice.mark is .Some(mark) { result.tool_data.mark = mark }
+    if result.ok && (result.tool_data.damage > 0i32 || result.tool_data.broken) {
+        if result.tool_data.wear_basis == 0i32 {
+            result.tool_data.wear_basis = compute_tool_stats(cat, result.tool_idx, center_td).max_dur
+        }
+        let maximum = compute_tool_stats(cat, result.tool_idx, result.tool_data).max_dur
+        adjust_saved_wear(mut result.tool_data, maximum)
+    }
+    result
+}
+
+priv fn station_recipe(
+    cat: TcCatalog,
+    cfg: TcConfig,
+    is_anvil: bool,
+    slots: [TcStack; 6],
+    center_td: ToolData,
+    part_mats: [u16; 6],
+    crystal_mods: [u16; 6],
+    rename: str,
+    choice: StationChoice,
+) -> StationEval {
+    if slots[0u64].is_empty() {
+        return quote_assembly(cat, is_anvil, slots, part_mats, rename, choice)
+    }
+    let max_in = if is_anvil { 5u64 } else { 3u64 }
+    let non_empty = 0u64
+    let i = 1u64
+    while i <= max_in {
+        if !slots[i].is_empty() { non_empty += 1u64 }
+        i += 1u64
+    }
+
+    let .Some(tidx) = cat.tool_by_hash.lookup(slots[0u64].item_hash) else {
+        return se_fail("Place a Tinker tool in center")
+    }
+    if center_td.unreadable || tool_has_missing_ids(center_td) { return se_fail("Restore missing equipment data first") }
+    let st: ToolStats = compute_tool_stats(cat, tidx, center_td)
+    let rn: str = rename.trim().clone()
+
+    // A decorative operation consumes only the center item.
+    if non_empty == 0u64 {
+        let engraving = (choice.mark ?? center_td.mark) != center_td.mark
+        if engraving || (!rn.is_empty() && rn != center_td.custom_name) {
+            let td: ToolData = ToolData.clone_of(center_td)
+            if !rn.is_empty() { td.custom_name = rn }
+            return StationEval {
+                ok: true, tool_idx: tidx, tool_data: td, out_count: 1i32, output: .Tool,
+                consume: [1i32, 0i32, 0i32, 0i32, 0i32, 0i32],
+                swap_return_part: IDX_NONE_U16, swap_return_mat: IDX_NONE_U16, swap_return_quality: 0u8,
+                message: if engraving { "Apply mark" } else { "Rename tool" },
+            }
+        }
+        return se_fail("")
+    }
+
+    if quote_finish(cat, tidx, center_td, slots, max_in, non_empty, rn, choice.banner) is .Some(result) { return result }
+    if non_empty == 2u64 && has_armory_slots(cat, tidx.to_u64()) {
+        if quote_polish(cat, tidx, center_td, slots, part_mats, max_in, rn, choice) is .Some(result) { return result }
+    }
+
+    // B1: Single-input special operations (repair kit, part swap, creative_slot, modifier_crystal)
+    if non_empty == 1u64 {
+        let si: u64 = 1u64
+        while si <= max_in && slots[si].is_empty() { si += 1u64 }
+        let inp: TcStack = slots[si]
+        let cons: [i32; 6] = [0i32; 6]
+        cons[0u64] = 1i32
+
+        // Repair kit
+        let polishing = inp.item_hash == tc_hash("polishing_kit") && has_armory_slots(cat, tidx.to_u64())
+        if (inp.item_hash == tc_hash("repair_kit") || polishing) && (center_td.damage > 0i32 || center_td.broken) {
+            let amt = kit_repair(cat, tidx, center_td, st.max_dur, inp, part_mats[si], cfg.repair_kit_amount_x100)
+            if polishing && amt == 0i32 { return se_fail("Match the plating material") }
+            if amt > 0i32 {
+                let td: ToolData = ToolData.clone_of(center_td)
+                if pay_kits(cat, tidx, mut td, st.max_dur, amt, 1i32, choice.repair_bonus) == 0i32 {
+                    return se_fail("This kit cannot restore any durability")
+                }
+                if !rn.is_empty() { td.custom_name = rn }
+                cons[si] = 1i32
+                return StationEval {
+                    ok: true, tool_idx: tidx, tool_data: td, out_count: 1i32, output: .Tool, consume: cons,
+                    swap_return_part: IDX_NONE_U16, swap_return_mat: IDX_NONE_U16, swap_return_quality: 0u8,
+                    message: "Repair with kit",
+                }
+            }
+        }
+
+        // Traveler linings and shield cores are fitted from material units.
+        if cat.tools[tidx.to_u64()].behavior.starts_with("travelers_") {
+            if traveler_relining(cat, cfg, tidx, center_td, inp, si, choice.target, rn) is .Some(result) { return result }
+        } else if cat.tools[tidx.to_u64()].behavior == "slime_helmet" {
+            if fit_skull(cat, tidx, center_td, inp, si, choice.target, rn) is .Some(result) { return result }
+        }
+
+        // Replace one part on a repaired tool. A batch of ammunition
+        // consumes the replacement without returning a whole original part.
+        if cat.part_by_hash.lookup(inp.item_hash) is .Some(pi) {
+            let ammo = (cat.tools[tidx.to_u64()].flags & 64u32) != 0u32
+            let new_mat: u16 = part_mats[si]
+            if !accepts_installation(cat, tidx.to_u64(), new_mat, pi) || choice.quality[si] > 2u8 { return se_fail("Incompatible material") }
+            let target = 5u64
+            let p = 0u64
+            while p < 5u64 {
+                let .Some(slot_part) = station_part(cat, tidx.to_u64(), p) else { p += 1u64; continue }
+                if p >= center_td.mat_count.to_u64() && p < cat.tools[tidx.to_u64()].part_count.to_u64() { break }
+                if slot_part == pi && (choice.target == 255u8 || p == choice.target.to_u64()) {
+                    if target != 5u64 { return se_fail("Select a part to replace") }
+                    target = p
+                }
+                p += 1u64
+            }
+            if target == 5u64 { return se_fail("Choose a matching part") }
+            if center_td.damage > 0i32 || center_td.broken { return se_fail("Repair tool before swapping parts") }
+            let old_mat = if target < center_td.mat_count.to_u64() { center_td.mats[target] } else { IDX_NONE_U16 }
+            if slime_suit(cat.tools[tidx.to_u64()].behavior) && (target == 0u64 || old_mat != IDX_NONE_U16) && !cat.accepts_part(old_mat, pi) {
+                return se_fail("Restore the original part material first")
+            }
+            let old_quality = if old_mat != IDX_NONE_U16 { center_td.qualities[target] } else { 0u8 }
+            let old_variant = if old_mat != IDX_NONE_U16 { center_td.variants[target] } else { 0u16 }
+            let same_grade = old_mat == new_mat && old_quality == choice.quality[si]
+            if same_grade && old_variant == choice.variant[si] { return se_fail("Part already installed") }
+            if choice.variant[si] != 0u16 && part_key(cat, new_mat, choice.variant[si]) == 0u64 { return se_fail("Incompatible material") }
+            let td = ToolData.clone_of(center_td)
+            fit_equipment_material(mut td, target, new_mat, choice.quality[si], choice.variant[si])
+            let after = compute_tool_stats(cat, tidx, td)
+            let changed_price = 0u32
+            if old_mat != IDX_NONE_U16 && !same_grade {
+                let tool = cat.tools[tidx.to_u64()]
+                if cat.parts[pi.to_u64()].stat_bit == 1u32 && st.mining_goal > 0u32 {
+                    td.pick_xp = if st.mining_goal == after.mining_goal {
+                        remaining_xp(center_td.pick_xp, tool.pick_boost_penalty)
+                    } else {
+                        transfer_xp(center_td.pick_xp, st.mining_goal, after.mining_goal, tool.pick_boost_penalty)
+                    }
+                }
+                let rules = cfg.progression
+                td.xp = rules.xp_after_swap(center_td.xp)
+                if tool.level_base_xp is .Scaled { .. } && td.level < rules.max_level {
+                    if (center_td.pick_xp < after.mining_goal) != (td.pick_xp < after.mining_goal) {
+                        after = compute_tool_stats(cat, tidx, td)
+                    }
+                    let prior = equipment_cost(rules, tool, st, center_td.level)
+                    let goal = equipment_cost(rules, tool, after, td.level)
+                    if prior != goal {
+                        td.xp = transfer_xp(center_td.xp, prior, goal, rules.swap_xp_penalty)
+                        changed_price = goal
+                    }
+                }
+            }
+            if !rn.is_empty() { td.custom_name = rn }
+            cons[si] = 1i32
+            let quantity = 1i32
+            if ammo {
+                if !replacement_slots_fit(after) {
+                    return se_fail("Replacement leaves too few slots")
+                }
+                let .Some((spent, count)) = ammo_swap_counts(cat, tidx.to_u64(), slots[0u64], center_td, td)
+                    else { return se_fail("Use a matching batch of loose ammunition") }
+                cons[0u64] = spent
+                quantity = count
+            }
+            let message = if ammo {
+                let batch = "Swap ${cons[0u64]} for ${quantity}"
+                if td.xp < center_td.xp {
+                    let cost = center_td.xp - td.xp
+                    "${batch}, costs ${cost} XP"
+                } else { batch }
+            } else if td.xp < center_td.xp {
+                let cost = center_td.xp - td.xp
+                "Costs ${cost} XP"
+            } else {
+                "Durability ${st.max_dur} to ${after.max_dur}"
+            }
+            if changed_price > 0u32 {
+                let ratio = "Level XP ${td.xp}/${changed_price}"
+                message = if ammo { "Swap ${cons[0u64]} for ${quantity}, ${ratio}" } else { ratio }
+            }
+            let quoted = changed_price > 0u32 || td.xp < center_td.xp
+            if after.mining_goal != st.mining_goal && after.mining_goal > 0u32 {
+                let balance = "Mining XP ${td.pick_xp}/${after.mining_goal}"
+                message = if quoted { "${message} + ${balance}" } else { balance }
+            } else if td.pick_xp < center_td.pick_xp {
+                let loss = center_td.pick_xp - td.pick_xp
+                message = if quoted { "${message} + ${loss} mining XP" } else { "Costs ${loss} mining XP" }
+            }
+            return StationEval {
+                ok: true, tool_idx: tidx, tool_data: td, out_count: quantity, output: .Tool, consume: cons,
+                swap_return_part: if ammo || old_mat == IDX_NONE_U16 { IDX_NONE_U16 } else { pi },
+                swap_return_mat: if ammo { IDX_NONE_U16 } else { old_mat }, swap_return_quality: if ammo { 0u8 } else { old_quality },
+                swap_return_variant: if ammo { 0u16 } else { old_variant },
+                message,
+            }
+        }
+
+        // Reserve listed offerings until training is complete. A rejected
+        // skull must not silently purchase Recapitated instead.
+        if center_td.pick_xp < st.mining_goal {
+            for offer in cat.tools[tidx.to_u64()].pick_boost_items {
+                if offer.0 != inp.item_hash { continue }
+                if center_td.broken { return se_fail("Repair the tool before training") }
+                if st.harvest_tier >= offer.1 { return se_fail("This offering cannot raise the harvest tier") }
+                let td = ToolData.clone_of(center_td)
+                td.pick_xp = st.mining_goal
+                let tier = compute_tool_stats(cat, tidx, td).harvest_tier
+                if tier <= st.harvest_tier || tier > offer.1 {
+                    return se_fail("This offering cannot raise the harvest tier")
+                }
+                if !rn.is_empty() { td.custom_name = rn }
+                cons[si] = 1i32
+                return StationEval {
+                    ok: true, tool_idx: tidx, tool_data: td, out_count: 1i32, output: .Tool, consume: cons,
+                    swap_return_part: IDX_NONE_U16, swap_return_mat: IDX_NONE_U16, swap_return_quality: 0u8,
+                    message: "Restore ${tier_name(tier)} harvest tier",
+                }
+            }
+        }
+
+        // Creative slot (+1 upgrade/ability/defense)
+        if inp.item_hash == tc_hash("creative_slot") {
+            if center_td.bonus_upg == 32767i16 || center_td.bonus_abl == 32767i16 { return se_fail("Slot limit reached") }
+            let td: ToolData = ToolData.clone_of(center_td)
+            td.bonus_upg += 1i16
+            td.bonus_abl += 1i16
+            cons[si] = 1i32
+            return StationEval {
+                ok: true, tool_idx: tidx, tool_data: td, out_count: 1i32, output: .Tool, consume: cons,
+                swap_return_part: IDX_NONE_U16, swap_return_mat: IDX_NONE_U16, swap_return_quality: 0u8,
+                message: "+1 Upgrade & Ability slot",
+            }
+        }
+
+        // Modifier crystal
+        if inp.item_hash == tc_hash("modifier_crystal") && crystal_mods[si] != IDX_NONE_U16 {
+            let mi: u16 = crystal_mods[si]
+            if mi.to_u64() >= cat.modifiers.len() || modifier_conflict(cat, tidx, center_td, mi) { return se_fail("Incompatible modifier") }
+            let td = ToolData.clone_of(center_td)
+            let .Some(cost) = crystal_cost(cat, cfg.progression, tidx, td, mi) else { return se_fail("Modifier cannot be applied") }
+            if !has_free_slot(st, cost.slot_kind, cost.slot_cost) { return se_fail("No free modifier slot") }
+            if install_recipe_mod(cat, mut td, mi, 0u8) {
+                spend_slot(mut td, cost.slot_kind, cost.slot_cost)
+                if mi == cat.m_luck { record_luck_rank(mut td, mi, cost.slot_kind == SLOT_UPGRADE) }
+                if !swappable_modifier(cat, mi) || tool_applied_level(center_td, mi) == 0u8 {
+                    record_rank_slot(cat, mut td, mi, cost.slot_kind, cost.slot_cost)
+                }
+                cons[si] = 1i32
+                return StationEval {
+                    ok: true, tool_idx: tidx, tool_data: td, out_count: 1i32, output: .Tool, consume: cons,
+                    swap_return_part: IDX_NONE_U16, swap_return_mat: IDX_NONE_U16, swap_return_quality: 0u8,
+                    message: "Apply ${cat.modifiers[mi.to_u64()].name}",
+                }
+            }
+        }
+
+    }
+
+    if quote_station_care(cat, tidx, center_td, st.max_dur, slots, max_in, rn) is .Some(result) { return result }
+
+    if quote_material_repair(cat, tidx, center_td, st, slots, max_in, choice.repair_bonus, rn) is .Some(result) { return result }
+
+    // B3: Standard modifier recipes
+    let err_msg: str = "No matching modifier recipe"
+    let ri: u64 = 0u64
+    while ri < cat.mod_recipes.len() {
+        let mr = cat.mod_recipes[ri]
+        if mr.mod_idx == cat.m_luck && cfg.progression.lapis_per_rank > 0u16 {
+            ri += 1u64
+            continue
+        }
+        if mr.input_count.to_u64() == non_empty && modifier_recipe_fits(cat, tidx, center_td, mr) {
+            if modifier_payment(cat, mr, slots, max_in, choice.empty_container) is .Some(cons) {
+                if upgrade_error(cat, tidx, center_td, mr.mod_idx) is .Some(problem) { return se_fail(problem) }
+                let cur_l = recipe_rank(cat, tidx, center_td, mr)
+                mr = station_rank_price(cat, cur_l, mr)
+                if armor_potion_error(cat.modifiers[mr.mod_idx.to_u64()].id, slots, cons, choice) is .Some(problem) {
+                    return se_fail(problem)
+                }
+                if modifier_conflict(cat, tidx, center_td, mr.mod_idx) { return se_fail("Luck conflicts with Silky") }
+                if is_tool_belt(cat, mr.mod_idx) && cur_l.to_u16() + 1u16 != mr.max_lvl.to_u16() {
+                    return se_fail("Use the recipe for the next Tool Belt rank")
+                }
+                if mr.mod_idx == cat.m_luck {
+                    if pending_payment(center_td, cat.m_luck).is_some() { return se_fail("Finish the lapis payment first") }
+                    if cur_l.to_u16() + 1u16 != mr.max_lvl.to_u16() { return se_fail("Use the recipe for the next Luck rank") }
+                }
+                let variant = mr.variant
+                let exchange = swappable_modifier(cat, mr.mod_idx) && cur_l > 0u8
+                if exchange {
+                    if variant == modifier_choice(center_td, mr.mod_idx, false) { return se_fail("This choice is already installed") }
+                    mr.slot_cost = 0u8
+                }
+                if cur_l.to_u16() + 1u16 < mr.min_lvl.to_u16() {
+                    err_msg = "Unlock the previous rank first"
+                } else if cur_l >= mr.max_lvl && !exchange {
+                    err_msg = "Max level reached"
+                } else if !has_free_slot(st, mr.slot_kind, mr.slot_cost) {
+                    err_msg = "Needs ${slot_requirement(mr.slot_kind, mr.slot_cost)}"
+                } else {
+                    let td: ToolData = ToolData.clone_of(center_td)
+                    if install_recipe_mod(cat, mut td, mr.mod_idx, variant) {
+                        if mr.mod_idx == cat.m_armor_embossment
+                            && !emboss_armor(cat, tidx.to_u64(), mut td, slots, part_mats, choice) {
+                            return se_fail("Use one compatible armor part with material traits")
+                        }
+                        if mr.mod_idx == cat.m_rebalanced && !balanced_slots_fit(cat, tidx, td) {
+                            return se_fail("Remove a modifier using the affected slot first")
+                        }
+                        if mr.mod_idx == cat.m_luck { record_luck_rank(mut td, mr.mod_idx, false) }
+                        spend_slot(mut td, mr.slot_kind, mr.slot_cost)
+                        if !exchange { record_rank_slot(cat, mut td, mr.mod_idx, mr.slot_kind, mr.slot_cost) }
+                        if !rn.is_empty() { td.custom_name = rn }
+                        return StationEval {
+                            ok: true, tool_idx: tidx, tool_data: td, out_count: 1i32, output: .Tool, consume: cons,
+                            swap_return_part: IDX_NONE_U16, swap_return_mat: IDX_NONE_U16, swap_return_quality: 0u8,
+                            message: "+ ${cat.modifiers[mr.mod_idx.to_u64()].name}",
+                        }
+                    }
+                }
+            }
+        }
+        ri += 1u64
+    }
+
+    if non_empty > 0u64 {
+        let first = 1u64
+        while first <= max_in && slots[first].is_empty() { first += 1u64 }
+        if station_payment(cat, cfg.progression, tidx, slots[first].item_hash, center_td) is .Some(recipe) {
+            return quote_installment(cat, cfg.progression, tidx, center_td, st, slots, max_in, recipe, rn)
+        }
+    }
+    se_fail(err_msg)
+}
+
+// Materialize only a successful quote. A bundle carries the same projectile
+// design, but occupies a single nonstackable slot with its own charge bar.
+priv fn station_product(cat: TcCatalog, ev: StationEval, smith: u32) -> TcStack needs { marrow.WorldRead, marrow.WorldWrite } {
+    if !ev.ok || ev.tool_idx.to_u64() >= cat.tools.len() { return TcStack.empty() }
+    let base = cat.tools[ev.tool_idx.to_u64()].item_hash
+    let ammo = (cat.tools[ev.tool_idx.to_u64()].flags & 64u32) != 0u32
+    let (item, mid) = match ev.output {
+        .Bundle { shots } => (bundle_hash(base), bind_bundle(cat, ev.tool_idx, ev.tool_data, shots)),
+        .Tipped { id } => (base, with_tip(intern_tool_meta(cat, ev.tool_idx, ev.tool_data), id)),
+        .Exchange { .. } | .Change { .. } => (base, intern_tool_meta(cat, ev.tool_idx, ev.tool_data)),
+        .Tool => {
+            if ammo && ev.consume[0u64] > 0i32 && ev.consume[0u64] != ev.out_count {
+                let stats = compute_tool_stats(cat, ev.tool_idx, ev.tool_data)
+                (base, write_equipment(cat, ev.tool_idx, ev.tool_data, stats, .ResizeAmmo))
+            } else if smith != 0u32 && !ammo && ev.consume[0u64] == 0i32 && ev.tool_data.source_meta == 0u32 {
+                let stats = compute_tool_stats(cat, ev.tool_idx, ev.tool_data)
+                let name = marrow.WorldRead.player_name(smith)
+                (base, write_equipment(cat, ev.tool_idx, ev.tool_data, stats, .Assemble { smith: name }))
+            } else { (base, intern_tool_meta(cat, ev.tool_idx, ev.tool_data)) }
+        },
+    }
+    if item == 0u64 || mid == 0u32 || mid == META_INVALID { return TcStack.empty() }
+    let limit = if ammo && item == base { projectile_limit(cat, item, mid) } else { cat.max_stack_of(item) }
+    if ev.out_count > limit.to_i32() { return TcStack.empty() }
+    TcStack.new(item, mid, limit, ev.out_count)
+}

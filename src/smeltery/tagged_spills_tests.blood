@@ -1,0 +1,147 @@
+namespace bloodyconstruct
+
+priv fn bind_spill_providers(mut cat: TcCatalog) -> Option<str> needs { marrow.Data } {
+    let claims = new_melt_claims()
+    bind_fluid_providers(mut cat, mut claims)
+}
+
+priv fn tagged_fixture(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, engineering: bool) {
+    light_fixture(sim)
+    let ids = ["base:oil", "base:light", "base:tar", "base:fuel", "base:resin", "base:acid"]
+    let tags = ["c:plantoil", "forge:glowstone", "forge:creosote", "c:biodiesel", "c:phenolic_resin", "forge:redstone_acid"]
+    let .Some(water) = marrow.vanilla_fluid_info(full_hash("minecraft:water")) else { assert false; return }
+    marrow.sim_set_registry_ids(sim, full_hash("minecraft:fluid"), ids)
+    let i = 0u64
+    while i < ids.len() {
+        let h = full_hash(ids[i])
+        marrow.sim_set_fluid_info(sim, h, water)
+        marrow.sim_add_named_tag(sim, marrow.TAG_KIND_FLUID, tags[i], [h])
+        i += 1u64
+    }
+    if engineering {
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut host: marrow.SimState| {
+            let _ = host.screen_meta.mod_ids.insert(0u32, "immersiveengineering")
+        })
+    }
+    marrow.sim_set_registry_ids(sim, full_hash("minecraft:mob_effect"), ["minecraft:nausea", "minecraft:glowing",
+        "immersiveengineering:sticky", "immersiveengineering:flammable", "immersiveengineering:conductive"])
+    marrow.sim_set_entity_uuid(sim, marrow.player_entity(1u32), .Some((1u64, 2u64)))
+}
+
+test "Tagged spills require the provider and live effect and let plant oil feed a full player" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    tagged_fixture(sim, false)
+    let _ = marrow.sim_add_player(sim, 42u32, 0i32, marrow.Vec3d { x: 9.5, y: 64.0, z: 7.0 })
+    let vit = marrow.player_vitals_empty()
+    vit.health = 20.0f32
+    vit.food = 20u32
+    vit.saturation = 0.0f32
+    marrow.sim_set_player_vitals(sim, 42u32, .Some(vit))
+    provide { marrow.SimHost(sim) } {
+        let state = TcLiveState.new_boxed()
+        let v = std.Box.view_of_mut<TcLiveState>(mut state)
+        assert bind_spill_providers(mut v[0u64].cat).is_none()
+        bind_spill_effects(mut v[0u64].cat)
+        let oil = full_hash("base:oil")
+        let resin = full_hash("base:resin")
+        assert contact_unit(v[0u64].cat, oil) == 50i64 && !block_dose(v[0u64].cat, oil)
+        assert contact_unit(v[0u64].cat, resin) == 0i64
+        let _ = mining_equip(v[0u64].cat, "swasher", 0i32)
+        let held = sh_to_stack(v[0u64].cat, marrow.WorldRead.player_slot_get(1u32, 0u16))
+        assert spill_remaining(mut v[0u64], held, marrow.player_entity(42u32), FluidStack.new(oil, 100i64), 1i64) == 50i64
+        let .Some(fed) = marrow.WorldRead.player_vitals(42u32) else { assert false; return }
+        assert fed.food == 20u32 && fed.saturation == 2.0f32
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut host: marrow.SimState| {
+            assert host.entity_combat.entity_effects_ex.len() == 1u64
+            let effect = host.entity_combat.entity_effects_ex[0u64]
+            assert effect.effect_hash == full_hash("minecraft:nausea") && effect.duration_ticks == 100i32
+            let _ = host.screen_meta.mod_ids.insert(0u32, "immersiveengineering")
+        })
+        bind_spill_effects(mut v[0u64].cat)
+        assert contact_unit(v[0u64].cat, resin) == 50i64
+        marrow.sim_set_registry_ids(sim, full_hash("minecraft:mob_effect"), ["minecraft:nausea"])
+        bind_spill_effects(mut v[0u64].cat)
+        assert contact_unit(v[0u64].cat, resin) == 0i64
+    }
+}
+
+test "Tagged spills extend equal ranks, replace weaker ones, protect stronger effects and price ignition once" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    tagged_fixture(sim, true)
+    let cow = burst_mob(sim, 8.5, 64.0, 7.5)
+    let flammable = full_hash("immersiveengineering:flammable")
+    let sticky = full_hash("immersiveengineering:sticky")
+    marrow.sim_set_entity_effects(sim, cow, [standard_status(flammable, 80i32, 0u8), standard_status(sticky, 1i32, 2u8)])
+    provide { marrow.SimHost(sim) } {
+        let state = TcLiveState.new_boxed()
+        let v = std.Box.view_of_mut<TcLiveState>(mut state)
+        assert bind_spill_providers(mut v[0u64].cat).is_none()
+        bind_spill_effects(mut v[0u64].cat)
+        let _ = mining_equip(v[0u64].cat, "swasher", 0i32)
+        let held = sh_to_stack(v[0u64].cat, marrow.WorldRead.player_slot_get(1u32, 0u16))
+        let resin = FluidStack.new(full_hash("base:resin"), 100i64)
+        assert spill_remaining(mut v[0u64], held, cow, resin, 1i64) == 100i64
+        let tar = FluidStack.new(full_hash("base:tar"), 100i64)
+        assert spill_remaining(mut v[0u64], held, cow, tar, 1i64) == 50i64
+        // SimHost stores one live effect per (entity, effect). Inspect
+        // the extension before the second fuel replaces that same entry.
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut host: marrow.SimState| {
+            assert host.entity_combat.entity_effects_ex.len() == 1u64
+            let first = host.entity_combat.entity_effects_ex[0u64]
+            assert first.effect_hash == flammable && first.amplifier == 0u8 && first.duration_ticks == 240i32
+            assert host.ei.fire_ticks.lookup(cow.bits) == .Some(160i32)
+        })
+        marrow.sim_set_entity_effects(sim, cow, [standard_status(flammable, 240i32, 0u8)])
+        marrow.sim_set_entity_flags(sim, cow, marrow.ENTITY_FLAG_LIVING | marrow.ENTITY_FLAG_ON_FIRE)
+        let fuel = FluidStack.new(full_hash("base:fuel"), 100i64)
+        assert spill_remaining(mut v[0u64], held, cow, fuel, 1i64) == 50i64
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut host: marrow.SimState| {
+            assert host.entity_combat.entity_effects_ex.len() == 1u64
+            let second = host.entity_combat.entity_effects_ex[0u64]
+            assert second.effect_hash == flammable && second.amplifier == 1u8 && second.duration_ticks == 160i32
+            assert host.ei.fire_ticks.lookup(cow.bits) == .Some(160i32)
+        })
+    }
+}
+
+test "Tagged spills combine glowstone light with its cloud and redstone acid with copper weathering" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    tagged_fixture(sim, true)
+    marrow.sim_register_block_state(sim, 913u32, "minecraft:exposed_cut_copper_slab[type=top,waterlogged=false]", true, 0u32, 3.0f32, [])
+    marrow.sim_register_block_state(sim, 914u32, "minecraft:weathered_cut_copper_slab[type=top,waterlogged=false]", true, 0u32, 3.0f32, [])
+    marrow.sim_register_block_state(sim, 915u32, "minecraft:copper_block", true, 0u32, 3.0f32, [])
+    provide { marrow.SimHost(sim) } {
+        let state = TcLiveState.new_boxed()
+        let v = std.Box.view_of_mut<TcLiveState>(mut state)
+        v[0u64].save_blocked = false
+        assert bind_spill_providers(mut v[0u64].cat).is_none()
+        bind_spill_effects(mut v[0u64].cat)
+        let light = full_hash("base:light")
+        assert block_dose(v[0u64].cat, light) && spill_unit(v[0u64].cat, light) == 100i64
+        let hit = glass_block_hit(sim, v[0u64].cat, light)
+        assert release_smashing(mut v[0u64], hit, FluidStack.new(light, 100i64), false)
+        assert marrow.WorldRead.get_block(0i32, 8i32, 65i32, 7i32) == 767u32
+        marrow.WorldWrite.set_block(0i32, 8i32, 65i32, 7i32, 0u32)
+        let acid = full_hash("base:acid")
+        let second = glass_block_hit(sim, v[0u64].cat, acid)
+        second.block_state_id = 913u32
+        let p = BlockCoord.new(0i32, 8i32, 64i32, 7i32)
+        marrow.WorldWrite.set_block(0i32, 8i32, 64i32, 7i32, 913u32)
+        marrow.WorldWrite.set_block(0i32, 12i32, 64i32, 7i32, 913u32)
+        assert weather_chance(p, 1u8) == .Some(0.25f32)
+        marrow.WorldWrite.set_block(0i32, 12i32, 64i32, 7i32, 915u32)
+        assert weather_chance(p, 1u8) == .Some(0.0f32)
+        marrow.WorldWrite.set_block(0i32, 12i32, 64i32, 7i32, 0u32)
+        assert release_smashing(mut v[0u64], second, FluidStack.new(acid, 50i64), false)
+        assert marrow.WorldRead.get_block(0i32, 8i32, 64i32, 7i32) == 914u32
+        assert copper_stage("minecraft:waxed_copper_block") == 4u8
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut host: marrow.SimState| {
+            assert host.world_ops.spawned_nbt.len() == 2u64
+            assert host.world_ops.spawned_nbt[0u64].snbt.contains("\"minecraft:glowing\",duration:200")
+            assert host.world_ops.spawned_nbt[1u64].snbt.contains("\"immersiveengineering:conductive\",duration:160,amplifier:1")
+        })
+    }
+}

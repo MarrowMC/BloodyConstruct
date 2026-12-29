@@ -1,0 +1,445 @@
+namespace bloodyconstruct
+
+test "Tool tank capacity follows native traits, enabled upgrades and flat grants" {
+    let cat = TcCatalog.build()
+    let .Some(sw) = cat.tool_by_hash.lookup(tc_hash("swasher")) else { assert false; return }
+    let .Some(pick) = cat.tool_by_hash.lookup(tc_hash("pickaxe")) else { assert false; return }
+    let .Some(rod) = cat.tool_by_hash.lookup(tc_hash("fishing_rod")) else { assert false; return }
+    let .Some(tank) = cat.mod_by_hash.lookup(full_hash("tank")) else { assert false; return }
+    let .Some(bucket) = cat.mod_by_hash.lookup(full_hash("bucketing")) else { assert false; return }
+    let .Some(spill) = cat.mod_by_hash.lookup(full_hash("spilling_rod")) else { assert false; return }
+    let td = ToolData.default_for(cat, sw)
+    assert tool_tank_capacity(cat, sw, td) == 2i64 * MB_BUCKET
+    assert tool_add_mod(mut td, tank, 2u8)
+    assert tool_tank_capacity(cat, sw, td) == 4i64 * MB_BUCKET
+    td.disabled_mask = 1u32
+    assert tool_tank_capacity(cat, sw, td) == 2i64 * MB_BUCKET
+    let plain = ToolData.default_for(cat, pick)
+    assert tool_tank_capacity(cat, pick, plain) == 0i64
+    assert tool_add_mod(mut plain, bucket, 3u8)
+    assert tool_add_mod(mut plain, spill, 1u8)
+    assert tool_tank_capacity(cat, pick, plain) == MB_BUCKET
+    let fishing = ToolData.default_for(cat, rod)
+    let before = tool_tank_capacity(cat, rod, fishing)
+    assert tool_add_mod(mut fishing, spill, 1u8)
+    assert tool_tank_capacity(cat, rod, fishing) == before + MB_BUCKET
+}
+
+test "Tool tank edits preserve equipment, wear, name and unrelated components in both directions" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    provide { marrow.SimHost(sim) } {
+        let cat = TcCatalog.build()
+        let .Some(ti) = cat.tool_by_hash.lookup(tc_hash("pickaxe")) else { assert false; return }
+        let .Some(tank) = cat.mod_by_hash.lookup(full_hash("tank")) else { assert false; return }
+        let td = ToolData.default_for(cat, ti)
+        assert tool_add_mod(mut td, tank, 1u8)
+        td.damage = 7i32
+        td.custom_name = "Foundry"
+        td.mark = MakerMark.flat(42u64)
+        let base = intern_tool_meta(cat, ti, td)
+        let fluid = FluidStack.new(tc_hash("molten_iron"), 750i64)
+        let filled = with_tool_fluid(cat, base, fluid)
+        assert filled != 0u32 && filled != META_INVALID && filled != base
+        assert read_fluid_item_meta(cat, filled) == fluid
+        let bar = [KEY_BAR_VAL, KEY_BAR_MAX, KEY_BAR_COL]
+        let i = 0u64
+        while i < bar.len() {
+            let key = component.component_key_hash(bar[i])
+            let before = [0u8; 4]
+            let after = [0u8; 4]
+            assert marrow.WorldRead.component_read(base, key, mut before) == 4i64
+            assert marrow.WorldRead.component_read(filled, key, mut after) == 4i64
+            assert before == after
+            i += 1u64
+        }
+        let edited = read_tool_meta(cat, ti, filled)
+        assert edited.mark == MakerMark.flat(42u64) && edited.custom_name == "Foundry" && edited.damage == 7i32
+        assert tool_mod_level(cat, ti, edited, tank) == 1u8
+        edited.damage += 1i32
+        let worn = intern_tool_meta(cat, ti, edited)
+        assert read_fluid_item_meta(cat, worn) == fluid
+        let drained = with_tool_fluid(cat, worn, FluidStack.empty())
+        assert drained != 0u32 && read_fluid_item_meta(cat, drained).is_empty()
+        let final_tool = read_tool_meta(cat, ti, drained)
+        assert final_tool.damage == 8i32 && final_tool.custom_name == "Foundry" && final_tool.mark == MakerMark.flat(42u64)
+        assert with_tool_fluid(cat, 0u32, fluid) == 0u32
+        assert with_tool_fluid(cat, base, FluidStack.new(42u64, 1i64)) == 0u32
+    }
+}
+
+test "Swasher block use fills from the active tank, previews contents and only pours accepted volume" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        on_init()
+        on_world_load()
+        defer reset_live_state()
+        let pos = BlockCoord.new(0i32, 8i32, 64i32, 8i32)
+        let iron = tc_hash("molten_iron")
+        place_fluid_block(sim, pos, "bconstruct:seared_fuel_tank", 817u32)
+        place_fluid_block(sim, pos.step(5u8), "bconstruct:seared_fuel_tank", 817u32)
+        let .Some(lease) = hk_claim() else { assert false; return }
+        let live = std.Box.view_of_mut<TcLiveState>(mut lease.value)
+        let .Some(source) = live[0u64].world.find(pos) else { assert false; return }
+        let .Some(target) = live[0u64].world.find(pos.step(5u8)) else { assert false; return }
+        live[0u64].world.nodes[target].tank.capacity = 550i64
+        assert live[0u64].world.nodes[source].tank.fill(iron, 2800i64, false) == 2800i64
+        let _ = mining_equip(live[0u64].cat, "swasher", 0i32)
+        marrow.state_release<std.Box<TcLiveState>>(move lease)
+        let original = marrow.WorldRead.player_slot_get(1u32, 0u16)
+        let ev = container_use(pos, TcStack.new(tc_hash("swasher"), original.aux_val.to_u32(), 1u16, 1i32), false)
+        let stale_event = ev
+        stale_event.meta_id = 0u32
+        marrow.sim_set_event_context(sim, stale_event)
+        on_block_interact()
+        assert marrow.WorldRead.player_slot_get(1u32, 0u16) == original
+        ev.hand = 1u8
+        marrow.sim_set_event_context(sim, ev)
+        on_block_interact()
+        assert marrow.WorldRead.player_slot_get(1u32, 0u16) == original
+        ev.hand = 0u8
+        marrow.sim_set_event_context(sim, ev)
+        marrow.sim_set_player_may_interact(sim, 1u32, pos.dim, pos.x, pos.y, pos.z, false)
+        on_block_interact()
+        assert marrow.WorldRead.player_slot_get(1u32, 0u16) == original
+        marrow.sim_set_player_may_interact(sim, 1u32, pos.dim, pos.x, pos.y, pos.z, true)
+        marrow.sim_set_faults(sim, marrow.SimFaultConfig.fail_after(marrow.SIM_FAULT_SET_PLAYER_SLOT, 0u16, 1u16))
+        on_block_interact()
+        assert marrow.WorldRead.player_slot_get(1u32, 0u16) == original
+        on_block_interact()
+        let full = marrow.WorldRead.player_slot_get(1u32, 0u16)
+        assert full.key.bits == ev.item_hash && full.amount == 1i64 && full.aux_val != original.aux_val
+        let ctx = marrow.tooltip_context_empty()
+        ctx.item_hash = ev.item_hash
+        ctx.meta_id = full.aux_val.to_u32()
+        ctx.count = 1u32
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut st: marrow.SimState| {
+            marrow.sim_set_tooltip_context(mut st, .Some(ctx))
+        })
+        on_item_tooltip()
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut st: marrow.SimState| {
+            assert st.tooltip.lines[0u64].text.contains("2000 / 2000 mB")
+        })
+        ev.meta_id = full.aux_val.to_u32()
+        ev.flags |= HK_SNEAK
+        ev.x = pos.step(5u8).x
+        marrow.sim_set_event_context(sim, ev)
+        marrow.sim_set_faults(sim, marrow.SimFaultConfig.fail_after(marrow.SIM_FAULT_SET_PLAYER_SLOT, 0u16, 1u16))
+        on_block_interact()
+        assert marrow.WorldRead.player_slot_get(1u32, 0u16) == full
+        on_block_interact()
+        let .Some(done) = hk_claim() else { assert false; return }
+        defer marrow.state_release<std.Box<TcLiveState>>(move done)
+        let v = std.Box.view_of_mut<TcLiveState>(mut done.value)
+        let now = sh_to_stack(v[0u64].cat, marrow.WorldRead.player_slot_get(1u32, 0u16))
+        assert read_fluid_item_meta(v[0u64].cat, now.meta_id) == FluidStack.new(iron, 1450i64)
+        assert v[0u64].world.nodes[source].tank.total_mb() == 800i64
+        assert v[0u64].world.nodes[target].tank.total_mb() == 550i64
+        let stale = sh_to_stack(v[0u64].cat, original)
+        assert try_tool_tank(mut v[0u64], container_use(pos, stale, false), 0u16, stale, pos)
+        assert v[0u64].world.nodes[source].tank.total_mb() == 800i64
+    }
+}
+
+test "Swasher Spilling charges one shared dose only after a successful full strike and keeps wear" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    let cow = marrow.sim_add_entity(sim, "minecraft:cow", 0i32,
+        marrow.Vec3d { x: 8.5, y: 64.0, z: 7.0 }, 0.5f32, 1.5f32, 25.0f32)
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        on_init()
+        defer reset_live_state()
+        let cat = TcCatalog.build()
+        let ti = mining_equip(cat, "swasher", 0i32)
+        let original = marrow.WorldRead.player_slot_get(1u32, 0u16)
+        let loaded = with_tool_fluid(cat, original.aux_val.to_u32(), FluidStack.new(tc_hash("venom"), 75i64))
+        assert loaded != 0u32
+        original.aux_val = loaded.to_u64()
+        assert marrow.WorldWrite.set_player_slot(1u32, 0u16, original)
+        let hit = armor_hit()
+        hit.attacker = marrow.player_entity(1u32)
+        hit.direct_entity = hit.attacker
+        hit.victim = cow
+        hit.damage_type_hash = full_hash("minecraft:player_attack")
+        hit.weapon_hash = tc_hash("swasher")
+        hit.flags = marrow.COMBAT_FLAG_DIRECT
+        on_living_damaged(hit)
+        hit.flags = hit.flags | marrow.COMBAT_FLAG_FULL_STRENGTH
+        hit.damage = 0.0f32
+        on_living_damaged(hit)
+        hit.damage = 2.0f32
+        hit.weapon_hash = tc_hash("rapier")
+        on_living_damaged(hit)
+        hit.weapon_hash = tc_hash("swasher")
+        marrow.sim_set_faults(sim, marrow.SimFaultConfig.fail_after(marrow.SIM_FAULT_SET_PLAYER_SLOT, 0u16, 1u16))
+        on_living_damaged(hit)
+        assert marrow.WorldRead.player_slot_get(1u32, 0u16) == original
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut st: marrow.SimState| {
+            assert st.entity_combat.entity_effects_ex.is_empty()
+        })
+        let ci = marrow.combat_event_info_empty()
+        ci.attacker_id = hit.attacker.bits
+        ci.target_id = cow.bits
+        ci.flags = hit.flags
+        ci.weapon_hash = hit.weapon_hash
+        ci.damage_in = hit.damage
+        marrow.sim_set_combat_info(sim, ci)
+        on_combat_damage()
+        // Emulate a delayed mirror before the post-mitigation event.
+        assert marrow.WorldWrite.set_player_slot(1u32, 0u16, original)
+        on_living_damaged(hit)
+        let worn = marrow.WorldRead.player_slot_get(1u32, 0u16).aux_val.to_u32()
+        let td = read_tool_meta(cat, ti, worn)
+        assert td.damage == 1i32 && td.xp == 1u32
+        assert read_fluid_item_meta(cat, worn) == FluidStack.new(tc_hash("venom"), 25i64)
+        // The same pre-hit mirror cannot charge another dose after a debit.
+        assert marrow.WorldWrite.set_player_slot(1u32, 0u16, original)
+        on_living_damaged(hit)
+        assert marrow.WorldRead.player_slot_get(1u32, 0u16) == original
+        original.aux_val = worn.to_u64()
+        assert marrow.WorldWrite.set_player_slot(1u32, 0u16, original)
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut st: marrow.SimState| {
+            assert st.entity_combat.entity_effects_ex.len() == 2u64
+            let first = st.entity_combat.entity_effects_ex[0u64]
+            let last = st.entity_combat.entity_effects_ex[1u64]
+            assert first.effect_hash == full_hash("minecraft:poison") && first.duration_ticks == 100i32
+            assert last.effect_hash == full_hash("minecraft:strength") && last.duration_ticks == 200i32
+        })
+        let poison = marrow.EntityEffect { effect_hash: full_hash("minecraft:poison"), amplifier: 0i32, duration_ticks: 90i32, flags: 0u32 }
+        let power = marrow.EntityEffect { effect_hash: full_hash("minecraft:strength"), amplifier: 1i32, duration_ticks: 600i32, flags: 0u32 }
+        marrow.sim_set_entity_effects(sim, cow, [poison, power])
+        on_living_damaged(hit)
+        let dry = marrow.WorldRead.player_slot_get(1u32, 0u16).aux_val.to_u32()
+        assert read_fluid_item_meta(cat, dry).is_empty()
+        assert read_tool_meta(cat, ti, dry).damage == 1i32
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut st: marrow.SimState| {
+            assert st.entity_combat.entity_effects_ex[0u64].duration_ticks == 140i32
+            assert st.entity_combat.entity_effects_ex[1u64].duration_ticks == 200i32
+        })
+    }
+}
+
+test "Tool tank doses scale motion along the strike and keep unsupported fluids untouched" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    let cow = marrow.sim_add_entity(sim, "minecraft:cow", 0i32,
+        marrow.Vec3d { x: 8.5, y: 64.0, z: 7.0 }, 0.5f32, 1.5f32, 25.0f32)
+    provide { marrow.SimHost(sim) } {
+        let box = TcLiveState.new_boxed()
+        let live = std.Box.view_of_mut<TcLiveState>(mut box)
+        let _ = mining_equip(live[0u64].cat, "swasher", 0i32)
+        let held = sh_to_stack(live[0u64].cat, marrow.WorldRead.player_slot_get(1u32, 0u16))
+        let ids = ["sky_slime", "earth_slime", "ichor", "molten_debris"]
+        let i = 0u64
+        while i < ids.len() {
+            let fs = FluidStack.new(tc_hash(ids[i]), 25i64)
+            let mid = with_tool_fluid(live[0u64].cat, held.meta_id, fs)
+            assert mid != 0u32
+            let full = TcStack.new(held.item_hash, mid, 1u16, 1i32)
+            assert try_write_slot(mut live[0u64], 1u32, 0u16, full)
+            let _ = spill_dose(mut live[0u64], 1u32, 0u16, full, fs, 1i64, cow, i == 2u64)
+            let now = marrow.WorldRead.player_slot_get(1u32, 0u16).aux_val.to_u32()
+            if i < 2u64 {
+                let .Some(v) = marrow.WorldRead.entity_get(cow) else { assert false; return }
+                assert v.vel.z == (if i == 0u64 { 0.5f64 } else { 0.0f64 })
+                assert read_fluid_item_meta(live[0u64].cat, now).is_empty()
+            } else { assert now == mid }
+            i += 1u64
+        }
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut st: marrow.SimState| {
+            assert st.entity_combat.entity_effects_ex.len() == 2u64
+            let slow = st.entity_combat.entity_effects_ex[0u64]
+            let float = st.entity_combat.entity_effects_ex[1u64]
+            // Three stacked 50-tick slowness doses (sky_slime, earth_slime, ichor).
+            assert slow.effect_hash == full_hash("minecraft:slowness") && slow.duration_ticks == 150i32
+            assert float.effect_hash == full_hash("minecraft:slow_falling") && float.duration_ticks == 70i32
+        })
+        let _ = marrow.sim_add_player(sim, 42u32, 0i32, marrow.Vec3d { x: 11.5, y: 64.0, z: 5.0 })
+        let sky = FluidStack.new(tc_hash("sky_slime"), 50i64)
+        let weapon = TcStack.new(held.item_hash, with_tool_fluid(live[0u64].cat, held.meta_id, sky), 1u16, 1i32)
+        assert try_write_slot(mut live[0u64], 1u32, 0u16, weapon)
+        let _ = spill_dose(mut live[0u64], 1u32, 0u16, weapon, sky, 1i64, marrow.player_entity(42u32), false)
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut st: marrow.SimState| {
+            let target = st.players[1u64]
+            assert target.move_flags == marrow.MOVE_ADD_IMPULSE && target.thrust_x == 1.0f32
+        })
+    }
+}
+
+test "Tool tanks never skip a layer, overwrite malformed contents or strand a disabled upgrade" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    provide { marrow.SimHost(sim) } {
+        let box = TcLiveState.new_boxed()
+        let live = std.Box.view_of_mut<TcLiveState>(mut box)
+        live[0u64].save_blocked = false
+        let pos = BlockCoord.new(0i32, 8i32, 64i32, 8i32)
+        let ni = live[0u64].world.put(TcNode.new(pos, tc_hash("seared_fuel_tank"), .Tank, 2u8, 4000i64, false, true))
+        let iron = tc_hash("molten_iron")
+        let gold = tc_hash("molten_gold")
+        live[0u64].world.nodes[ni].tank = MultiTank.new(4000i64, 2u8)
+        assert live[0u64].world.nodes[ni].tank.fill(gold, 400i64, false) == 400i64
+        assert live[0u64].world.nodes[ni].tank.fill(iron, 500i64, false) == 500i64
+        let ti = mining_equip(live[0u64].cat, "pickaxe", 0i32)
+        let .Some(mi) = live[0u64].cat.mod_by_hash.lookup(full_hash("tank")) else { assert false; return }
+        let td = ToolData.default_for(live[0u64].cat, ti)
+        assert tool_add_mod(mut td, mi, 1u8)
+        let base = intern_tool_meta(live[0u64].cat, ti, td)
+        let fs = FluidStack.new(iron, 100i64)
+        let held = TcStack.new(tc_hash("pickaxe"), with_tool_fluid(live[0u64].cat, base, fs), 1u16, 1i32)
+        assert try_write_slot(mut live[0u64], 1u32, 0u16, held)
+        assert try_tool_tank(mut live[0u64], container_use(pos, held, false), 0u16, held, pos)
+        assert marrow.WorldRead.player_slot_get(1u32, 0u16) == stack_to_sh(held)
+        let p = component.ComponentPatch.new()
+        component.ComponentPatch.set_key(mut p, KEY_TC_FLUID, [99u8; 17])
+        let patch = component.encode_patch(p)
+        let corrupt = held
+        corrupt.meta_id = marrow.WorldWrite.component_merge(base, patch.view_of())
+        assert checked_item_fluid(live[0u64].cat, corrupt.meta_id).is_none()
+        assert try_write_slot(mut live[0u64], 1u32, 0u16, corrupt)
+        assert try_tool_tank(mut live[0u64], container_use(pos, corrupt, false), 0u16, corrupt, pos)
+        assert marrow.WorldRead.player_slot_get(1u32, 0u16) == stack_to_sh(corrupt)
+        td.source_meta = held.meta_id
+        td.disabled_mask = 1u32
+        held.meta_id = intern_tool_meta(live[0u64].cat, ti, td)
+        assert try_write_slot(mut live[0u64], 1u32, 0u16, held)
+        let pour = container_use(pos, held, false)
+        pour.flags |= HK_SNEAK
+        live[0u64].save_blocked = true
+        assert try_tool_tank(mut live[0u64], pour, 0u16, held, pos)
+        assert marrow.WorldRead.player_slot_get(1u32, 0u16) == stack_to_sh(held)
+        live[0u64].save_blocked = false
+        assert try_tool_tank(mut live[0u64], pour, 0u16, held, pos)
+        let dry = marrow.WorldRead.player_slot_get(1u32, 0u16).aux_val.to_u32()
+        assert read_fluid_item_meta(live[0u64].cat, dry).is_empty()
+        assert read_tool_meta(live[0u64].cat, ti, dry).disabled_mask == 1u32
+        let bottom = live[0u64].world.nodes[ni].tank.bottom()
+        let stored = live[0u64].world.nodes[ni].tank.amount_of(iron)
+        assert bottom == FluidStack.new(gold, 400i64) && stored == 600i64
+    }
+}
+
+priv fn spill_remaining(mut st: TcLiveState, base: TcStack, victim: ai.EntityId, fs: FluidStack, level: i64) -> i64
+    needs { marrow.WorldRead, marrow.WorldWrite, marrow.Data } {
+    let mid = with_tool_fluid(st.cat, base.meta_id, fs)
+    assert mid != 0u32
+    let filled = TcStack.new(base.item_hash, mid, 1u16, 1i32)
+    assert try_write_slot(mut st, 1u32, 0u16, filled)
+    let _ = spill_dose(mut st, 1u32, 0u16, filled, fs, level, victim, false)
+    let slot = marrow.WorldRead.player_slot_get(1u32, 0u16)
+    assert slot.key.bits == base.item_hash && slot.amount == 1i64 && slot.aux_val != 0u64
+    let balance = read_fluid_item_meta(st.cat, slot.aux_val.to_u32())
+    assert balance.is_empty() || balance.fluid_hash == fs.fluid_hash
+    balance.amount
+}
+
+test "Swasher soups use player hunger eligibility, scaled nutrition and food saturation" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    let pos = marrow.Vec3d { x: 9.5, y: 64.0, z: 6.0 }
+    let _ = marrow.sim_add_player(sim, 42u32, 0i32, pos)
+    let cow = marrow.sim_add_entity(sim, "minecraft:cow", 0i32, pos, 0.5f32, 1.5f32, 20.0f32)
+    provide { marrow.SimHost(sim) } {
+        let box = TcLiveState.new_boxed()
+        let live = std.Box.view_of_mut<TcLiveState>(mut box)
+        let _ = mining_equip(live[0u64].cat, "swasher", 0i32)
+        let weapon = sh_to_stack(live[0u64].cat, marrow.WorldRead.player_slot_get(1u32, 0u16))
+        let target = marrow.player_entity(42u32)
+        let vit = marrow.player_vitals_empty()
+        vit.health = 20.0f32
+        vit.game_mode = marrow.GAME_MODE_SURVIVAL
+        vit.food = 8u32
+        vit.saturation = 0.0f32
+        for row in [("beetroot_soup", 1u32, 1.44f32), ("mushroom_stew", 1u32, 1.44f32),
+            ("rabbit_stew", 2u32, 2.4f32), ("meat_soup", 2u32, 1.92f32), ("honey", 1u32, 0.24f32)] {
+            marrow.sim_set_player_vitals(sim, 42u32, .Some(vit))
+            let fs = FluidStack.new(tc_hash(row.0), 150i64)
+            assert spill_remaining(mut live[0u64], weapon, target, fs, 1i64) == 100i64
+            let .Some(after) = marrow.WorldRead.player_vitals(42u32) else { assert false; return }
+            assert after.food == vit.food + row.1 && std.f32.abs(after.saturation - row.2) < 0.0001f32
+        }
+        marrow.sim_set_player_vitals(sim, 42u32, .Some(vit))
+        let stew = FluidStack.new(tc_hash("rabbit_stew"), 75i64)
+        assert spill_remaining(mut live[0u64], weapon, target, stew, 2i64) == 0i64
+        let .Some(fed) = marrow.WorldRead.player_vitals(42u32) else { assert false; return }
+        assert fed.food == 11u32 && std.f32.abs(fed.saturation - 3.6f32) < 0.0001f32
+        vit.food = 20u32
+        marrow.sim_set_player_vitals(sim, 42u32, .Some(vit))
+        assert spill_remaining(mut live[0u64], weapon, target, stew, 2i64) == 75i64
+        assert spill_remaining(mut live[0u64], weapon, cow, stew, 2i64) == 75i64
+    }
+}
+
+test "Swasher honey pays once for feeding and cleansing and refunds a rejected cure" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    let _ = marrow.sim_add_player(sim, 42u32, 0i32, marrow.Vec3d { x: 9.5, y: 64.0, z: 6.0 })
+    provide { marrow.SimHost(sim) } {
+        let box = TcLiveState.new_boxed()
+        let live = std.Box.view_of_mut<TcLiveState>(mut box)
+        let _ = mining_equip(live[0u64].cat, "swasher", 0i32)
+        let weapon = sh_to_stack(live[0u64].cat, marrow.WorldRead.player_slot_get(1u32, 0u16))
+        let target = marrow.player_entity(42u32)
+        let vit = marrow.player_vitals_empty()
+        vit.health = 20.0f32
+        vit.game_mode = marrow.GAME_MODE_SURVIVAL
+        vit.food = 20u32
+        marrow.sim_set_player_vitals(sim, 42u32, .Some(vit))
+        let poison = marrow.EntityEffect { effect_hash: full_hash("minecraft:poison"), amplifier: 2i32, duration_ticks: 80i32, flags: 0u32 }
+        let honey = FluidStack.new(tc_hash("honey"), 200i64)
+        assert spill_remaining(mut live[0u64], weapon, target, honey, 3i64) == 200i64
+        marrow.sim_set_entity_effects(sim, target, [poison])
+        assert marrow.WorldWrite.entity_effect_ex(target.bits, poison.effect_hash, 80i32, 2u8, 0u8)
+        let short = FluidStack.new(honey.fluid_hash, 49i64)
+        assert spill_remaining(mut live[0u64], weapon, target, short, 3i64) == 49i64
+        assert spill_remaining(mut live[0u64], weapon, target, honey, 3i64) == 150i64
+        // Inspection still reports poison, but its active instance is gone.
+        // SimHost rejects the second removal and the reservation is restored.
+        assert spill_remaining(mut live[0u64], weapon, target, honey, 3i64) == 200i64
+        assert marrow.WorldWrite.entity_effect_ex(target.bits, poison.effect_hash, 80i32, 2u8, 0u8)
+        vit.food = 19u32
+        marrow.sim_set_player_vitals(sim, 42u32, .Some(vit))
+        assert spill_remaining(mut live[0u64], weapon, target, honey, 3i64) == 50i64
+        let .Some(fed) = marrow.WorldRead.player_vitals(42u32) else { assert false; return }
+        assert fed.food == 20u32 && std.f32.abs(fed.saturation - 0.72f32) < 0.0001f32
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut state: marrow.SimState| {
+            assert state.entity_combat.entity_effects_ex.is_empty()
+        })
+    }
+}
+
+test "Swasher water clears fire for one full sip regardless of Spilling rank" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    let cow = marrow.sim_add_entity(sim, "minecraft:cow", 0i32,
+        marrow.Vec3d { x: 8.5, y: 64.0, z: 7.0 }, 0.5f32, 1.5f32, 20.0f32)
+    provide { marrow.SimHost(sim) } {
+        let box = TcLiveState.new_boxed()
+        let live = std.Box.view_of_mut<TcLiveState>(mut box)
+        let _ = mining_equip(live[0u64].cat, "swasher", 0i32)
+        let weapon = sh_to_stack(live[0u64].cat, marrow.WorldRead.player_slot_get(1u32, 0u16))
+        let water = FluidStack.new(full_hash("minecraft:water"), 275i64)
+        assert spill_remaining(mut live[0u64], weapon, cow, water, 4i64) == 275i64
+        marrow.sim_set_entity_flags(sim, cow, marrow.ENTITY_FLAG_ON_FIRE)
+        assert marrow.WorldWrite.entity_set_fire(cow, 120i32)
+        let short = FluidStack.new(water.fluid_hash, 49i64)
+        assert spill_remaining(mut live[0u64], weapon, cow, short, 4i64) == 49i64
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut state: marrow.SimState| {
+            assert state.ei.fire_ticks.lookup(cow.bits) == .Some(120i32)
+        })
+        assert spill_remaining(mut live[0u64], weapon, cow, water, 4i64) == 225i64
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut state: marrow.SimState| {
+            assert state.ei.fire_ticks.lookup(cow.bits) == .Some(0i32)
+        })
+    }
+}

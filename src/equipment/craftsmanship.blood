@@ -1,0 +1,293 @@
+namespace bloodyconstruct
+
+// Maker credit is a display name captured at the workbench. It grants
+// no rights and is never used to decide who can edit or wear the item.
+priv const MAKER_KEY: str = "bconstruct:maker"
+
+@budget(max_heap_allocs: 0)
+priv fn valid_smith(name: [u8]) -> bool {
+    if name.is_empty() || name.len() > 16u64 { return false }
+    for ch in name {
+        if ch != '_' && !(ch >= 'a' && ch <= 'z') && !(ch >= 'A' && ch <= 'Z')
+            && !(ch >= '0' && ch <= '9') { return false }
+    }
+    true
+}
+
+priv fn equipment_maker(mid: u32) -> Option<str> needs { marrow.WorldRead } {
+    if mid == 0u32 || mid == META_INVALID { return .None }
+    let raw = [0u8; 16]
+    let n = marrow.WorldRead.component_read(mid, component.component_key_hash(MAKER_KEY), mut raw)
+    if n <= 0i64 || n > 16i64 || !valid_smith(raw[0u64..n.to_u64()]) { return .None }
+    try { .Some(std.text.from_utf8_slice(raw[0u64..n.to_u64()])?) } catch { std.Malformed { .. } => .None }
+}
+
+// Each row of the stamp is a byte. The low bit is the leftmost cell and
+// the low byte is the top row. Zero selects the Blood droplet.
+pub const BLOOD_DROP: u64 = 0x183C_7E7E_3C1C_1808u64
+
+/// Stored with the equipment. The grid and finish travel together when a
+/// smith copies a design or another player takes the finished piece.
+@derive(Copy, Eq)
+pub struct MakerMark {
+    pub bits: u64
+    /// A subset of the marked cells. The default drop may be raised as a whole.
+    pub relief: u64
+}
+
+@budget(max_heap_allocs: 0)
+pub fn MakerMark.flat(bits: u64) -> MakerMark {
+    MakerMark { bits, relief: 0u64 }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn MakerMark.raised(bits: u64) -> MakerMark {
+    MakerMark { bits, relief: if bits == 0u64 { BLOOD_DROP } else { bits } }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn MakerMark.mixed(mark: MakerMark) -> bool {
+    mark.relief != 0u64 && mark != MakerMark.raised(mark.bits)
+}
+
+@budget(max_heap_allocs: 0)
+pub fn MakerMark.valid(mark: MakerMark) -> bool {
+    !mark.mixed() || (mark.relief & ~mark.bits) == 0u64
+}
+
+// A mixed mark must not have another interpretation as a legacy stamp.
+@budget(max_heap_allocs: 0)
+priv fn mixed_mark(bits: u64, relief: u64) -> Option<MakerMark> {
+    let mark = MakerMark { bits, relief }
+    if !mark.mixed() || !mark.valid() { return .None }
+    .Some(mark)
+}
+
+// A clipboard code carries only the two cosmetic masks. Each pair of
+// hexadecimal digits is one row, top to bottom, starting with the ink.
+priv fn copy_stamp(mark: MakerMark) -> bool needs { marrow.Ui } {
+    let data = [0u8; 16]
+    wire.put_u64_le(mut data, 0u64, mark.bits)
+    wire.put_u64_le(mut data, 8u64, mark.relief)
+    let code = std.enc.hex_str(data)
+    marrow.Ui.set_clipboard("BC1:${code}")
+}
+
+priv fn paste_stamp(local: MakerMark) -> Option<MakerMark> needs { marrow.Ui } {
+    let text = [0u8; 36]
+    let size = marrow.Ui.get_clipboard(0u32, mut text)
+    if size < 0i64 && local != MakerMark.flat(0u64) { return .Some(local) }
+    if size != 36i64 || text[0u64] != 'B' || text[1u64] != 'C' || text[2u64] != '1' || text[3u64] != ':' { return .None }
+    let data = [0u8; 16]
+    let i = 0u64
+    while i < data.len() {
+        let at = 4u64 + 2u64 * i
+        let high = std.enc.hex_nibble(text[at])?
+        let low = std.enc.hex_nibble(text[at + 1u64])?
+        data[i] = (high << 4u8) | low
+        i += 1u64
+    }
+    let mark = MakerMark { bits: wire.get_u64_le(data, 0u64), relief: wire.get_u64_le(data, 8u64) }
+    if !mark.valid() { return .None }
+    .Some(mark)
+}
+
+@derive(Copy, Eq)
+priv enum StampTransfer { Idle, Local, Copied, Invalid }
+
+/// A draft is local until the smith requests a station quote. The server
+/// never accepts client-supplied equipment stats, layers or result stacks.
+pub struct StampEditor {
+    pub open: bool
+    pub sculpt: bool
+    pub turn: u8
+    pub draft: MakerMark
+    pub saved: MakerMark
+    priv transfer: StampTransfer
+    pub proposed: Option<MakerMark>
+}
+
+pub fn StampEditor.new() -> StampEditor {
+    StampEditor { open: false, transfer: .Idle, sculpt: false, turn: 0u8, draft: MakerMark.flat(0u64), saved: MakerMark.flat(0u64), proposed: .None }
+}
+
+pub fn StampEditor.begin(mut edit: StampEditor, mark: MakerMark) {
+    edit.open = true
+    edit.draft = mark
+    edit.turn = 0u8
+    edit.sculpt = mark.mixed()
+    edit.transfer = .Idle
+}
+
+// A normal click toggles ink. Sculpting cycles a cell from empty to
+// flush to raised. Neither mode can leave a floating cell behind.
+@budget(max_heap_allocs: 0)
+pub fn paint_stamp(design: MakerMark, i: u64, sculpt: bool) -> MakerMark {
+    if i >= 64u64 { return design }
+    let bit = 1u64 << i
+    let shape = design.bits
+    let relief = if shape == 0u64 { 0u64 } else { design.relief }
+    if (shape & bit) == 0u64 {
+        if !sculpt && design == MakerMark.raised(shape) { return MakerMark.raised(shape | bit) }
+        return MakerMark { bits: shape | bit, relief }
+    }
+    if sculpt && (relief & bit) == 0u64 { return MakerMark { bits: shape, relief: relief | bit } }
+    if !sculpt && design == MakerMark.raised(shape) { return MakerMark.raised(shape & ~bit) }
+    MakerMark { bits: shape & ~bit, relief: relief & ~bit }
+}
+
+priv fn stamp_row(mut layers: Vec<marrow.ItemLayerSpec>, group: u64, mask: u64, tint: u32, flags: u32) {
+    if mask == 0u64 { return }
+    let pixels = marrow.ItemLayerSpec.tinted("bconstruct:item/mark/row_${mask}", tint, 0u8, flags)
+    pixels.offset_x = (group % 2u64).to_f32()
+    pixels.offset_y = -(group / 2u64).to_f32() * 0.25f32
+    layers.push(move pixels)
+}
+
+// Keep room for every occupied group before separating flat inlays from
+// embossing. Even a fully decorated tool retains its whole silhouette.
+priv fn add_mark_layers(mut layers: Vec<marrow.ItemLayerSpec>, design: MakerMark) {
+    let flat = marrow.ITEM_LAYER_FLAG_NO_EXTRUDE
+    let flags = marrow.ITEM_LAYER_FLAG_SKIP_MISSING | marrow.ITEM_LAYER_FLAG_NO_FOIL
+    let cap = marrow.MAX_ITEM_LAYERS.to_u64()
+    if layers.len() >= cap { return }
+    if design.bits == 0u64 {
+        let shape = if design.relief == 0u64 { flags | flat } else { flags }
+        layers.push(marrow.ItemLayerSpec.tinted("bconstruct:item/mark/blood", marrow.LAYER_TINT_WHITE, 0u8, shape))
+        return
+    }
+    let available = cap - layers.len() - 1u64
+    let pending = design.bits
+    while pending != 0u64 {
+        if (pending & 15u64) != 0u64 {
+            if available == 0u64 { return }
+            available -= 1u64
+        }
+        pending = pending >> 4u64
+    }
+    layers.push(marrow.ItemLayerSpec.tinted("bconstruct:item/mark/plate", marrow.LAYER_TINT_WHITE, 0u8, flags | flat))
+    let inlay = if design.mixed() { 0xFFBF_976Fu32 } else { marrow.LAYER_TINT_WHITE }
+    let group = 0u64
+    pending = design.bits
+    while pending != 0u64 {
+        let mask = pending & 15u64
+        let raised = (design.relief >> (4u64 * group)) & mask
+        if raised != mask && raised != 0u64 {
+            if available > 0u64 { available -= 1u64 }
+            else { raised = mask }
+        }
+        stamp_row(mut layers, group, mask & ~raised, inlay, flags | flat)
+        stamp_row(mut layers, group, raised, marrow.LAYER_TINT_WHITE, flags)
+        pending = pending >> 4u64
+        group += 1u64
+    }
+}
+
+priv fn draw_mark(design: MakerMark, x: f32, y: f32, pixel: f32) needs { marrow.Ui } {
+    draw_stamp_angle(design, 0u8, x, y, pixel)
+}
+
+// Rotate only the preview coordinates. The editing grid and stored masks stay fixed.
+priv fn draw_stamp_angle(design: MakerMark, turn: u8, x: f32, y: f32, pixel: f32) needs { marrow.Ui } {
+    let mark = design.bits
+    let bits = if mark == 0u64 { BLOOD_DROP } else { mark }
+    let ink = if mark == 0u64 { 0xAF16_2AFFu32 } else { 0xFFDF_96FFu32 }
+    let base = if mark == 0u64 { 0xFFDF_96FFu32 } else { 0x3629_2CFFu32 }
+    g_fill(marrow.rect(x, y, pixel * 8.0f32, pixel * 8.0f32), base)
+    let i = 0u64
+    while i < 64u64 {
+        if (bits & (1u64 << i)) != 0u64 {
+            let col = (i % 8u64).to_f32()
+            let row = (i / 8u64).to_f32()
+            let (u, v) = match turn {
+                1u8 => (7.0f32 - row, col),
+                2u8 => (7.0f32 - col, 7.0f32 - row),
+                3u8 => (row, 7.0f32 - col),
+                _ => (col, row),
+            }
+            let px = x + u * pixel
+            let py = y + v * pixel
+            let raised = (design.relief & (1u64 << i)) != 0u64
+            if raised && pixel >= 2.0f32 {
+                g_fill(marrow.rect(px, py + 1.0f32, pixel, pixel), 0x733C_20FFu32)
+                py -= 1.0f32
+            }
+            let tone = if design.mixed() && !raised { 0xCA93_65FFu32 } else { ink }
+            g_fill(marrow.rect(px, py, pixel, pixel), tone)
+        }
+        i += 1u64
+    }
+}
+
+/// Edit a cosmetic stamp locally. Only Preview sends the complete design.
+priv fn render_stamp_editor(mut edit: StampEditor, session: u32, x: f32, y: f32) -> Option<TcC2s> needs { marrow.Ui } {
+    g_panel(marrow.rect(x, y, 176.0f32, 176.0f32), "tc.stamp")
+    g_text("tc.stamp.title", "Maker's Mark", x + 9.0f32, y + 7.0f32, 0x4040_40FFu32, false)
+    let before = edit.draft
+    let finish = if edit.sculpt { "Rotate" } else if edit.draft.relief == 0u64 { "Flat" }
+        else if edit.draft.mixed() { "Mixed" } else { "Raised" }
+    if g_btn("tc.stamp.finish", finish, marrow.rect(x + 113.0f32, y + 4.0f32, 55.0f32, 15.0f32), true) {
+        if edit.sculpt { edit.turn = (edit.turn + 1u8) % 4u8 }
+        else if edit.draft.relief == 0u64 { edit.draft = MakerMark.raised(edit.draft.bits) }
+        else { edit.draft = MakerMark.flat(edit.draft.bits) }
+    }
+    g_well(marrow.rect(x + 8.0f32, y + 22.0f32, 100.0f32, 100.0f32), 0x2B24_26FFu32)
+    let i = 0u64
+    while i < 64u64 {
+        let col = (i % 8u64).to_u8()
+        let row = (i / 8u64).to_u8()
+        let cell = marrow.rect(x + 10.0f32 + col.to_f32() * 12.0f32, y + 24.0f32 + row.to_f32() * 12.0f32, 11.0f32, 11.0f32)
+        let on = (edit.draft.bits & (1u64 << i)) != 0u64
+        let high = on && (edit.draft.relief & (1u64 << i)) != 0u64
+        let status = if high { "raised" } else if on { "flat" } else { "empty" }
+        let hit = marrow.Ui.sense_ex("tc.stamp.${i}", marrow.UiRole.Button,
+            "Cell ${col + 1u8}, ${row + 1u8}, ${status}", 0.0f32, on, true, cell)
+        if hit.clicked { edit.draft = paint_stamp(edit.draft, i, edit.sculpt) }
+        let filled = (edit.draft.bits & (1u64 << i)) != 0u64
+        let embossed = filled && (edit.draft.relief & (1u64 << i)) != 0u64
+        g_fill(cell, if hit.hovered { 0xFFFF_F0FFu32 } else if filled { 0xFFDF_96FFu32 } else { 0x3D35_38FFu32 })
+        if embossed {
+            g_fill(marrow.rect(cell.x, cell.y, 11.0f32, 2.0f32), 0xFFF6_DEFFu32)
+            g_fill(marrow.rect(cell.x, cell.y + 8.0f32, 11.0f32, 3.0f32), 0x8545_2BFFu32)
+        }
+        i += 1u64
+    }
+    // Recessed stone frame for live 32x32 relief preview
+    g_well(marrow.rect(x + 122.0f32, y + 23.0f32, 36.0f32, 36.0f32), 0x3B3B_3BFFu32)
+    draw_stamp_angle(edit.draft, edit.turn, x + 124.0f32, y + 25.0f32, 4.0f32)
+    if g_btn("tc.stamp.reset", "Default", marrow.rect(x + 113.0f32, y + 64.0f32, 55.0f32, 17.0f32), true) {
+        edit.draft = MakerMark.flat(0u64)
+    }
+    if edit.draft != before { edit.transfer = .Idle }
+    let copied = edit.transfer == .Copied
+    if g_stone_btn("tc.stamp.copy", if copied { "Copied" } else { "Copy" }, marrow.rect(x + 113.0f32, y + 83.0f32, 55.0f32, 17.0f32), edit.draft != MakerMark.flat(0u64)) {
+        edit.saved = edit.draft
+        edit.transfer = if copy_stamp(edit.draft) { .Copied } else { .Local }
+    }
+    if g_btn("tc.stamp.paste", "Paste", marrow.rect(x + 113.0f32, y + 102.0f32, 55.0f32, 17.0f32), true) {
+        if paste_stamp(edit.saved) is .Some(mark) {
+            edit.draft = mark
+            edit.transfer = .Idle
+        } else { edit.transfer = .Invalid }
+    }
+    if g_btn("tc.stamp.sculpt", if edit.sculpt { "Draw" } else { "Sculpt" },
+        marrow.rect(x + 113.0f32, y + 123.0f32, 55.0f32, 17.0f32), true) {
+        edit.sculpt = !edit.sculpt
+        edit.turn = 0u8
+    }
+    let caption = match edit.transfer {
+        .Local => "Copied locally",
+        .Invalid => "No valid stamp",
+        .Copied => "Code copied",
+        .Idle => if edit.sculpt { "Flat, raised, off" } else if edit.draft.bits == 0u64 { "Default Blood drop" } else { "Preview to apply" },
+    }
+    g_text("tc.stamp.caption", caption, x + 9.0f32, y + 129.0f32, 0x4040_40FFu32, false)
+    if g_btn("tc.stamp.cancel", "Cancel", marrow.rect(x + 9.0f32, y + 148.0f32, 74.0f32, 20.0f32), true) {
+        edit.open = false
+    }
+    if g_btn("tc.stamp.preview", "Preview", marrow.rect(x + 93.0f32, y + 148.0f32, 74.0f32, 20.0f32), true) {
+        edit.open = false
+        return .Some(.Mark { session_id: session, mark: edit.draft })
+    }
+    .None
+}

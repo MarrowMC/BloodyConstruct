@@ -1,0 +1,307 @@
+namespace bloodyconstruct
+
+@budget(max_heap_allocs: 0)
+priv fn has_spawn_rule(id: str) -> bool {
+    ancient_slot(id, 0u64).0 != 0u32
+}
+
+// These tools have material slots without corresponding assembly recipes.
+// Some slots can only be recovered as a repair kit, so their stat role is
+// independent of the shape returned at the Part Builder.
+@budget(max_heap_allocs: 0)
+priv fn ancient_slot(family: str, slot: u64) -> (u32, str) {
+    if slot >= 3u64 { return (0u32, "") }
+    match family {
+        "war_pick" => [(1u32, "pick_head"), (8u32, "bow_limb"), (32u32, "bowstring")][slot],
+        "melting_pan" => [(64u32, "repair_kit"), (8u32, "bow_limb"), (0u32, "")][slot],
+        "battlesign" => [(1u32, "large_plate"), (64u32, "repair_kit"), (0u32, "")][slot],
+        "swasher" => [(1u32, "small_blade"), (2u32, "tool_handle"), (16u32, "bow_grip")][slot],
+        _ => (0u32, ""),
+    }
+}
+
+@derive(Copy)
+priv enum HandMatch {
+    Any
+    Empty
+    Gold
+}
+
+priv struct AncientGear {
+    tool: u16
+    choices: Vec<Vec<u16>>
+}
+
+priv struct SpawnGear {
+    gear: AncientGear
+    hand: u8
+    held: HandMatch
+    fluids: Vec<u64>
+}
+
+@derive(Copy)
+priv struct MaterialRange {
+    start: u64
+    count: u64
+}
+
+priv struct PriceMix {
+    slots: [MaterialRange; 3]
+    cumulative: u64
+}
+
+priv struct TraderOffer {
+    gear: u64
+    mixes: Vec<PriceMix>
+}
+
+priv struct TraderStock {
+    table: u64
+    items: Vec<TraderOffer>
+}
+
+/// Build once per data revision. A zombie villager can roll for both hands.
+pub struct MobEquipment {
+    masks: Map<u64, u8>
+    rules: Vec<SpawnGear>
+    wares: Vec<AncientGear>
+    stock: Vec<TraderStock>
+    maille: Vec<u16>
+    cuirass: Vec<u16>
+    defenses: Vec<u16>
+    gems: Vec<u16>
+}
+
+pub fn MobEquipment.empty() -> MobEquipment {
+    MobEquipment {
+        masks: Map.new<u64, u8>(), rules: Vec.new<SpawnGear>(),
+        wares: Vec.new<AncientGear>(), stock: Vec.new<TraderStock>(),
+        maille: Vec.new<u16>(), cuirass: Vec.new<u16>(),
+        defenses: Vec.new<u16>(), gems: Vec.new<u16>(),
+    }
+}
+
+priv fn ancient_materials(cat: TcCatalog, role: u32) -> Vec<u16> {
+    let pool = Vec.new<u16>()
+    let i = 0u64
+    while i < cat.materials.len() {
+        let mat = cat.materials[i]
+        if (mat.flags & MATERIAL_NO_LOOT) == 0u32 && (mat.stat_mask & role) != 0u32 {
+            pool.push(i.to_u16())
+        }
+        i += 1u64
+    }
+    pool
+}
+
+priv fn ancient_gear(cat: TcCatalog, ti: u16) -> Option<AncientGear> {
+    let tool = cat.tools[ti.to_u64()]
+    if tool.part_count != 0u8 || !has_spawn_rule(tool.behavior) { return .None }
+    let gear = AncientGear { tool: ti, choices: Vec.new<Vec<u16>>() }
+    let slot = 0u64
+    while slot < 3u64 {
+        let role = ancient_slot(tool.behavior, slot).0
+        if role == 0u32 { break }
+        let pool = ancient_materials(cat, role)
+        if pool.is_empty() { return .None }
+        gear.choices.push(move pool)
+        slot += 1u64
+    }
+    .Some(move gear)
+}
+
+// A native offer fixes its price before the tool is rolled. Group each
+// slot's candidates by tier, then index the combinations with that mean.
+// Tier five occurs on the hidden ancient material. Zero is the absent
+// third slot of a two-part tool.
+priv fn price_gear(cat: TcCatalog, mut gear: AncientGear, index: u64, mut stock: Vec<TraderStock>) {
+    let tiers = [1u64, 2u64, 3u64, 4u64, 5u64]
+    let ranges = [MaterialRange { start: 0u64, count: 0u64 }; 18]
+    let slot = 0u64
+    while slot < gear.choices.len() {
+        let sorted = Vec.with_capacity<u16>(gear.choices[slot].len())
+        for tier in tiers {
+            let start = sorted.len()
+            for mi in gear.choices[slot] {
+                if cat.materials[mi.to_u64()].tier.to_u64() == tier { sorted.push(mi) }
+            }
+            ranges[slot * 6u64 + tier] = MaterialRange { start, count: sorted.len() - start }
+        }
+        gear.choices[slot] = move sorted
+        slot += 1u64
+    }
+    let target = 0u64
+    while target < stock.len() {
+        let sum = (target + 1u64) * gear.choices.len()
+        let offer = TraderOffer { gear: index, mixes: Vec.new<PriceMix>() }
+        let total = 0u64
+        for a in tiers {
+            for b in tiers {
+                if a + b > sum { continue }
+                let c = sum - a - b
+                if c > 5u64 || (c == 0u64) != (gear.choices.len() == 2u64) { continue }
+                let slots = [ranges[a], ranges[6u64 + b], ranges[12u64 + c]]
+                // Weight by the number of material combinations, so a tier
+                // with one compatible material cannot outweigh a whole pool.
+                let weight = slots[0u64].count * slots[1u64].count * (if c == 0u64 { 1u64 } else { slots[2u64].count })
+                if weight == 0u64 { continue }
+                total += weight
+                offer.mixes.push(PriceMix { slots, cumulative: total })
+            }
+        }
+        if total != 0u64 { stock[target].items.push(move offer) }
+        target += 1u64
+    }
+}
+
+priv fn load_spawn_equipment(mut cat: TcCatalog) -> Option<str> needs { marrow.Data } {
+    cat.spawn_equipment.maille = ancient_materials(cat, 128u32)
+    cat.spawn_equipment.cuirass = ancient_materials(cat, CUIRASS_ROLE)
+    let members = [0u64; 512]
+    for row in [
+        ("battle_sign", "battlesign", 0u8, HandMatch.Gold),
+        ("swasher/drowned", "swasher", 0u8, HandMatch.Empty),
+        ("swasher/wither_skeleton", "swasher", 0u8, HandMatch.Any),
+        ("melting_pan", "melting_pan", 1u8, HandMatch.Any),
+        ("war_pick", "war_pick", 0u8, HandMatch.Any),
+    ] {
+        let (name, tool, hand, held) = row
+        let .Some(ti) = cat.tool_by_hash.lookup(tc_hash(tool)) else { continue }
+        if cat.is_tool_disabled(ti) || cat.tools[ti.to_u64()].mob_chance == 0u8 { continue }
+        let key = tc_hash("spawns_with/${name}")
+        let n = marrow.Data.tag_entries(marrow.TAG_KIND_ENTITY_TYPE, key, mut members)
+        if n < 0i64 || n > members.len().to_i64() { return .Some("invalid or oversized spawns_with/${name} tag") }
+        if n == 0i64 { continue }
+        let .Some(gear) = ancient_gear(cat, ti) else { continue }
+        let rule = SpawnGear { gear: move gear, hand, held, fluids: Vec.new<u64>() }
+        let bit = 1u8 << cat.spawn_equipment.rules.len().to_u8()
+        for hash in members[0u64..n.to_u64()] {
+            let old = cat.spawn_equipment.masks.lookup(hash) ?? 0u8
+            cat.spawn_equipment.masks.insert(hash, old | bit)
+        }
+        if tool == "swasher" {
+            let count = marrow.Data.tag_entries(marrow.TAG_KIND_FLUID, tc_hash(name), mut members)
+            if count < 0i64 || count > members.len().to_i64() { return .Some("invalid or oversized ${name} fluid tag") }
+            for hash in members[0u64..count.to_u64()] {
+                if cat.fluid_by_hash.contains(hash) { rule.fluids.push(hash) }
+            }
+        }
+        cat.spawn_equipment.rules.push(move rule)
+    }
+    let n = marrow.Data.tag_entries(marrow.TAG_KIND_ITEM, tc_hash("modifiable/wandering_trader"), mut members)
+    if n < 0i64 || n > members.len().to_i64() { return .Some("invalid or oversized modifiable/wandering_trader tag") }
+    if n == 0i64 { return .None }
+    let stock = Vec.new<TraderStock>()
+    for tier in [1u8, 2u8, 3u8, 4u8] {
+        stock.push(TraderStock { table: tc_hash("trades/ancient_${tier}"), items: Vec.new<TraderOffer>() })
+    }
+    for hash in members[0u64..n.to_u64()] {
+        let .Some(ti) = cat.tool_by_hash.lookup(hash) else { continue }
+        let .Some(gear) = ancient_gear(cat, ti) else { continue }
+        price_gear(cat, mut gear, cat.spawn_equipment.wares.len(), mut stock)
+        cat.spawn_equipment.wares.push(move gear)
+    }
+    cat.spawn_equipment.stock = move stock
+    .None
+}
+
+priv fn roll_ancient(gear: AncientGear, ranges: Option<[MaterialRange; 3]>, mut rng: u64) -> ToolData {
+    let td = ToolData.from_mats([IDX_NONE_U16; 5], gear.choices.len().to_u8())
+    let i = 0u64
+    while i < gear.choices.len() {
+        let pool = if ranges is .Some(slots) { slots[i] } else { MaterialRange { start: 0u64, count: gear.choices[i].len() } }
+        td.mats[i] = gear.choices[i][pool.start + rng_next(mut rng) % pool.count]
+        i += 1u64
+    }
+    td
+}
+
+// Trade definitions load before named loot tables. The offer therefore
+// rolls an inline stack of patterns, one per price tier. The bundle filter
+// rejects any pattern that survives the exchange, even if an edit fails.
+priv fn supply_ancient_trade(cat: TcCatalog, info: marrow.LootContextInfo) needs { marrow.Core, marrow.WorldWrite } {
+    let order = [marrow.loot_stack_empty(); 1]
+    if marrow.WorldWrite.loot_stacks(mut order) != 1u32 { return }
+    let request = order[0u64]
+    if request.item_hash != tc_hash("pattern") || request.meta_id != 0u32 || request.count == 0u32
+        || request.count.to_u64() > cat.spawn_equipment.stock.len() { return }
+    let stock = cat.spawn_equipment.stock[request.count.to_u64() - 1u64]
+    let result = trade_item(cat, info, stock)
+    let _ = marrow.WorldWrite.loot_edit(marrow.LootEdit {
+        op: marrow.LOOT_EDIT_REPLACE, count: 1u32, flags: 0u32, meta_id: result.meta_id,
+        a_hash: request.item_hash, b_hash: result.item_hash,
+    })
+}
+
+priv fn trade_item(cat: TcCatalog, info: marrow.LootContextInfo, stock: TraderStock) -> marrow.LootStack
+    needs { marrow.Core, marrow.WorldWrite } {
+    let seller = if marrow.WorldWrite.loot_actors() is .Some(actors) { actors.this_entity } else { ai.EntityId { bits: 0u64 } }
+    let origin = marrow.Vec3d { x: info.origin_x, y: info.origin_y, z: info.origin_z }
+    // Resolve pack stock only at offer creation, once the server has the
+    // complete loot registry. A second stack disqualifies the entire offer.
+    let items = [marrow.loot_stack_empty(); 2]
+    let n = marrow.WorldWrite.roll_loot_table(info.dim, stock.table, marrow.LOOT_SET_GIFT, origin, seller,
+        0u64, 0u32, info.luck, 0u32, mut items)
+    if n != 0u32 {
+        if n == 1u32 && items[0u64].count == 1u32 && items[0u64].meta_id != META_INVALID { return items[0u64] }
+        return marrow.loot_stack_empty()
+    }
+    if stock.items.is_empty() { return marrow.loot_stack_empty() }
+    let rng = chunk_seed(marrow.Core.rng_seed() ^ seller.bits, info.dim, floor_f64_i32(info.origin_x), floor_f64_i32(info.origin_z), stock.table)
+    let offer = stock.items[rng_next(mut rng) % stock.items.len()]
+    let gear = cat.spawn_equipment.wares[offer.gear]
+    let draw = rng_next(mut rng) % offer.mixes[offer.mixes.len() - 1u64].cumulative
+    let choice = 0u64
+    while draw >= offer.mixes[choice].cumulative { choice += 1u64 }
+    let td = roll_ancient(gear, .Some(offer.mixes[choice].slots), mut rng)
+    let mid = intern_tool_meta(cat, gear.tool, td)
+    if mid == 0u32 || mid == META_INVALID { return marrow.loot_stack_empty() }
+    marrow.LootStack { item_hash: cat.tools[gear.tool.to_u64()].item_hash, count: 1u32, meta_id: mid }
+}
+
+priv fn spawn_gear_meta(cat: TcCatalog, rule: SpawnGear, mut rng: u64) -> u32 needs { marrow.WorldWrite } {
+    let td = roll_ancient(rule.gear, .None, mut rng)
+    let mid = intern_tool_meta(cat, rule.gear.tool, td)
+    if mid == 0u32 || mid == META_INVALID || rule.fluids.is_empty() { return mid }
+    let cap = tool_tank_capacity(cat, rule.gear.tool, td)
+    if cap <= 0i64 { return mid }
+    let amount = rng_next(mut rng) % (cap.to_u64() + 1u64)
+    if amount == 0u64 { return mid }
+    let fluid = rule.fluids[rng_next(mut rng) % rule.fluids.len()]
+    with_tool_fluid_for(cat, rule.gear.tool, td, mid, FluidStack.new(fluid, amount.to_i64()))
+}
+
+priv fn equip_ancient(ev: marrow.EntitySpawnEvent) needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite } {
+    let mob = marrow.spawn_event_entity_id(ev)
+    if ai.EntityId.is_null(mob) { return }
+    let .Some(lease) = hk_claim() else { return }
+    defer marrow.state_release<std.Box<TcLiveState>>(move lease)
+    let sl = std.Box.view_of_mut<TcLiveState>(mut lease.value)
+    let .Some(mask) = sl[0u64].cat.spawn_equipment.masks.lookup(ev.entity_type_hash) else { return }
+    let snapshot: Option<SpawnSlots> = .None
+    let done = 0u8
+    let i = 0u64
+    while i < sl[0u64].cat.spawn_equipment.rules.len() {
+        let idx = i
+        i += 1u64
+        if (mask & (1u8 << idx.to_u8())) == 0u8 { continue }
+        let rule = sl[0u64].cat.spawn_equipment.rules[idx]
+        let hand = 1u8 << rule.hand
+        if (done & hand) != 0u8 { continue }
+        let ti = rule.gear.tool.to_u64()
+        let roll = rng_next(mut sl[0u64].world.rng)
+        if roll % 100u64 >= sl[0u64].cat.tools[ti].mob_chance.to_u64() { continue }
+        if snapshot.is_none() { snapshot = spawn_slots(mob, ev.entity_type_hash) }
+        let .Some(slots) = snapshot else { return }
+        let old = slots.hands[rule.hand.to_u64()]
+        match rule.held {
+            .Empty => { if old != 0u64 { continue } },
+            .Gold => { if old != full_hash("minecraft:golden_sword") && old != full_hash("minecraft:golden_axe") { continue } },
+            .Any => {},
+        }
+        let local = roll
+        let mid = spawn_gear_meta(sl[0u64].cat, rule, mut local)
+        if mid == 0u32 || mid == META_INVALID { continue }
+        if marrow.WorldWrite.entity_equip_set(mob, rule.hand, sl[0u64].cat.tools[ti].item_hash, mid, 1u32) { done |= hand }
+    }
+}

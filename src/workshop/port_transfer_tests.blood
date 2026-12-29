@@ -1,0 +1,467 @@
+namespace bloodyconstruct
+
+priv fn fixture_faucet(mut w: TcWorld, pos: BlockCoord) -> u64 {
+    let node = TcNode.new(pos, tc_hash("seared_faucet"), .Faucet, 2u8, 0i64, false, false)
+    node.pouring = true
+    w.put(move node)
+}
+
+test "An external source pours into a local tank without exceeding its free space" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let cat = TcCatalog.build()
+    let w = TcWorld.new()
+    let fluid = tc_hash("molten_cobalt")
+    let pos = BlockCoord.new(0i32, 0i32, 65i32, 2i32)
+    let u = resource.FLUID_UNITS_PER_MB
+    let key = marrow.port_endpoint_key(0i32, 0i32, 65i32, 3i32, mesh.FACE_NONE, marrow.PORT_DOMAIN_FLUID)
+    assert marrow.sim_port_register_full(sim, key, 2u16, marrow.PORT_ACCESS_EXTRACT, fluid, 0u32, 1000i64 * u, 16000i64 * u, 0u32)
+    let fi = fixture_faucet(mut w, pos)
+    let ti = w.put(TcNode.new(pos.step(0u8), tc_hash("seared_fuel_tank"), .Tank, 2u8, 13i64, false, true))
+    provide { marrow.SimHost(sim) } {
+        tick_faucets_portbus(mut w, cat)
+        assert w.nodes[ti].tank.amount_of(fluid) == 10i64
+        assert w.nodes[fi].pour_fluid == fluid
+        tick_faucets_portbus(mut w, cat)
+        assert w.nodes[ti].tank.amount_of(fluid) == 13i64
+        let rev = w.revision
+        tick_faucets_portbus(mut w, cat)
+        assert !w.nodes[fi].pouring && w.nodes[fi].pour_fluid == 0u64
+        assert w.nodes[ti].tank.amount_of(fluid) == 13i64
+        assert w.revision == rev + 1u64
+        tick_faucets_portbus(mut w, cat)
+        assert w.revision == rev + 1u64
+        let .Some(view) = marrow.sim_port_get(sim, key) else { assert false; return }
+        assert view.amount == 987i64 * u && view.resource_hash == fluid
+    }
+}
+
+test "External receiver limits the debit of an overcapacity source to its accepted amount" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let cat = TcCatalog.build()
+    let w = TcWorld.new()
+    let fluid = tc_hash("molten_cobalt")
+    let u = resource.FLUID_UNITS_PER_MB
+    let pos = BlockCoord.new(0i32, 0i32, 65i32, 2i32)
+    let key = marrow.port_endpoint_key(0i32, 0i32, 64i32, 2i32, 1u8, marrow.PORT_DOMAIN_FLUID)
+    assert marrow.sim_port_register_full(sim, key, 2u16, marrow.PORT_ACCESS_INSERT, fluid, 0u32, 995i64 * u, 1000i64 * u, 0u32)
+    let fi = fixture_faucet(mut w, pos)
+    let tank = TcNode.new(pos.step(3u8), tc_hash("smeltery_controller"), .Smeltery, 2u8, 1000i64, false, false)
+    tank.in_structure = true
+    assert tank.tank.fill(fluid, 1000i64, false) == 1000i64
+    tank.tank.capacity = 100i64
+    let si = w.put(move tank)
+    provide { marrow.SimHost(sim) } {
+        tick_faucets_portbus(mut w, cat)
+        assert w.nodes[si].tank.amount_of(fluid) == 995i64
+        tick_faucets_portbus(mut w, cat)
+        assert !w.nodes[fi].pouring && w.nodes[si].tank.amount_of(fluid) == 995i64
+        let .Some(view) = marrow.sim_port_get(sim, key) else { assert false; return }
+        assert view.amount == 1000i64 * u && view.resource_hash == fluid
+    }
+}
+
+test "A faucet honors sided refusal and does not bypass it via a second unsided endpoint" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let cat = TcCatalog.build()
+    let w = TcWorld.new()
+    let fluid = tc_hash("molten_cobalt")
+    let u = resource.FLUID_UNITS_PER_MB
+    let pos = BlockCoord.new(0i32, 0i32, 65i32, 2i32)
+    let blocked = marrow.port_endpoint_key(0i32, 0i32, 64i32, 2i32, 1u8, marrow.PORT_DOMAIN_FLUID)
+    let unsided = marrow.port_endpoint_key(0i32, 0i32, 64i32, 2i32, mesh.FACE_NONE, marrow.PORT_DOMAIN_FLUID)
+    assert marrow.sim_port_register_full(sim, blocked, 2u16, marrow.PORT_ACCESS_EXTRACT, fluid, 0u32, 50i64 * u, 1000i64 * u, 0u32)
+    assert marrow.sim_port_register_full(sim, unsided, 2u16, marrow.PORT_ACCESS_INSERT, fluid, 0u32, 0i64, 1000i64 * u, 0u32)
+    let fi = fixture_faucet(mut w, pos)
+    let tank = TcNode.new(pos.step(3u8), tc_hash("seared_fuel_tank"), .Tank, 2u8, 1000i64, false, true)
+    assert tank.tank.fill(fluid, 1000i64, false) == 1000i64
+    let si = w.put(move tank)
+    provide { marrow.SimHost(sim) } {
+        tick_faucets_portbus(mut w, cat)
+        assert !w.nodes[fi].pouring && w.nodes[si].tank.amount_of(fluid) == 1000i64
+        let .Some(view) = marrow.sim_port_get(sim, unsided) else { assert false; return }
+        assert view.amount == 0i64
+    }
+}
+
+test "Static ports relay a single packet per tick and stop when the receiver fills" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let cat = TcCatalog.build()
+    let w = TcWorld.new()
+    let fluid = tc_hash("molten_cobalt")
+    let u = resource.FLUID_UNITS_PER_MB
+    let pos = BlockCoord.new(0i32, 0i32, 65i32, 2i32)
+    let src = marrow.port_endpoint_key(0i32, 0i32, 65i32, 3i32, 2u8, marrow.PORT_DOMAIN_FLUID)
+    let dst = marrow.port_endpoint_key(0i32, 0i32, 64i32, 2i32, 1u8, marrow.PORT_DOMAIN_FLUID)
+    assert marrow.sim_port_register_full(sim, src, 2u16, marrow.PORT_ACCESS_EXTRACT, fluid, 0u32, 30i64 * u, 30i64 * u, 0u32)
+    assert marrow.sim_port_register_full(sim, dst, 3u16, marrow.PORT_ACCESS_INSERT, fluid, 0u32, 0i64, 15i64 * u, 0u32)
+    let fi = fixture_faucet(mut w, pos)
+    provide { marrow.SimHost(sim) } {
+        tick_faucets_portbus(mut w, cat)
+        let .Some(first) = marrow.sim_port_get(sim, src) else { assert false; return }
+        assert first.amount == 20i64 * u && w.nodes[fi].pour_fluid == fluid
+        tick_faucets_portbus(mut w, cat)
+        tick_faucets_portbus(mut w, cat)
+        let .Some(gave) = marrow.sim_port_get(sim, src) else { assert false; return }
+        let .Some(took) = marrow.sim_port_get(sim, dst) else { assert false; return }
+        assert !w.nodes[fi].pouring
+        assert gave.amount == 15i64 * u && took.amount == 15i64 * u && took.resource_hash == fluid
+    }
+}
+
+test "A dynamic offer that refuses extraction cannot fill a tank" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let cat = TcCatalog.build()
+    let w = TcWorld.new()
+    let fluid = tc_hash("molten_cobalt")
+    let u = resource.FLUID_UNITS_PER_MB
+    let pos = BlockCoord.new(0i32, 0i32, 65i32, 2i32)
+    let src = marrow.port_endpoint_key(0i32, 0i32, 65i32, 3i32, 2u8, marrow.PORT_DOMAIN_FLUID)
+    assert marrow.sim_port_register_full(sim, src, 2u16, marrow.PORT_ACCESS_EXTRACT, 0u64, 0u32, 0i64, 1000i64 * u, marrow.PORT_FLAG_DYNAMIC)
+    // SimHost exposes dynamic slots but declines a write to that provider.
+    let slots: [marrow.PortSlotView; 2] = [
+        marrow.port_slot_view_empty(),
+        marrow.PortSlotView { resource_hash: fluid, amount: 400i64 * u, capacity: 1000i64 * u, meta_id: 0u32, flags: 0u32 },
+    ]
+    marrow.sim_set_dynamic_port_slots(sim, 0i32, 0i32, 65i32, 3i32, 2u8, marrow.PORT_DOMAIN_FLUID, slots)
+    let fi = fixture_faucet(mut w, pos)
+    let ti = w.put(TcNode.new(pos.step(0u8), tc_hash("seared_fuel_tank"), .Tank, 2u8, 1000i64, false, true))
+    let rev = w.revision
+    provide { marrow.SimHost(sim) } {
+        tick_faucets_portbus(mut w, cat)
+        assert !w.nodes[fi].pouring && w.nodes[fi].pour_fluid == 0u64
+        assert w.revision == rev + 1u64 && w.nodes[ti].tank.total_mb() == 0i64
+        tick_faucets_portbus(mut w, cat)
+        assert w.revision == rev + 1u64
+        let after: [marrow.PortSlotView; 2] = [marrow.port_slot_view_empty(); 2]
+        assert marrow.WorldRead.port_slots_query(0i32, 0i32, 65i32, 3i32, 2u8, marrow.PORT_DOMAIN_FLUID, 0u32, mut after) == 2u32
+        assert after[1u64].amount == 400i64 * u && after[1u64].resource_hash == fluid
+    }
+}
+
+test "Plain tanks reject component-bearing fluid on insertion and extraction" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let cat = TcCatalog.build()
+    let w = TcWorld.new()
+    let u = resource.FLUID_UNITS_PER_MB
+    let pos = BlockCoord.new(0i32, 0i32, 0i32, 0i32)
+    let ti = w.put(TcNode.new(pos, tc_hash("seared_fuel_tank"), .Tank, 2u8, 1000i64, false, true))
+    let req = marrow.port_io_request_empty()
+    req.domain = marrow.PORT_DOMAIN_FLUID
+    req.op = marrow.PORT_IO_OP_INSERT
+    req.amount = 250i64 * u
+    req.resource_hash = tc_hash("molten_cobalt")
+    req.meta_id = 42u32
+    provide { marrow.SimHost(sim) } {
+        marrow.sim_set_port_io_request(sim, .Some(req))
+        assert !handle_port_io(req, mut w, cat)
+        let .Some(rejected) = marrow.sim_take_port_io_reply(sim) else { assert false; return }
+        assert rejected.amount_or_total == 0i64 && w.nodes[ti].tank.total_mb() == 0i64
+        req.meta_id = 0u32
+        marrow.sim_set_port_io_request(sim, .Some(req))
+        assert handle_port_io(req, mut w, cat)
+        let .Some(accepted) = marrow.sim_take_port_io_reply(sim) else { assert false; return }
+        assert accepted.amount_or_total == 250i64 * u && w.nodes[ti].tank.total_mb() == 250i64
+        req.op = marrow.PORT_IO_OP_EXTRACT
+        req.meta_id = 42u32
+        marrow.sim_set_port_io_request(sim, .Some(req))
+        assert !handle_port_io(req, mut w, cat)
+        let .Some(untaken) = marrow.sim_take_port_io_reply(sim) else { assert false; return }
+        assert untaken.amount_or_total == 0i64 && w.nodes[ti].tank.amount_of(req.resource_hash) == 250i64
+    }
+}
+
+priv fn sim_port_transfer(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, mut st: TcLiveState, req: marrow.PortIoRequest) -> i64 needs { marrow.WorldRead, marrow.WorldWrite } {
+    marrow.sim_set_port_io_request(sim, .Some(req))
+    let changed = dispatch_port_io(mut st, req)
+    let .Some(reply) = marrow.sim_take_port_io_reply(sim) else { assert false; return -1i64 }
+    assert changed == (reply.amount_or_total > 0i64 && !req.simulate)
+    reply.amount_or_total
+}
+
+test "Proxy tank ports expose one current container and never reach through to a block underneath" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    provide { marrow.SimHost(sim) } {
+        let state = TcLiveState.new_boxed()
+        let v = std.Box.view_of_mut<TcLiveState>(mut state)
+        let at = BlockCoord.new(0i32, 0i32, 0i32, 0i32)
+        let ni = v[0u64].world.put(TcNode.new(at, tc_hash("scorched_proxy_tank"), .ProxyTank, 2u8, 0i64, true, false))
+        let below = v[0u64].world.put(TcNode.new(at.step(0u8), tc_hash("seared_fuel_tank"), .Tank, 2u8, CAP_FUEL_TANK, false, true))
+        let iron = tc_hash("molten_iron")
+        let u = resource.FLUID_UNITS_PER_MB
+        let fluid = marrow.port_io_request_empty()
+        fluid.domain = marrow.PORT_DOMAIN_FLUID
+        fluid.op = marrow.PORT_IO_OP_INSERT
+        fluid.resource_hash = iron
+        fluid.amount = 55i64 * u
+        assert sim_port_transfer(sim, mut v[0u64], fluid) == 0i64
+        let item = marrow.port_io_request_empty()
+        item.domain = marrow.PORT_DOMAIN_ITEM
+        item.op = marrow.PORT_IO_OP_INSERT
+        item.amount = 2i64
+        for banned in [tc_hash("copper_can"), full_hash("minecraft:bucket"), tc_hash("molten_iron_bucket"), tc_hash("pick_head")] {
+            item.resource_hash = banned
+            assert sim_port_transfer(sim, mut v[0u64], item) == 0i64
+        }
+        item.resource_hash = tc_hash("seared_lantern")
+        item.meta_id = marked_container(item.resource_hash, 1i32).meta_id
+        item.simulate = true
+        assert sim_port_transfer(sim, mut v[0u64], item) == 1i64
+        assert v[0u64].world.nodes[ni].tank.capacity == 0i64
+        assert v[0u64].world.components.bytes == 0u64
+        item.simulate = false
+        item.slot_start = 3u32
+        assert sim_port_transfer(sim, mut v[0u64], item) == 0i64
+        assert v[0u64].world.components.bytes == 0u64
+        item.slot_start = 0u32
+        assert sim_port_transfer(sim, mut v[0u64], item) == 1i64
+        assert v[0u64].world.components.patches.contains(item.meta_id)
+        assert sim_port_transfer(sim, mut v[0u64], item) == 0i64
+        assert sim_port_transfer(sim, mut v[0u64], fluid) == CAP_LANTERN * u
+        assert v[0u64].world.nodes[below].tank.total_mb() == 0i64
+        marrow.sim_clear_interned_components(sim)
+        assert !marrow.sim_has_interned_component(sim, item.meta_id)
+        item.op = marrow.PORT_IO_OP_QUERY
+        item.slot_start = 0u32
+        marrow.sim_set_port_io_request(sim, .Some(item))
+        assert !dispatch_port_io(mut v[0u64], item)
+        let .Some(page) = marrow.sim_take_port_io_reply(sim) else { assert false; return }
+        assert page.slots.len() == 1u64 && page.slots[0u64].amount == 1i64 && page.slots[0u64].capacity == 1i64
+        let mid = page.slots[0u64].meta_id
+        assert mid != item.meta_id && has_container_mark(mid)
+        assert read_fluid_item_meta(v[0u64].cat, mid) == FluidStack.new(iron, CAP_LANTERN)
+        item.op = marrow.PORT_IO_OP_EXTRACT
+        item.slot_start = marrow.PORT_IO_SLOT_ANY
+        assert sim_port_transfer(sim, mut v[0u64], item) == 0i64
+        item.meta_id = mid
+        item.simulate = true
+        assert sim_port_transfer(sim, mut v[0u64], item) == 1i64
+        assert v[0u64].world.nodes[ni].tank.total_mb() == CAP_LANTERN
+        item.simulate = false
+        assert sim_port_transfer(sim, mut v[0u64], item) == 1i64
+        assert v[0u64].world.nodes[ni].tank.capacity == 0i64 && v[0u64].world.nodes[ni].items[0u64].is_empty()
+        fluid.op = marrow.PORT_IO_OP_EXTRACT
+        assert sim_port_transfer(sim, mut v[0u64], fluid) == 0i64
+        assert sim_port_transfer(sim, mut v[0u64], item) == 0i64
+    }
+}
+
+test "Proxy tank tag replaces defaults without stranding a mounted container" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    provide { marrow.SimHost(sim) } {
+        let can = TcStack.new(tc_hash("copper_can"), 0u32, 16u16, 1i32)
+        let lantern = TcStack.new(tc_hash("seared_lantern"), 0u32, 64u16, 1i32)
+        let iron = tc_hash("molten_iron")
+        let .Ok(original) = load_material_catalog() else { assert false; return }
+        assert proxy_contents(original, can).is_none()
+        let .Some(tank) = proxy_contents(original, lantern) else { assert false; return }
+        let n = TcNode.new(BlockCoord.new(0i32, 0i32, 64i32, 0i32), tc_hash("scorched_proxy_tank"), .ProxyTank, 2u8, 0i64, true, false)
+        mount_proxy(mut n, lantern, tank)
+        assert n.tank.fill(iron, CAP_LANTERN, false) == CAP_LANTERN
+        marrow.sim_add_named_tag(sim, marrow.TAG_KIND_ITEM, "bconstruct:proxy_tank_blacklist", [lantern.item_hash])
+        let .Ok(cat) = load_material_catalog() else { assert false; return }
+        assert proxy_contents(cat, lantern).is_none()
+        let .Some(recovered) = stored_item(cat, InventoryComponents.new(), n, 0u64) else { assert false; return }
+        assert read_fluid_item_meta(cat, recovered.meta_id) == FluidStack.new(iron, CAP_LANTERN)
+        let .Some(small) = proxy_contents(cat, can) else { assert false; return }
+        assert small.capacity == CAP_COPPER_CAN
+        assert proxy_contents(cat, TcStack.new(full_hash("minecraft:bucket"), 0u32, 16u16, 1i32)).is_none()
+        let over = filled_container_meta(cat, 0u32, FluidStack.new(iron, CAP_COPPER_CAN + 1i64), CAP_FUEL_TANK, false)
+        assert over != 0u32 && over != META_INVALID
+        assert proxy_contents(cat, TcStack.new(can.item_hash, over, 16u16, 1i32)).is_none()
+        let invalid = can
+        invalid.meta_id = META_INVALID
+        assert proxy_contents(cat, invalid).is_none()
+    }
+}
+
+test "Casting surface refuses a new automated input during an open basin pour" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    provide { marrow.SimHost(sim) } {
+        let state = TcLiveState.new_boxed()
+        let v = std.Box.view_of_mut<TcLiveState>(mut state)
+        let at = BlockCoord.new(0i32, 0i32, 0i32, 0i32)
+        let ni = v[0u64].world.put(TcNode.new(at, tc_hash("seared_basin"), .CastingBasin, 2u8, 0i64, false, false))
+        let iron = tc_hash("molten_iron")
+        let u = resource.FLUID_UNITS_PER_MB
+        let fluid = marrow.port_io_request_empty()
+        fluid.domain = marrow.PORT_DOMAIN_FLUID
+        fluid.op = marrow.PORT_IO_OP_INSERT
+        fluid.resource_hash = iron
+        fluid.amount = 5i64 * u
+        assert sim_port_transfer(sim, mut v[0u64], fluid) == 5i64 * u
+        let item = marrow.port_io_request_empty()
+        item.domain = marrow.PORT_DOMAIN_ITEM
+        item.op = marrow.PORT_IO_OP_INSERT
+        item.resource_hash = tc_hash("seared_lantern")
+        item.amount = 1i64
+        for simulate in [true, false] {
+            item.simulate = simulate
+            assert sim_port_transfer(sim, mut v[0u64], item) == 0i64
+        }
+        assert v[0u64].world.nodes[ni].items[0u64].is_empty()
+        fluid.op = marrow.PORT_IO_OP_EXTRACT
+        assert sim_port_transfer(sim, mut v[0u64], fluid) == 5i64 * u
+        assert sim_port_transfer(sim, mut v[0u64], item) == 1i64
+    }
+}
+
+test "PortBus partial withdrawals preserve a chest stack across two host evictions" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    provide { marrow.SimHost(sim) } {
+        let state = TcLiveState.new_boxed()
+        let v = std.Box.view_of_mut<TcLiveState>(mut state)
+        let at = BlockCoord.new(0i32, 0i32, 0i32, 0i32)
+        let ni = v[0u64].world.put(TcNode.new(at, tc_hash("tinkers_chest"), .TinkersChest, 2u8, 0i64, false, false))
+        let original = marked_container(tc_hash("copper_can"), 2i32)
+        let item = marrow.port_io_request_empty()
+        item.domain = marrow.PORT_DOMAIN_ITEM
+        item.op = marrow.PORT_IO_OP_INSERT
+        item.amount = 2i64
+        item.resource_hash = original.item_hash
+        item.meta_id = original.meta_id
+        item.slot_start = 0u32
+        assert sim_port_transfer(sim, mut v[0u64], item) == 2i64
+        for count in [2i64, 1i64] {
+            marrow.sim_clear_interned_components(sim)
+            assert live_stack(InventoryComponents.new(), original).is_none()
+            item.op = marrow.PORT_IO_OP_QUERY
+            item.amount = 1i64
+            item.resource_hash = 0u64
+            item.meta_id = 0u32
+            marrow.sim_set_port_io_request(sim, .Some(item))
+            assert !dispatch_port_io(mut v[0u64], item)
+            let .Some(page) = marrow.sim_take_port_io_reply(sim) else { assert false; return }
+            assert page.slots.len() == 1u64 && page.slots[0u64].amount == count
+            item.op = marrow.PORT_IO_OP_EXTRACT
+            item.resource_hash = page.slots[0u64].resource_hash
+            item.meta_id = page.slots[0u64].meta_id
+            assert has_container_mark(item.meta_id)
+            assert sim_port_transfer(sim, mut v[0u64], item) == 1i64
+            let left = v[0u64].world.nodes[ni].items[0u64]
+            if count == 2i64 { assert left.count == 1i32 && left.meta_id == original.meta_id }
+            else { assert left.is_empty() }
+        }
+    }
+}
+
+priv fn call_machine_port(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, req: marrow.PortIoRequest) -> i64
+    needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Save } {
+    marrow.sim_set_port_io_request(sim, .Some(req))
+    on_port_io()
+    let .Some(reply) = marrow.sim_take_port_io_reply(sim) else { assert false; return -1i64 }
+    reply.amount_or_total
+}
+
+test "Machine ports close on the first broken wall event and reopen only after a clean survey" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    register_survey_blocks(sim)
+    table_block(sim, 907u32, "bconstruct:seared_chute")
+    table_block(sim, 908u32, "bconstruct:seared_duct")
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        on_init()
+        on_world_load()
+        defer reset_live_state()
+        vessel_fixture()
+        marrow.WorldWrite.set_block(0i32, 4i32, 64i32, 5i32, 907u32)
+        marrow.WorldWrite.set_block(0i32, 4i32, 64i32, 6i32, 908u32)
+        let .Some(start) = hk_claim() else { assert false; return }
+        let live = std.Box.view_of_mut<TcLiveState>(mut start.value)
+        let ctrl = BlockCoord.new(0i32, 5i32, 64i32, 4i32)
+        let _ = live[0u64].world.put(TcNode.new(ctrl, tc_hash("smeltery_controller"), .Smeltery, 2u8, 0i64, false, false))
+        assert refresh_multiblocks(mut live[0u64]) == 1u64
+        marrow.state_release<std.Box<TcLiveState>>(move start)
+
+        let u = resource.FLUID_UNITS_PER_MB
+        let drain = marrow.port_io_request_empty()
+        drain.x = 7i32
+        drain.y = 64i32
+        drain.z = 4i32
+        drain.domain = marrow.PORT_DOMAIN_FLUID
+        drain.op = marrow.PORT_IO_OP_INSERT
+        drain.resource_hash = full_hash("minecraft:water")
+        drain.amount = 250i64 * u
+        assert call_machine_port(sim, drain) == 250i64 * u
+        let chute = drain
+        chute.x = 4i32
+        chute.z = 5i32
+        chute.domain = marrow.PORT_DOMAIN_ITEM
+        chute.slot_start = marrow.PORT_IO_SLOT_ANY
+        chute.resource_hash = full_hash("minecraft:iron_ingot")
+        chute.amount = 1i64
+        assert call_machine_port(sim, chute) == 1i64
+        let filter = chute
+        filter.z = 6i32
+        filter.resource_hash = full_hash("minecraft:water_bucket")
+        assert call_machine_port(sim, filter) == 1i64
+        let duct = drain
+        duct.x = 4i32
+        duct.z = 6i32
+        duct.op = marrow.PORT_IO_OP_EXTRACT
+        duct.simulate = true
+        assert call_machine_port(sim, duct) == 250i64 * u
+
+        // Neither the endpoints nor their master were replaced. Only a
+        // different wall cell changed, after the previous server tick.
+        marrow.WorldWrite.set_block(0i32, 8i32, 64i32, 5i32, 0u32)
+        drain.op = marrow.PORT_IO_OP_EXTRACT
+        chute.op = marrow.PORT_IO_OP_EXTRACT
+        assert call_machine_port(sim, drain) == 0i64
+        assert call_machine_port(sim, chute) == 0i64
+        assert call_machine_port(sim, duct) == 0i64
+        duct.op = marrow.PORT_IO_OP_QUERY
+        assert call_machine_port(sim, duct) == 0i64
+        filter.op = marrow.PORT_IO_OP_EXTRACT
+        assert call_machine_port(sim, filter) == 1i64
+
+        marrow.WorldWrite.set_block(0i32, 8i32, 64i32, 5i32, 900u32)
+        assert call_machine_port(sim, drain) == 0i64
+        let .Some(repair) = hk_claim() else { assert false; return }
+        let fixed = std.Box.view_of_mut<TcLiveState>(mut repair.value)
+        assert refresh_multiblocks(mut fixed[0u64]) == 1u64
+        marrow.state_release<std.Box<TcLiveState>>(move repair)
+        assert call_machine_port(sim, drain) == 250i64 * u
+        assert call_machine_port(sim, chute) == 1i64
+        assert call_machine_port(sim, drain) == 0i64
+        assert call_machine_port(sim, chute) == 0i64
+    }
+}
+
+test "Machine ports refuse an unloaded controller and a stale master while the endpoint stays loaded" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    register_survey_blocks(sim)
+    provide { marrow.SimHost(sim) } {
+        let ctrl = BlockCoord.new(0i32, 16i32, 64i32, 4i32)
+        let at = ctrl.step(4u8)
+        marrow.WorldWrite.set_block(at.dim, at.x, at.y, at.z, 903u32)
+        let w = TcWorld.new()
+        let ci = w.put(TcNode.new(ctrl, tc_hash("smeltery_controller"), .Smeltery, 2u8, 1000i64, false, false))
+        let di = w.put(TcNode.new(at, tc_hash("seared_drain"), .Drain, 2u8, 0i64, false, false))
+        w.nodes[ci].in_structure = true
+        w.nodes[di].in_structure = true
+        w.nodes[di].master = ctrl
+        w.nodes[di].has_master = true
+        for sid in [901u32, 906u32, 901u32] {
+            marrow.sim_set_chunk_loaded(sim, 0i32, 1i32, 0i32, true)
+            marrow.WorldWrite.set_block(ctrl.dim, ctrl.x, ctrl.y, ctrl.z, sid)
+            watch_vessels(mut w)
+            w.nodes[ci].shape.dirty = false
+            assert live_workshop_block(w.nodes[di])
+            assert vessel_port_ready(mut w, di, marrow.PORT_DOMAIN_FLUID) == (sid == 901u32)
+        }
+        marrow.sim_set_chunk_loaded(sim, 0i32, 1i32, 0i32, false)
+        assert !vessel_port_ready(mut w, di, marrow.PORT_DOMAIN_FLUID)
+    }
+}

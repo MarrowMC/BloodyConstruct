@@ -1,0 +1,126 @@
+namespace bloodyconstruct
+
+// Slot zero owns the equipped tool, slot one holds a single fuel or its
+// remainder. Each of the eight food slots cooks one portion in place.
+priv fn register_skillet_shape(mut b: content.ContentPackBuilder) {
+    let boxes = [
+        qb(2i16, 0i16, 1i16, 14i16, 3i16, 12i16),
+        qb(7i16, 1i16, 12i16, 9i16, 3i16, 16i16),
+    ]
+    set_shape_solid(mut b, "skillet", boxes)
+}
+
+priv fn valid_skillet(n: TcNode) -> bool {
+    if n.block_hash != tc_hash("skillet") || n.tank.capacity != 0i64 || n.tank.count != 0u8
+        || n.items.len() != 10u64 || n.melt_prog.len() != 10u64 || n.melt_need.len() != 10u64 { return false }
+    if n.items[0u64].is_empty() || n.items[0u64].count != 1i32 || n.items[1u64].count > 1i32 { return false }
+    if n.fuel_ticks > n.fuel_total || (n.fuel_ticks > 0i32 && (n.fuel_rate <= 0i32 || n.fuel_rate > 10000i32)) { return false }
+    let i = 0u64
+    while i < 10u64 {
+        let progress = n.melt_prog[i]
+        let stack = n.items[i]
+        if progress < 0i32 || (progress != 0i32 && (i == 0u64 || stack.is_empty())) { return false }
+        if i == 1u64 && progress != 0i32 && progress != COOKED { return false }
+        if stack.count > stack.max_stack.to_i32() || (stack.count > 1i32 && progress != COOKED) { return false }
+        i += 1u64
+    }
+    true
+}
+
+@budget(max_heap_allocs: 0)
+priv fn skillet_comparator(n: TcNode) -> u8 {
+    let ready = 0i64
+    let i = 2u64
+    while i < n.melt_prog.len() {
+        if n.melt_prog[i] == COOKED { ready += 1i64 }
+        i += 1u64
+    }
+    comparator_from_ratio(ready, 8i64)
+}
+
+priv fn skillet_fuel(dim: i32, stack: TcStack) -> Option<marrow.FuelInfo> needs { marrow.WorldRead } {
+    if stack.is_empty() { return .None }
+    let f = marrow.WorldRead.item_fuel_info(dim, stack.item_hash, stack.meta_id)?
+    if f.burn_ticks <= 0i32 || !std.f32.is_finite(f.speed_mult) || f.speed_mult <= 0.0f32
+        || f.remainder_meta_id == META_INVALID { return .None }
+    .Some(f)
+}
+
+priv fn skillet_take_slot(n: TcNode, take_raw: bool) -> u64 {
+    let i = 2u64
+    while i < n.items.len() {
+        if n.melt_prog[i] == COOKED { return i }
+        i += 1u64
+    }
+    if !n.items[1u64].is_empty() && (take_raw || n.melt_prog[1u64] == COOKED) { return 1u64 }
+    if take_raw {
+        i = 2u64
+        while i < n.items.len() {
+            if !n.items[i].is_empty() { return i }
+            i += 1u64
+        }
+        return 0u64
+    }
+    n.items.len()
+}
+
+priv fn use_skillet(mut st: TcLiveState, ni: u64, ev: marrow.EventContext, slot: u16, held: TcStack) needs { marrow.WorldRead, marrow.WorldWrite, marrow.Save } {
+    let p = st.world.nodes[ni].pos
+    if !block_hand_access(st, ev, slot, held, p) || !valid_skillet(st.world.nodes[ni]) { return }
+    if state_block_hash(marrow.WorldRead.get_block(p.dim, p.x, p.y, p.z)) != tc_hash("skillet") { return }
+    let pid = ev.player_id
+    if held.is_empty() {
+        let take = skillet_take_slot(st.world.nodes[ni], (ev.flags & HK_SNEAK) != 0u32)
+        if take >= 10u64 {
+            msg_player(pid, "No cooked food. Sneak with an empty hand to unload the pan.", true)
+            return
+        }
+        let .Some(stack) = live_stack(st.world.components, st.world.nodes[ni].items[take]) else { return }
+        if take == 0u64 {
+            if st.world.pending_drops.len() >= TC_SAVE_MAX_DROPS.to_u64() { return }
+            if !marrow.WorldWrite.set_block_flags(p.dim, p.x, p.y, p.z, 0u32, marrow.SET_BLOCK_UPDATE_CLIENTS | marrow.SET_BLOCK_UPDATE_NEIGHBORS) { return }
+            let _ = st.world.remove(p)
+            invalidate_vessels(mut st.world, p)
+            if !try_write_slot(mut st, pid, slot, stack) { drop_at_player_q(mut st, pid, stack) }
+            marrow.WorldWrite.comparator_set(p.dim, p.x, p.y, p.z, 0u8)
+            marrow.Save.mark_dirty()
+            return
+        }
+        if !try_write_slot(mut st, pid, slot, stack) { return }
+        st.world.nodes[ni].items[take] = TcStack.empty()
+        st.world.nodes[ni].melt_prog[take] = 0i32
+        st.world.nodes[ni].melt_need[take] = 0i32
+    } else {
+        let put = 1u64
+        let duration = 0i32
+        if cooking_recipe(st.cat, p.dim, held, true) is .Some(recipe) {
+            if !admit_component(mut st.world, recipe.0.meta_id) { return }
+            duration = recipe.1
+            put = 2u64
+            while put < 10u64 && !st.world.nodes[ni].items[put].is_empty() { put += 1u64 }
+            if put == 10u64 { msg_player(pid, "All eight positions are full.", true); return }
+        } else if !st.world.nodes[ni].items[1u64].is_empty() || skillet_fuel(p.dim, held).is_none() {
+            msg_player(pid, "Add food or a single piece of fuel.", true)
+            return
+        }
+        if !admit_component(mut st.world, held.meta_id) || !try_write_slot(mut st, pid, slot, held.with_count(held.count - 1i32)) { return }
+        st.world.nodes[ni].items[put] = held.with_count(1i32)
+        st.world.nodes[ni].melt_need[put] = duration
+    }
+    st.world.nodes[ni].state_dirty = true
+    st.world.revision += 1u64
+    marrow.Save.mark_dirty()
+}
+
+priv fn light_skillet(mut w: TcWorld, cat: TcCatalog, ni: u64) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    if w.nodes[ni].items[1u64].is_empty() || w.nodes[ni].melt_prog[1u64] == COOKED { return false }
+    let .Some(input) = live_stack(w.components, w.nodes[ni].items[1u64]) else { return false }
+    let .Some(f) = skillet_fuel(w.nodes[ni].pos.dim, input) else { return false }
+    if f.remainder_hash != 0u64 && !admit_component(mut w, f.remainder_meta_id) { return false }
+    w.nodes[ni].fuel_total = std.num.min(TC_I32_MAX, f.burn_ticks.to_i64() * 5i64 / 2i64).to_i32()
+    w.nodes[ni].fuel_ticks = w.nodes[ni].fuel_total
+    w.nodes[ni].fuel_rate = (std.num.clamp(f.speed_mult, 0.01f32, 100.0f32) * 100.0f32).to_i32()
+    w.nodes[ni].items[1u64] = TcStack.new(f.remainder_hash, f.remainder_meta_id, cat.max_stack_of(f.remainder_hash), 1i32)
+    if f.remainder_hash != 0u64 { w.nodes[ni].melt_prog[1u64] = COOKED }
+    true
+}

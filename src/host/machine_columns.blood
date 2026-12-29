@@ -1,0 +1,98 @@
+namespace bloodyconstruct
+
+// Positions survive swap removal in the machine table. The host binds this
+// index only after restoring the world. Pure simulations and menu snapshots
+// have no host chunk lease to consult.
+pub struct MachineColumns {
+    ready: bool
+    members: Map<BlockCoord, Vec<BlockCoord>>
+    changed: Set<BlockCoord>
+}
+
+priv fn empty_machine_columns() -> MachineColumns {
+    MachineColumns { ready: false, members: Map.new<BlockCoord, Vec<BlockCoord>>(), changed: Set.new<BlockCoord>() }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn machine_column(p: BlockCoord) -> BlockCoord {
+    display_column(p.dim, p.x >> 4i32, p.z >> 4i32)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn tracked_device(kind: NodeKind) -> bool {
+    visible_machine(kind) || vessel_controller(kind) || kind == .Heater || kind == .Chute
+}
+
+priv fn index_device(mut columns: MachineColumns, mut gauges: MountedGauges, p: BlockCoord, kind: NodeKind) {
+    if !columns.ready || !tracked_device(kind) { return }
+    let col = machine_column(p)
+    columns.members.push_entry(col, p)
+    let _ = columns.changed.insert(col)
+    if gauge_source(kind) { let _ = gauges.pending.insert(p) }
+}
+
+priv fn unindex_device(mut columns: MachineColumns, mut gauges: MountedGauges, p: BlockCoord, kind: NodeKind) {
+    if !columns.ready || !tracked_device(kind) { return }
+    let _ = gauges.pending.remove(p)
+    let _ = clear_gauge_source(mut gauges.active, p)
+    let key = machine_column(p)
+    let .Some(owned) = columns.members.remove(key) else { return }
+    let column = move owned
+    let last = try { column.pop()? } catch { NotFound { .. } => return }
+    if last != p {
+        let i = 0u64
+        while i < column.len() {
+            if column[i] == p { column[i] = last; break }
+            i += 1u64
+        }
+    }
+    if !column.is_empty() { columns.members.insert(key, move column) }
+    else { let _ = columns.changed.remove(key) }
+}
+
+priv fn attach_machine_columns(mut w: TcWorld) needs { marrow.WorldRead } {
+    if w.projected || w.columns.ready || w.nodes.is_empty() { return }
+    w.columns.ready = true
+    bind_gauge_states(mut w.gauges)
+    for n in w.nodes.view_of() { index_device(mut w.columns, mut w.gauges, n.pos, n.kind) }
+}
+
+// Read each changed column once, after both event rings have been drained.
+// A queued unload followed by a load must follow the current host answer.
+priv fn settle_machine_columns(mut w: TcWorld) needs { marrow.WorldRead } {
+    if w.columns.changed.is_empty() { return }
+    for col in w.columns.changed.items_view() {
+        let .Some(members) = w.columns.members.get_view(col) else { continue }
+        let unloaded = !marrow.WorldRead.is_loaded(col.dim, col.x, col.z)
+        for p in members.view_of() {
+            let .Some(i) = w.find(p) else { continue }
+            if w.nodes[i].unloaded == unloaded { continue }
+            w.nodes[i].unloaded = unloaded
+            w.prepared_revision = 0u64
+            if unloaded {
+                w.nodes[i].ch_drop = 0u8
+                w.nodes[i].ch_fresh = 0i64
+                let _ = w.gauges.pending.remove(p)
+                if clear_gauge_source(mut w.gauges.active, p) { w.layout_revision += 1u64 }
+            } else {
+                w.nodes[i].state_dirty = true
+                if gauge_source(w.nodes[i].kind) { let _ = w.gauges.pending.insert(p) }
+            }
+        }
+    }
+    w.columns.changed.clear()
+}
+
+priv fn machine_chunk_changed(mut w: TcWorld, ev: marrow.ChunkEvent) {
+    let col = display_column(ev.dim, ev.cx, ev.cz)
+    if w.columns.members.contains(col) { let _ = w.columns.changed.insert(col) }
+    gauge_chunk_changed(mut w, ev)
+}
+
+priv fn rebuild_machine_columns(mut w: TcWorld) needs { marrow.WorldRead } {
+    if !w.columns.ready { return }
+    if !w.gauges.active.is_empty() { w.layout_revision += 1u64 }
+    w.gauges = empty_gauges()
+    w.columns = empty_machine_columns()
+    attach_machine_columns(mut w)
+}

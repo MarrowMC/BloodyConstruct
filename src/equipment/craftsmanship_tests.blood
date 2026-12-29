@@ -1,0 +1,219 @@
+namespace bloodyconstruct
+
+test "mark layers are present on the actual item and never affect equipment stats" {
+    let cat = TcCatalog.build()
+    let .Some(pick) = cat.tool_by_hash.lookup(tc_hash("pickaxe")) else { assert false; return }
+    let td = ToolData.default_for(cat, pick)
+    let before = compute_tool_stats(cat, pick, td)
+    let layers = build_tool_item_layers(cat, pick, td, false)
+    assert layers[layers.len() - 1u64].sprite == "bconstruct:item/mark/blood"
+    td.mark = MakerMark.flat(0x8000000000000001u64)
+    let marked = build_tool_item_layers(cat, pick, td, false)
+    assert marked[marked.len() - 2u64].sprite == "bconstruct:item/mark/row_1"
+    assert marked[marked.len() - 1u64].sprite == "bconstruct:item/mark/row_8"
+    let after = compute_tool_stats(cat, pick, td)
+    assert after.max_dur == before.max_dur && after.atk_x100 == before.atk_x100 && after.reach_x100 == before.reach_x100
+}
+
+test "station mark preview changes no inputs and commits only the center item" {
+    let cat = TcCatalog.build()
+    let .Some(pick) = cat.tool_by_hash.lookup(tc_hash("pickaxe")) else { assert false; return }
+    let td = ToolData.default_for(cat, pick)
+    td.custom_name = "Quartz"
+    td.xp = 42u32
+    td.damage = 12i32
+    let input = [TcStack.empty(); 6]
+    input[0u64] = TcStack.new(tc_hash("pickaxe"), 1u32, 1u16, 1i32)
+    let blank = [IDX_NONE_U16; 6]
+    let choice = StationChoice.automatic()
+    choice.mark = .Some(paint_stamp(td.mark, 63u64, false))
+    let preview = quote_station(cat, TcConfig.defaults(), false, input, td, blank, blank, "", choice)
+    assert preview.ok && preview.tool_data.mark == MakerMark.flat(0x8000000000000000u64)
+    assert preview.tool_data.custom_name == "Quartz" && preview.tool_data.damage == 12i32 && preview.tool_data.xp == 42u32
+    assert td.mark == MakerMark.flat(0u64) && input[0u64].count == 1i32
+    assert preview.consume[0u64] == 1i32 && preview.consume[1u64] == 0i32
+    assert !quote_station(cat, TcConfig.defaults(), false, input, preview.tool_data, blank, blank, "", choice).ok
+    choice.mark = .Some(MakerMark.flat(0u64))
+    let reset = quote_station(cat, TcConfig.defaults(), false, input, preview.tool_data, blank, blank, "", choice)
+    assert reset.ok && reset.tool_data.mark == MakerMark.flat(0u64)
+    assert paint_stamp(MakerMark.flat(1u64), 0u64, false) == td.mark
+    assert paint_stamp(MakerMark.flat(7u64), 64u64, false) == MakerMark.flat(7u64)
+    let packet = encode_c2s(.Mark { session_id: 32u32, mark: preview.tool_data.mark })
+    let .Some(.Mark { session_id, mark }) = decode_c2s(packet.view_of()) else { assert false; return }
+    assert session_id == 32u32 && mark == preview.tool_data.mark
+    assert decode_c2s(packet.view_of()[0u64..12u64]) is .None
+    packet.push(0u8)
+    assert decode_c2s(packet.view_of()) is .None
+}
+
+test "inspect holds the actual tool in camera space and immediately yields to normal actions" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let _ = marrow.sim_add_player(sim, 1u32, 0i32, marrow.Vec3d { x: 0.5, y: 64.0, z: 0.5 })
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut state: marrow.SimState| {
+        marrow.sim_set_keybind(mut state, tc_hash("inspect"), true)
+    })
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        on_init()
+        let .Some(lease) = hk_claim() else { assert false; return }
+        let sl = std.Box.view_of_mut<TcLiveState>(mut lease.value)
+        sl[0u64].local_pid = 1u32
+        let .Some(ti) = sl[0u64].cat.tool_by_hash.lookup(tc_hash("sledge_hammer")) else { assert false; return }
+        let td = ToolData.default_for(sl[0u64].cat, ti)
+        td.mark = MakerMark { bits: 3u64, relief: 1u64 }
+        let mid = intern_tool_meta(sl[0u64].cat, ti, td)
+        let tool = TcStack.new(tc_hash("sledge_hammer"), mid, 1u16, 1i32)
+        assert marrow.WorldWrite.set_player_slot(1u32, 0u16, stack_to_sh(tool))
+        marrow.state_release<std.Box<TcLiveState>>(move lease)
+        on_client_tick()
+        on_world_render_instanced()
+        on_hud_2d()
+        assert marrow.sim_hud_suppress_mask(sim) == marrow.HUD_SUPPRESS_CROSSHAIR
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut state: marrow.SimState| {
+            assert state.hand_hidden && state.world_item_draws.len() == 2u64
+            assert state.world_item_draws[1u64].item_hash == tc_hash("rose_gold_block")
+            assert state.world_item_draws[1u64].quat == state.world_item_draws[0u64].quat
+            assert state.world_item_draws[1u64].space == marrow.WORLD_ITEM_SPACE_CAMERA
+            assert state.world_item_draws[0u64].meta_id == mid && state.world_item_draws[0u64].space == marrow.WORLD_ITEM_SPACE_CAMERA
+            assert state.player_arm_draws.len() == 2u64
+            state.mouse_buttons = 1u32
+        })
+        marrow.sim_advance_frame(sim)
+        on_world_render_instanced()
+        on_hud_2d()
+        assert marrow.sim_hud_suppress_mask(sim) == 0u32
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut state: marrow.SimState| {
+            assert !state.hand_hidden && state.world_item_draws.is_empty()
+        })
+        reset_live_state()
+    }
+}
+
+test "inspection respects reduced motion and lets the smith rotate a held design" {
+    assert inspection_pose(16u32, 0.0f32, 0.0f32, true) == inspection_pose(16u32, 18.0f32, 0.0f32, true)
+    assert inspection_pose(16u32, 0.0f32, 0.0f32, false) != inspection_pose(16u32, 18.0f32, 0.0f32, false)
+    assert inspection_pose(1u32, 0.0f32, -42.0f32, true).yaw == -42.0f32
+    assert inspection_pose(1u32, 0.0f32, 0.0f32, true).support
+    assert !inspection_pose(4u32, 0.0f32, 0.0f32, true).support
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    provide { marrow.SimHost(sim) } {
+        let cfg = TcConfig.defaults()
+        cfg.still_inspect = true
+        save_tc_config(cfg)
+        assert load_tc_config().still_inspect
+    }
+}
+
+test "mark editor previews the exact restored stamp and cancel leaves the previous quote intact" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let edit = StampEditor.new()
+    edit.proposed = .Some(MakerMark.flat(8u64))
+    edit.open = true
+    provide { marrow.SimHost(sim) } {
+        let keys = ["0", "63", "finish", "copy", "reset", "paste", "cancel"]
+        let i = 0u64
+        while i < keys.len() {
+            marrow.sim_click(sim, "tc.stamp.${keys[i]}")
+            assert render_stamp_editor(mut edit, 4u32, 20.0f32, 20.0f32).is_none()
+            if i == 4u64 { assert edit.draft == MakerMark.flat(0u64) }
+            marrow.sim_advance_frame(sim)
+            i += 1u64
+        }
+        assert !edit.open && edit.proposed == .Some(MakerMark.flat(8u64)) && edit.saved.bits == 0x8000000000000001u64 && edit.saved == MakerMark.raised(edit.saved.bits)
+        edit.open = true
+        edit.draft = MakerMark.flat(8u64)
+        marrow.sim_click(sim, "tc.stamp.paste")
+        assert render_stamp_editor(mut edit, 4u32, 20.0f32, 20.0f32).is_none()
+        marrow.sim_advance_frame(sim)
+        marrow.sim_click(sim, "tc.stamp.preview")
+        let .Some(.Mark { session_id, mark }) = render_stamp_editor(mut edit, 4u32, 20.0f32, 20.0f32) else { assert false; return }
+        assert !edit.open && session_id == 4u32 && mark == edit.saved
+    }
+}
+
+test "Raised mark keeps its shape through the station, item record and native model" {
+    let cat = TcCatalog.build()
+    let .Some(pick) = cat.tool_by_hash.lookup(tc_hash("pickaxe")) else { assert false; return }
+    let original = ToolData.default_for(cat, pick)
+    let slots = [TcStack.empty(); 6]
+    slots[0u64] = TcStack.new(tc_hash("pickaxe"), 1u32, 1u16, 1i32)
+    let empty = [IDX_NONE_U16; 6]
+    let request = encode_c2s(.Mark { session_id: 17u32, mark: original.mark })
+    request[0u64] = 14u8
+    request[5u64] = 3u8
+    let .Some(.Mark { session_id, mark }) = decode_c2s(request.view_of()) else { assert false; return }
+    assert session_id == 17u32 && encode_c2s(.Mark { session_id, mark })[0u64] == 14u8
+    let choice = StationChoice.automatic()
+    choice.mark = .Some(mark)
+    let result = quote_station(cat, TcConfig.defaults(), false, slots, original, empty, empty, "", choice)
+    assert result.ok && result.consume[0u64] == 1i32
+    let bytes = encode_tool_bytes(cat, result.tool_data)
+    assert bytes.len() == encode_tool_bytes(cat, original).len()
+    let .Some(saved) = decode_tool_bytes(cat, bytes.view_of()) else { assert false; return }
+    assert saved.mark == mark && !saved.broken
+    let model = build_tool_item_layers(cat, pick, saved, false)
+    let last = model.len() - 1u64
+    assert model[last].sprite == "bconstruct:item/mark/row_3"
+    assert (model[last].flags & marrow.ITEM_LAYER_FLAG_NO_EXTRUDE) == 0u32
+    assert (model[last - 1u64].flags & marrow.ITEM_LAYER_FLAG_NO_EXTRUDE) != 0u32
+    bytes[2u64] |= 1u8
+    let .Some(broken) = decode_tool_bytes(cat, bytes.view_of()) else { assert false; return }
+    assert broken.broken && broken.mark == mark
+    bytes[2u64] |= 4u8
+    assert decode_tool_bytes(cat, bytes.view_of()).is_none()
+}
+
+test "Maker credit belongs to the assembling player and does not grant ownership" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let at = BlockCoord.new(0i32, 0i32, 64i32, 0i32)
+    for pid in [1u32, 2u32] {
+        let _ = marrow.sim_add_player(sim, pid, 0i32, marrow.Vec3d { x: 0.5, y: 64.0, z: 0.5 })
+    }
+    marrow.sim_set_player_name(sim, 1u32, "Oak_42")
+    marrow.sim_set_player_name(sim, 2u32, "Cedar")
+    provide { marrow.SimHost(sim) } {
+        let host = TcLiveState.new_boxed()
+        let st = std.Box.view_of_mut<TcLiveState>(mut host)
+        let station = st[0u64].world.put(TcNode.new(at, tc_hash("tinker_station"), .TinkerStation, 2u8, 0i64, false, false))
+        let index = 1u64
+        for id in ["pick_head", "tool_handle", "tool_binding"] {
+            let part = bolt_ingredient(st[0u64].cat, id, "wood", 0u8)
+            st[0u64].world.nodes[station].items[index] = sh_to_stack(st[0u64].cat, part)
+            index += 1u64
+        }
+        st[0u64].cfg.record_maker = false
+        save_tc_config(st[0u64].cfg)
+        assert !load_tc_config().record_maker
+        open_node_screen(mut st[0u64], 1u32, at)
+        let anonymous = st[0u64].screen.station_preview
+        assert !anonymous.is_empty() && equipment_maker(anonymous.meta_id).is_none()
+        close_screen_server(mut st[0u64])
+        st[0u64].cfg.record_maker = true
+        open_node_screen(mut st[0u64], 2u32, at)
+        assert st[0u64].visitors.len() == 1u64
+        assert equipment_maker(st[0u64].visitors[0u64].station_preview.meta_id) == .Some("Cedar")
+        close_player_workshop(mut st[0u64], 2u32)
+        let pick = collect_workshop_result(mut st[0u64], at, "")
+        assert equipment_maker(pick.meta_id) == .Some("Oak_42")
+        st[0u64].world.nodes[station].items[0u64] = pick
+        open_node_screen(mut st[0u64], 2u32, at)
+        let sid = st[0u64].visitors[0u64].session_id
+        let mark = MakerMark.raised(7u64)
+        handle_c2s(mut st[0u64], 2u32, .Mark { session_id: sid, mark })
+        let q = st[0u64].visitors[0u64].quote.id
+        handle_c2s(mut st[0u64], 2u32, .Click { session_id: sid, zone: ZONE_RESULT, slot: q, action: CLICK_LEFT, arg: 0u8 })
+        let remade = st[0u64].visitors[0u64].carried
+        assert remade.item_hash == pick.item_hash && remade.meta_id != pick.meta_id
+        assert equipment_maker(remade.meta_id) == .Some("Oak_42")
+        let .Some(ti) = st[0u64].cat.tool_by_hash.lookup(pick.item_hash) else { assert false; return }
+        assert read_tool_meta(st[0u64].cat, ti, remade.meta_id).mark == mark
+        let patch = component.ComponentPatch.new()
+        patch.set_key("bconstruct:maker", "Name\nFake")
+        let corrupt = marrow.WorldWrite.component_merge(pick.meta_id, component.encode_patch(patch).view_of())
+        assert equipment_maker(corrupt).is_none()
+    }
+}

@@ -1,0 +1,139 @@
+namespace bloodyconstruct
+
+/// Renders 3D stacked molten fluids, animated faucet streams, 3D table/casting items, and AoE outlines.
+pub fn on_world_render_instanced() needs { marrow.Core, marrow.WorldRead, marrow.Gpu, marrow.Assets, marrow.Data, marrow.Input } {
+    let .Some(lease) = hk_claim() else { return }
+    defer marrow.state_release<std.Box<TcLiveState>>(move lease)
+    let sl: [TcLiveState] = std.Box.view_of_mut<TcLiveState>(mut lease.value)
+    render_inspection(mut sl[0u64])
+    let pid: u32 = sl[0u64].local_pid
+    let dim: i32 = marrow.WorldRead.player_dim(pid)
+    let aoe: Vec<BlockCoord> = Vec.new<BlockCoord>()
+    if pid != 0u32 && sl[0u64].cfg.render_aoe_outline {
+        let sel: u32 = marrow.WorldRead.player_selected_slot(pid.to_u64())
+        if sel <= 8u32 {
+            let held: TcStack = sh_to_stack(sl[0u64].cat, marrow.WorldRead.player_slot_get(pid, sel.to_u16()))
+            if sl[0u64].cat.tool_by_hash.lookup(held.item_hash) is .Some(ti) {
+                if sl[0u64].cat.tools[ti.to_u64()].eff_mask != 0u8 {
+                    let td = read_tool_meta(sl[0u64].cat, ti, held.meta_id)
+                    if mining_strike(sl[0u64].cat, ti, td, pid, sel, false) is .Some(strike)
+                        && mining_aim(pid, dim) is .Some(hit)
+                        && mining_preview(sl[0u64], strike, dim, hit) is .Some(area) {
+                        let i = 0u64
+                        while i < area.count {
+                            aoe.push(area.cuts[i].pos)
+                            i += 1u64
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let tick: u64 = sl[0u64].client_tick
+    hk_render_world(mut sl[0u64], dim, tick, aoe.view_of())
+}
+
+// Inspection and ranged aiming share the same per-mod HUD mask. A failed
+// host update must be retried before the last applied state can change.
+priv fn set_crosshair_hidden(mut hidden: bool, requested: bool) needs { marrow.Ui } {
+    if hidden == requested { return }
+    let mask = if requested { marrow.HUD_SUPPRESS_CROSSHAIR } else { 0u32 }
+    if marrow.Ui.set_hud_suppress(mask) { hidden = requested }
+}
+
+/// Renders active Tinkers' 2D screens (stations, smeltery, foundry, melter, alloyer, books, config).
+pub fn on_hud_2d() needs { marrow.Core, marrow.Ui, marrow.Input, marrow.WorldRead, marrow.Net } {
+    let .Some(lease) = hk_claim() else { return }
+    defer marrow.state_release<std.Box<TcLiveState>>(move lease)
+    let sl: [TcLiveState] = std.Box.view_of_mut<TcLiveState>(mut lease.value)
+    if sl[0u64].screen.kind == .None {
+        inspection_caption(sl[0u64].inspection, sl[0u64].cfg.still_inspect)
+        draw_guide_hud(sl[0u64].guide)
+        draw_equipment_hud(sl[0u64])
+        let us: marrow.PlayerUseState = marrow.WorldRead.local_player_use_state(0.0f32)
+        let denom = if us.is_using && !marrow.Ui.gui_screen_open() { draw_duration(mut sl[0u64], us) } else {
+            sl[0u64].draw_timing = .None
+            0.0f32
+        }
+        let is_ranged = denom > 0.0f32
+        let inspecting = sl[0u64].inspection.active && sl[0u64].inspection.hidden
+        set_crosshair_hidden(mut sl[0u64].crosshair_suppressed, is_ranged || inspecting)
+        if is_ranged {
+            let prog: f32 = std.num.clamp(us.ticks_using / denom, 0.0f32, 1.0f32)
+            render_tc_draw_reticle(prog)
+        }
+        return
+    }
+    sl[0u64].draw_timing = .None
+    set_crosshair_hidden(mut sl[0u64].crosshair_suppressed, false)
+    if !marrow.Ui.gui_screen_open() { return }
+    let pid: u32 = if sl[0u64].screen.player_id != 0u32 { sl[0u64].screen.player_id } else { sl[0u64].local_pid }
+    let remote = !sl[0u64].has_server && sl[0u64].screen.kind == .Node
+    let inv = read_player_inv(sl[0u64], if remote { marrow.LOCAL_PLAYER_ID } else { pid })
+    if hk_render_gui(mut sl[0u64], inv) is .Some(pkt) {
+        let raw: Vec<u8> = encode_c2s(pkt)
+        if marrow.Net.send_server(sl[0u64].net_ch, raw.view_of()) {
+            if remote { sl[0u64].link.next_poll = 0u64 }
+        } else if !remote {
+            sl[0u64].local_c2s.push((pid, move pkt))
+        }
+    }
+}
+
+/// Appends rich colored Tinkers' tooltips for modular tools, parts, fluid containers, and modifier crystals.
+pub fn on_item_tooltip() needs { marrow.Core, marrow.Ui, marrow.WorldRead } {
+    let .Some(ctx) = marrow.Ui.tooltip_context() else { return }
+    if ctx.item_hash == tc_hash("knapsack") { storage_tooltip(ctx, bag_layout(SACK_SIZE)); return }
+    let .Some(lease) = hk_claim() else { return }
+    defer marrow.state_release<std.Box<TcLiveState>>(move lease)
+    let sl: [TcLiveState] = std.Box.view_of_mut<TcLiveState>(mut lease.value)
+    if ammo_tooltip(sl[0u64].cat, ctx) { return }
+    let shift: bool = (ctx.flags & marrow.TOOLTIP_FLAG_SHIFT) != 0u32
+    let adv: bool = (ctx.flags & marrow.TOOLTIP_FLAG_ADVANCED) != 0u32 && sl[0u64].cfg.modifier_ids_in_tooltips
+    if sl[0u64].cat.tool_by_hash.lookup(ctx.item_hash) is .Some(ti) {
+        let td: ToolData = read_tool_meta(sl[0u64].cat, ti, ctx.meta_id)
+        if shift && equipment_maker(ctx.meta_id) is .Some(smith) {
+            let _ = marrow.Ui.tooltip_add_line("Made by ${smith}", 0xFFDF96FFu32, marrow.TOOLTIP_STYLE_AFTER_TITLE)
+        }
+        if crossbow_family(sl[0u64].cat.tools[ti.to_u64()].behavior) {
+            let tension = crossbow_tension(ctx.meta_id)
+            if tension != 0u8 {
+                let label = if bolt_charge_size(ctx.meta_id) >= 9i64 { "item.bconstruct.crossbow.loaded" }
+                    else { "item.bconstruct.crossbow.drawn" }
+                let _ = marrow.Ui.tooltip_add_line(label, 0xFFCA70FFu32,
+                    marrow.TOOLTIP_STYLE_AFTER_TITLE | marrow.TOOLTIP_STYLE_TRANSLATABLE)
+                if tool_mod_level(sl[0u64].cat, ti, td, sl[0u64].cat.m_war_charge) > 0u8 {
+                    let _ = marrow.Ui.tooltip_add_line("War Charge ${tension - 1u8}/${WAR_CHARGE_MAX}", 0xA1A1A1FFu32, marrow.TOOLTIP_STYLE_AFTER_TITLE)
+                }
+            }
+        }
+        let layout = gear_storage(sl[0u64].cat, ti, td)
+        if layout.main + layout.reserve != 0u64 || layout.smelting > 0u8 { storage_tooltip(ctx, layout) }
+        tool_tank_tooltip(sl[0u64].cat, ti, td)
+        if sl[0u64].cat.tools[ti.to_u64()].repairs.mending { mending_tooltip(sl[0u64].cat, ti, td) }
+        if sl[0u64].cat.tools[ti.to_u64()].armor_slot == 1u8 && tool_mod_level(sl[0u64].cat, ti, td, sl[0u64].cat.m_amphibious) > 0u8 {
+            if helmet_oxygen(ctx.meta_id) is .Some(ticks) {
+                let _ = marrow.Ui.tooltip_add_line("Air reserve ${ticks / 20u16}/60s", 0x00CCFFFFu32, 0u8)
+            }
+        }
+        let lines: Vec<(str, u32)> = build_tool_tooltip(sl[0u64].cat, ti, td, shift, adv, sl[0u64].cfg.progression)
+        let i: u64 = 0u64
+        while i < lines.len() {
+            let _ = marrow.Ui.tooltip_add_line(lines[i].0, lines[i].1, 0u8)
+            i += 1u64
+        }
+    } else if sl[0u64].cat.part_by_hash.lookup(ctx.item_hash) is .Some(pi) {
+        let lines = part_tooltip(sl[0u64].cat, pi, ctx.meta_id)
+        let i: u64 = 0u64
+        while i < lines.len() {
+            let _ = marrow.Ui.tooltip_add_line(lines[i].0, lines[i].1, 0u8)
+            i += 1u64
+        }
+    } else if ctx.meta_id != 0u32 && ctx.meta_id != META_INVALID {
+        let fs: FluidStack = read_fluid_item_meta(sl[0u64].cat, ctx.meta_id)
+        if !fs.is_empty() {
+            let _ = marrow.Ui.tooltip_add_line(sl[0u64].cat.fluid_name(fs.fluid_hash), rgb_to_rgba(sl[0u64].cat.fluid_rgb(fs.fluid_hash)), 0u8)
+            let _ = marrow.Ui.tooltip_add_line(format_fluid_amount(fs.amount, sl[0u64].cat.fluid_unit(fs.fluid_hash)), 0xD8D8_D8FFu32, 0u8)
+        }
+    }
+}

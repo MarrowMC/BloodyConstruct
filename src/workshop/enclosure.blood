@@ -1,0 +1,384 @@
+namespace bloodyconstruct
+
+/// Horizontal masks are relative to the lowest corner of the interior bounds.
+/// The masks retain holes. Equal adjacent levels share a single render band.
+@derive(Copy, Eq)
+pub struct VesselLevel {
+    pub rows: [u16; 14]
+    pub area: u16
+    pub depth: u16
+    pub rect_start: u32
+    pub rect_end: u32
+}
+
+/// Half-open rectangle in the XZ plane of one or more consecutive levels.
+@derive(Copy, Eq)
+pub struct VesselRect {
+    pub x0: i32
+    pub z0: i32
+    pub x1: i32
+    pub z1: i32
+}
+
+/// Derived from the current world. Never trust saved bounds as proof of containment.
+pub struct VesselShape {
+    pub levels: Vec<VesselLevel>
+    pub rects: Vec<VesselRect>
+    pub volume: u32
+    pub quality: u8
+    pub fuel_cost: i32
+    pub dirty: bool
+}
+
+// Both the live survey and the handbook price the exact enclosed cells
+// and unique shell blocks. A Foundry also stores fluid in its frame.
+@derive(Copy, Eq)
+priv struct VesselSize {
+    volume: u32
+    slots: u32
+    capacity: i64
+    quality: u8
+    fuel_cost: i32
+}
+
+@budget(max_heap_allocs: 0)
+priv fn vessel_size(policy: MetallurgyPolicy, kind: NodeKind, volume: u32, shell: u64, lining: u64, premium: u64, gauge: bool) -> VesselSize {
+    let capacity = match kind {
+        .Furnace => 0i64,
+        .TinkerTank => policy.tank_mb_per_cell * volume.to_i64(),
+        .Foundry => CAP_FOUNDRY_PER_BLOCK * (volume.to_i64() + shell.to_i64()),
+        _ => CAP_SMELTERY_PER_BLOCK * volume.to_i64(),
+    }
+    let extra = match kind {
+        .Foundry => shell / 18u64,
+        .Smeltery => shell / 15u64,
+        _ => 0u64,
+    }
+    let quality = if kind == .TinkerTank { 0u8 } else { policy.grade(premium, lining, gauge) }
+    VesselSize { volume, slots: vessel_slots(kind, volume), capacity, quality, fuel_cost: 1i32 + extra.to_i32() }
+}
+
+pub fn VesselShape.empty(dirty: bool) -> VesselShape {
+    VesselShape {
+        levels: Vec.new<VesselLevel>(), rects: Vec.new<VesselRect>(),
+        volume: 0u32, quality: 0u8, fuel_cost: 1i32, dirty,
+    }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn TcNode.contains_cell(n: TcNode, p: BlockCoord) -> bool {
+    if !n.in_structure || p.dim != n.pos.dim || p.x < n.mb_min.x || p.x > n.mb_max.x
+        || p.z < n.mb_min.z || p.z > n.mb_max.z || p.y < n.mb_min.y || p.y > n.mb_max.y { return false }
+    let y: u64 = (p.y - n.mb_min.y).to_u64()
+    let z: u64 = (p.z - n.mb_min.z).to_u64()
+    let x: u16 = (p.x - n.mb_min.x).to_u16()
+    y < n.shape.levels.len() && z < 14u64 && x < 14u16 && (n.shape.levels[y].rows[z] & (1u16 << x)) != 0u16
+}
+
+/// Convert a cumulative fluid amount to a height above the lowest floor.
+/// Foundries distribute their larger capacity over the same occupied cells.
+@budget(max_heap_allocs: 0)
+pub fn VesselShape.height_at(s: VesselShape, amount: i64, capacity: i64) -> f64 {
+    if capacity <= 0i64 || amount <= 0i64 { return 0.0f64 }
+    if amount >= capacity { return s.levels.len().to_f64() }
+    let cells: f64 = amount.to_f64() * s.volume.to_f64() / capacity.to_f64()
+    let i: u64 = 0u64
+    while i < s.levels.len() {
+        let area: f64 = s.levels[i].area.to_f64()
+        let depth: u64 = s.levels[i].depth.to_u64()
+        let band: f64 = area * depth.to_f64()
+        if cells <= band { return i.to_f64() + cells / area }
+        cells -= band
+        i += depth
+    }
+    s.levels.len().to_f64()
+}
+
+@budget(max_heap_allocs: 0)
+pub fn TcNode.item_cell(n: TcNode, slot: u64) -> Option<BlockCoord> {
+    if !n.in_structure || slot >= n.shape.volume.to_u64() { return .None }
+    let left: u64 = slot
+    let y: u64 = 0u64
+    while y < n.shape.levels.len() {
+        let level: VesselLevel = n.shape.levels[y]
+        let band: u64 = level.area.to_u64() * level.depth.to_u64()
+        if left < band {
+            y += left / level.area.to_u64()
+            left = left % level.area.to_u64()
+            let i: u64 = level.rect_start.to_u64()
+            while i < level.rect_end.to_u64() {
+                let r: VesselRect = n.shape.rects[i]
+                let width: u64 = (r.x1 - r.x0).to_u64()
+                let count: u64 = width * (r.z1 - r.z0).to_u64()
+                if left < count {
+                    return .Some(n.mb_min.offset(r.x0 + (left % width).to_i32(), y.to_i32(), r.z0 + (left / width).to_i32()))
+                }
+                left -= count
+                i += 1u64
+            }
+            return .None
+        }
+        left -= band
+        y += level.depth.to_u64()
+    }
+    .None
+}
+
+priv fn pack_band(mut shape: VesselShape, y: u64) {
+    let rows: [u16; 14] = shape.levels[y].rows
+    let next: u64 = y + 1u64
+    while next < shape.levels.len() && shape.levels[next].rows == rows { next += 1u64 }
+    shape.levels[y].depth = (next - y).to_u16()
+    shape.levels[y].rect_start = shape.rects.len().to_u32()
+    let z: u64 = 0u64
+    while z < 14u64 {
+        let x: u16 = 0u16
+        while rows[z] != 0u16 {
+            while (rows[z] & (1u16 << x)) == 0u16 { x += 1u16 }
+            let x0: u16 = x
+            let mask: u16 = 0u16
+            while (rows[z] & (1u16 << x)) != 0u16 {
+                mask = mask | (1u16 << x)
+                x += 1u16
+            }
+            let end: u64 = z
+            while end < 14u64 && (rows[end] & mask) == mask {
+                rows[end] = rows[end] ^ mask
+                end += 1u64
+            }
+            shape.rects.push(VesselRect { x0: x0.to_i32(), z0: z.to_i32(), x1: x.to_i32(), z1: end.to_i32() })
+        }
+        z += 1u64
+    }
+    shape.levels[y].rect_end = shape.rects.len().to_u32()
+}
+
+pub fn pack_shape(cells: [BlockCoord], lo: BlockCoord, hi: BlockCoord) -> VesselShape {
+    let shape: VesselShape = VesselShape.empty(false)
+    shape.volume = cells.len().to_u32()
+    let y: i32 = lo.y
+    while y <= hi.y {
+        shape.levels.push(VesselLevel { rows: [0u16; 14], area: 0u16, depth: 1u16, rect_start: 0u32, rect_end: 0u32 })
+        y += 1i32
+    }
+    let i: u64 = 0u64
+    while i < cells.len() {
+        let p: BlockCoord = cells[i]
+        let dy: u64 = (p.y - lo.y).to_u64()
+        let dz: u64 = (p.z - lo.z).to_u64()
+        let bit: u16 = 1u16 << (p.x - lo.x).to_u16()
+        shape.levels[dy].rows[dz] = shape.levels[dy].rows[dz] | bit
+        shape.levels[dy].area += 1u16
+        i += 1u64
+    }
+    i = 0u64
+    while i < shape.levels.len() {
+        pack_band(mut shape, i)
+        i += shape.levels[i].depth.to_u64()
+    }
+    move shape
+}
+
+// The controller can sit anywhere on a retaining wall. The same envelope
+// bounds change notifications and any fault position sent to a visitor.
+@budget(max_heap_allocs: 0)
+priv fn survey_reaches(c: BlockCoord, p: BlockCoord) -> bool {
+    if c.dim != p.dim { return false }
+    let span = MAX_MULTIBLOCK_SPAN.to_i64() + 1i64
+    let height = MAX_MULTIBLOCK_HEIGHT.to_i64()
+    let dx = c.x.to_i64() - p.x.to_i64()
+    let dy = c.y.to_i64() - p.y.to_i64()
+    let dz = c.z.to_i64() - p.z.to_i64()
+    dx >= -span && dx <= span && dz >= -span && dz <= span && dy >= -height && dy <= height
+}
+
+// Read each 8x8 tile at most once during a survey. Marrow's 64-state
+// batch path fits its fixed response buffer, even across chunk boundaries.
+priv struct VesselTile {
+    states: [u32; 64]
+}
+
+pub struct VesselSurvey {
+    tiles: Vec<VesselTile>
+    tile_index: Map<BlockCoord, u32>
+    hashes: Map<u32, u64>
+    seen: Map<BlockCoord, u32>
+    pub cells: Vec<BlockCoord>
+    pub shell: Vec<(BlockCoord, u64)>
+    pub lo: BlockCoord
+    pub hi: BlockCoord
+    pub error: u8
+    pub fault: Option<BlockCoord>
+    foundry: bool
+}
+
+priv fn survey_state(mut survey: VesselSurvey, pos: BlockCoord) -> u32 needs { marrow.WorldRead } {
+    let x: i32 = pos.x & 7i32
+    let z: i32 = pos.z & 7i32
+    let origin: BlockCoord = pos.offset(-x, 0i32, -z)
+    let index: u64 = (z * 8i32 + x).to_u64()
+    if survey.tile_index.lookup(origin) is .Some(t) {
+        return survey.tiles[t.to_u64()].states[index]
+    }
+    let tile: VesselTile = VesselTile { states: [marrow.BLOCK_UNLOADED; 64] }
+    let count: u32 = marrow.WorldRead.get_blocks(pos.dim, origin.x, pos.y, origin.z, 8u32, 1u32, 8u32, mut tile.states)
+    if count != 64u32 { return marrow.BLOCK_UNLOADED }
+    let state: u32 = tile.states[index]
+    let _ = survey.tile_index.insert(origin, survey.tiles.len().to_u32())
+    survey.tiles.push(move tile)
+    state
+}
+
+// A cell enters the queue at most once. A failed trial level is discarded as
+// a whole, including any cells it reached below a ledge or across the rim.
+priv fn probe_face(mut s: VesselSurvey, cat: TcCatalog, pos: BlockCoord, error: u8) -> u8 needs { marrow.WorldRead } {
+    let required = shell_face(s.foundry, error == 1u8)
+    if s.seen.lookup(pos) is .Some(roles) {
+        // A step can be a floor and a wall. Recheck the second face, but
+        // only use frame rules for blocks outside the direct floor and walls.
+        if roles != 0u32 && error != 5u8 && (roles & required) == 0u32 {
+            s.fault = .Some(pos)
+            return error
+        }
+        return 0u8
+    }
+    let state: u32 = survey_state(mut s, pos)
+    if state == marrow.BLOCK_UNLOADED || state == 0u32 { s.seen.insert(pos, 0u32) }
+    if state == marrow.BLOCK_UNLOADED {
+        // Retain the first unreadable face unless a known defect takes precedence.
+        if s.fault.is_none() { s.fault = .Some(pos) }
+        return 0u8
+    }
+    if state == 0u32 {
+        if error == 5u8 { s.fault = .Some(pos); return error }
+        s.lo.x = std.num.min(s.lo.x, pos.x)
+        s.lo.y = std.num.min(s.lo.y, pos.y)
+        s.lo.z = std.num.min(s.lo.z, pos.z)
+        s.hi.x = std.num.max(s.hi.x, pos.x)
+        s.hi.y = std.num.max(s.hi.y, pos.y)
+        s.hi.z = std.num.max(s.hi.z, pos.z)
+        if s.hi.x - s.lo.x >= MAX_MULTIBLOCK_SPAN || s.hi.z - s.lo.z >= MAX_MULTIBLOCK_SPAN
+            || s.hi.y - s.lo.y >= MAX_MULTIBLOCK_HEIGHT {
+            // The first cell outside the size limit need not be the breach.
+            s.fault = .None
+            return 3u8
+        }
+        s.cells.push(pos)
+        return 0u8
+    }
+    let hash: u64 = match s.hashes.lookup(state) {
+        .Some(h) => h,
+        .None => {
+            let h: u64 = state_block_hash(state)
+            let _ = s.hashes.insert(state, h)
+            h
+        },
+    }
+    let roles = shell_roles(cat, hash)
+    if (roles & required) == 0u32 { s.fault = .Some(pos); return error }
+    s.seen.insert(pos, roles)
+    s.shell.push((pos, hash))
+    0u8
+}
+
+priv fn flood_level(mut s: VesselSurvey, cat: TcCatalog, start: u64, ceiling: i32) -> u8 needs { marrow.WorldRead } {
+    let i: u64 = start
+    while i < s.cells.len() {
+        let p: BlockCoord = s.cells[i]
+        let dir: u8 = 0u8
+        while dir < 6u8 {
+            if dir != 1u8 || p.y < ceiling {
+                let err: u8 = probe_face(mut s, cat, p.step(dir), if dir == 0u8 { 1u8 } else { 2u8 })
+                if err != 0u8 { return err }
+            }
+            dir += 1u8
+        }
+        i += 1u64
+    }
+    if s.foundry {
+        // A foundry includes all edge and corner blocks, even below its walls.
+        i = start
+        while i < s.cells.len() {
+            let p: BlockCoord = s.cells[i]
+            let dz: i32 = -1i32
+            while dz <= 1i32 {
+                let dx: i32 = -1i32
+                while dx <= 1i32 {
+                    let err: u8 = probe_face(mut s, cat, p.offset(dx, -1i32, dz), 5u8)
+                    if err != 0u8 { return err }
+                    if dx != 0i32 && dz != 0i32 {
+                        let corner: u8 = probe_face(mut s, cat, p.offset(dx, 0i32, dz), 5u8)
+                        if corner != 0u8 { return corner }
+                    }
+                    dx += 1i32
+                }
+                dz += 1i32
+            }
+            i += 1u64
+        }
+    }
+    if s.fault.is_some() { 6u8 } else { 0u8 }
+}
+
+/// Storage and batch cooking require a roof. Open vessels stop at the first spill.
+/// An unloaded face can never prove containment.
+pub fn survey_vessel(cat: TcCatalog, inside: BlockCoord, kind: NodeKind) -> VesselSurvey needs { marrow.WorldRead } {
+    let s: VesselSurvey = VesselSurvey {
+        tiles: Vec.with_capacity<VesselTile>(8u64), tile_index: Map.new<BlockCoord, u32>(), hashes: Map.new<u32, u64>(),
+        seen: Map.new<BlockCoord, u32>(), cells: Vec.with_capacity<BlockCoord>(32u64), shell: Vec.with_capacity<(BlockCoord, u64)>(48u64),
+        lo: inside, hi: inside, error: 0u8, fault: .None, foundry: kind == .Foundry,
+    }
+    let state: u32 = survey_state(mut s, inside)
+    if state != 0u32 {
+        s.error = if state == marrow.BLOCK_UNLOADED { 6u8 } else { 2u8 }
+        s.fault = .Some(inside)
+        return move s
+    }
+    let _ = s.seen.insert(inside, 0u32)
+    s.cells.push(inside)
+    if kind == .TinkerTank || kind == .Furnace {
+        // Visit all six faces in one bounded fill. A gap cannot truncate the chamber.
+        let error = flood_level(mut s, cat, 0u64, inside.y + MAX_MULTIBLOCK_HEIGHT)
+        s.error = error
+        return move s
+    }
+    let start: u64 = 0u64
+    let ceiling: i32 = inside.y
+    let err: u8 = flood_level(mut s, cat, start, ceiling)
+    if err != 0u8 { s.error = err; return move s }
+    while s.hi.y - s.lo.y + 1i32 < MAX_MULTIBLOCK_HEIGHT {
+        let end: u64 = s.cells.len()
+        let shell_end: u64 = s.shell.len()
+        let lo: BlockCoord = s.lo
+        let hi: BlockCoord = s.hi
+        let i: u64 = start
+        while i < end {
+            let p: BlockCoord = s.cells[i]
+            if p.y == ceiling {
+                let above: BlockCoord = p.step(1u8)
+                let sid: u32 = survey_state(mut s, above)
+                if sid == marrow.BLOCK_UNLOADED { s.fault = .Some(above); s.error = 6u8; return move s }
+                if sid == 0u32 {
+                    let _ = s.seen.insert(above, 0u32)
+                    s.cells.push(above)
+                }
+            }
+            i += 1u64
+        }
+        if end == s.cells.len() { break }
+        start = end
+        ceiling += 1i32
+        s.hi.y = ceiling
+        err = flood_level(mut s, cat, start, ceiling)
+        if err == 6u8 { s.error = err; return move s }
+        if err != 0u8 {
+            s.fault = .None
+            s.lo = lo
+            s.hi = hi
+            s.cells.truncate(end)
+            s.shell.truncate(shell_end)
+            break
+        }
+    }
+    move s
+}

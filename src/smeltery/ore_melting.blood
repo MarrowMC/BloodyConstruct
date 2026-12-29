@@ -1,0 +1,197 @@
+namespace bloodyconstruct
+
+// Dense and sparse prices apply to rock only. Raw chunks, raw blocks,
+// crystals and equipment have one price even when an item has a rate tag.
+@derive(Copy)
+priv struct MeltGroup {
+    form: SolidForm
+    ordinary: MeltingRecipe
+    sparse: Option<MeltingRecipe>
+    dense: Option<MeltingRecipe>
+}
+
+priv fn fixed_melt_group(ordinary: MeltingRecipe) -> MeltGroup {
+    MeltGroup { form: .MeltOnly, ordinary, sparse: .None, dense: .None }
+}
+
+priv fn deposit_recipe(claims: MeltClaims, group: MeltGroup, item: u64) -> Option<MeltingRecipe> {
+    if group.dense.is_some() {
+        let dense = claims.dense.contains(item)
+        if claims.sparse.contains(item) {
+            if dense { return .None }
+            return group.sparse
+        }
+        if dense { return group.dense }
+        if claims.excluded.contains(item) { return .None }
+    }
+    .Some(group.ordinary)
+}
+
+priv fn ore_band(base: MeltingRecipe, fields: Vec<str>, start: u64) -> Option<MeltingRecipe> {
+    let price = base
+    price.amount = parse_i32_or(fields[start], 0i32).to_i64()
+    if price.amount == 0i64 { return .None }
+    price.time = parse_i32_or(fields[start + 1u64], 0i32)
+    price.bp_amount = parse_i32_or(fields[start + 2u64], 0i32).to_i64()
+    .Some(price)
+}
+
+// Older workshop recipes pay one raw unit for the stone and gravel forms.
+// Keep those values together unless a pack opts into the modern rock prices.
+priv fn ore_group(cat: TcCatalog, fields: Vec<str>) -> MeltGroup {
+    let base = melting_profile(cat, fields, 0u64)
+    let group = fixed_melt_group(base)
+    if fields.len() >= 16u64 {
+        group.sparse = ore_band(base, fields, 10u64)
+        group.dense = ore_band(base, fields, 13u64)
+    }
+    if !cat.metallurgy.modern_ore_yields {
+        let tag = fields[0u64]
+        if fields.len() > 16u64 && base.rate == 1u8 {
+            let defaults = fields[16u64].split(",")
+            group.ordinary = cat.find_melting(full_hash(defaults[0u64])) ?? base
+        } else if tag == "forge:raw_materials/aluminum" {
+            group.ordinary = cat.find_melting(tc_hash("aluminum_ore")) ?? base
+        }
+    }
+    group
+}
+
+priv fn default_ore_group(mut cat: TcCatalog, fields: Vec<str>) {
+    if fields.len() <= 16u64 { return }
+    let ids = fields[16u64].split(",")
+    let group = ore_group(cat, fields)
+    for id in ids {
+        let recipe = group.ordinary
+        recipe.item_hash = full_hash(id)
+        publish_melt(mut cat, recipe, id, fields[0u64])
+    }
+}
+
+priv fn load_ore_band(name: str, mut band: Set<u64>) -> Option<str> needs { marrow.Data } {
+    let members = [0u64; 512]
+    for key in melt_tags(name) {
+        let n = match item_tag_override(key, mut members) {
+            .Err(reason) => return .Some(reason.clone()),
+            .Ok(.None) => continue,
+            .Ok(.Some(count)) => count,
+        }
+        for item in members[0u64..n] { let _ = band.insert(item) }
+    }
+    .None
+}
+
+priv fn load_deposit_rates(mut claims: MeltClaims) -> Option<str> needs { marrow.Data } {
+    if load_ore_band("forge:ore_rates/dense", mut claims.dense) is .Some(err) { return .Some(err.clone()) }
+    if load_ore_band("forge:ore_rates/sparse", mut claims.sparse) is .Some(err) { return .Some(err.clone()) }
+    if load_item_set("non_singular_ore_rates", mut claims.excluded) is .Some(err) { return .Some(err.clone()) }
+    .None
+}
+
+priv fn bind_tagged_ores(mut cat: TcCatalog, items: Map<u64, str>, mut claims: MeltClaims) -> Option<str> needs { marrow.Data } {
+    for row in ore_rows(true) {
+        let fields = row.split("|")
+        let group = ore_group(cat, fields)
+        match claim_melt_group(mut claims, items, fields[0u64], group) {
+            .Err(reason) => return .Some(reason.clone()),
+            .Ok(false) => default_ore_group(mut cat, fields),
+            .Ok(true) => {},
+        }
+    }
+    .None
+}
+
+// A selected ore byproduct scales in the same units as the primary metal.
+// Without the required ingot, Bendalloy and Nicrosil have no second product.
+priv fn ore_price(fluid: u64, temp: i32, byproduct: u64, units: i64, factor: f32) -> MeltingRecipe {
+    let amount = units * MB_INGOT
+    MeltingRecipe {
+        item_hash: 0u64, fluid_hash: fluid, amount, temp_c: temp, time: thermal_time(temp, factor),
+        rate: 1u8, wear_unit: 0u8, bp_wear_unit: 0u8, bp_fluid: byproduct,
+        bp_amount: if byproduct == 0u64 { 0i64 } else { amount },
+        bp_rate: if byproduct == 0u64 { 0u8 } else { 1u8 },
+    }
+}
+
+// Raw pieces and blocks have fixed prices. Only the rock group selects
+// sparse and dense rates. Providers supply their actual fluid and heat.
+priv fn claim_deposits(items: Map<u64, str>, mut claims: MeltClaims, name: str, raw: MeltingRecipe,
+    classic: Option<MeltingRecipe>, rock: bool) -> Result<bool, str> needs { marrow.Data } {
+    let loose = fixed_melt_group(classic ?? raw)
+    if claim_melt_group(mut claims, items, "forge:raw_materials/${name}", loose) is .Err(reason) {
+        return .Err(reason.clone())
+    }
+    let block = ore_price(raw.fluid_hash, raw.temp_c, raw.bp_fluid, 9i64, 6.0f32)
+    if claim_melt_group(mut claims, items, "forge:storage_blocks/raw_${name}", fixed_melt_group(block)) is .Err(reason) {
+        return .Err(reason.clone())
+    }
+    if !rock { return .Ok(false) }
+    let group = fixed_melt_group(classic ?? ore_price(raw.fluid_hash, raw.temp_c, raw.bp_fluid, 2i64, 2.5f32))
+    group.sparse = .Some(raw)
+    group.dense = .Some(ore_price(raw.fluid_hash, raw.temp_c, raw.bp_fluid, 6i64, 4.5f32))
+    claim_melt_group(mut claims, items, "forge:ores/${name}", group)
+}
+
+priv fn conditional_ores(mut cat: TcCatalog, items: Map<u64, str>, ingots: Set<u64>, mut claims: MeltClaims)
+    -> Option<str> needs { marrow.Data } {
+    // Primary metal, preferred return, fallback, has rock deposits.
+    for row in [
+        ("tin", "nickel", "copper", true),
+        ("zinc", "tin", "copper", true),
+        ("cadmium", "lead", "copper", true),
+        ("chromium", "aluminum", "iron", true),
+        ("lead", "silver", "gold", true),
+        ("nickel", "platinum", "iron", true),
+        ("silver", "lead", "gold", true),
+        ("tungsten", "platinum", "gold", true),
+        ("uranium", "lead", "copper", true),
+        ("brass", "zinc", "copper", false),
+        ("bendalloy", "cadmium", "", false),
+        ("duralumin", "aluminum", "copper", false),
+        ("electrum", "silver", "gold", false),
+        ("nicrosil", "chromium", "", false),
+        ("pewter", "tin", "iron", false),
+    ] {
+        let name = row.0
+        let primary = tc_hash("molten_${name}")
+        let .Some(fi) = cat.fluid_by_hash.lookup(primary) else { continue }
+        let temp = cat.fluids[fi.to_u64()].temp_k - 300i32
+        if cat.material_index(name) is .Some(mi) {
+            if cat.bindings.disabled.contains(mi) { continue }
+            if cat.bindings.sources.contains("${cat.material_key(mi)}#temperature")
+                && cat.find_mat_melting(mi) is .Some(profile) { temp = profile.temp_c }
+        }
+        let preferred = row.1
+        let fallback = row.2
+        let first = tc_hash("molten_${preferred}")
+        let secondary = if ingots.contains(first) { first }
+            else if name == "pewter" && ingots.contains(tc_hash("molten_lead")) { tc_hash("molten_lead") }
+            else if fallback.is_empty() { 0u64 }
+            else { tc_hash("molten_${fallback}") }
+        let raw = ore_price(primary, temp, secondary, 1i64, 1.5f32)
+        let classic = name == "tin" && !cat.metallurgy.modern_ore_yields
+        let loose: Option<MeltingRecipe> = if classic { cat.find_melting(tc_hash("tin_ore")) } else { .None }
+        let found = match claim_deposits(items, mut claims, name, raw, loose, row.3) {
+            .Err(reason) => return .Some(reason.clone()),
+            .Ok(value) => value,
+        }
+        if !found && name == "tin" && !classic {
+            for path in ["tin_ore", "tin_gravel_ore"] {
+                let recipe = ore_price(primary, temp, secondary, 2i64, 2.5f32)
+                recipe.item_hash = tc_hash(path)
+                publish_melt(mut cat, recipe, "bconstruct:${path}", "forge:ores/tin")
+            }
+        }
+        if name == "zinc" {
+            for crystal in [("small_buds", 1i64, 1.0f32), ("medium_buds", 2i64, 1.5f32),
+                            ("large_buds", 3i64, 2.0f32), ("clusters", 4i64, 2.5f32)] {
+                let form = crystal.0
+                let recipe = ore_price(primary, temp, secondary, crystal.1, crystal.2)
+                if claim_melt_group(mut claims, items, "forge:geore_${form}/zinc", fixed_melt_group(recipe)) is .Err(reason) {
+                    return .Some(reason.clone())
+                }
+            }
+        }
+    }
+    .None
+}

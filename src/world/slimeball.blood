@@ -1,0 +1,155 @@
+namespace bloodyconstruct
+
+// The Melting Pan belongs to the modern staff tag despite its melee base.
+@budget(max_heap_allocs: 0)
+priv fn slime_launcher(tool: ToolSpec) -> bool {
+    (tool.flags & 32u32) != 0u32 || tool.behavior == "melting_pan"
+}
+
+@derive(Copy, Eq)
+priv enum SlimeShot { Earth, Sky, Ichor, Ender, Magma }
+
+priv fn slime_shot(item: u64) -> Option<SlimeShot> needs { marrow.Data } {
+    if item == full_hash("minecraft:slime_ball") { return .Some(.Earth) }
+    if item == tc_hash("sky_slime_ball") { return .Some(.Sky) }
+    if item == tc_hash("ichor_slime_ball") { return .Some(.Ichor) }
+    if item == tc_hash("ender_slime_ball") { return .Some(.Ender) }
+    if item == full_hash("minecraft:magma_cream") { return .Some(.Magma) }
+    let key = resource.key_from_bits(item)
+    if !marrow.Data.tag_has(tc_hash("slimeball_ammo"), key) { return .None }
+    if marrow.Data.tag_has(tc_hash("slimeball/earth"), key) { return .Some(.Earth) }
+    if marrow.Data.tag_has(tc_hash("slimeball/sky"), key) { return .Some(.Sky) }
+    if marrow.Data.tag_has(tc_hash("slimeball/ichor"), key) { return .Some(.Ichor) }
+    if marrow.Data.tag_has(tc_hash("slimeball/ender"), key) { return .Some(.Ender) }
+    .None
+}
+
+// Sliver uses the same ordered priority cells as a Trick Quiver. An
+// unreadable cell must never silently charge a stack in the other hand.
+priv fn staff_ammo(cat: TcCatalog, pid: u32, slot: u16, ti: u16, td: ToolData) -> AmmoChoice needs { marrow.WorldRead, marrow.Data } {
+    if enabled_rank(td, cat.m_sliver) > 0i32 {
+        let rows = [marrow.container_slot_empty(); 25]
+        let layout = gear_storage(cat, ti, td)
+        let .Some(n) = storage_read(td.source_meta, layout, mut rows) else { return .Refuse }
+        let .Some(index) = trick_row(td.source_meta, rows[0u64..n], layout.main) else { return .Refuse }
+        if index < n {
+            let row = rows[index]
+            if row.count > 32u32 || slime_shot(row.item_hash).is_none() { return .Refuse }
+            let stack = TcStack.new(row.item_hash, row.meta_id, cat.max_stack_of(row.item_hash), row.count.to_i32())
+            return .Ready { ammo: RangedAmmo { quiver: true, slot: row.slot, stack, entity: tc_hash("slimeball"),
+                tool: IDX_NONE_U16, supply: .None } }
+        }
+    }
+    first_supply(cat, pid, slot, .Sliver)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn staff_power(family: str) -> f32 {
+    if family == "earth_staff" { 1.0f32 } else if family == "ender_staff" { 3.0f32 } else { 2.0f32 }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn slime_damage_type(kind: SlimeShot) -> u64 {
+    match kind {
+        .Earth => tc_hash("fluid_impact_ranged"),
+        .Sky => tc_hash("fluid_cold_ranged"),
+        .Ichor => tc_hash("fluid_fire_ranged"),
+        .Ender => tc_hash("fluid_magic_ranged"),
+        .Magma => tc_hash("mob_explosion_ranged"),
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn is_fireball(entity: u64) -> bool {
+    entity == tc_hash("slimeball") || entity == tc_hash("fireball")
+}
+
+priv fn fire_breath(mut st: TcLiveState, pid: u32, ti: u16, head: TcStack, mut td: ToolData)
+    needs { marrow.WorldRead, marrow.WorldWrite, marrow.Data } {
+    if st.save_blocked || (st.effect_writes.lookup(pid) is .Some(previous) && previous.fireball)
+        || live_effect_rank(pid, tc_hash("fireball_cooldown"), 1u8) > 0u8 { return }
+    let .Some(v) = sling_ready(pid, head.item_hash) else { return }
+    let .Ready { ammo } = first_supply(st.cat, pid, 39u16, .FireCharge) else { return }
+    if !current_hand(st, pid, ammo.slot, ammo.stack) { return }
+    let stats = draw_stats(st.cat, ti, td, pid)
+    shoot_bow(mut st, pid, 39u16, head, ti, mut td, stats, mut ammo, 1.0f32, v.game_mode == marrow.GAME_MODE_CREATIVE)
+}
+
+priv fn finish_fireball(mut st: TcLiveState, pid: u32, spec: marrow.ProjectileSpawnSpec, stats: ToolStats)
+    needs { marrow.WorldWrite } {
+    let ticks = sling_duration(stats, true).to_i32()
+    let breath = spec.entity_type_hash == tc_hash("fireball")
+    if breath {
+        let _ = marrow.WorldWrite.player_effect(pid.to_u64(), tc_hash("fireball_cooldown"), ticks, 0u8, false, true)
+        let writes = accepted_effects(st, pid)
+        writes.fireball = true
+        st.effect_writes.insert(pid, writes)
+    } else {
+        let _ = marrow.WorldWrite.player_set_item_cooldown(pid, spec.weapon_hash, ticks)
+    }
+    let pitch = 1.0f32 + 0.2f32 * (rng_fraction(mut st.world.rng) - rng_fraction(mut st.world.rng))
+    let sound = if breath { full_hash("minecraft:entity.blaze.shoot") } else { tc_hash("slimy_bounce") }
+    marrow.WorldWrite.play_sound(sound, 0u64, spec.dim, spec.pos, 2.0f32, pitch, 0u16)
+}
+
+priv fn fireball_spec(pid: u32, family: str, held: TcStack, ammo: RangedAmmo, stats: ToolStats, mut rng: u64)
+    -> Option<(marrow.ProjectileSpawnSpec, LaunchEffects)> needs { marrow.WorldRead, marrow.Data } {
+    let breath = ammo.entity == tc_hash("fireball")
+    let damage_type = if breath { tc_hash("fluid_fire_ranged") } else { slime_damage_type(slime_shot(ammo.stack.item_hash)?) }
+    let (pos, yaw, pitch) = marrow.WorldRead.player_pose(pid)?
+    if !marrow.entity_nav_pos_valid(pos) || !std.f32.is_finite(yaw) || !std.f32.is_finite(pitch) { return .None }
+    let aim = sling_aim(yaw, pitch)
+    let spread = 3.0f64 * (100.0f64 / std.num.clamp(stats.acc_x100, 10i32, 100i32).to_f64() - 1.0f64) / 16.0f64
+    let x = 2.0f64 * aim.x + sling_scatter(mut rng, spread)
+    let y = 2.0f64 * aim.y
+    let z = 2.0f64 * aim.z + sling_scatter(mut rng, spread)
+    let length = std.f64.sqrt(x * x + y * y + z * z)
+    if length <= 0.000001f64 { return .None }
+    let speed = 0.095f64 * stats.vel_x100.to_f64() / (100.0f64 * length)
+    let spec = marrow.projectile_spawn_spec_default()
+    spec.dim = marrow.WorldRead.player_dim(pid)
+    spec.entity_type_hash = ammo.entity
+    spec.owner_eid = marrow.player_entity(pid).bits
+    spec.pos = marrow.Vec3d { x: pos.x, y: pos.y + 1.4f64, z: pos.z }
+    spec.vel = marrow.Vec3d { x: x * speed, y: y * speed, z: z * speed }
+    spec.item_hash = ammo.stack.item_hash
+    spec.meta_id = ammo.stack.meta_id
+    spec.weapon_hash = held.item_hash
+    spec.weapon_meta_id = held.meta_id
+    spec.damage_type_hash = damage_type
+    spec.base_damage = std.num.max(0.0f32, staff_power(family) + stats.shooter.released.to_f32() * 0.01f32)
+    spec.pickup_mode = marrow.PROJ_PICKUP_DISALLOWED
+    spec.flags = marrow.PROJ_SPAWN_NO_GRAVITY | marrow.PROJ_SPAWN_TICK_HOOK
+    .Some((spec, plain_launch()))
+}
+
+// A fireball accelerates toward 1.9 times the staff velocity. From its
+// current speed and age we can derive the next step without retaining
+// launcher handles or a server table of projectiles between callbacks.
+priv fn fireball_tick(ev: marrow.ProjectileEvent) needs { marrow.WorldRead, marrow.WorldWrite } {
+    if ev.age_ticks > 2400u32 || (ev.flags & marrow.PROJ_EV_FLAG_IN_GROUND) != 0u32 {
+        let _ = discard_projectile(ev)
+        return
+    }
+    if ev.age_ticks == 0u32 { return }
+    let .Some(ball) = marrow.WorldRead.entity_get(ev.projectile) else { return }
+    let v = ball.vel
+    let speed = std.f64.sqrt(v.x * v.x + v.y * v.y + v.z * v.z)
+    if !std.f64.is_finite(speed) || speed < 0.00001f64 { let _ = discard_projectile(ev); return }
+    let drag = if (ev.flags & marrow.PROJ_EV_FLAG_IN_WATER) != 0u32 { 0.8f64 } else { 0.99f64 }
+    let progress = if ev.age_ticks > 300u32 { 1.0f64 } else { 1.0f64 - std.f64.pow(0.95f64, ev.age_ticks.to_f64()) }
+    let factor = std.num.min(16.0f64 / speed, (0.95f64 + 0.05f64 / progress) / drag)
+    let next = marrow.Vec3d { x: v.x * factor, y: v.y * factor, z: v.z * factor }
+    let _ = marrow.WorldWrite.projectile_set_state(ev.projectile.bits, marrow.PROJ_STATE_VELOCITY, 0u32, next, 0u64)
+}
+
+// Marrow forwards custom damage types without the vanilla arrow's speed
+// multiplication. Apply the source multiplier and round once at contact.
+priv fn fireball_damage(ev: marrow.ProjectileEvent, power: f32) -> f32 needs { marrow.WorldRead, marrow.Data } {
+    let .Some(ball) = marrow.WorldRead.entity_get(ev.projectile) else { return 0.0f32 }
+    let v = ball.vel
+    let speed = std.f64.sqrt(v.x * v.x + v.y * v.y + v.z * v.z).to_f32()
+    let scale = if ev.entity_type_hash == tc_hash("fireball") { 2.5f32 }
+        else if slime_shot(ev.item_hash) == .Some(.Earth) { 1.5f32 * 0.67f32 } else { 1.5f32 }
+    std.f32.ceil(std.num.max(0.0f32, speed * power * scale))
+}

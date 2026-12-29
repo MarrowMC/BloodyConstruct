@@ -1,0 +1,153 @@
+namespace bloodyconstruct
+
+priv const MAX_REPAIRS: u16 = 999u16
+
+@derive(Copy, Eq)
+pub enum RepairCurve {
+    Standard
+    GTNH
+    Armory
+}
+
+@derive(Copy, Eq)
+pub struct RepairPolicy {
+    pub curve: RepairCurve
+    pub grid: bool
+    pub mending: bool
+    pub limit: i16
+    pub travel_item: u64
+}
+
+@budget(max_heap_allocs: 0)
+priv fn default_repairs(family: str) -> RepairPolicy {
+    let travel_item = match family {
+        "travelers_helmet" | "travelers_chestplate" | "travelers_boots" => full_hash("minecraft:leather"),
+        "travelers_leggings" => tc_hash("amethyst_bronze_ingot"),
+        _ => 0u64,
+    }
+    RepairPolicy { curve: .Standard, grid: false, mending: false, limit: -1i16, travel_item }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn repairs_available(policy: RepairPolicy, prior: u16, count: i32) -> i32 {
+    if policy.limit < 0i16 { return count }
+    std.num.clamp(policy.limit.to_i32() - prior.to_i32(), 0i32, count)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn record_repairs(policy: RepairPolicy, mut td: ToolData, used: i32) {
+    if policy.curve != .Standard || policy.limit >= 0i16 {
+        td.repairs = std.num.min(MAX_REPAIRS.to_i32(), td.repairs.to_i32() + used).to_u16()
+    }
+}
+
+// Both GTNH restocking and repairs use this penalty. Ordinary equipment
+// truncates after each multiplier. Ammunition keeps the fractional result.
+@budget(max_heap_allocs: 0)
+priv fn classic_penalties(free: i16, prior: u16) -> (f32, f32) {
+    let slots = (70i32 + 10i32 * std.num.clamp(free.to_i32(), 0i32, 3i32)).to_f32() / 100.0f32
+    let history = std.num.max(0.5f32, (100.0f32 - prior.to_f32()) / 100.0f32)
+    (slots, history)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn classic_repair(family: str, durability: i32, free: i16, prior: u16, count: i32, value: f32) -> i32 {
+    let cost = match family {
+        "battleaxe" | "excavator" | "cleaver" | "broad_axe" | "scythe" => 4.0f32,
+        "sledge_hammer" | "vein_hammer" => 4.5f32,
+        "sword" => 1.2f32,
+        "rapier" => 0.7f32,
+        _ => 1.0f32,
+    }
+    let (slots, history) = classic_penalties(free, prior)
+    let base = std.f32.floor(50.0f32 * count.to_f32() + durability.to_f32() * 0.4f32 * value)
+    let paid = std.f32.floor(std.f32.floor(base * slots) * history)
+    std.num.min(paid / cost, 2_000_000_000.0f32).to_i32()
+}
+
+// The paid input count is independent of passive repairs and part fitting.
+// A kit has one identity regardless of how many material units it contains.
+priv fn pay_kits(cat: TcCatalog, ti: u16, mut td: ToolData, limit: i32, amount: i32, count: i32, bonus: u8) -> i32 {
+    let policy = cat.tools[ti.to_u64()].repairs
+    let available = repairs_available(policy, td.repairs, count)
+    let used = repair_stack(cat, ti, mut td, limit, practice_repair(amount, bonus), available).0
+    record_repairs(policy, mut td, used)
+    used
+}
+
+// Both callers supply a disposable preview and one debit per input cell.
+// A zero result leaves the station free to try another recipe. A policy
+// refusal is final. Never publish a preview without a positive payment.
+priv fn pay_materials(cat: TcCatalog, ti: u16, mut td: ToolData, stats: ToolStats,
+    slots: [TcStack], mut consume: [i32], bonus: u8) -> Result<i32, str> {
+    if td.damage <= 0i32 || slots.len() != consume.len() { return .Ok(0i32) }
+    let tool = cat.tools[ti.to_u64()]
+    let primary = tool.primary_part.to_u64()
+    if primary >= td.mat_count.to_u64() || td.mats[primary] == IDX_NONE_U16 { return .Ok(0i32) }
+    let policy = tool.repairs
+    let travel = policy.curve == .GTNH && policy.travel_item != 0u64
+    let material = IDX_NONE_U16
+    let used = 0i32
+    let value = 0.0f32
+    let pos = 0u64
+    while pos < slots.len() {
+        let i = pos
+        pos += 1u64
+        let slot = slots[i]
+        if slot.is_empty() { continue }
+        if slot.count > slot.max_stack.to_i32() { return .Ok(0i32) }
+        if travel {
+            if slot.item_hash != policy.travel_item { return .Ok(0i32) }
+            value += 2.0f32
+            consume[i] = 1i32
+        } else {
+            let .Some(row) = cat.mat_item_by_hash.lookup(slot.item_hash) else { return .Ok(0i32) }
+            let input = cat.mat_items[row.to_u64()]
+            if input.value <= 0i32 || input.needed <= 0i32 || (material != IDX_NONE_U16 && input.mat_idx != material) { return .Ok(0i32) }
+            material = input.mat_idx
+            if policy.curve != .Standard && material != td.mats[primary] { return .Ok(0i32) }
+            if policy.curve == .GTNH {
+                value += 2.0f32 * input.value.to_f32() / input.needed.to_f32()
+                consume[i] = 1i32
+            } else {
+                let available = repairs_available(policy, td.repairs, used + slot.count) - used
+                if policy.curve == .Armory {
+                    consume[i] = repair_core(cat, ti, mut td, stats, input, used, available, bonus)
+                } else {
+                    let rate = repair_rate(cat, ti.to_u64(), td, stats.max_dur, material, input.value, input.needed)
+                    if rate.points <= 0i64 { return .Ok(0i32) }
+                    consume[i] = apply_repairs(cat, ti, mut td, stats.max_dur, rate, available, bonus, .MaterialStack).0
+                }
+            }
+        }
+        used += consume[i]
+    }
+    if policy.curve == .GTNH && used > 0i32 {
+        let points = classic_repair(tool.behavior, stats.assembly_dur, stats.free_upg, td.repairs, used, value)
+        if !travel && used > 1i32 && points - td.damage > points / used {
+            return .Err("Use fewer repair inputs")
+        }
+        if repairs_available(policy, td.repairs, used) < used { return .Err("Repair limit exceeded") }
+        if repair_stack(cat, ti, mut td, stats.max_dur, points, 1i32).0 == 0i32 { return .Ok(0i32) }
+    }
+    record_repairs(policy, mut td, used)
+    .Ok(used)
+}
+
+priv fn quote_material_repair(cat: TcCatalog, ti: u16, td: ToolData, stats: ToolStats,
+    slots: [TcStack; 6], limit: u64, bonus: u8, name: str) -> Option<StationEval> {
+    if td.damage <= 0i32 { return .None }
+    let next = ToolData.clone_of(td)
+    let consume = [1i32, 0i32, 0i32, 0i32, 0i32, 0i32]
+    let end = limit + 1u64
+    match pay_materials(cat, ti, mut next, stats, slots[1u64..end], mut consume[1u64..end], bonus) {
+        .Err(message) => return .Some(se_fail(message)),
+        .Ok(used) => { if used == 0i32 { return .None } },
+    }
+    if !name.is_empty() { next.custom_name = name.clone() }
+    .Some(StationEval {
+        ok: true, tool_idx: ti, tool_data: next, out_count: 1i32, output: .Tool, consume,
+        swap_return_part: IDX_NONE_U16, swap_return_mat: IDX_NONE_U16, swap_return_quality: 0u8,
+        message: "Repair tool",
+    })
+}

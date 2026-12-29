@@ -1,0 +1,115 @@
+namespace bloodyconstruct
+
+// The gauge is an attachment. The adjacent machine owns the only tank.
+// Keep this index out of the save and out of projected workshop worlds.
+pub struct MountedGauges {
+    states: [u32; 6]
+    pending: Set<BlockCoord>
+    active: Map<BlockCoord, u8>
+}
+
+priv fn empty_gauges() -> MountedGauges {
+    MountedGauges { states: [0u32; 6],
+        pending: Set.new<BlockCoord>(), active: Map.new<BlockCoord, u8>() }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn gauge_source(kind: NodeKind) -> bool {
+    if vessel_controller(kind) { return kind != .Furnace }
+    visible_machine(kind) && kind != .Faucet
+}
+
+priv fn bind_gauge_states(mut g: MountedGauges) needs { marrow.WorldRead } {
+    for face in [0u8, 1u8, 2u8, 3u8, 4u8, 5u8] {
+        let name = "bconstruct:obsidian_gauge[facing=${dir_name(face)}]"
+        g.states[face.to_u64()] = marrow.WorldRead.block_state_id(name) ?? 0u32
+    }
+}
+
+priv fn clear_gauge_source(mut active: Map<BlockCoord, u8>, pos: BlockCoord) -> bool {
+    if active.is_empty() { return false }
+    let cleared = false
+    for face in [0u8, 1u8, 2u8, 3u8, 4u8, 5u8] {
+        let at = pos.step(face)
+        if active.lookup(at) == .Some(face) {
+            let _ = active.remove(at)
+            cleared = true
+        }
+    }
+    cleared
+}
+
+priv fn gauge_block_changed(mut w: TcWorld, at: BlockCoord, state: u32) {
+    if w.columns.members.is_empty() { return }
+    if w.gauges.active.lookup(at) is .Some(old) {
+        if w.gauges.states[old.to_u64()] == state { return }
+        let _ = w.gauges.active.remove(at)
+        w.layout_revision += 1u64
+    }
+    if state == 0u32 && w.find(at).is_some() && clear_gauge_source(mut w.gauges.active, at) { w.layout_revision += 1u64 }
+    if state == 0u32 || state == marrow.BLOCK_UNLOADED { return }
+    for face in [0u8, 1u8, 2u8, 3u8, 4u8, 5u8] {
+        if w.gauges.states[face.to_u64()] != state { continue }
+        let p = at.step(dir_opposite(face))
+        if w.find(p) is .Some(i) && gauge_source(w.nodes[i].kind) { let _ = w.gauges.pending.insert(p) }
+        return
+    }
+}
+
+// A gauge can be one column away from its owner. Only the edge shared
+// with a loading column needs attention in the neighboring columns.
+priv fn gauge_chunk_changed(mut w: TcWorld, ev: marrow.ChunkEvent) {
+    if w.columns.members.is_empty() { return }
+    let col = display_column(ev.dim, ev.cx, ev.cz)
+    let unload = (ev.kind_mask & marrow.CHUNK_EVENT_UNLOAD) != 0u16
+    for side in [2u8, 3u8, 4u8, 5u8] {
+        let lookup = col.step(dir_opposite(side))
+        let .Some(sources) = w.columns.members.get_view(lookup) else { continue }
+        for pos in sources.view_of() {
+            if machine_column(pos.step(side)) != col { continue }
+            if unload && w.gauges.active.lookup(pos.step(side)) == .Some(side) {
+                let _ = w.gauges.active.remove(pos.step(side))
+                w.layout_revision += 1u64
+            }
+            if (ev.kind_mask & marrow.CHUNK_EVENT_LOAD) != 0u16 && w.find(pos) is .Some(i)
+                && gauge_source(w.nodes[i].kind) {
+                let _ = w.gauges.pending.insert(pos)
+            }
+        }
+    }
+}
+
+// Called once per server tick. A bulk load never issues more than 64
+// source probes per tick. The steady state does no attachment reads.
+priv fn bind_gauges(mut w: TcWorld) needs { marrow.WorldRead } {
+    let count = 0u64
+    while count < 64u64 && !w.gauges.pending.is_empty() {
+        count += 1u64
+        let pos = w.gauges.pending.items_view()[w.gauges.pending.len() - 1u64]
+        let _ = w.gauges.pending.remove(pos)
+        let .Some(i) = w.find(pos) else { continue }
+        if w.nodes[i].unloaded || !live_workshop_block(w.nodes[i]) { continue }
+        let col = machine_column(pos)
+        for face in [0u8, 1u8, 2u8, 3u8, 4u8, 5u8] {
+            let state = w.gauges.states[face.to_u64()]
+            if state == 0u32 { continue }
+            let at = pos.step(face)
+            if machine_column(at) != col && !mining_loaded(at) { continue }
+            if marrow.WorldRead.get_block(at.dim, at.x, at.y, at.z) == state && w.gauges.active.lookup(at) != .Some(face) {
+                w.gauges.active.insert(at, face)
+                w.layout_revision += 1u64
+            }
+        }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn gauge_fluid(w: TcWorld, p: BlockCoord) -> Option<VisibleFluid> {
+    let facing = w.gauges.active.lookup(p)?
+    let i = w.find(p.step(dir_opposite(facing)))?
+    let owner = tank_owner(w, i)?
+    if vessel_controller(w.nodes[owner].kind) && w.nodes[owner].shape.dirty { return .None }
+    let sample = first_gauge_layer(w, i, owner, facing)?
+    if sample.is_empty() { return .None }
+    .Some(VisibleFluid { fluid: sample.fluid_hash, facing, level: 0u16, detail: 0u8 })
+}

@@ -1,0 +1,206 @@
+namespace bloodyconstruct
+
+// Lists and input rows use the same keys. A smaller live inventory can
+// invalidate the previous offset, even with no input this frame.
+priv fn tank_navigation(current: u64, last: u64, page: u64, wheel: f32) -> u64 needs { marrow.Input } {
+    let selected = std.num.min(current, last)
+    if marrow.Input.key_just_pressed(marrow.KEY_HOME) { return 0u64 }
+    if marrow.Input.key_just_pressed(marrow.KEY_END) { return last }
+    if marrow.Input.key_just_pressed(marrow.KEY_PAGE_UP) { return selected - std.num.min(selected, page) }
+    if marrow.Input.key_just_pressed(marrow.KEY_PAGE_DOWN) { return std.num.min(last, selected + page) }
+    if wheel > 0.0f32 || marrow.Input.key_just_pressed(marrow.KEY_UP) { return selected - std.num.min(selected, 1u64) }
+    if wheel < 0.0f32 || marrow.Input.key_just_pressed(marrow.KEY_DOWN) { return std.num.min(last, selected + 1u64) }
+    selected
+}
+
+priv fn heating_rows(current: u32, slots: u64, x: f32, y: f32, mut tip: Vec<(str, u32)>) -> u32
+    needs { marrow.Ui, marrow.Input } {
+    if slots <= 9u64 { return 0u32 }
+    let last = (slots + 2u64) / 3u64 - 3u64
+    let wheel = if marrow.Ui.hit_test(marrow.rect(x + 5.0f32, y + 18.0f32, 82.0f32, 62.0f32)) {
+        marrow.Input.scroll_delta()
+    } else { 0.0f32 }
+    let row = tank_navigation(current.to_u64(), last, 3u64, wheel)
+    if g_scroll_chevron("tc.sm.up", true, marrow.rect(x + 76.0f32, y + 20.0f32, 9.0f32, 9.0f32), row > 0u64) { row -= 1u64 }
+    if g_scroll_chevron("tc.sm.dn", false, marrow.rect(x + 76.0f32, y + 69.0f32, 9.0f32, 9.0f32), row < last) { row += 1u64 }
+    let rail = marrow.rect(x + 76.0f32, y + 30.0f32, 9.0f32, 38.0f32)
+    let (next_row, it) = g_draw_scroll_rail("tc.sm.scroll", rail, row, last)
+    row = next_row
+    let first = row * 3u64 + 1u64
+    let end = std.num.min(first + 8u64, slots)
+    let rng_lbl = "${first}-${end}/${slots}"
+    let rw = marrow.Ui.measure_text(rng_lbl, 0u8, 1.0f32, 0u8)
+    g_text("tc.sm.range", rng_lbl, std.num.max(x + 86.0f32, x + 168.0f32 - rw), y + 83.0f32, 0x6264_68FFu32, false)
+    if it.hovered {
+        tip.push(("Input slots ${first} to ${end} of ${slots}", 0xFFFF_FFFFu32))
+        tip.push(("Scroll or use Page Up, Page Down, Home, End", 0xD8D8_D8FFu32))
+    }
+    row.to_u32()
+}
+
+// Use the server's decision. In particular a Foundry may be waiting for
+// a second output layer even when the primary product would fit.
+priv fn draw_heat_meter(n: TcNode, slot: u64, x: f32, y: f32, mut tip: Vec<(str, u32)>) needs { marrow.Ui } {
+    // Clean, slender 2px Tinkers' heat track (subtle when idle, clear orange/green/red when active)
+    let track = marrow.rect(x, y + 1.0f32, 2.0f32, 16.0f32)
+    g_fill(track, 0x9C9C_9EFFu32)
+    if slot >= n.melt_need.len() || slot >= n.melt_prog.len() || slot >= n.items.len() || n.items[slot].is_empty() { return }
+    let need = n.melt_need[slot]
+    let done = n.melt_prog[slot]
+    let ready = done == COOKED
+    let blocked = !ready && need > 0i32 && done >= need
+    if ready { g_fill(track, 0x56E2_68FFu32) }
+    else if blocked { g_fill(track, 0xF2C4_44FFu32) }
+    else if need < 0i32 { g_fill(track, 0xE83E_3EFFu32) }
+    else if need > 0i32 && done > 0i32 {
+        let height = std.num.clamp(kit_vanilla.snap_px(done.to_f32() / need.to_f32() * 16.0f32), 1.0f32, 16.0f32)
+        g_grad_v(marrow.rect(x, y + 17.0f32 - height, 2.0f32, height), 0xFFE6_60FFu32, 0xEA56_18FFu32)
+    }
+    if !marrow.Ui.hit_test(marrow.rect(x - 1.0f32, y, 4.0f32, 18.0f32)) { return }
+    let hint = if ready { "Ready to collect" }
+        else if need == NO_MELT { "Cannot melt this item" }
+        else if need < 0i32 && n.kind == .Furnace { "No cooking recipe" }
+        else if need < 0i32 { "Needs hotter fuel" }
+        else if blocked { "Make room for the output" }
+        else if need == 0i32 { "Checking recipe" }
+        else {
+            let percent = done.to_i64() * 100i64 / need.to_i64()
+            if n.fuel_ticks <= 0i32 { "${percent}% complete (needs fuel)" } else { "${percent}% complete" }
+        }
+    tip.push((hint, 0xFFFF_FFFFu32))
+}
+
+@derive(Copy, Eq)
+priv enum LayerControl {
+    ReadOnly
+    Reorder { session_id: u32 }
+    Exchange { session_id: u32, quote: u16, shift: bool }
+}
+
+priv fn layer_control(sc: TcScreen, cat: TcCatalog) -> LayerControl needs { marrow.Input } {
+    if sc.carried.is_empty() { return .Reorder { session_id: sc.session_id } }
+    if sc.quote.id == 0u16 || !measured_item(cat, sc.carried.item_hash) { return .ReadOnly }
+    .Exchange { session_id: sc.session_id, quote: sc.quote.id, shift: (marrow.Input.mods_mask() & marrow.MOD_SHIFT) != 0u8 }
+}
+
+priv fn layer_action(control: LayerControl, tank: MultiTank, layer: u8) -> Option<TcC2s> {
+    if layer >= tank.count && layer != POUR_CONTAINER { return .None }
+    if control is .Exchange { session_id, quote, shift } {
+        let fluid = if layer == POUR_CONTAINER { tank.bottom().fluid_hash } else { tank.layers[layer.to_u64()].fluid_hash }
+        return .Some(.ExchangeLayer { session_id, quote, layer, fluid, shift })
+    }
+    if control is .Reorder { session_id } {
+        if layer != 0u8 && layer < tank.count {
+            return .Some(.ReorderFluid { session_id, layer, fluid: tank.layers[layer.to_u64()].fluid_hash })
+        }
+    }
+    .None
+}
+
+// Keep keyboard focus on a liquid across live tank updates. A removed
+// selection must never turn an Enter press into a different fluid choice.
+priv fn draw_tank_layers(mut sc: TcScreen, tank: MultiTank, cat: TcCatalog, vw: f32, vh: f32)
+    -> Option<TcC2s> needs { marrow.Ui, marrow.Input } {
+    let .Some(current) = fluid_layer(tank, sc.layer_focus) else {
+        sc.layer_focus = 0u64
+        return .None
+    }
+    let count = tank.count.to_u64()
+    let rows = std.num.min(count, std.num.clamp(((vh - 44.0f32) / 18.0f32).to_u64(), 1u64, 8u64))
+    let width = std.num.min(vw - 4.0f32, 232.0f32)
+    let height = 40.0f32 + rows.to_f32() * 18.0f32
+    let x = kit_vanilla.snap_px((vw - width) * 0.5f32)
+    let y = kit_vanilla.snap_px((vh - height) * 0.5f32)
+    g_panel(marrow.rect(x, y, width, height), "tc.layers")
+    let control = layer_control(sc, cat)
+    let title = if control is .Exchange { .. } { "Fill from" } else if control == .ReadOnly { "Fluids" } else { "Drain first" }
+    guide_label("tc.layers.title", title, x + 7.0f32, y + 7.0f32, width - 45.0f32, 0x4040_40FFu32)
+    if g_stone_btn("tc.layers.back", "Back", marrow.rect(x + width - 43.0f32, y + 4.0f32, 38.0f32, 13.0f32), true)
+        || marrow.Input.key_just_pressed(marrow.KEY_L) {
+        sc.layer_focus = 0u64
+        return .None
+    }
+    let selected = tank_navigation(current, count - 1u64, rows, marrow.Input.scroll_delta())
+    let page = (selected / rows).to_u32()
+    let footer = y + height - 18.0f32
+    let start = workshop_page(mut page, count, rows, "tc.layers.page", x + 4.0f32, footer, width - 8.0f32)
+    if selected < start || selected >= start + rows { selected = start }
+    sc.layer_focus = tank.layers[selected].fluid_hash
+    if count <= rows {
+        guide_label("tc.layers.hint", "Arrows to browse, Enter to select", x + 6.0f32, footer + 3.0f32, width - 12.0f32, 0x5254_58FFu32)
+    }
+    g_tinker_info_well(marrow.rect(x + 4.0f32, y + 19.0f32, width - 8.0f32, rows.to_f32() * 18.0f32 + 2.0f32))
+    let pick = if marrow.Input.key_just_pressed(marrow.KEY_ENTER) { selected } else { count }
+    let i = start
+    while i < count && i < start + rows {
+        let fluid = tank.layers[i]
+        let name = cat.fluid_name(fluid.fluid_hash)
+        let amount = "${fluid.amount} mB"
+        let row = marrow.rect(x + 6.0f32, y + 21.0f32 + (i - start).to_f32() * 18.0f32, width - 12.0f32, 16.0f32)
+        let title = if i == 0u64 { "Draining ${name}, ${amount}" } else { "${name}, ${amount}" }
+        let it = marrow.Ui.sense_ex("tc.layers.row.${i}", marrow.UiRole.Button, title, 0.0f32, i == selected, true, row)
+        if it.hovered {
+            g_fill(row, 0x5256_60FFu32)
+        } else if selected == i {
+            g_fill(row, 0x4A4E_58FFu32)
+            g_frame(row, 0xC8CC_D8FFu32)
+        }
+        let color = rgb_to_rgba(cat.fluid_rgb(fluid.fluid_hash))
+        g_fill(marrow.rect(row.x + 3.0f32, row.y + 3.0f32, 5.0f32, 10.0f32), color)
+        let label = if i == 0u64 { "> ${name}" } else { name.clone() }
+        let digits = marrow.Ui.measure_text(amount, 0u8, 1.0f32, 0u8)
+        let space = if row.w > digits + 58.0f32 { digits + 4.0f32 } else { 0.0f32 }
+        guide_label("tc.layers.name.${i}", label, row.x + 11.0f32, row.y + 4.0f32, row.w - 14.0f32 - space, 0xFFFF_FFFFu32)
+        if space > 0.0f32 {
+            g_text("tc.layers.amount.${i}", amount, row.x + row.w - space, row.y + 4.0f32, 0xD6DC_E6FFu32, false)
+        }
+        if it.clicked { pick = i }
+        if it.hovered {
+            let tip = Vec.new<(str, u32)>()
+            tip.push((name, 0xFFFF_FFFFu32))
+            tip.push((amount, 0xD6DC_E6FFu32))
+            g_draw_tooltip_box(tip, vw, vh)
+        }
+        i += 1u64
+    }
+    if pick == count { return .None }
+    sc.layer_focus = 0u64
+    layer_action(control, tank, pick.to_u8())
+}
+
+priv fn draw_heating_grid(mut sc: TcScreen, n: TcNode, cat: TcCatalog, x: f32, y: f32,
+    mut out_pkt: Option<TcC2s>, mut hover: TcStack, mut tip: Vec<(str, u32)>) needs { marrow.Ui, marrow.Input } {
+    let remote = sc.heating.total != 0u16 && sc.offered.is_empty()
+    let slots = if remote { sc.heating.total.to_u64() } else { n.items.len() }
+    let row = heating_rows(sc.scroll, slots, x, y, mut tip)
+    sc.scroll = row
+    if remote {
+        if heating_page(slots, row) != sc.heating {
+            g_text("tc.sm.wait", "Loading...", x + 11.0f32, y + 45.0f32, 0x4040_40FFu32, false)
+            return
+        }
+    } else {
+        offer_heating_page(mut sc, n, row)
+    }
+    let offset = if remote { sc.heating.first.to_u64() } else { 0u64 }
+    let i = 0u64
+    while i < 9u64 {
+        let slot = row.to_u64() * 3u64 + i
+        if slot >= slots || slot < offset || slot - offset >= n.items.len() { break }
+        let index = slot - offset
+        let sx = x + 8.0f32 + (i % 3u64).to_f32() * 22.0f32
+        let sy = y + 20.0f32 + (i / 3u64).to_f32() * 20.0f32
+        let r = marrow.rect(sx + 3.0f32, sy, 18.0f32, 18.0f32)
+        let press = draw_workshop_slot("tc.sm.s.${slot}", r, n.items[index], cat, mut hover)
+        if out_pkt.is_none() && press is .Some((action, arg)) {
+            if sc.heating.total > 0u16 {
+                out_pkt = .Some(.HeatingClick { session_id: sc.session_id, quote: sc.quote.id, first: sc.heating.first,
+                    total: sc.heating.total, slot: slot.to_u16(), action, arg })
+            } else {
+                out_pkt = .Some(.Click { session_id: sc.session_id, zone: ZONE_NODE, slot: slot.to_u16(), action, arg })
+            }
+        }
+        draw_heat_meter(n, index, sx, sy, mut tip)
+        i += 1u64
+    }
+}

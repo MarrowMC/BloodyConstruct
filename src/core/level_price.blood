@@ -1,0 +1,124 @@
+namespace bloodyconstruct
+
+@derive(Copy, Eq)
+pub enum LevelStat {
+    Mining
+    Damage
+    Velocity
+}
+
+/// Integer equipment overrides and material prices are mutually exclusive.
+@derive(Copy, Eq)
+pub enum LevelPrice {
+    World
+    Fixed { xp: u32 }
+    Scaled { stat: LevelStat, percent: u16, heads_only: bool }
+}
+
+priv fn parse_level_price(value: std.json.DocNode) -> Option<LevelPrice> {
+    if value.as_u64() is .Some(n) {
+        if n > 1_000_000u64 { return .None }
+        return .Some(.Fixed { xp: n.to_u32() })
+    }
+    if !value.is_object() || value.len() != 3u64 { return .None }
+    let basis = value.get("stat")?
+    let scale = value.get("percent")?
+    let source = value.get("heads_only")?
+    let percent = scale.as_u64()?
+    if percent == 0u64 || percent > 999u64 { return .None }
+    let heads_only = source.as_bool()?
+    let name = basis.as_str()?
+    let stat = match name {
+        "mining" => LevelStat.Mining, "damage" => LevelStat.Damage, "velocity" => LevelStat.Velocity,
+        _ => return .None,
+    }
+    .Some(.Scaled { stat, percent: percent.to_u16(), heads_only })
+}
+
+@budget(max_heap_allocs: 0)
+priv fn head_price(family: str, tier: u8, heads: i64, speed: f64) -> f64 {
+    let base = if tier == 0u8 { 65.0 } else if tier == 1u8 { 85.0 } else { 100.0 }
+    base += speed / (1.4 + heads.to_f64())
+    match family {
+        "sledge_hammer" | "vein_hammer" => base * 5.1,
+        "excavator" => base * 6.2,
+        "broad_axe" => base * 1.38,
+        "shovel" => base * 1.2,
+        "hand_axe" => base * 0.66,
+        _ => base,
+    }
+}
+
+// Fold the part weights into the existing stat pass. Using a geometric
+// mean keeps an extra head from multiplying the price by its whole weight.
+@derive(Copy)
+priv struct LevelWeights {
+    product: f64
+    count: u8
+}
+
+@budget(max_heap_allocs: 0)
+priv fn weigh_level_part(mut weights: LevelWeights, price: LevelPrice, role: u32, percent: u16) {
+    let .Scaled { heads_only, .. } = price else { return }
+    if heads_only && role != 1u32 && role != 512u32 && role != 8u32 { return }
+    weights.count += 1u8
+    if percent != 100u16 { weights.product *= percent.to_f64() / 100.0 }
+}
+
+// Evaluate before wear, overslime and other changing conditions can
+// alter the price. Keep the unrounded result until quoting one level.
+@budget(max_heap_allocs: 0)
+priv fn scaled_level_price(tool: ToolSpec, weights: LevelWeights, tier: u8, heads: i64, speed: i64, stats: [i64; 12]) -> f64 {
+    let .Scaled { stat, percent, .. } = tool.level_base_xp else { return 0.0 }
+    let base = match stat {
+        .Velocity => 1.4 * std.num.clamp(stats[8u64], 10i64, 1_000i64).to_f64(),
+        .Damage => {
+            let damage = std.num.clamp(stats[1u64], 0i64, 100_000i64) + 100i64
+            damage.to_f64() * 1.68 * (if tool.behavior == "scythe" { 1.5 } else { 1.0 })
+        },
+        .Mining => {
+            let modified = std.num.clamp(stats[3u64], 100i64, 100_000i64) * heads
+            let effective = speed.to_f64() + (modified - speed).to_f64() / 5.0
+            head_price(tool.behavior, tier, heads, effective)
+        },
+    }
+    if weights.count > 0u8 && weights.product != 1.0 {
+        base *= std.f64.pow(weights.product, 1.0 / weights.count.to_f64())
+    }
+    base * percent.to_f64() / 100.0
+}
+
+@budget(max_heap_allocs: 0)
+priv fn level_schedule(p: Progression, tool: ToolSpec, scaled: f64, tier: u8) -> Progression {
+    let rules = p
+    rules.growth_percent = tool.level_growth_percent ?? p.growth_percent
+    match tool.level_base_xp {
+        .World => {},
+        .Fixed { xp } => { rules.base_xp = xp.to_f64() },
+        .Scaled { stat, .. } => {
+            rules.base_xp = scaled
+            if stat == .Mining && tier == 0u8 && rules.growth_percent >= 100u16 {
+                let factor = rules.growth_percent.to_f64() / 100.0
+                rules.base_xp /= factor * factor
+            }
+        },
+    }
+    rules
+}
+
+/// A fixed schedule does not require a second pass over the tool.
+pub fn Progression.for_item(p: Progression, cat: TcCatalog, ti: u16, td: ToolData) -> Progression {
+    let index = ti.to_u64()
+    if index >= cat.tools.len() { return p }
+    let tool = cat.tools[index]
+    if tool.level_base_xp is .Scaled { .. } {
+        let stats = compute_tool_stats(cat, ti, td)
+        return level_schedule(p, tool, stats.scaled_level_xp, stats.harvest_tier)
+    }
+    level_schedule(p, tool, 0.0, 0u8)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn equipment_cost(p: Progression, tool: ToolSpec, stats: ToolStats, level: u16) -> u32 {
+    level_schedule(p, tool, stats.scaled_level_xp, stats.harvest_tier).level_cost(level)
+}

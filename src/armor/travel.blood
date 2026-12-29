@@ -1,0 +1,346 @@
+namespace bloodyconstruct
+
+// Only single, intact equipped pieces enter this cache. A catalog revision
+// guards the compact tool index until the next equipment scan.
+@derive(Copy, Eq)
+priv struct WornItem {
+    ti: u16
+    meta: u32
+}
+
+@derive(Copy, Eq)
+priv struct TravelGear {
+    revision: u64
+    stride: u8
+    vest: Option<WornVest>
+    boots: Option<(WornItem, BootActions)>
+    wings: Option<(WornItem, u8)>
+}
+
+@budget(max_heap_allocs: 0)
+priv fn empty_travel(revision: u64) -> TravelGear {
+    TravelGear { revision, stride: 0u8, vest: .None, boots: .None, wings: .None }
+}
+
+priv fn still_worn(st: TcLiveState, pid: u32, slot: u16, item: WornItem) -> bool needs { marrow.WorldRead } {
+    let gear = TcStack.new(st.cat.tools[item.ti.to_u64()].item_hash, item.meta, 1u16, 1i32)
+    current_hand(st, pid, slot, gear) && marrow.WorldRead.player_slot_get(pid, slot) == stack_to_sh(gear)
+}
+
+priv fn tick_travel_gear(st: TcLiveState, pid: u32, prior: Option<SoleFall>) -> Option<SoleFall> needs { marrow.WorldRead, marrow.WorldWrite } {
+    let .Some(traits) = st.last_traits.get_view(pid) else { return .None }
+    let gear = traits.travel
+    if gear.revision != st.catalog_revision || (gear.vest.is_none() && gear.boots.is_none() && gear.wings.is_none()) { return .None }
+    let .Some(v) = marrow.WorldRead.player_vitals(pid) else { return .None }
+    if v.health <= 0.0f32 || v.game_mode == marrow.GAME_MODE_SPECTATOR
+        || (v.flags & (marrow.PLAYER_FLAG_DEAD | marrow.PLAYER_FLAG_SLEEPING)) != 0u32 { return .None }
+    let sneaking = (v.flags & marrow.PLAYER_FLAG_SNEAKING) != 0u32
+    let wet = (v.flags & marrow.PLAYER_FLAG_IN_WATER) != 0u32
+    let swim = false
+    let slow = false
+    if gear.vest is .Some(vest) {
+        let hidden = (sneaking && vest.stealth) || vest.cloak == st.cat.m_travel_sneak
+        let falling = vest.cloak == st.cat.m_travel_slowfall && v.vy < 0.0f64 && (v.flags & marrow.PLAYER_FLAG_ON_GROUND) == 0u32
+        if (hidden || falling || (wet && vest.swim)) && still_worn(st, pid, 38u16, vest.item) {
+            if hidden { tick_stealth(pid) }
+            swim = wet && vest.swim
+            slow = falling
+        }
+    }
+    let blocked = marrow.PLAYER_FLAG_FLYING | marrow.PLAYER_FLAG_FALL_FLYING | marrow.PLAYER_FLAG_FULLY_FROZEN
+    if v.vehicle.bits != 0u64 || (v.flags & blocked) != 0u32 || !std.f64.is_finite(v.vy) { return .None }
+
+    // Resolve feet, legs and chest in equipment order. Publish one additive
+    // change, leaving horizontal movement alone unless the vest acts.
+    let delta = marrow.Vec3d { x: 0.0f64, y: 0.0f64, z: 0.0f64 }
+    let vy = v.vy
+    let flags = 0u32
+    if v.vy != 0.0f64 && wet && gear.boots is .Some((boots, actions))
+        && still_worn(st, pid, 36u16, boots) {
+        vy = water_velocity(actions, vy, sneaking)
+    }
+    if vy < 0.0f64 && (v.flags & marrow.PLAYER_FLAG_ON_GROUND) == 0u32 && gear.wings is .Some((wings, level))
+        && still_worn(st, pid, 37u16, wings) {
+        vy = std.num.max(vy, wing_limit(level, sneaking))
+        // Marrow can reset the distance but cannot set it to 2.5 blocks.
+        if marrow.WorldRead.player_fall_distance(pid) > 2.5f32 { flags |= marrow.MOVE_NO_FALL_DAMAGE }
+    }
+    if swim {
+        if !std.f64.is_finite(v.vx) || !std.f64.is_finite(v.vz) { return .None }
+        delta.x = swim_speed(v.vx) - v.vx
+        delta.z = swim_speed(v.vz) - v.vz
+        if vy > 0.0f64 { vy = swim_speed(vy) }
+    }
+    if slow && vy < 0.0f64 {
+        vy = vy / 1.5f64
+        flags |= marrow.MOVE_NO_FALL_DAMAGE
+    }
+    let next: Option<SoleFall> = .None
+    if traits.bounce == 0.0f32 && gear.boots is .Some((boots, actions)) && actions.soles > 0u8 {
+        next = sole_motion(st, pid, v.flags, boots, actions.soles, prior, mut vy)
+    }
+    delta.y = vy - v.vy
+    if !apply_travel_motion(pid, flags, delta) { return .None }
+    next
+}
+
+priv fn apply_travel_motion(pid: u32, flags: u32, delta: marrow.Vec3d) -> bool needs { marrow.WorldWrite } {
+    let x = delta.x.to_f32()
+    let y = delta.y.to_f32()
+    let z = delta.z.to_f32()
+    if !std.f32.is_finite(x) || !std.f32.is_finite(y) || !std.f32.is_finite(z) { return false }
+    let movement = if x == 0.0f32 && y == 0.0f32 && z == 0.0f32 { flags } else { flags | marrow.MOVE_ADD_IMPULSE }
+    movement == 0u32 || marrow.WorldWrite.player_set_move(pid, movement, 0.0f32, 0.0f32, 0.0f32, x, y, z)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn is_tool_belt(cat: TcCatalog, mi: u16) -> bool {
+    mi.to_u64() < cat.modifiers.len() && cat.modifiers[mi.to_u64()].id == "tool_belt"
+}
+
+/// One new column per rank beyond the first four. The back row is the
+/// player's ordinary bottom inventory row. Nothing lives in a second save.
+@budget(max_heap_allocs: 0)
+priv fn belt_columns(cat: TcCatalog, ti: u16, td: ToolData) -> u8 {
+    if td.broken || cat.tools[ti.to_u64()].armor_slot != 3u8 { return 0u8 }
+    let .Some(mi) = cat.mod_by_hash.lookup(full_hash("tool_belt")) else { return 0u8 }
+    let level = tool_mod_level(cat, ti, td, mi)
+    if level == 0u8 { 0u8 } else { 3u8 + std.num.min(6u8, level) }
+}
+
+// Resolve inventory identities into menu indices. A modified menu can move
+// the slots or add its own. Refuse missing and ambiguous entries together.
+@budget(max_heap_allocs: 0)
+priv fn belt_permutation(slots: [marrow.ServerMenuSlot], width: u8, mut pairs: [u16; 36]) -> bool {
+    if width == 0u8 || width > 9u8 { return false }
+    let i = 0u64
+    let seen = 0u32
+    while i < slots.len() {
+        let s = slots[i]
+        if (s.flags & marrow.MENU_SLOT_FLAG_PLAYER_INV) != 0u32 && (s.container_slot < 9u16 || s.container_slot >= 27u16 && s.container_slot < 36u16) {
+            let back = s.container_slot >= 27u16
+            let col = if back { s.container_slot - 27u16 } else { s.container_slot }
+            if col < width.to_u16() {
+                let bit = 1u32 << (2u32 * col.to_u32() + if back { 1u32 } else { 0u32 })
+                if (seen & bit) != 0u32 { return false }
+                seen |= bit
+                let off = col.to_u64() * 4u64
+                if back {
+                    pairs[off + 1u64] = i.to_u16()
+                    pairs[off + 2u64] = i.to_u16()
+                } else {
+                    pairs[off] = i.to_u16()
+                    pairs[off + 3u64] = i.to_u16()
+                }
+            }
+        }
+        i += 1u64
+    }
+    seen == (1u32 << (width.to_u32() * 2u32)) - 1u32
+}
+
+// Every armor action resolves the current owner, equipment and stance
+// on the server. A packet never supplies an item, slot or modifier level.
+priv fn active_gear(st: TcLiveState, pid: u32, slot: u16) -> Option<(u16, TcStack, ToolData, bool)> needs { marrow.WorldRead } {
+    if pid == 0u32 || st.screen.kind == .Node && st.screen.player_id == pid
+        || visitor_index(st, pid).is_some() { return .None }
+    let .Some(vit) = marrow.WorldRead.player_vitals(pid) else { return .None }
+    if vit.health <= 0.0f32 || vit.game_mode == marrow.GAME_MODE_SPECTATOR || (vit.flags & (marrow.PLAYER_FLAG_USING_ITEM | marrow.PLAYER_FLAG_DEAD)) != 0u32 { return .None }
+    let worn = marrow.WorldRead.player_slot_get(pid, slot)
+    if worn.amount != 1i64 || worn.aux_val == 0u64 || worn.aux_val >= META_INVALID.to_u64() { return .None }
+    let .Some(ti) = st.cat.tool_by_hash.lookup(worn.key.bits) else { return .None }
+    let gear = sh_to_stack(st.cat, worn)
+    if !current_hand(st, pid, slot, gear) { return .None }
+    let td = read_tool_meta(st.cat, ti, gear.meta_id)
+    if !active_armor_piece(st.cat, ti, td, slot) { return .None }
+    .Some((ti, gear, move td, (vit.flags & marrow.PLAYER_FLAG_SNEAKING) != 0u32))
+}
+
+priv fn gear_inventory_menu(pid: u32) -> Option<marrow.ServerMenuInfo> needs { marrow.WorldRead } {
+    let menu = marrow.WorldRead.player_menu_info(pid, -1i32)?
+    let required = marrow.SERVER_MENU_FLAG_IS_INV_MENU | marrow.SERVER_MENU_FLAG_STILL_VALID
+    if (menu.flags & required) != required { return .None }
+    .Some(menu)
+}
+
+priv fn swap_travel_belt(mut st: TcLiveState, pid: u32) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let .Some((ti, legs, td, sneaking)) = active_gear(st, pid, 37u16) else { return }
+    let width = belt_columns(st.cat, ti, td)
+    // Tool Belt and Shell Storage keep their existing sneak action.
+    if width == 0u8 && sneaking {
+        let shell = find_mod_or_none(st.cat.mod_by_hash, "shell_storage")
+        let belt = find_mod_or_none(st.cat.mod_by_hash, "potion_belt")
+        let has_shell = tool_mod_level(st.cat, ti, td, shell) > 0u8
+        if has_shell || tool_mod_level(st.cat, ti, td, belt) > 0u8 {
+            if gear_inventory_menu(pid).is_some() {
+                let action = if has_shell { PocketAction.Shell } else { PocketAction.Bottles }
+                exchange_pocket(mut st, pid, legs, gear_storage(st.cat, ti, td), action)
+            }
+            return
+        }
+    }
+    if width == 0u8 || !sneaking {
+        let strap = find_mod_or_none(st.cat.mod_by_hash, "shield_strap")
+        if tool_mod_level(st.cat, ti, td, strap) > 0u8 {
+            swap_reserve(mut st, pid, 37u16, legs, gear_storage(st.cat, ti, td))
+            return
+        }
+    }
+    if width == 0u8 { return }
+    // A delayed slot write must not land after a successful exchange.
+    let i = 0u64
+    while i < st.pending_inv.len() {
+        let p = st.pending_inv[i]
+        if p.pid == pid && p.expire >= st.server_tick && (p.slot < width || p.slot >= 27u8 && p.slot < 27u8 + width) { return }
+        i += 1u64
+    }
+    let .Some(menu) = gear_inventory_menu(pid) else { return }
+    if menu.slot_count > 128u32 { return }
+    let slots = [marrow.server_menu_slot_empty(); 128]
+    let count = marrow.WorldRead.player_menu_slots(pid, menu.container_id, mut slots)
+    if count != menu.slot_count { return }
+    let pairs = [0u16; 36]
+    if !belt_permutation(slots[0u64..count.to_u64()], width, mut pairs) { return }
+    let _ = marrow.WorldWrite.player_menu_permute(pid, menu.container_id, pairs[0u64..(4u64 * width.to_u64())])
+}
+
+/// The glove starts at 25 points. A Haste rank is worth its 45 redstone
+/// units, and partial payments contribute before the rank completes.
+@budget(max_heap_allocs: 0)
+priv fn glove_speed(cat: TcCatalog, ti: u16, td: ToolData) -> u32 {
+    if td.broken || cat.tools[ti.to_u64()].armor_slot != 2u8 { return 0u32 }
+    let .Some(glove) = cat.mod_by_hash.lookup(full_hash("travel_glove")) else { return 0u32 }
+    if tool_mod_level(cat, ti, td, glove) == 0u8 { return 0u32 }
+    let haste = cat.m_haste
+    let points = 25u32 + std.num.min(5u8, tool_mod_level(cat, ti, td, haste)).to_u32() * 45u32
+    if active_deposit(td, haste) is .Some(m) {
+        points += m.progress.to_u32() * 45u32 / m.needed.to_u32()
+    }
+    std.num.min(250u32, points)
+}
+
+// Native attributes preserve mining restrictions and compose with other
+// providers. Format exact thousandths for both terms of the speed formula.
+priv fn glove_attributes(mut out: str, p: u32, first: bool) {
+    if !first { out.push(",") }
+    let flat = p * 4u32
+    out.push("{type:\"minecraft:mining_efficiency\",id:\"bconstruct:glove_efficiency\",amount:${fmt_f_x100((flat / 10u32).to_i32())}${flat % 10u32}d,operation:\"add_value\",slot:\"chest\"}")
+    out.push(",{type:\"minecraft:block_break_speed\",id:\"bconstruct:glove_speed\",amount:${fmt_f_x100((p / 10u32).to_i32())}${p % 10u32}d,operation:\"add_multiplied_total\",slot:\"chest\"}")
+}
+
+priv fn storage_hand(st: TcLiveState, pid: u32, slot: u16, gear: TcStack) -> Option<TcStack> needs { marrow.WorldRead } {
+    let raw = marrow.WorldRead.player_slot_get(pid, slot)
+    if raw.amount < 0i64 || raw.amount > 64i64 || raw.aux_val >= META_INVALID.to_u64()
+        || (raw.key.bits == 0u64) != (raw.amount == 0i64) { return .None }
+    let hand = sh_to_stack(st.cat, raw)
+    if !current_hand(st, pid, slot, hand) { return .None }
+    if !hand.is_empty() {
+        if !storage_accepts(gear.item_hash, hand.item_hash, hand.meta_id, hand.count.to_u32()) { return .None }
+    }
+    .Some(hand)
+}
+
+@derive(Copy, Eq)
+priv enum PocketAction { Craft, Shell, Bottles }
+
+// Portable crafting and Shell Storage leave the belt contents alone.
+// A belt deposit or withdrawal never reaches the ordinary pockets.
+priv fn exchange_pocket(mut st: TcLiveState, pid: u32, legs: TcStack, layout: StorageLayout, action: PocketAction)
+    needs { marrow.WorldRead, marrow.WorldWrite } {
+    if layout.main == 0u64 || st.save_blocked || st.pending_inv.len() > 126u64
+        || st.world.pending_drops.len() >= TC_SAVE_MAX_DROPS.to_u64() { return }
+    let selected = marrow.WorldRead.player_selected_slot(pid.to_u64())
+    if selected >= 9u32 { return }
+    let slot = selected.to_u16()
+    let .Some(hand) = storage_hand(st, pid, slot, legs) else { return }
+    if action == .Craft && !hand.is_empty() || action == .Bottles && layout.kind != .PotionBelt { return }
+    let rows = empty_gear_rows()
+    let oven = [marrow.container_slot_empty(); 8]
+    let .Some(n) = storage_open(legs.meta_id, layout, mut rows, mut oven) else { return }
+    let outgoing = TcStack.empty()
+    let len = n
+    if hand.is_empty() {
+        let end = primary_count(layout, rows[0u64..n])
+        if action != .Bottles {
+            while end > 0u64 && rows[end - 1u64].slot.to_u64() >= POTION_START { end -= 1u64 }
+        } else if end > 0u64 && rows[end - 1u64].slot.to_u64() < POTION_START { return }
+        if end == 0u64 { return }
+        let (item, remaining) = take_stored(mut rows, n, end - 1u64, false)
+        if !storage_accepts(legs.item_hash, item.item_hash, item.meta_id, item.count) { return }
+        outgoing = TcStack.new(item.item_hash, item.meta_id, st.cat.max_stack_of(item.item_hash), item.count.to_i32())
+        len = remaining
+    } else {
+        let child = marrow.container_slot_empty()
+        child.item_hash = hand.item_hash
+        child.meta_id = hand.meta_id
+        child.count = hand.count.to_u32()
+        if action == .Bottles {
+            let .Some(total) = store_bottles(layout, mut rows, n, child) else { return }
+            len = total
+        } else {
+            let .Some(free) = storage_space(layout, rows[0u64..n], 0u64, pocket_count(layout)) else { return }
+            rows[n] = child
+            rows[n].slot = free
+            len += 1u64
+        }
+    }
+    let mid = storage_write(legs.meta_id, rows[0u64..len], oven)
+    exchange_with_gear(mut st, pid, 37u16, legs, mid, slot, hand, outgoing)
+}
+
+// Shield Strap and Minimap share the reserve queue. Lower addresses
+// belong to pockets or display items and never rotate with the offhand.
+priv fn swap_reserve(mut st: TcLiveState, pid: u32, slot: u16, gear: TcStack, layout: StorageLayout) needs { marrow.WorldRead, marrow.WorldWrite } {
+    if st.save_blocked || layout.reserve == 0u64 || st.world.pending_drops.len() >= TC_SAVE_MAX_DROPS.to_u64()
+        || st.pending_inv.len() > 126u64 { return }
+    let .Some(hand) = storage_hand(st, pid, HK_OFFHAND_SLOT, gear) else { return }
+    if layout.kind == .Helmet && !hand.is_empty() && !map_cell(hand.item_hash, hand.meta_id, hand.count.to_u32()) { return }
+    let rows = empty_gear_rows()
+    let oven = [marrow.container_slot_empty(); 8]
+    let .Some(n) = storage_open(gear.meta_id, layout, mut rows, mut oven) else { return }
+    let base = reserve_start(layout)
+    let start = primary_count(layout, rows[0u64..n])
+    if n == start && hand.is_empty() { return }
+    let take = hand.is_empty() || n - start == layout.reserve
+    let outgoing = TcStack.empty()
+    if take {
+        let front = rows[start]
+        if layout.kind == .Helmet && !map_cell(front.item_hash, front.meta_id, front.count) { return }
+        if !storage_accepts(gear.item_hash, front.item_hash, front.meta_id, front.count) { return }
+        outgoing = TcStack.new(front.item_hash, front.meta_id, st.cat.max_stack_of(front.item_hash), front.count.to_i32())
+    }
+    let len = start
+    let i = if take { start + 1u64 } else { start }
+    while i < n {
+        rows[len] = rows[i]
+        rows[len].slot = (base + len - start).to_u16()
+        len += 1u64
+        i += 1u64
+    }
+    if !hand.is_empty() {
+        rows[len] = marrow.container_slot_empty()
+        rows[len].slot = (base + len - start).to_u16()
+        rows[len].item_hash = hand.item_hash
+        rows[len].meta_id = hand.meta_id
+        rows[len].count = hand.count.to_u32()
+        len += 1u64
+    }
+    let mid = storage_write(gear.meta_id, rows[0u64..len], oven)
+    exchange_with_gear(mut st, pid, slot, gear, mid, HK_OFFHAND_SLOT, hand, outgoing)
+}
+
+// Clear a deposit first, then write the queue, then deliver the outgoing
+// stack. With no deposit we can undo a refused transfer in a single write.
+priv fn exchange_with_gear(mut st: TcLiveState, pid: u32, worn: u16, gear: TcStack, mid: u32,
+    slot: u16, hand: TcStack, outgoing: TcStack) needs { marrow.WorldRead, marrow.WorldWrite } {
+    if mid == 0u32 || mid == META_INVALID || mid == gear.meta_id { return }
+    if !hand.is_empty() && !try_write_slot(mut st, pid, slot, TcStack.empty()) { return }
+    if !commit_tool_edit(mut st, pid, worn, gear, mid) {
+        if !hand.is_empty() && !try_write_slot(mut st, pid, slot, hand) { drop_at_player_q(mut st, pid, hand) }
+        return
+    }
+    if !outgoing.is_empty() && !try_write_slot(mut st, pid, slot, outgoing) {
+        if hand.is_empty() && try_write_slot(mut st, pid, worn, gear) { return }
+        drop_at_player_q(mut st, pid, outgoing)
+    }
+}

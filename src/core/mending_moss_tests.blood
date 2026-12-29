@@ -1,0 +1,248 @@
+namespace bloodyconstruct
+
+priv fn mending_fixture(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, mut st: TcLiveState)
+    needs { marrow.Core, marrow.Data, marrow.WorldRead } {
+    mining_fixture(sim)
+    for name in ["pickaxe", "plate_boots", "plate_helmet"] {
+        marrow.sim_push_data_resource(sim, marrow.DATA_DOMAIN_SERVER, "field:bloodyconstruct/equipment/${name}.json",
+            "{\"id\":\"bconstruct:${name}\",\"moss\":\"mending\"}")
+    }
+    let .Ok(pack) = load_material_catalog() else { assert false; return }
+    assert pack.mending_enabled
+    st.cat = move pack
+    st.save_blocked = false
+    track_player(mut st, 1u32)
+}
+
+priv fn mending_pickup(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, value: i32, count: i32) -> marrow.XpOrbEvent {
+    let orb = ai.EntityId { bits: 0x0000_0001_0000_0055u64 }
+    marrow.sim_set_xp_orb_info(sim, orb, .Some(marrow.XpOrbInfo { value, count, age: 50i32, health: 5i32 }))
+    marrow.XpOrbEvent {
+        kind: marrow.XP_ORB_EV_PICKUP, removal_reason: marrow.ENTITY_REMOVAL_UNKNOWN,
+        flags: marrow.XP_ORB_FLAG_PLAYER_ALIVE, dim: 0i32, orb_id: orb, other_orb_id: ai.EntityId { bits: 0u64 },
+        player_id: 1u32, pos: marrow.Vec3d { x: 8.5, y: 64.0, z: 5.0 },
+        orb_value: value, orb_count: count, orb_age: 50i32, orb_health: 5i32,
+        other_value: 0i32, other_count: 0i32, other_age: 0i32, player_xp_delay: 0i32,
+    }
+}
+
+priv fn slot_mending(slot: u16) -> Option<MendingCharge> needs { marrow.WorldRead } {
+    mending_charge(marrow.WorldRead.player_slot_get(1u32, slot).aux_val.to_u32())
+}
+
+test "Mending Moss is opt-in per family and limits the shared paid ranks" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    provide { marrow.SimHost(sim) } {
+        let state = TcLiveState.new_boxed()
+        let st = std.Box.view_of_mut<TcLiveState>(mut state)
+        assert !st[0u64].cat.mending_enabled
+        mending_fixture(sim, mut st[0u64])
+        let .Some(ti) = st[0u64].cat.tool_by_hash.lookup(tc_hash("pickaxe")) else { assert false; return }
+        let .Some(bi) = st[0u64].cat.tool_by_hash.lookup(tc_hash("plate_boots")) else { assert false; return }
+        let .Some(si) = st[0u64].cat.tool_by_hash.lookup(tc_hash("sword")) else { assert false; return }
+        assert !st[0u64].cat.tools[si.to_u64()].repairs.mending
+        let td = ToolData.default_for(st[0u64].cat, ti)
+        let boots = ToolData.default_for(st[0u64].cat, bi)
+        let stone = "minecraft:mossy_cobblestone"
+        for scale in [1u16, 3u16, 9u16] {
+            let paid = pay_armor_rank(st[0u64].cat, ti, td, stone, 9i32)
+            assert paid.ok && paid.consume[1u64] == 9i32
+            td = move paid.tool_data
+            assert tool_add_mod(mut boots, st[0u64].cat.m_moss, 1u8)
+            assert mending_capacity(st[0u64].cat, ti, td) == scale * 100u16
+            assert mending_capacity(st[0u64].cat, bi, boots) == scale * 30u16
+        }
+        assert tool_add_mod(mut td, find_mod_or_none(st[0u64].cat.mod_by_hash, "writable"), 1u8)
+        assert !pay_armor_rank(st[0u64].cat, ti, td, stone, 9i32).ok
+        assert crystal_cost(st[0u64].cat, st[0u64].cfg.progression, ti, td, st[0u64].cat.m_moss).is_none()
+    }
+    for row in ["{\"id\":\"bconstruct:pickaxe\",\"moss\":true}", "{\"id\":\"bconstruct:pickaxe\",\"moss\":\"typo\"}",
+        "{\"id\":\"bconstruct:arrow\",\"moss\":\"mending\"}"] {
+        let bad = marrow.sim_new()
+        defer marrow.sim_close(move bad)
+        marrow.sim_push_data_resource(bad, marrow.DATA_DOMAIN_SERVER, "field:bloodyconstruct/equipment/bad.json", row)
+        provide { marrow.SimHost(bad) } { assert load_material_catalog() is .Err(_) }
+    }
+}
+
+test "Mending Moss fills selected gear and worn armor once and returns the exact remainder to vanilla" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        let .Some(lease) = hk_claim() else { assert false; return }
+        let st = std.Box.view_of_mut<TcLiveState>(mut lease.value)
+        mending_fixture(sim, mut st[0u64])
+        for slot in [0u16, 1u16, 36u16, 39u16, HK_OFFHAND_SLOT] {
+            let name = if slot == 36u16 { "plate_boots" } else if slot == 39u16 { "plate_helmet" } else { "pickaxe" }
+            let .Some(ti) = st[0u64].cat.tool_by_hash.lookup(tc_hash(name)) else { assert false; return }
+            let td = ToolData.default_for(st[0u64].cat, ti)
+            assert tool_add_mod(mut td, st[0u64].cat.m_moss, 1u8)
+            armor_trait_slot(st[0u64].cat, ti, td, slot)
+        }
+        marrow.state_release<std.Box<TcLiveState>>(move lease)
+        let ev = mending_pickup(sim, 131i32, 1i32)
+        marrow.sim_set_xp_orb_event(sim, .Some(ev))
+        on_xp_orb()
+        assert !marrow.sim_event_cancelled(sim)
+        assert slot_mending(0u16) == .Some(MendingCharge { xp: 100u16, last: 0u64 })
+        assert slot_mending(36u16) == .Some(MendingCharge { xp: 30u16, last: 0u64 })
+        assert slot_mending(39u16) == .Some(MendingCharge { xp: 1u16, last: 0u64 })
+        assert slot_mending(1u16) == .Some(MendingCharge { xp: 0u16, last: 0u64 })
+        assert slot_mending(HK_OFFHAND_SLOT) == .Some(MendingCharge { xp: 0u16, last: 0u64 })
+        on_xp_orb()
+        assert slot_mending(39u16) == .Some(MendingCharge { xp: 1u16, last: 0u64 })
+        let rest = mending_pickup(sim, 37i32, 1i32)
+        marrow.sim_set_xp_orb_event(sim, .Some(rest))
+        on_xp_orb()
+        assert slot_mending(39u16) == .Some(MendingCharge { xp: 30u16, last: 0u64 })
+        assert marrow.WorldRead.xp_orb_get(rest.orb_id) == .Some(marrow.XpOrbInfo { value: 8i32, count: 1i32, age: 50i32, health: 5i32 })
+        reset_live_state()
+    }
+}
+
+test "Mending Moss restores a refused debit and takes one charge from a merged orb without lowering the others" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    provide { marrow.SimHost(sim) } {
+        let state = TcLiveState.new_boxed()
+        let st = std.Box.view_of_mut<TcLiveState>(mut state)
+        mending_fixture(sim, mut st[0u64])
+        let .Some(ti) = st[0u64].cat.tool_by_hash.lookup(tc_hash("pickaxe")) else { assert false; return }
+        let td = ToolData.default_for(st[0u64].cat, ti)
+        assert tool_add_mod(mut td, st[0u64].cat.m_moss, 1u8)
+        armor_trait_slot(st[0u64].cat, ti, td, 0u16)
+        let before = marrow.WorldRead.player_slot_get(1u32, 0u16)
+        for count in [1i32, 3i32] {
+            let ev = mending_pickup(sim, 4i32, count)
+            ev.player_xp_delay = 1i32
+            mend_from_orb(mut st[0u64], ev)
+            ev.player_xp_delay = 0i32
+            ev.flags |= marrow.XP_ORB_FLAG_HAS_ENTITY_DATA
+            mend_from_orb(mut st[0u64], ev)
+            ev.flags = marrow.XP_ORB_FLAG_PLAYER_ALIVE
+            marrow.sim_set_faults(sim, marrow.SimFaultConfig.fail_next(marrow.SIM_FAULT_SET_PLAYER_SLOT, 1u16))
+            mend_from_orb(mut st[0u64], ev)
+            assert marrow.WorldRead.player_slot_get(1u32, 0u16) == before
+            assert marrow.WorldRead.xp_orb_get(ev.orb_id) == .Some(marrow.XpOrbInfo { value: 4i32, count, age: 50i32, health: 5i32 })
+            assert !marrow.sim_event_cancelled(sim)
+        }
+        let large = mending_pickup(sim, 101i32, 4i32)
+        mend_from_orb(mut st[0u64], large)
+        assert !marrow.sim_event_cancelled(sim)
+        assert marrow.WorldRead.player_slot_get(1u32, 0u16) == before
+        let ev = mending_pickup(sim, 8i32, 4i32)
+        mend_from_orb(mut st[0u64], ev)
+        assert marrow.sim_event_cancelled(sim)
+        mend_from_orb(mut st[0u64], ev)
+        assert slot_mending(0u16) == .Some(MendingCharge { xp: 8u16, last: 0u64 })
+        assert marrow.WorldRead.xp_orb_get(ev.orb_id) == .Some(marrow.XpOrbInfo { value: 8i32, count: 3i32, age: 50i32, health: 5i32 })
+    }
+}
+
+test "Mending Moss keeps exact tool and armor deadlines and one paid repair across repeated scans" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    provide { marrow.SimHost(sim) } {
+        let state = TcLiveState.new_boxed()
+        let st = std.Box.view_of_mut<TcLiveState>(mut state)
+        mending_fixture(sim, mut st[0u64])
+        let world = marrow.world_info_empty()
+        let .Some(ti) = st[0u64].cat.tool_by_hash.lookup(tc_hash("pickaxe")) else { assert false; return }
+        let .Some(bi) = st[0u64].cat.tool_by_hash.lookup(tc_hash("plate_boots")) else { assert false; return }
+        let pick = ToolData.default_for(st[0u64].cat, ti)
+        assert tool_add_mod(mut pick, st[0u64].cat.m_moss, 2u8)
+        pick.damage = 17i32
+        pick.mark = MakerMark.flat(55u64)
+        pick.xp = 23u32
+        armor_trait_slot(st[0u64].cat, ti, pick, 0u16)
+        let boots = ToolData.default_for(st[0u64].cat, bi)
+        assert tool_add_mod(mut boots, st[0u64].cat.m_moss, 1u8)
+        boots.damage = 10i32
+        armor_trait_slot(st[0u64].cat, bi, boots, 36u16)
+        mend_from_orb(mut st[0u64], mending_pickup(sim, 301i32, 1i32))
+        st[0u64].server_tick = 16u64
+        st[0u64].world.rng = MOSS_HIT_SEED
+        world.game_time = 150i64
+        marrow.sim_set_world_info(sim, 0i32, world)
+        tick_inventory(mut st[0u64], 0u64)
+        assert st[0u64].players[0u64].moss_slots == 0u64
+        assert st[0u64].players[0u64].deadline.next == 17u64
+        assert st[0u64].world.rng == MOSS_HIT_SEED
+        assert slot_mending(0u16) == .Some(MendingCharge { xp: 300u16, last: 0u64 })
+        world.game_time = 151i64
+        marrow.sim_set_world_info(sim, 0i32, world)
+        st[0u64].server_tick = 17u64
+        tick_passive_equipment(mut st[0u64])
+        tick_inventory(mut st[0u64], 0u64)
+        assert slot_mending(0u16) == .Some(MendingCharge { xp: 299u16, last: 151u64 })
+        let mid = marrow.WorldRead.player_slot_get(1u32, 0u16).aux_val.to_u32()
+        let healed = read_tool_meta(st[0u64].cat, ti, mid)
+        assert repair_tool(st[0u64].cat, ti, mut pick, 4i32) > 0i32
+        assert healed.damage == pick.damage && healed.xp == pick.xp && healed.mark == pick.mark
+        world.game_time = 600i64
+        marrow.sim_set_world_info(sim, 0i32, world)
+        st[0u64].server_tick = 36u64
+        tick_inventory(mut st[0u64], 0u64)
+        assert slot_mending(36u16) == .Some(MendingCharge { xp: 1u16, last: 0u64 })
+        world.game_time = 601i64
+        marrow.sim_set_world_info(sim, 0i32, world)
+        st[0u64].server_tick = 37u64
+        tick_passive_equipment(mut st[0u64])
+        assert slot_mending(36u16) == .Some(MendingCharge { xp: 0u16, last: 601u64 })
+        let worn = marrow.WorldRead.player_slot_get(1u32, 36u16).aux_val.to_u32()
+        assert repair_tool(st[0u64].cat, bi, mut boots, 3i32) > 0i32
+        assert read_tool_meta(st[0u64].cat, bi, worn).damage == boots.damage
+    }
+}
+
+test "Mending Moss rejects stale or refused repairs and keeps dormant charge until removal" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    provide { marrow.SimHost(sim) } {
+        let state = TcLiveState.new_boxed()
+        let st = std.Box.view_of_mut<TcLiveState>(mut state)
+        mending_fixture(sim, mut st[0u64])
+        let .Some(ti) = st[0u64].cat.tool_by_hash.lookup(tc_hash("pickaxe")) else { assert false; return }
+        let td = ToolData.default_for(st[0u64].cat, ti)
+        assert tool_add_mod(mut td, st[0u64].cat.m_moss, 1u8)
+        td.damage = 10i32
+        let charge = MendingCharge { xp: 7u16, last: 500u64 }
+        td.source_meta = store_mending(intern_tool_meta(st[0u64].cat, ti, td), charge)
+        armor_trait_slot(st[0u64].cat, ti, td, 1u16)
+        armor_trait_slot(st[0u64].cat, ti, td, 9u16)
+        let inactive = ToolData.clone_of(td)
+        inactive.disabled_mask = 1u32
+        armor_trait_slot(st[0u64].cat, ti, inactive, 2u16)
+        let broken = ToolData.clone_of(td)
+        broken.broken = true
+        broken.damage = compute_tool_stats(st[0u64].cat, ti, td).max_dur
+        armor_trait_slot(st[0u64].cat, ti, broken, 3u16)
+        let world = marrow.world_info_empty()
+        world.game_time = 650i64
+        marrow.sim_set_world_info(sim, 0i32, world)
+        st[0u64].server_tick = 16u64
+        tick_inventory(mut st[0u64], 0u64)
+        assert st[0u64].players[0u64].deadline.slots == 2u64
+        td.mark = MakerMark.flat(19u64)
+        armor_trait_slot(st[0u64].cat, ti, td, 1u16)
+        let before = marrow.WorldRead.player_slot_get(1u32, 1u16)
+        world.game_time = 651i64
+        marrow.sim_set_world_info(sim, 0i32, world)
+        st[0u64].server_tick = 17u64
+        tick_passive_equipment(mut st[0u64])
+        assert marrow.WorldRead.player_slot_get(1u32, 1u16) == before
+        marrow.sim_set_faults(sim, marrow.SimFaultConfig.fail_next(marrow.SIM_FAULT_SET_PLAYER_SLOT, 1u16))
+        tick_inventory(mut st[0u64], 0u64)
+        assert marrow.WorldRead.player_slot_get(1u32, 1u16) == before
+        assert st[0u64].pending_inv.is_empty()
+        tick_inventory(mut st[0u64], 0u64)
+        assert slot_mending(1u16) == .Some(MendingCharge { xp: 6u16, last: 651u64 })
+        for slot in [2u16, 3u16, 9u16] { assert slot_mending(slot) == .Some(charge) }
+        assert detach_modifier(st[0u64].cat, ti, mut inactive, st[0u64].cat.m_moss, true)
+        assert mending_charge(intern_tool_meta(st[0u64].cat, ti, inactive)) == .Some(MendingCharge { xp: 0u16, last: 0u64 })
+        let invalid = store_mending(before.aux_val.to_u32(), MendingCharge { xp: 901u16, last: 0u64 })
+        assert mending_charge(invalid).is_none()
+    }
+}

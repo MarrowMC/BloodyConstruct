@@ -1,0 +1,78 @@
+namespace bloodyconstruct
+
+// Main-hand attributes cannot be subtracted from a final multiplied value.
+// Keep the worn equipment factors during the normal armor pass, then combine
+// them with the offhand tool and the player's current effects when swinging.
+@derive(Copy, Eq)
+priv struct OffhandScale {
+    damage: f32
+    speed: f32
+}
+
+@budget(max_heap_allocs: 0)
+priv fn base_offhand_scale() -> OffhandScale {
+    OffhandScale { damage: 1.0f32, speed: 1.0f32 }
+}
+
+priv struct OffhandModifiers {
+    scale: OffhandScale
+    damage: f32
+    critical: f32
+    blind: bool
+}
+
+priv fn offhand_modifiers(st: TcLiveState, pid: u32) -> OffhandModifiers needs { marrow.WorldRead } {
+    let mods = OffhandModifiers { scale: base_offhand_scale(), damage: 0.0f32, critical: 1.5f32, blind: false }
+    if st.last_traits.lookup(pid) is .Some(worn) {
+        mods.scale = worn.offhand
+        mods.critical *= worn.critical_damage
+    }
+    let effects = [marrow.active_effect_empty(); 64]
+    let count = marrow.WorldRead.player_effects(pid, mut effects).to_u64()
+    for effect in effects[0u64..count] {
+        if effect.duration_ticks == 0i32 { continue }
+        let rank = 1.0f32 + std.num.min(255u32, effect.amplifier).to_f32()
+        let id = effect.effect_hash
+        if id == full_hash("minecraft:blindness") { mods.blind = true }
+        else if id == full_hash("minecraft:strength") { mods.damage += 3.0f32 * rank }
+        else if id == full_hash("minecraft:weakness") { mods.damage -= 4.0f32 * rank }
+        else if id == full_hash("minecraft:haste") { mods.scale.speed *= 1.0f32 + 0.1f32 * rank }
+        else if id == full_hash("minecraft:mining_fatigue") { mods.scale.speed *= 1.0f32 - 0.1f32 * rank }
+    }
+    mods
+}
+
+// Speeds use hundredths just like ToolStats. Retain fractional hundredths
+// until swing recovery is rounded up to a whole tick.
+priv fn offhand_speed(pid: u32, speed: i32, mods: OffhandModifiers) -> f32 needs { marrow.WorldRead } {
+    let base = marrow.WorldRead.entity_attr_base_value(marrow.player_entity(pid), full_hash("minecraft:attack_speed")) ?? 4.0f64
+    let scaled = ((base - 4.0f64).to_f32() * 100.0f32 + speed.to_f32()) * mods.scale.speed
+    if !std.f32.is_finite(scaled) { return speed.to_f32() }
+    std.num.clamp(scaled, 10.0f32, 2000.0f32)
+}
+
+priv struct OffhandStrike {
+    base: f32
+    critical_bonus: f32
+    speed: f32
+}
+
+priv fn offhand_strike(st: TcLiveState, pid: u32, v: marrow.PlayerVitals, stats: ToolStats, fist: bool)
+    -> OffhandStrike needs { marrow.WorldRead } {
+    let mods = offhand_modifiers(st, pid)
+    let actor = marrow.player_entity(pid)
+    let damage = (marrow.WorldRead.entity_attr_base_value(actor, full_hash("minecraft:attack_damage")) ?? 1.0f64)
+        + kinetic_bonus(st, pid)
+    let base = std.num.max(0.0f32, (damage.to_f32() + mods.damage + stats.atk_x100.to_f32() / 100.0f32) * mods.scale.damage)
+    let blocked = marrow.PLAYER_FLAG_ON_GROUND | marrow.PLAYER_FLAG_ON_CLIMBABLE
+        | marrow.PLAYER_FLAG_IN_WATER | marrow.PLAYER_FLAG_SPRINTING
+    // Every admitted offhand strike is fully recovered. A critical applies
+    // only to base damage, never to conditional bonuses such as Smite.
+    let falling = !mods.blind && v.vehicle.bits == 0u64 && (v.flags & blocked) == 0u32
+        && marrow.WorldRead.player_fall_distance(pid) > 0.0f32
+    OffhandStrike {
+        base,
+        critical_bonus: if falling { base * (mods.critical - 1.0f32) } else { 0.0f32 },
+        speed: if fist { 400.0f32 } else { offhand_speed(pid, stats.aspd_x100, mods) },
+    }
+}

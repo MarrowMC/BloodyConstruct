@@ -1,0 +1,149 @@
+namespace bloodyconstruct
+
+// Entity hits, block hits and fuse expiry share the physical projectile's
+// payload. No player-wide list of active arrows is needed.
+@derive(Copy, Eq)
+priv struct AmmoBurst {
+    explosive: u16
+    attractive: u16
+    fins: bool
+}
+
+@budget(max_heap_allocs: 0)
+priv fn empty_burst() -> AmmoBurst {
+    AmmoBurst { explosive: 0u16, attractive: 0u16, fins: false }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn add_burst(mut burst: AmmoBurst, cat: TcCatalog, entry: ModEntry) {
+    if entry.mod_idx == cat.m_explosive { burst.explosive += entry.level.to_u16() }
+    else if entry.mod_idx == cat.m_attractive { burst.attractive += entry.level.to_u16() }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn has_fins(name: str, ammo: bool) -> bool {
+    name == "fins" || (ammo && name == "fins_ammo")
+}
+
+@budget(max_heap_allocs: 0)
+priv fn expendable_shot(kind: u64) -> bool {
+    kind == tc_hash("arrow") || kind == tc_hash("bolt") || kind == tc_hash("thrown_shuriken")
+}
+
+// The two timed traits request a tick hook at launch. All other projectiles
+// keep their host defaults. Resolve the carried item only on a due tick.
+priv fn timed_ammo(mut st: TcLiveState, ev: marrow.ProjectileEvent) needs { marrow.WorldRead, marrow.WorldWrite, marrow.Data } {
+    let cat = st.cat
+    let .Some(ti) = cat.tool_by_hash.lookup(ev.item_hash) else { return }
+    let td = read_tool_meta(cat, ti, ev.item_meta_id)
+    if td.broken || td.unreadable || tool_has_missing_ids(td) { return }
+    let ammo = (cat.tools[ti.to_u64()].flags & 64u32) != 0u32
+    let burst = empty_burst()
+    let armed = false
+    let cursor = trait_cursor()
+    while true {
+        let .Some(entry) = next_trait(cat, ti, td, mut cursor) else { break }
+        if ev.age_ticks == 20u32 {
+            if entry.mod_idx != cat.m_hover { continue }
+            let zero = marrow.Vec3d { x: 0.0f64, y: 0.0f64, z: 0.0f64 }
+            let _ = marrow.WorldWrite.projectile_set_state(ev.projectile.bits, marrow.PROJ_STATE_NO_GRAVITY, 0u32, zero, 0u64)
+            return
+        }
+        if entry.mod_idx == cat.m_fuse { armed = true }
+        add_burst(mut burst, cat, entry)
+        if entry.mod_idx.to_u64() < cat.modifiers.len() && has_fins(cat.modifiers[entry.mod_idx.to_u64()].id, ammo) {
+            burst.fins = true
+        }
+    }
+    if !armed { return }
+    if ev.weapon_hash != 0u64 && ev.weapon_hash != ev.item_hash && cat.tool_by_hash.lookup(ev.weapon_hash) is .Some(launcher) {
+        let weapon = read_tool_meta(cat, launcher, ev.weapon_meta_id)
+        if !weapon.broken && !weapon.unreadable && !tool_has_missing_ids(weapon) {
+            let traits = trait_cursor()
+            while true {
+                let .Some(entry) = next_trait(cat, launcher, weapon, mut traits) else { break }
+                add_burst(mut burst, cat, entry)
+                if entry.mod_idx.to_u64() < cat.modifiers.len() && cat.modifiers[entry.mod_idx.to_u64()].id == "fins" {
+                    burst.fins = true
+                }
+            }
+        }
+    }
+    let _ = ender_shot(st, ev)
+    release_fused_smashing(mut st, ti, td, ev)
+    let _ = release_burst(mut st, ev, burst, true)
+}
+
+priv fn combat_neighbors(dim: i32, p: marrow.Vec3d, radius: f64, mut entities: [ai.EntityId; 64]) -> u64 needs { marrow.WorldRead } {
+    let low = marrow.Vec3d { x: p.x - radius, y: p.y - radius, z: p.z - radius }
+    let high = marrow.Vec3d { x: p.x + radius, y: p.y + radius, z: p.z + radius }
+    std.num.min(entities.len(), marrow.WorldRead.entity_query_box(dim, low, high, mut entities).to_u64())
+}
+
+priv fn attract_mobs(pid: u32, ev: marrow.ProjectileEvent, rank: u16) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    let p = ev.pos
+    let radius = 3.0f64 * std.num.min(16u16, rank).to_f64()
+    let entities = [ai.ENTITY_NULL; 64]
+    let count = combat_neighbors(ev.dim, p, radius, mut entities)
+    let i = 0u64
+    let pulled = 0u8
+    while i < count && pulled < 26u8 {
+        let id = entities[i]
+        i += 1u64
+        if id == ev.projectile { continue }
+        let .Some(e) = permitted_living(pid, ev.dim, id, false) else { continue }
+        let x = p.x - e.pos.x
+        let y = p.y - e.pos.y
+        let z = p.z - e.pos.z
+        let square = x * x + y * y + z * z
+        if !std.f64.is_finite(square) || square < 0.25f64 { continue }
+        let scale = 0.5f64 / std.f64.sqrt(std.f64.sqrt(square))
+        if marrow.WorldWrite.entity_set_velocity(id, (e.vel.x + x * scale).to_f32(),
+            (e.vel.y + y * scale).to_f32(), (e.vel.z + z * scale).to_f32()) { pulled += 1u8 }
+    }
+    pulled != 0u8
+}
+
+// Arrow base damage scales with the speed at impact. A thrown weapon
+// already carries its full power. Read velocity before discarding the shot.
+priv fn blast_power(ev: marrow.ProjectileEvent) -> f64 needs { marrow.WorldRead, marrow.Data } {
+    if !std.f32.is_finite(ev.damage) || ev.damage <= 0.0f32 { return 0.0f64 }
+    if ev.entity_type_hash == tc_hash("slimeball") {
+        let damage = fireball_damage(ev, ev.damage)
+        return if std.f32.is_finite(damage) { std.num.min(2147483646.0f64, damage.to_f64()) } else { 0.0f64 }
+    }
+    let power = ev.damage.to_f64()
+    if ev.entity_type_hash != tc_hash("thrown_shuriken") && marrow.WorldRead.entity_get(ev.projectile) is .Some(shot) {
+        let v = shot.vel
+        let speed = std.f64.sqrt(v.x * v.x + v.y * v.y + v.z * v.z)
+        if !std.f64.is_finite(speed) || shot.dim != ev.dim { return 0.0f64 }
+        power = std.f64.ceil(power * speed)
+    }
+    std.num.min(2147483646.0f64, power)
+}
+
+// Explosive ammo replaces the ordinary impact, even when an invalid
+// owner or lost permission prevents the blast from changing the world.
+priv fn release_burst(mut st: TcLiveState, ev: marrow.ProjectileEvent, burst: AmmoBurst, spent: bool) -> bool
+    needs { marrow.WorldRead, marrow.WorldWrite, marrow.Data } {
+    let magma = ev.entity_type_hash == tc_hash("slimeball") && ev.item_hash == full_hash("minecraft:magma_cream")
+        && ev.kind != marrow.PROJ_EV_POST_HURT
+    if !spent && !magma && burst.explosive == 0u16 && burst.attractive == 0u16 { return false }
+    if !magma && !expendable_shot(ev.entity_type_hash) { return false }
+    let owner = marrow.entity_player_id(ev.owner) ?? 0u32
+    let reusable = st.cat.reusable_ammo.contains(ev.entity_type_hash)
+    if !reusable && (magma || burst.explosive > 0u16) {
+        let damage = blast_power(ev)
+        if !spend_projectile(ev, .Terminal) || st.save_blocked || owner == 0u32 { return true }
+        let rank = burst.explosive.to_f32() + (if magma { 1.0f32 } else { 0.0f32 })
+        let radius = 1.0f32 + std.num.min(3.0f32, rank) + (if burst.fins { 0.5f32 } else { 0.0f32 })
+        detonate(mut st, owner, ev, radius, damage, burst.fins)
+        return true
+    }
+    let pulled = burst.attractive > 0u16 && !st.save_blocked && spill_actor(owner, ev.dim).is_some()
+        && blast_center(owner, ev.dim, ev.pos).is_some() && attract_mobs(owner, ev, burst.attractive)
+    // Fluid release pays with the carrier itself. A reusable tag may
+    // suppress Explosive and attraction, never refund an accepted dose.
+    if spent || (pulled && !reusable) { let _ = discard_projectile(ev) }
+    false
+}

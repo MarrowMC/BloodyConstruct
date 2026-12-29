@@ -1,0 +1,179 @@
+namespace bloodyconstruct
+
+priv const CAN_BANNER: u32 = 1024u32
+priv const CLEAR_BANNER: u8 = 16u8
+priv const BANNER_GROUND_KEY: str = "minecraft:base_color"
+priv const BANNER_LAYERS_KEY: str = "minecraft:banner_patterns"
+
+// Stable save order. Add patterns at the end. The low nibble is the dye
+// and the high bits select a one-based pattern. Zero ends the stack.
+priv const SHIELD_PATTERNS: [str; 43] = [
+    "base", "border", "bricks", "circle", "creeper", "cross", "curly_border",
+    "diagonal_left", "diagonal_right", "diagonal_up_left", "diagonal_up_right",
+    "flow", "flower", "globe", "gradient", "gradient_up", "guster", "half_horizontal",
+    "half_horizontal_bottom", "half_vertical", "half_vertical_right", "mojang", "piglin",
+    "rhombus", "skull", "small_stripes", "square_bottom_left", "square_bottom_right",
+    "square_top_left", "square_top_right", "straight_cross", "stripe_bottom", "stripe_center",
+    "stripe_downleft", "stripe_downright", "stripe_left", "stripe_middle", "stripe_right",
+    "stripe_top", "triangle_bottom", "triangle_top", "triangles_bottom", "triangles_top",
+]
+
+@derive(Copy, Eq)
+pub struct BannerDesign {
+    pub ground: u8
+    pub layers: [u16; 6]
+}
+
+@budget(max_heap_allocs: 0)
+priv fn banner_color(item: u64) -> Option<u8> {
+    let i = 0u64
+    while i < DYES.len() {
+        if full_hash(DYES[i].2) == item { return .Some(i.to_u8()) }
+        i += 1u64
+    }
+    .None
+}
+
+@budget(max_heap_allocs: 0)
+priv fn valid_banner(design: BannerDesign) -> bool {
+    if design.ground > CLEAR_BANNER || (design.ground == CLEAR_BANNER && design.layers[0u64] == 0u16) { return false }
+    let end = false
+    for layer in design.layers {
+        if layer == 0u16 { end = true; continue }
+        if end || layer < 16u16 || (layer >> 4u16).to_u64() > SHIELD_PATTERNS.len() { return false }
+    }
+    true
+}
+
+priv fn banner_layer(pattern: str, color: str) -> Option<u16> {
+    let id = if pattern.starts_with("minecraft:") { pattern[10u64..pattern.len()] } else { pattern }
+    let p = 0u64
+    while p < SHIELD_PATTERNS.len() && SHIELD_PATTERNS[p] != id { p += 1u64 }
+    if p == SHIELD_PATTERNS.len() { return .None }
+    let i = 0u64
+    while i < DYES.len() {
+        if DYES[i].0 == color { return .Some(((p + 1u64) * 16u64 + i).to_u16()) }
+        i += 1u64
+    }
+    .None
+}
+
+// The host stores a tagged list. The SDK's network decoder requires a
+// compound root. Give the list an empty field name in the same buffer.
+priv fn read_banner(meta: u32, ground: u8) -> Option<BannerDesign> needs { marrow.WorldRead } {
+    let design = BannerDesign { ground, layers: [0u16; 6] }
+    if meta == 0u32 { return .Some(design) }
+    let buf = [0u8; 1028]
+    let n = marrow.WorldRead.component_read(meta, full_hash(BANNER_LAYERS_KEY), mut buf[3u64..1027u64])
+    if n == -1i64 && marrow.WorldRead.component_read(meta, 0u64, mut buf) >= 12i64 { return .Some(design) }
+    if n < 6i64 || n > 1024i64 || buf[3u64] != nbt.TAG_LIST { return .None }
+    buf[0u64] = nbt.TAG_COMPOUND
+    buf[1u64] = nbt.TAG_LIST
+    buf[3u64] = 0u8
+    let doc = try { nbt.decode_nbt_rootless(buf[0u64..(n.to_u64() + 4u64)], 6u32, 32u32)? } catch {
+        nbt.NbtError.Truncated | nbt.NbtError.UnknownTag | nbt.NbtError.MaxDepth | nbt.NbtError.MaxNodes
+        | nbt.NbtError.BadCompression | nbt.NbtError.BadChecksum | nbt.NbtError.BadUtf8 | nbt.NbtError.BadSnbt
+        | nbt.NbtError.BadRegion | nbt.NbtError.InvalidRoot => return .None,
+    }
+    let .Some(list) = doc.get_field(doc.root, "") else { return .None }
+    let count = doc.list_len(list)
+    if count > 6u32 || (count > 0u32 && doc.list_elem_tag(list) != nbt.TAG_COMPOUND) { return .None }
+    let i = 0u32
+    while i < count {
+        let .Some(row) = doc.list_at(list, i) else { return .None }
+        let .Some(p) = doc.get_field(row, "pattern") else { return .None }
+        let .Some(c) = doc.get_field(row, "color") else { return .None }
+        let .Some(pattern) = doc.as_str(p) else { return .None }
+        let .Some(color) = doc.as_str(c) else { return .None }
+        let .Some(layer) = banner_layer(pattern, color) else { return .None }
+        design.layers[i.to_u64()] = layer
+        i += 1u32
+    }
+    .Some(design)
+}
+
+priv fn quote_banner(slots: [TcStack; 6], max_in: u64, supplied: Option<BannerDesign>) -> Result<Option<BannerDesign>, str> {
+    let input = TcStack.empty()
+    let ground = 0u8
+    let transparent = false
+    let i = 1u64
+    while i <= max_in {
+        let item = slots[i]
+        i += 1u64
+        if item.is_empty() { continue }
+        if item.item_hash == tc_hash("sky_slime_bottle") && !transparent { transparent = true; continue }
+        let .Some(color) = banner_color(item.item_hash) else { return .Ok(.None) }
+        if !input.is_empty() { return .Ok(.None) }
+        input = item
+        ground = color
+    }
+    if input.is_empty() { return .Ok(.None) }
+    let design = BannerDesign { ground, layers: [0u16; 6] }
+    if input.meta_id != 0u32 {
+        let .Some(loaded) = supplied else { return .Err("Cannot read this banner pattern") }
+        if loaded.ground != ground || !valid_banner(loaded) { return .Err("Invalid banner pattern") }
+        design = loaded
+    }
+    if transparent {
+        if design.layers[0u64] == 0u16 { return .Err("Add a pattern before removing the background") }
+        design.ground = CLEAR_BANNER
+    }
+    .Ok(.Some(design))
+}
+
+priv fn clear_banner(mut p: component.ComponentPatch) {
+    component.ComponentPatch.remove_key(mut p, BANNER_GROUND_KEY)
+    component.ComponentPatch.remove_key(mut p, BANNER_LAYERS_KEY)
+}
+
+// Reverse the single-field wrapper from read_banner. The tag type is
+// followed by its payload, with no compound name or terminating TAG_END.
+priv fn write_tagged_field(mut patch: component.ComponentPatch, key: str, doc: nbt.NbtDoc) {
+    let bytes = nbt.encode_nbt_rootless(doc)
+    if bytes.len() < 6u64 { return }
+    bytes[3u64] = bytes[1u64]
+    component.ComponentPatch.set_key(mut patch, key, bytes[3u64..(bytes.len() - 1u64)])
+}
+
+priv fn write_banner(mut patch: component.ComponentPatch, design: BannerDesign) {
+    if design.ground == CLEAR_BANNER { component.ComponentPatch.remove_key(mut patch, BANNER_GROUND_KEY) }
+    else {
+        let ground = nbt.NbtDoc.new()
+        let root = ground.root
+        let _ = ground.put_string(root, "", DYES[design.ground.to_u64()].0)
+        write_tagged_field(mut patch, BANNER_GROUND_KEY, ground)
+    }
+    if design.layers[0u64] == 0u16 {
+        component.ComponentPatch.remove_key(mut patch, BANNER_LAYERS_KEY)
+        return
+    }
+    let doc = nbt.NbtDoc.new()
+    let root = doc.root
+    let list = doc.new_list(nbt.TAG_COMPOUND)
+    let _ = doc.put_child(root, "", list)
+    for layer in design.layers {
+        if layer == 0u16 { break }
+        let id = SHIELD_PATTERNS[(layer.to_u64() >> 4u64) - 1u64]
+        let row = doc.new_compound()
+        let _ = doc.put_string(row, "color", DYES[layer.to_u64() & 15u64].0)
+        let _ = doc.put_string(row, "pattern", "minecraft:${id}")
+        let _ = doc.list_push(list, row)
+    }
+    write_tagged_field(mut patch, BANNER_LAYERS_KEY, doc)
+}
+
+priv fn add_banner_layers(mut out: Vec<marrow.ItemLayerSpec>, family: str, design: BannerDesign) {
+    if !valid_banner(design) { return }
+    let path = if family == "plate_shield" { "plate/shield/banner_small" } else { "travelers/shield/banner" }
+    let flags = marrow.ITEM_LAYER_FLAG_SKIP_MISSING | marrow.ITEM_LAYER_FLAG_NO_EXTRUDE
+    let i = 0u64
+    while i <= design.layers.len() && out.len() < marrow.MAX_ITEM_LAYERS.to_u64() {
+        if i == 0u64 && design.ground == CLEAR_BANNER { i += 1u64; continue }
+        let layer = if i == 0u64 { 16u16 + design.ground.to_u16() } else { design.layers[i - 1u64] }
+        if layer == 0u16 { break }
+        let id = SHIELD_PATTERNS[(layer.to_u64() >> 4u64) - 1u64]
+        let tint = 0xFF00_0000u32 | DYES[layer.to_u64() & 15u64].3
+        out.push(marrow.ItemLayerSpec.tinted("bconstruct:item/tool/armor/${path}/${id}", tint, 0u8, flags))
+        i += 1u64
+    }
+}

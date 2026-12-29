@@ -1,0 +1,83 @@
+namespace bloodyconstruct
+
+priv fn touching_block(id: ai.EntityId, p: BlockCoord) -> Option<marrow.EntityInfo> needs { marrow.WorldRead } {
+    let .Some(e) = marrow.WorldRead.entity_get(id) else { return .None }
+    if e.dim != p.dim || (e.flags & (marrow.ENTITY_FLAG_DEAD | marrow.ENTITY_FLAG_SPECTATOR)) != 0u32
+        || e.bb_max.x <= p.x.to_f64() || e.bb_min.x >= p.x.to_f64() + 1.0f64
+        || e.bb_max.z <= p.z.to_f64() || e.bb_min.z >= p.z.to_f64() + 1.0f64
+        || e.bb_max.y <= p.y.to_f64() || e.bb_min.y >= p.y.to_f64() + 1.0f64 { return .None }
+    .Some(e)
+}
+
+// Only read fields absent from the mirror. Passengers and UUIDs are never
+// needed. The position group includes fall_distance, so callers opt out.
+priv fn saved_mob(mob: ai.EntityId, kind: u64, strip: u32) -> Option<nbt.NbtDoc> needs { marrow.WorldRead } {
+    let flags = marrow.ENTITY_SAVE_STRIP_PASSENGERS | marrow.ENTITY_SAVE_STRIP_UUID | strip
+    let raw = [0u8; 4096]
+    let n = marrow.WorldRead.entity_save_nbt(mob, flags, mut raw)
+    if n <= 0i64 || n > raw.len().to_i64() { return .None }
+    let .Ok(text) = try std.text.from_utf8_slice(raw[0u64..n.to_u64()]) else { return .None }
+    let .Ok(doc) = try nbt.parse_snbt_limited(text, 32u32, 512u32) else { return .None }
+    let .Some(key) = nbt.NbtDoc.get_field(doc, doc.root, "id") else { return .None }
+    let .Some(name) = nbt.NbtDoc.as_str(doc, key) else { return .None }
+    if full_hash(name) != kind { return .None }
+    .Some(move doc)
+}
+
+// The host slows movement once, including for nonliving entities. Living
+// contacts get a one-tick refresh through vanilla's ordinary effect merge.
+priv fn slime_sand_contact(ev: marrow.BlockHookEvent, p: BlockCoord) needs { marrow.WorldRead, marrow.WorldWrite } {
+    if (ev.flags & marrow.BEV_FLAG_LIVING) == 0u32 || ev.entity_id == 0u64 || ev.state == 0u32
+        || ev.state == marrow.BLOCK_UNLOADED || marrow.WorldRead.get_block(p.dim, p.x, p.y, p.z) != ev.state
+        || state_block_hash(ev.state) != ev.block_hash { return }
+    let id = ai.EntityId { bits: ev.entity_id }
+    let .Some(body) = touching_block(id, p) else { return }
+    if (body.flags & (marrow.ENTITY_FLAG_PLAYER | marrow.ENTITY_FLAG_LIVING)) == 0u32 { return }
+    status_target(id, full_hash("minecraft:weakness"), 1i32, 1u16)
+    status_target(id, full_hash("minecraft:jump_boost"), 1i32, 2u16)
+}
+
+priv fn soil_step(cat: TcCatalog, ev: marrow.BlockHookEvent, eid: ai.EntityId) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let .Some(mob) = marrow.WorldRead.entity_get(eid) else { return }
+    if mob.dim != ev.dim || (mob.flags & (marrow.ENTITY_FLAG_DEAD | marrow.ENTITY_FLAG_SPECTATOR | marrow.ENTITY_FLAG_LIVING)) != marrow.ENTITY_FLAG_LIVING
+        || !cat.undead_types.contains(mob.type_hash) || ev.state == marrow.BLOCK_UNLOADED
+        || marrow.WorldRead.get_block(ev.dim, ev.x, ev.y, ev.z) != ev.state || state_block_hash(ev.state) != ev.block_hash { return }
+    if ev.block_hash == tc_hash("graveyard_soil") {
+        let _ = marrow.WorldWrite.entity_heal(eid, 1.0f32)
+        return
+    }
+    let _ = marrow.WorldWrite.apply_damage_ex(eid, full_hash("minecraft:magic"), 1.0f32, ai.ENTITY_NULL, 0u32, 0u8)
+    // Native fire writes replace the timer. Never shorten an existing burn.
+    if (ev.flags & marrow.BEV_FLAG_FIRE_IMMUNE) == 0u32 && (mob.flags & marrow.ENTITY_FLAG_ON_FIRE) == 0u32
+        && !cat.fire_immune_types.contains(mob.type_hash) {
+        let _ = marrow.WorldWrite.entity_set_fire(eid, 20i32)
+    }
+}
+
+priv fn target_distance_squared(mob: marrow.EntityInfo, id: ai.EntityId) -> Option<f64> needs { marrow.WorldRead } {
+    let .Some(target) = marrow.WorldRead.entity_get(id) else { return .None }
+    if mob.dim != target.dim || (target.flags & (marrow.ENTITY_FLAG_PLAYER | marrow.ENTITY_FLAG_LIVING)) == 0u32
+        || (target.flags & (marrow.ENTITY_FLAG_DEAD | marrow.ENTITY_FLAG_SPECTATOR)) != 0u32 { return .None }
+    let x = target.pos.x - mob.pos.x
+    let y = target.pos.y - mob.pos.y
+    let z = target.pos.z - mob.pos.z
+    let distance = x * x + y * y + z * z
+    if std.f64.is_finite(distance) { .Some(distance) } else { .None }
+}
+
+// A hit can change an existing pursuit. Native AI still chooses the first
+// target and decides when to stop chasing, start swelling or explode.
+priv fn wounded_creeper(ev: marrow.LivingDamagedEvent, mob: marrow.EntityInfo)
+    needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite } {
+    if ev.attacker.bits == 0u64 || ev.attacker.bits == ev.victim.bits || ev.dim != mob.dim
+        || !std.f32.is_finite(ev.health_before) || ev.damage >= ev.health_before { return }
+    let previous = marrow.WorldRead.entity_target(ev.victim)
+    if previous.bits == 0u64 || previous.bits == ev.attacker.bits { return }
+    let .Some(lease) = hk_claim() else { return }
+    defer marrow.state_release<std.Box<TcLiveState>>(move lease)
+    let data = std.Box.view_of<TcLiveState>(lease.value)
+    if !data[0u64].cfg.creeper_retarget { return }
+    let .Some(near) = target_distance_squared(mob, ev.attacker) else { return }
+    let .Some(old) = target_distance_squared(mob, previous) else { return }
+    if near < old { let _ = marrow.WorldWrite.entity_set_target(ev.victim, ev.attacker, ai.ENTITY_NULL, 0u32) }
+}

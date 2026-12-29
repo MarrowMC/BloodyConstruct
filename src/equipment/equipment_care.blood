@@ -1,0 +1,722 @@
+namespace bloodyconstruct
+
+// Keep material values as ratios until we know the size of the paid
+// stack. Three string at a quarter unit each repair exactly 35 points.
+@derive(Copy)
+priv struct RepairRate {
+    pub points: i64
+    pub cost: i64
+}
+
+@budget(max_heap_allocs: 0)
+priv fn repair_points(amount: i32) -> RepairRate {
+    RepairRate { points: amount.to_i64(), cost: 1i64 }
+}
+
+// A partial final unit still costs one item.
+@budget(max_heap_allocs: 0)
+priv fn restore_at_rate(missing: i32, rate: RepairRate, available: i32) -> (i32, i32) {
+    if missing <= 0i32 || rate.points <= 0i64 || available <= 0i32 { return (0i32, 0i32) }
+    let need = missing.to_i64() * rate.cost
+    let used = std.num.min(available.to_i64(), 1i64 + (need - 1i64) / rate.points)
+    let healed = (std.num.min(need, used * rate.points) / rate.cost).to_i32()
+    (used.to_i32(), healed)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn restoration(missing: i32, per: i64, available: i32) -> (i32, i32) {
+    restore_at_rate(missing, RepairRate { points: per, cost: 1i64 }, available)
+}
+
+// Keep all four repair factors exact until pricing the paid inputs.
+// Cultivated and Emerald use halves, Preserved uses twentieths and
+// Dense uses hundredths. Rank ten Dense prevents repair altogether.
+priv const REPAIR_SCALE: i64 = 8000i64
+
+@derive(Copy, Eq)
+priv struct RepairFactor {
+    scale: i64
+    cheap: bool
+}
+
+@budget(max_heap_allocs: 0)
+priv fn repair_factor(cat: TcCatalog, ti: u16, td: ToolData) -> RepairFactor {
+    let ranks = [0u8; 5]
+    modifier_ranks(cat, ti, td, [cat.m_cultivated, cat.m_emerald, cat.m_preserved, cat.m_dense, cat.m_cheap], mut ranks)
+    let dense = ranks[3u64].to_i64()
+    if dense >= 10i64 { return RepairFactor { scale: 0i64, cheap: false } }
+    let percent = if dense <= 5i64 { 100i64 - 5i64 * dense * (11i64 - dense) / 2i64 }
+        else { 50i64 - 5i64 * dense }
+    let emerald = if ranks[1u64] > 0u8 { 3i64 } else { 2i64 }
+    let scale = (2i64 + ranks[0u64].to_i64()) * emerald * (20i64 + 3i64 * ranks[2u64].to_i64()) * percent
+    let cheap = ranks[4u64] > 0u8 && ti.to_u64() < cat.tools.len() && cat.tools[ti.to_u64()].armor_slot != 0u8
+    RepairFactor { scale, cheap }
+}
+
+@derive(Copy, Eq)
+priv enum RepairGrouping {
+    PerItem
+    MaterialStack
+    TastyCells
+}
+
+@budget(max_heap_allocs: 0)
+priv fn repair_stack(cat: TcCatalog, ti: u16, mut td: ToolData, limit: i32, amount: i32, count: i32) -> (i32, i32) {
+    apply_repairs(cat, ti, mut td, limit, repair_points(amount), count, 0u8, .PerItem)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn apply_repairs(
+    cat: TcCatalog, ti: u16, mut td: ToolData, limit: i32, rate: RepairRate, count: i32, bonus: u8, grouping: RepairGrouping,
+) -> (i32, i32) {
+    if td.unreadable || tool_has_missing_ids(td) || rate.points <= 0i64 || rate.cost <= 0i64
+        || limit <= 0i32 || td.damage <= 0i32 || count <= 0i32 {
+        return (0i32, 0i32)
+    }
+    let factor = repair_factor(cat, ti, td)
+    if factor.scale == 0i64 { return (0i32, 0i32) }
+    let wear = std.num.min(limit, td.damage)
+    let used = 0i32
+    let healed = 0i32
+    if rate.cost == 1i64 {
+        // Cheap adds one whole point per twenty in the original heal.
+        // Multiple stone parts still trigger only once for this piece.
+        let raw = practice_repair(rate.points.to_i32(), bonus).to_i64()
+        let points = raw * factor.scale + (if factor.cheap { raw / 20i64 * REPAIR_SCALE } else { 0i64 })
+        let stack = RepairRate { points, cost: REPAIR_SCALE }
+        let priced = if grouping == .MaterialStack { restore_at_rate(wear, stack, count) }
+            else { restoration(wear, points / REPAIR_SCALE, count) }
+        used = priced.0
+        // Tasty prices one portion, then combines all occupied cells.
+        healed = if grouping == .TastyCells { restore_at_rate(wear, stack, count).1 } else { priced.1 }
+    } else {
+        let value = rate.points.to_f64() * ((100i64 + bonus.to_i64()) * factor.scale).to_f64()
+        let cost = (rate.cost * 100i64 * REPAIR_SCALE).to_f64()
+        if factor.cheap {
+            let extra = rate.points * (100i64 + bonus.to_i64()) / (rate.cost * 2000i64)
+            value += extra.to_f64() * cost
+        }
+        used = std.num.min(count.to_f64(), std.f64.ceil(wear.to_f64() * cost / value)).to_i32()
+        healed = std.num.min(wear.to_f64(), used.to_f64() * value / cost).to_i32()
+    }
+    if used == 0i32 || healed == 0i32 { return (0i32, 0i32) }
+    td.damage = wear - healed
+    td.broken = false
+    (used, healed)
+}
+
+/// Returns the number of durability points actually restored.
+@budget(max_heap_allocs: 0)
+pub fn repair_tool(cat: TcCatalog, tool_idx: u16, mut td: ToolData, amount: i32) -> i32 {
+    if td.damage <= 0i32 || amount <= 0i32 { return 0i32 }
+    let limit = compute_tool_stats(cat, tool_idx, td).max_dur
+    repair_stack(cat, tool_idx, mut td, limit, amount, 1i32).1
+}
+
+// Uninstantiated creative parts have showcase materials. They cannot pay for
+// a repair, even when the showcase happens to match the head.
+priv fn kit_repair(cat: TcCatalog, ti: u16, td: ToolData, limit: i32, kit: TcStack, material: u16, units: i32) -> i32 {
+    if kit.meta_id == 0u32 || kit.meta_id == META_INVALID || td.damage <= 0i32
+        || (cat.tools[ti.to_u64()].flags & 64u32) != 0u32 { return 0i32 }
+    let .Some(pi) = cat.part_by_hash.lookup(kit.item_hash) else { return 0i32 }
+    if !cat.accepts_part(material, pi) { return 0i32 }
+    if kit.item_hash == tc_hash("polishing_kit") {
+        let primary = cat.tools[ti.to_u64()].primary_part.to_u64()
+        if !has_armory_slots(cat, ti.to_u64()) || primary >= td.mat_count.to_u64()
+            || td.mats[primary] != material { return 0i32 }
+    } else if kit.item_hash != tc_hash("repair_kit") { return 0i32 }
+    repair_quote(cat, ti.to_u64(), td, limit, material, units, 100i32)
+}
+
+priv fn slime_value(cat: TcCatalog, item: u64) -> i32 {
+    let i = 0u64
+    while i < cat.overslime.len() {
+        if cat.overslime[i].item_hash == item { return cat.overslime[i].restore }
+        i += 1u64
+    }
+    0i32
+}
+
+// Only the station installs the first coat. A grid may refill native capacity
+// (including an innate trait) without adding another modifier.
+priv fn restore_overslime(cat: TcCatalog, ti: u16, mut td: ToolData, per: i32, count: i32, station: bool) -> i32 {
+    if per <= 0i32 || cat.m_overslime == IDX_NONE_U16 || ti.to_u64() >= cat.tools.len() { return 0i32 }
+    let tool = cat.tools[ti.to_u64()]
+    if (tool.flags & 64u32) != 0u32 || !design_matches(cat.overslime_target, tool.groups) { return 0i32 }
+    let level = tool_mod_level(cat, ti, td, cat.m_overslime)
+    if level == 0u8 && tool_applied_level(td, cat.m_overslime) != 0u8 { return 0i32 }
+    if station && level == 0u8 && !tool_add_mod(mut td, cat.m_overslime, 1u8) { return 0i32 }
+    let cap = compute_tool_stats(cat, ti, td).overslime_cap
+    let bonus = 1i64 + tool_mod_level(cat, ti, td, cat.m_overworked).to_i64()
+    let (used, points) = restoration(cap - td.overslime, per.to_i64() * bonus, count)
+    td.overslime += points
+    used
+}
+
+priv fn quote_station_care(cat: TcCatalog, ti: u16, td: ToolData, durability: i32,
+    slots: [TcStack; 6], limit: u64, name: str) -> Option<StationEval> {
+    let first = 1u64
+    while first <= limit && slots[first].is_empty() { first += 1u64 }
+    if first > limit { return .None }
+    let item = slots[first].item_hash
+    let dose = cat.bindings.corrosives.lookup(item) ?? Corrosive { damage: 0i32, container: TcStack.empty() }
+    let etch = dose.damage > 0i32
+    let per = if etch { 0i32 } else { slime_value(cat, item) }
+    let slime = per > 0i32
+    if !slime && !etch && (cat.tools[ti.to_u64()].flags & DYEABLE) == 0u32 { return .None }
+    let mix = empty_pigment()
+    let count = 0i32
+    let consume = [0i32; 6]
+    consume[0u64] = 1i32
+    let i = first
+    while i <= limit {
+        let s = slots[i]
+        if !s.is_empty() {
+            if slime || etch {
+                if s.item_hash != item || s.count > s.max_stack.to_i32() { return .None }
+                count += s.count
+            } else {
+                let color = dye_rgb_of(s.item_hash)
+                if color == 0u32 { return .None }
+                mix_pigment(mut mix, color)
+                consume[i] = 1i32
+            }
+        }
+        i += 1u64
+    }
+    let updated = ToolData.clone_of(td)
+    let output = StationOutput.Tool
+    let message = "Dye equipment"
+    if slime || etch {
+        let left = 0i32
+        if etch {
+            if (cat.tools[ti.to_u64()].flags & 64u32) != 0u32 || durability <= 0i32 { return .None }
+            if td.broken || td.damage >= durability { return .Some(se_fail("This tool is already broken")) }
+            let (used, points) = restoration(durability - td.damage, dose.damage.to_i64(), count)
+            let _ = direct_wear(mut updated, points, durability)
+            left = used
+            if !dose.container.is_empty() { output = .Exchange { ingredient: item, container: dose.container } }
+            message = "Damage tool by ${points}"
+        } else {
+            left = restore_overslime(cat, ti, mut updated, per, count, true)
+            message = "Restore Overslime"
+        }
+        if left == 0i32 { return .None }
+        i = first
+        while i <= limit && left > 0i32 {
+            consume[i] = std.num.min(left, slots[i].count)
+            left -= consume[i]
+            i += 1u64
+        }
+    } else if !tint_equipment(cat, ti, mut updated, mix) { return .None }
+    if !name.is_empty() { updated.custom_name = name.clone() }
+    .Some(StationEval {
+        ok: true, tool_idx: ti, tool_data: updated, out_count: 1i32, output, consume,
+        swap_return_part: IDX_NONE_U16, swap_return_mat: IDX_NONE_U16, swap_return_quality: 0u8,
+        message,
+    })
+}
+
+@derive(Copy, Eq)
+priv enum Care {
+    Repair
+    Slime
+    Dye
+    Bacon
+}
+
+// The host takes one item per occupied cell, even from a full stack.
+// Keep the original indices so an unused ingredient goes back to its owner.
+priv fn grid_materials(cat: TcCatalog, ti: u16, mut td: ToolData, ci: marrow.CraftInput,
+    tool_slot: u64, mut debit: [i32; 9]) -> i32 needs { marrow.WorldRead } {
+    if !cat.tools[ti.to_u64()].repairs.grid || td.damage <= 0i32 { return 0i32 }
+    let inputs = [TcStack.empty(); 9]
+    let n = ci.slots.len()
+    let i = 0u64
+    while i < n {
+        let sh = ci.slots[i]
+        if i != tool_slot && sh.amount > 0i64 {
+            if cat.part_by_hash.contains(sh.key.bits) || !dry_crafting_input(cat, sh) { return 0i32 }
+            inputs[i] = sh_to_stack(cat, sh).with_count(1i32)
+        }
+        i += 1u64
+    }
+    let stats = compute_tool_stats(cat, ti, td)
+    let .Ok(paid) = pay_materials(cat, ti, mut td, stats, inputs[0u64..n], mut debit[0u64..n], 0u8) else { return 0i32 }
+    paid
+}
+
+// The host consumes one item per occupied cell. Return excess ingredients
+// in their original positions, with the exact item and component identity.
+priv fn craft_equipment(cat: TcCatalog, kit_units: i32, ci: marrow.CraftInput, kind: Care) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let ti = IDX_NONE_U16
+    let tool_slot = 0u64
+    let first = TcStack.empty()
+    let count = 0i32
+    let mix = empty_pigment()
+    let i = 0u64
+    while i < ci.slots.len() {
+        let sh = ci.slots[i]
+        let pos = i
+        i += 1u64
+        if sh.key.bits == 0u64 && sh.amount == 0i64 { continue }
+        if sh.key.bits == 0u64 || sh.amount <= 0i64 || sh.aux_val >= META_INVALID.to_u64() { return }
+        if cat.tool_by_hash.lookup(sh.key.bits) is .Some(index) {
+            if ti != IDX_NONE_U16 || sh.amount != 1i64 { return }
+            if kind != .Dye && (cat.tools[index.to_u64()].flags & 64u32) != 0u32 { return }
+            ti = index
+            tool_slot = pos
+        } else {
+            if sh.amount > cat.max_stack_of(sh.key.bits).to_i64() { return }
+            if kind == .Dye {
+                let color = dye_rgb_of(sh.key.bits)
+                if color == 0u32 { return }
+                mix_pigment(mut mix, color)
+            } else if count == 0i32 { first = sh_to_stack(cat, sh) }
+            else if kind != .Repair && sh.key.bits != first.item_hash { return }
+            count += 1i32
+        }
+    }
+    if ti == IDX_NONE_U16 || count == 0i32 { return }
+    let td = read_tool_meta(cat, ti, ci.slots[tool_slot].aux_val.to_u32())
+    if td.unreadable || tool_has_missing_ids(td) { return }
+    let raw = kind == .Repair && first.item_hash != tc_hash("repair_kit") && first.item_hash != tc_hash("polishing_kit")
+    let debit = [0i32; 9]
+    let used = match kind {
+        .Repair => if raw { grid_materials(cat, ti, mut td, ci, tool_slot, mut debit) } else {
+            if first.item_hash == tc_hash("repair_kit") && count != 1i32 { return }
+            let .Some(pi) = cat.part_by_hash.lookup(first.item_hash) else { return }
+            let material = IDX_NONE_U16
+            i = 0u64
+            while i < ci.slots.len() {
+                if i != tool_slot && ci.slots[i].amount > 0i64 {
+                    if ci.slots[i].key.bits != first.item_hash { return }
+                    let .Some(part) = craft_loose_part(cat, ci.slots[i], pi) else { return }
+                    if material != IDX_NONE_U16 && part.material != material { return }
+                    material = part.material
+                }
+                i += 1u64
+            }
+            let limit = compute_tool_stats(cat, ti, td).max_dur
+            let amount = kit_repair(cat, ti, td, limit, first, material, kit_units)
+            pay_kits(cat, ti, mut td, limit, amount, count, 0u8)
+        },
+        .Slime => restore_overslime(cat, ti, mut td, slime_value(cat, first.item_hash), count, false),
+        .Dye => {
+            if !tint_equipment(cat, ti, mut td, mix) { return }
+            count
+        },
+        .Bacon => {
+            if first.item_hash != tc_hash("bacon") { return }
+            let per = tool_mod_level(cat, ti, td, cat.m_tasty).to_i32() * 25i32
+            let limit = compute_tool_stats(cat, ti, td).max_dur
+            apply_repairs(cat, ti, mut td, limit, repair_points(per), count, 0u8, .TastyCells).0
+        },
+    }
+    if used == 0i32 { return }
+    let mid = intern_tool_meta(cat, ti, td)
+    if mid == 0u32 || mid == META_INVALID { return }
+    let item = cat.tools[ti.to_u64()].item_hash
+    let result = stack_to_sh(TcStack.new(item, mid, cat.max_stack_of(item), 1i32))
+    if used == count && !raw {
+        let _ = marrow.WorldWrite.set_craft_output(result, [])
+        return
+    }
+    let rem = [marrow.stack_handle_empty(); 9]
+    // Material prices can vary by cell. Other recipes debit a uniform prefix.
+    let left = if raw { 0i32 } else { used }
+    i = 0u64
+    while i < ci.slots.len() {
+        if i != tool_slot && ci.slots[i].amount > 0i64 {
+            if left > 0i32 { left -= 1i32 }
+            else if debit[i] == 0i32 { rem[i] = ci.slots[i]; rem[i].amount = 1i64 }
+        }
+        i += 1u64
+    }
+    let _ = marrow.WorldWrite.set_craft_output(result, rem[0u64..ci.slots.len()])
+}
+
+// A tool can carry an empty coating and retain the penalty. A friend can
+// also be present before the first coat. Combine these flags in the two
+// existing trait passes so attacks and tool stats agree on mixed parts.
+priv const COATED: u8 = 1u8
+priv const SLIME_FRIEND: u8 = 2u8
+
+@budget(max_heap_allocs: 0)
+priv fn melee_equipment(tool: ToolSpec) -> bool {
+    if (tool.flags & 2u32) != 0u32 { return tool.armor_slot == 2u8 }
+    (tool.flags & 64u32) == 0u32 && (!held_armor(tool) || tool.behavior == "battlesign")
+}
+
+@budget(max_heap_allocs: 0)
+priv fn plain_coating(tool: ToolSpec, scope: BoostScope, mut add: [i64; 12], mut mul: [i64; 12]) {
+    if melee_equipment(tool) { mul[1u64] = mul[1u64] * 9i64 / 10i64 }
+    if tool.eff_mask != 0u8 || tool.behavior == "melting_pan" { mul[3u64] = mul[3u64] * 9i64 / 10i64 }
+    if scope == .Armor || held_armor(tool) { add[4u64] -= 50i64 }
+    if scope == .Ranged || tool.behavior == "melting_pan" { mul[8u64] = mul[8u64] * 9i64 / 10i64 }
+}
+
+// The ordinary coating inherits the durability multiplier. The copied
+// durability already includes it. Overcast scales both contributions.
+priv fn overslime_capacity(fx: StatEffects, amount: i32, skin: i32, multiplier: i64, durability_x100: i64) -> i32 {
+    let overcast = std.num.min(255i32, fx.overcast).to_i64()
+    let reinforced = fx.overforced_milli.to_i64()
+    let coated = skin > 0i32 || amount > 0i32 || (fx.coating & COATED) != 0u8 || overcast > 0i64 || reinforced > 0i64
+    if !coated && fx.overlord == 0i32 { return 0i32 }
+    let base = if skin > 0i32 { skin.to_i64() } else if coated { 50i64 } else { 0i64 }
+    let coating = (base + 25i64 * overcast) * 1000i64 + 75i64 * reinforced
+    // One tenth of durability in thousandths is its value in hundredths.
+    // Ten million durability fills the storage limit with one rank alone.
+    let copied = std.num.min(durability_x100, 1_000_000_000i64) * std.num.min(255i32, fx.overlord).to_i64()
+    let total = coating * multiplier + copied * 100i64
+    std.num.min(1_000_000i64, total * (2i64 + overcast) / 200_000i64).to_i32()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn broad_tool(family: str) -> bool {
+    match family {
+        "sledge_hammer" | "vein_hammer" | "excavator" | "broad_axe" | "scythe" | "cleaver" | "battleaxe" | "glaive" => true,
+        _ => false,
+    }
+}
+
+// A broad mining strike spends five points per rank across the whole cut.
+// Melee and ranged uses draw one point per rank, even on a broad weapon.
+@budget(max_heap_allocs: 0)
+priv fn wield_cost(rank: i32, amount: i32, broad: bool) -> i32 {
+    std.num.min(amount, rank * (if broad { 5i32 } else { 1i32 }))
+}
+
+@budget(max_heap_allocs: 0)
+priv fn apply_overwield(rank: i32, amount: i32, broad: bool, mul: [i64; 12], mut fin: [i64; 12]) {
+    let points = wield_cost(rank, amount, false).to_i64()
+    let cut = wield_cost(rank, amount, broad).to_i64()
+    fin[3u64] = fin[3u64] * (100i64 + cut * (if broad { 4i64 } else { 20i64 })) / 100i64
+    fin[2u64] = fin[2u64] * (100i64 + points * 15i64) / 100i64
+    fin[7u64] += points * 6i64 * mul[7u64] / 100i64
+    fin[8u64] += points * 6i64 * mul[8u64] / 100i64
+}
+
+@budget(max_heap_allocs: 0)
+priv fn wield_payment(cat: TcCatalog, ti: u16, td: ToolData, mining: bool) -> i32 {
+    if td.overslime <= 0i32 || td.broken || ti.to_u64() >= cat.tools.len() { return 0i32 }
+    let rank = tool_mod_level(cat, ti, td, cat.m_overwield).to_i32()
+    wield_cost(rank, td.overslime, mining && broad_tool(cat.tools[ti.to_u64()].behavior))
+}
+
+@budget(max_heap_allocs: 0)
+priv fn spend_overwield(cat: TcCatalog, ti: u16, mut td: ToolData, mining: bool) -> bool {
+    let cost = wield_payment(cat, ti, td, mining)
+    td.overslime -= cost
+    cost > 0i32
+}
+
+// Spread players over the five equipment refreshes each second.
+@budget(max_heap_allocs: 0)
+priv fn inventory_turn(now: u64, pid: u32) -> bool {
+    now % 4u64 == 0u64 && (now / 4u64 + pid.to_u64()) % 5u64 == 0u64
+}
+
+priv fn tick_inventory(mut st: TcLiveState, player: u64) needs { marrow.WorldRead, marrow.WorldWrite } {
+    update_inventory(mut st, player, true, 0u64, empty_equipment_rolls())
+}
+
+@derive(Copy)
+priv struct EquipmentRolls {
+    moss: [u16; 41]
+    ecological: u64
+    tasty: [f32; 4]
+}
+
+@budget(max_heap_allocs: 0)
+priv fn empty_equipment_rolls() -> EquipmentRolls {
+    EquipmentRolls { moss: [MOSS_MISS; 41], ecological: 0u64, tasty: [1.0f32; 4] }
+}
+
+// Only a possible success needs a slot read. Keep the actual rolls so
+// each piece uses its own sky exposure, rank and current hunger.
+@budget(max_heap_allocs: 0)
+priv fn equipment_candidates(moss: u64, limit: u16, ecological: u64, tasty: u64, mut rolls: EquipmentRolls, mut rng: u64) -> u64 {
+    let due = 0u64
+    let remaining = moss | ecological | tasty
+    while remaining != 0u64 {
+        let index = std.u64.trailing_zeros(remaining)
+        if index >= rolls.moss.len() { break }
+        let bit = 1u64 << index.to_u32()
+        remaining &= remaining - 1u64
+        if (moss & bit) != 0u64 {
+            let roll = moss_roll(mut rng)
+            if roll < limit {
+                due |= bit
+                rolls.moss[index] = roll
+            }
+        }
+        if (ecological & bit) != 0u64 && ecological_roll(mut rng) { rolls.ecological |= bit }
+        if (tasty & bit) != 0u64 && index >= 36u64 && index <= 39u64 {
+            let roll = rng_fraction(mut rng)
+            if roll < ARMORY_BITE_MAX {
+                due |= bit
+                rolls.tasty[index - 36u64] = roll
+            }
+        }
+    }
+    due | rolls.ecological
+}
+
+// Between regular visits a single mask wakes at the earliest deadline.
+// Every participating effect rechecks its own clock and exact revision.
+@derive(Copy)
+priv struct EquipmentDeadline {
+    slots: u64
+    next: u64
+}
+
+priv fn empty_deadline() -> EquipmentDeadline {
+    EquipmentDeadline { slots: 0u64, next: 0u64 }
+}
+
+priv fn schedule_equipment(mut queue: EquipmentDeadline, bit: u64, next: u64) {
+    if queue.slots == 0u64 || next < queue.next { queue.next = next }
+    queue.slots |= bit
+}
+
+// A full visit handles its own tick.
+priv fn tick_passive_equipment(mut st: TcLiveState) needs { marrow.WorldRead, marrow.WorldWrite, marrow.Data } {
+    if st.save_blocked { return }
+    let now = st.server_tick
+    let heat = now % 5u64 == 0u64
+    let player = 0u64
+    while player < st.players.len() {
+        let fall = tick_travel_gear(st, st.players[player].pid, st.players[player].fall)
+        st.players[player].fall = fall
+        if st.players[player].pack is .Some(pack) { tick_piggyback(mut st, player, pack) }
+        if st.players[player].reload is .Some(reload) { tick_reload(mut st, player, reload) }
+        let slots = st.players[player].moss_slots
+        let ecological = st.players[player].ecological_slots
+        let tasty = st.players[player].tasty_slots
+        let worn = st.players[player].worn_slots
+        let air = st.players[player].oxygen.is_some()
+        let queue = st.players[player].deadline
+        let due = if now >= queue.next { queue.slots } else { 0u64 }
+        if (heat || (slots | ecological | tasty | worn | due) != 0u64 || air) && !inventory_turn(now, st.players[player].pid) {
+            let rolls = empty_equipment_rolls()
+            let limit = st.players[player].moss_limit
+            let mask = worn | due | equipment_candidates(slots, limit, ecological, tasty, mut rolls, mut st.world.rng)
+            if heat {
+                let i = 0u64
+                while i < 6u64 {
+                    let burning = st.players[player].burn_slots[i]
+                    if burning != 0u64 && now % burn_interval(i.to_u8() + 1u8) == 0u64 { mask |= burning }
+                    i += 1u64
+                }
+            }
+            if mask != 0u64 || air { update_inventory(mut st, player, false, mask, rolls) }
+        }
+        player += 1u64
+    }
+}
+
+// Between visits only active slots and the indexed helmet need a read. A different item or
+// patch waits for the next regular visit, including its advancement check.
+priv fn update_inventory(mut st: TcLiveState, player: u64, full: bool, mask: u64, rolls: EquipmentRolls) needs { marrow.WorldRead, marrow.WorldWrite } {
+    if st.save_blocked || player >= st.players.len() { return }
+    let air = st.players[player].oxygen
+    st.players[player].oxygen = .None
+    let queue = st.players[player].deadline
+    let scheduled = full || (queue.slots != 0u64 && st.server_tick >= queue.next)
+    if scheduled { st.players[player].deadline = empty_deadline() }
+    if full {
+        st.players[player].burn_slots = [0u64; 6]
+        st.players[player].moss_slots = 0u64
+        st.players[player].moss_limit = 0u16
+        st.players[player].ecological_slots = 0u64
+        st.players[player].tasty_slots = 0u64
+        st.players[player].worn_slots = 0u64
+    }
+    let pid = st.players[player].pid
+    let .Some(v) = marrow.WorldRead.player_vitals(pid) else { return }
+    if v.health <= 0.0f32 || v.game_mode == marrow.GAME_MODE_SPECTATOR || (v.flags & marrow.PLAYER_FLAG_DEAD) != 0u32 { return }
+    let using = (v.flags & marrow.PLAYER_FLAG_USING_ITEM) != 0u32
+    let idle = !using && (v.flags & marrow.PLAYER_FLAG_SWINGING) == 0u32 && v.game_mode != marrow.GAME_MODE_CREATIVE
+    let selected = if using { marrow.WorldRead.player_selected_slot(pid.to_u64()) } else { 0u32 }
+    let joined = st.players[player].joined_tick
+    let age = st.server_tick - std.num.min(st.server_tick, joined)
+    let forge: Option<i32> = .None
+    let slot = if !full && (mask & ((1u64 << 36u32) - 1u64)) == 0u64 { 36u16 } else { 0u16 }
+    while slot <= HK_OFFHAND_SLOT {
+        let index = slot
+        slot += 1u16
+        let bit = 1u64 << index.to_u32()
+        if !full && (mask & bit) == 0u64 && (index != 39u16 || air.is_none()) { continue }
+        let previous = st.players[player].seen[index.to_u64()]
+        if full { st.players[player].seen[index.to_u64()] = 0u64 }
+        let raw = marrow.WorldRead.player_slot_get(pid, index)
+        if raw.amount != 1i64 || raw.aux_val == 0u64 || raw.aux_val >= META_INVALID.to_u64() { continue }
+        let ammo = bundle_projectile(raw.key.bits)
+        let .Some(ti) = st.cat.tool_by_hash.lookup(if ammo != 0u64 { ammo } else { raw.key.bits }) else { continue }
+        let base = (ti.to_u64() << 32u32) | (if ammo != 0u64 { 1u64 << 63u32 } else { 0u64 })
+        let revision = base | raw.aux_val
+        if !full && revision != previous { continue }
+        let stack = sh_to_stack(st.cat, raw)
+        if !current_hand(st, pid, index, stack) { continue }
+        let dose = 0i32
+        if !full && index == 39u16 && air is .Some(prior) {
+            let window = prior
+            dose = sample_breath(mut window, v)
+            st.players[player].oxygen = .Some(window)
+            // Most observations stop here, without rebuilding tool data.
+            if dose == 0i32 && (mask & bit) == 0u64 { continue }
+        }
+        if ammo != 0u64 {
+            let .Some(bundle) = load_bundle(st.cat, stack) else { continue }
+            if bundle.shots <= 0i32 || bundle.shots >= bundle.limit.shots { continue }
+            let rank = tool_mod_level(st.cat, ti, bundle.td, st.cat.m_moss)
+            if rank == 0u8 { continue }
+            if full {
+                st.players[player].seen[index.to_u64()] = revision
+                index_moss(mut st.players[player], bit, rank, true)
+            }
+            if !idle { continue }
+            let roll = if full { moss_roll(mut st.world.rng) } else { rolls.moss[index.to_u64()] }
+            if !moss_grows(pid, rank, true, roll) { continue }
+            let count = bundle.shots + 1i32
+            let meta = set_bundle_count(st.cat, bundle, count)
+            if commit_tool_edit(mut st, pid, index, stack, meta) {
+                st.players[player].seen[index.to_u64()] = base | meta.to_u64()
+                if count == bundle.limit.shots { st.players[player].moss_slots &= ~bit }
+            }
+            continue
+        }
+        if (st.cat.tools[ti.to_u64()].flags & 64u32) != 0u32 { continue }
+        let td = read_tool_meta(st.cat, ti, stack.meta_id)
+        if td.unreadable || tool_has_missing_ids(td) { continue }
+        if full && (revision == previous || equipment_criteria(st.cat, pid, stack, ti, td)) {
+            st.players[player].seen[index.to_u64()] = revision
+        }
+        let ranks = [0u8; 10]
+        modifier_ranks(st.cat, ti, td,
+            [st.cat.m_overgrowth, st.cat.m_overburn, st.cat.m_overworked, st.cat.m_moss, st.cat.m_parasitic,
+                st.cat.m_amphibious, st.cat.m_autoforge, st.cat.m_ecological, st.cat.m_tasty_legacy, st.cat.m_alien], mut ranks)
+        let armor = st.cat.tools[ti.to_u64()].armor_slot
+        if index == 39u16 {
+            if ranks[5u64] == 0u8 || !active_armor_piece(st.cat, ti, td, index) {
+                dose = 0i32
+                st.players[player].oxygen = .None
+            } else if full {
+                let window = AirWindow { wet: 0u8, dry: 0u8 }
+                if revision == previous && air is .Some(prior) { window = prior }
+                dose = sample_breath(mut window, v)
+                st.players[player].oxygen = .Some(window)
+            }
+        }
+        let moss = ranks[3u64]
+        let mending = st.cat.tools[ti.to_u64()].repairs.mending
+        let eligible = !mending && moss > 0u8 && td.damage > 0i32 && (armor == 0u8 || index == 40u16 - armor.to_u16())
+        if full && eligible { index_moss(mut st.players[player], bit, moss, false) }
+        let ecological = ranks[7u64] > 0u8 && armor != 0u8 && !td.broken && td.damage > 0i32
+        if full && ecological { st.players[player].ecological_slots |= bit }
+        let parasitic = ranks[4u64] > 0u8 && td.damage > 0i32 && active_armor_piece(st.cat, ti, td, index)
+        if full && parasitic { st.players[player].worn_slots |= bit }
+        let tasty = ranks[8u64] > 0u8 && active_armor_piece(st.cat, ti, td, index)
+        if full && tasty { st.players[player].tasty_slots |= bit }
+        let burn = if td.broken { 0u8 } else { std.num.min(6u8, ranks[1u64]) }
+        if burn > 0u8 {
+            if full { st.players[player].burn_slots[burn.to_u64() - 1u64] |= bit }
+            if st.server_tick % burn_interval(burn) != 0u64 { burn = 0u8 }
+        }
+        let active = using && (index == HK_OFFHAND_SLOT || index.to_u32() == selected)
+        let rng = st.world.rng
+        let changed = false
+        if scheduled && ranks[9u64] > 0u8 && (if armor == 0u8 { index < 36u16 || index == HK_OFFHAND_SLOT }
+            else { active_armor_piece(st.cat, ti, td, index) }) {
+            let swinging = index < 9u16 && (v.flags & marrow.PLAYER_FLAG_SWINGING) != 0u32
+                && index.to_u32() == marrow.WorldRead.player_selected_slot(pid.to_u64())
+            changed = alien_tick(mut td, age, bit, st.server_tick, active || swinging, mut st.players[player].deadline, mut rng)
+        }
+        if active { continue }
+        let growth = if full && !td.broken { ranks[0u64] } else { 0u8 }
+        if mending && scheduled && moss > 0u8 && td.damage > 0i32 && !td.broken && (armor != 0u8 || index <= 8u16) {
+            changed = mend_equipment(st.cat, ti, mut td, pid, moss, bit, mut st.players[player].deadline, st.server_tick) || changed
+        } else if eligible && (armor != 0u8 || idle) {
+            let roll = if full { moss_roll(mut rng) } else { rolls.moss[index.to_u64()] }
+            if moss_grows(pid, moss, false, roll) { changed = repair_tool(st.cat, ti, mut td, 1i32) > 0i32 || changed }
+        }
+        if ecological && (if full { ecological_roll(mut rng) } else { (rolls.ecological & bit) != 0u64 }) {
+            changed = repair_tool(st.cat, ti, mut td, 1i32) > 0i32 || changed
+        }
+        if scheduled && ranks[6u64] > 0u8 && td.damage > 0i32 && active_armor_piece(st.cat, ti, td, index) {
+            let phase = st.server_tick % 20u64
+            if phase == 0u64 {
+                let heat = forge ?? forge_heat(pid, v.flags)
+                forge = .Some(heat)
+                if heat > 0i32 { changed = repair_tool(st.cat, ti, mut td, heat) > 0i32 || changed }
+            }
+            if td.damage > 0i32 {
+                schedule_equipment(mut st.players[player].deadline, bit, st.server_tick + 20u64 - phase)
+            }
+        }
+        // Each piece draws hunger every tick while damaged. Charge a healing
+        // tick only once the same equipment revision has accepted the repair.
+        let charge = parasitic && v.food > 1u32 && td.damage > 0i32
+        let pulse = age > 0u64 && age % 100u64 == 0u64
+        if charge && pulse {
+            changed = repair_tool(st.cat, ti, mut td, 1i32) > 0i32 || changed
+        }
+        let gift: Option<BarkGift> = .None
+        let upkeep = IDX_NONE_U16
+        if scheduled && (index == 38u16 || index == 39u16) && v.game_mode != marrow.GAME_MODE_CREATIVE
+            && accessory_upkeep(st.cat, ti, td, index) is .Some(accessory) {
+            let next = st.server_tick + (100u64 - age % 100u64)
+            schedule_equipment(mut st.players[player].deadline, bit, next)
+            if pulse { upkeep = accessory }
+        }
+        let bite = false
+        if tasty && v.food < 20u32 {
+            let roll = if full { rng_fraction(mut rng) } else { rolls.tasty[index.to_u64() - 36u64] }
+            if roll < armor_bite_chance(v) {
+                let left = compute_tool_stats(st.cat, ti, td).max_dur - td.damage
+                bite = left >= ARMORY_BITE_COST + (if upkeep == IDX_NONE_U16 { 0i32 } else { 1i32 })
+            }
+        }
+        if bite || upkeep != IDX_NONE_U16 {
+            let payment = empty_armor_payment()
+            if upkeep != IDX_NONE_U16 { add_armor_wear(mut payment, modifier_wear(st.cat, upkeep, 1i32)) }
+            if bite { add_armor_wear(mut payment, modifier_wear(st.cat, st.cat.m_tasty_legacy, ARMORY_BITE_COST)) }
+            changed = pay_armor_wear(mut st, pid, index, ti, mut td, payment, mut gift, mut rng) || changed
+        }
+        changed = regrow_coating(st.cat, ti, mut td, pid, growth, burn, ranks[2u64], mut rng) || changed
+        let edited = if changed { intern_tool_meta(st.cat, ti, td) } else { stack.meta_id }
+        if edited == 0u32 || edited == META_INVALID {
+            restore_bark(mut st, pid, gift)
+            continue
+        }
+        let (meta, grant) = if dose != 0i32 { oxygen_transfer(edited, dose) } else { (edited, 0i32) }
+        if meta == stack.meta_id && gift.is_none() {
+            if armor_food(pid, mut v, bite, charge) { st.world.rng = rng }
+            continue
+        }
+        if commit_tool_edit(mut st, pid, index, stack, meta) {
+            if grant > 0i32 && !marrow.WorldWrite.entity_set_air_supply(marrow.player_entity(pid), v.air + grant) {
+                let _ = try_write_slot(mut st, pid, index, stack)
+                restore_bark(mut st, pid, gift)
+                continue
+            }
+            if !armor_food(pid, mut v, bite, charge) {
+                if grant > 0i32 { let _ = marrow.WorldWrite.entity_set_air_supply(marrow.player_entity(pid), v.air) }
+                let _ = try_write_slot(mut st, pid, index, stack)
+                restore_bark(mut st, pid, gift)
+                continue
+            }
+            st.world.rng = rng
+            if td.broken { st.players[player].tasty_slots &= ~bit }
+            if td.damage == 0i32 {
+                st.players[player].moss_slots &= ~bit
+                st.players[player].ecological_slots &= ~bit
+                st.players[player].worn_slots &= ~bit
+            }
+            if st.players[player].seen[index.to_u64()] == revision {
+                st.players[player].seen[index.to_u64()] = base | meta.to_u64()
+            }
+        } else { restore_bark(mut st, pid, gift) }
+    }
+}

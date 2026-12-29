@@ -1,0 +1,227 @@
+namespace bloodyconstruct
+
+priv fn severing_roll(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, species: str, victim: ai.EntityId,
+    baby: bool, looting: u16, original: [marrow.LootStack]) -> Vec<marrow.LootStack>
+    needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Data } {
+    let target = marrow.entity_details_empty()
+    target.flags = marrow.ED_FLAG_LIVING
+    if baby { target.flags |= marrow.ED_FLAG_BABY }
+    target.health = 0.0f32
+    marrow.sim_set_entity_details(sim, victim, .Some(target))
+    let info = marrow.loot_context_info_empty()
+    info.table_hash = full_hash("minecraft:entities/${species}")
+    info.entity_type_hash = full_hash("minecraft:${species}")
+    info.flags = marrow.LOOT_FLAG_HAS_ENTITY | marrow.LOOT_FLAG_KILLER_IS_PLAYER
+    info.tool_looting = looting
+    let actors = marrow.LootActors { this_entity: victim, attacker_entity: marrow.player_entity(1u32) }
+    entity_death_roll(sim, info, .Some(actors), original)
+}
+
+priv fn severing_strike(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, species: str, victim: ai.EntityId)
+    needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Data } {
+    let attacker = marrow.player_entity(1u32)
+    let death = marrow.LivingDeathEvent {
+        kind: marrow.LIVING_DEATH_EV_DEATH, flags: marrow.LIVING_DEATH_FLAG_DIRECT, dim: 0i32, from_dim: 0i32,
+        entity_id: victim, player_id: 0u32, old_player_id: 0u32, attacker_id: attacker, direct_id: attacker,
+        damage_type_hash: full_hash("minecraft:player_attack"), entity_type_hash: full_hash("minecraft:${species}"),
+        pos: marrow.Vec3d { x: 8.5, y: 64.0, z: 7.0 },
+    }
+    if species == "player" {
+        death.flags |= marrow.LIVING_DEATH_FLAG_IS_PLAYER
+        death.player_id = 2u32
+    }
+    marrow.sim_set_living_death_event(sim, .Some(death))
+    on_living_death()
+}
+
+priv fn equip_severing(rank: u8) needs { marrow.WorldWrite } {
+    let cat = TcCatalog.build()
+    let .Some(ti) = cat.tool_by_hash.lookup(tc_hash("longsword")) else { assert false; return }
+    let tool = ToolData.default_for(cat, ti)
+    assert tool_add_mod(mut tool, cat.m_severing, rank)
+    armor_trait_slot(cat, ti, tool, 0u16)
+}
+
+test "Severing rolls all matching recipes once, varies stack size and respects existing heads" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    let pos = marrow.Vec3d { x: 8.5, y: 64.0, z: 7.0 }
+    let blaze = marrow.sim_add_entity(sim, "minecraft:blaze", 0i32, pos, 0.6f32, 1.8f32, 1.0f32)
+    let spider = marrow.sim_add_entity(sim, "minecraft:cave_spider", 0i32, pos, 0.7f32, 0.5f32, 1.0f32)
+    let custom = full_hash("field:trophy")
+    marrow.sim_add_named_tag(sim, marrow.TAG_KIND_ITEM, "c:heads", [custom])
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        on_init()
+        on_world_load()
+        defer reset_live_state()
+        equip_severing(20u8)
+        let seen = [false; 3]
+        for seed in [0u64, 1u64, 2u64, 3u64, 4u64, 5u64, 6u64, 7u64] {
+            seed_contact(seed, 0u64)
+            severing_strike(sim, "blaze", blaze)
+            let drops = severing_roll(sim, "blaze", blaze, false, 0u16, [])
+            assert drops.len() == 2u64 && ore_count(drops, tc_hash("blaze_head")) == 1u32
+            let rods = ore_count(drops, full_hash("minecraft:blaze_rod"))
+            assert rods == 1u32 || rods == 2u32
+            seen[rods.to_u64()] = true
+            assert severing_roll(sim, "blaze", blaze, false, 0u16, []).is_empty()
+        }
+        assert seen[1u64] && seen[2u64]
+        severing_strike(sim, "cave_spider", spider)
+        let drops = severing_roll(sim, "cave_spider", spider, false, 0u16, [])
+        assert drops.len() == 3u64 && ore_count(drops, tc_hash("cave_spider_head")) == 1u32
+        assert ore_count(drops, full_hash("minecraft:cobweb")) == 1u32 && ore_count(drops, full_hash("minecraft:spider_eye")) == 1u32
+        for head in [custom, tc_hash("blaze_head"), full_hash("minecraft:wither_skeleton_skull"), full_hash("minecraft:player_head")] {
+            let original = marrow.LootStack { item_hash: head, count: 1u32, meta_id: 19u32 }
+            severing_strike(sim, "blaze", blaze)
+            let kept = severing_roll(sim, "blaze", blaze, false, 0u16, [original])
+            assert kept.len() == 1u64 && kept[0u64] == original
+        }
+        severing_strike(sim, "blaze", blaze)
+        on_server_tick()
+        assert severing_roll(sim, "blaze", blaze, false, 0u16, []).is_empty()
+        assert marrow.sim_dropped_items_ex(sim).is_empty()
+    }
+}
+
+test "Severing honors baby exclusions and the young turtle scute" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    let pos = marrow.Vec3d { x: 8.5, y: 64.0, z: 7.0 }
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        on_init()
+        on_world_load()
+        defer reset_live_state()
+        equip_severing(20u8)
+        for row in [("chicken", "feather"), ("rabbit", "rabbit_foot"), ("turtle", "turtle_helmet")] {
+            let (species, item) = row
+            let mob = marrow.sim_add_entity(sim, "minecraft:${species}", 0i32, pos, 0.6f32, 0.6f32, 1.0f32)
+            severing_strike(sim, species, mob)
+            let adult = severing_roll(sim, species, mob, false, 0u16, [])
+            assert adult.len() == 1u64 && adult[0u64].item_hash == full_hash("minecraft:${item}")
+            severing_strike(sim, species, mob)
+            let baby = severing_roll(sim, species, mob, true, 0u16, [])
+            if species == "turtle" { assert ore_count(baby, full_hash("minecraft:turtle_scute")) == 1u32 }
+            else { assert baby.is_empty() }
+        }
+        assert marrow.sim_dropped_items_ex(sim).is_empty()
+    }
+}
+
+test "Severing passes the original context through native stateful drops including a profiled player head" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    let pos = marrow.Vec3d { x: 8.5, y: 64.0, z: 7.0 }
+    let player = marrow.sim_add_player(sim, 2u32, 0i32, pos)
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        on_init()
+        on_world_load()
+        defer reset_live_state()
+        equip_severing(20u8)
+        for row in [("sheep", "cyan_wool"), ("snow_golem", "snow_block"), ("mooshroom", "brown_mushroom"), ("player", "player_head")] {
+            let (species, item) = row
+            let target = if species == "player" { player } else {
+                marrow.sim_add_entity(sim, "minecraft:${species}", 0i32, pos, 0.6f32, 1.8f32, 1.0f32)
+            }
+            let drop = marrow.LootStack { item_hash: full_hash("minecraft:${item}"), count: 1u32, meta_id: 67u32 }
+            marrow.sim_set_named_loot_table(sim, tc_hash("gameplay/severing/${species}"), [drop])
+            severing_strike(sim, species, target)
+            let drops = severing_roll(sim, species, target, false, 0u16, [])
+            assert drops.len() == 1u64 && drops[0u64] == drop
+            assert severing_roll(sim, species, target, false, 0u16, []).is_empty()
+        }
+        assert marrow.sim_dropped_items_ex(sim).is_empty()
+    }
+}
+
+test "Severing shares the opt-in profiled player head with environmental deaths without paying twice" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    let pos = marrow.Vec3d { x: 8.5, y: 64.0, z: 7.0 }
+    let victim = marrow.sim_add_player(sim, 2u32, 0i32, pos)
+    let details = marrow.entity_details_empty()
+    details.flags = marrow.ED_FLAG_LIVING
+    details.health = 0.0f32
+    marrow.sim_set_entity_details(sim, victim, .Some(details))
+    let player = full_hash("minecraft:player")
+    let death = marrow.LivingDeathEvent {
+        kind: marrow.LIVING_DEATH_EV_DEATH, flags: marrow.LIVING_DEATH_FLAG_IS_PLAYER, dim: 0i32, from_dim: 0i32,
+        entity_id: victim, player_id: 2u32, old_player_id: 0u32, attacker_id: ai.ENTITY_NULL, direct_id: ai.ENTITY_NULL,
+        damage_type_hash: full_hash("minecraft:fall"), entity_type_hash: player, pos,
+    }
+    let info = marrow.loot_context_info_empty()
+    info.flags = marrow.LOOT_FLAG_HAS_ENTITY
+    info.entity_type_hash = player
+    info.table_hash = full_hash("minecraft:entities/player")
+    let actors = marrow.LootActors { this_entity: victim, attacker_entity: ai.ENTITY_NULL }
+    let profile = marrow.LootStack { item_hash: full_hash("minecraft:player_head"), count: 1u32, meta_id: 92u32 }
+    marrow.sim_set_named_loot_table(sim, tc_hash("gameplay/severing/player"), [profile])
+    marrow.sim_set_living_death_event(sim, .Some(death))
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        defer reset_live_state()
+        on_init()
+        on_world_load()
+        let cfg = load_tc_config()
+        assert !cfg.drop_player_heads
+        on_living_death()
+        assert entity_death_roll(sim, info, .Some(actors), []).is_empty()
+        cfg.drop_player_heads = true
+        save_tc_config(cfg)
+        on_init()
+        assert load_tc_config().drop_player_heads
+        on_living_death()
+        let plain = entity_death_roll(sim, info, .Some(actors), [])
+        assert plain.len() == 1u64 && plain[0u64] == profile
+        assert entity_death_roll(sim, info, .Some(actors), []).is_empty()
+        on_living_death()
+        let other = info
+        other.table_hash = full_hash("example:custom_player")
+        assert entity_death_roll(sim, other, .Some(actors), []).is_empty()
+        assert entity_death_roll(sim, info, .Some(actors), []).is_empty()
+        on_living_death()
+        let original = marrow.LootStack { item_hash: profile.item_hash, count: 1u32, meta_id: 617u32 }
+        let preserved = entity_death_roll(sim, info, .Some(actors), [original])
+        assert preserved.len() == 1u64 && preserved[0u64] == original
+        equip_severing(20u8)
+        severing_strike(sim, "player", victim)
+        let kill = severing_roll(sim, "player", victim, false, 3u16, [])
+        assert kill.len() == 1u64 && kill[0u64] == profile
+        assert marrow.sim_dropped_items_ex(sim).is_empty()
+    }
+}
+
+test "Severing chance uses Looting and doubles for the Wither and rare entity tags" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    let pos = marrow.Vec3d { x: 8.5, y: 64.0, z: 7.0 }
+    marrow.sim_add_named_tag(sim, marrow.TAG_KIND_ENTITY_TYPE, "bconstruct:rare_mobs", [full_hash("minecraft:husk")])
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        on_init()
+        on_world_load()
+        defer reset_live_state()
+        equip_severing(2u8)
+        // The first draw lies between the ordinary 10% and Looting I's 12%.
+        let rng = 3u64
+        let fraction = rng_fraction(mut rng)
+        assert fraction > 0.1f32 && fraction < 0.12f32
+        for species in ["zombie", "husk", "wither"] {
+            let mob = marrow.sim_add_entity(sim, "minecraft:${species}", 0i32, pos, 0.6f32, 1.8f32, 1.0f32)
+            for looting in [0u16, 1u16] {
+                severing_strike(sim, species, mob)
+                seed_contact(3u64, 0u64)
+                let drops = severing_roll(sim, species, mob, false, looting, [])
+                assert drops.is_empty() == (species == "zombie" && looting == 0u16)
+            }
+        }
+    }
+}

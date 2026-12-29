@@ -1,0 +1,109 @@
+namespace bloodyconstruct
+
+test "Armory passives grant Heavy once per worn piece without adding modern Heavy movement penalties" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    marrow.sim_push_data_resource(sim, marrow.DATA_DOMAIN_SERVER, "arc:bloodyconstruct/materials/cobalt.json",
+        "{\"id\":\"bconstruct:cobalt\",\"armor_traits\":{\"bconstruct:heavy_legacy\":1,\"bconstruct:ecological\":1}}")
+    provide { marrow.SimHost(sim) } {
+        let .Ok(cat) = load_material_catalog() else { assert false; return }
+        let .Some(helmet) = cat.tool_by_hash.lookup(tc_hash("plate_helmet")) else { assert false; return }
+        let .Some(guard) = cat.tool_by_hash.lookup(tc_hash("plate_shield")) else { assert false; return }
+        let cap = ToolData.default_for(cat, helmet)
+        cap.mats[1u64] = cap.mats[0u64]
+        assert tool_mod_level(cat, helmet, cap, cat.m_heavy_legacy) == 2u8
+        assert tool_mod_level(cat, helmet, cap, cat.m_ecological) == 2u8
+        let classic = build_tool_snbt(cat, helmet, cap, compute_tool_stats(cat, helmet, cap))
+        assert classic.contains("heavy_legacy_head\",amount:0.250d,operation:\"add_value\",slot:\"head\"")
+        assert !classic.contains("heavy_move") && !classic.contains("heavy_gravity")
+        assert tool_add_mod(mut cap, cat.m_heavy, 1u8)
+        let both = build_tool_snbt(cat, helmet, cap, compute_tool_stats(cat, helmet, cap))
+        assert both.contains("heavy_legacy_head\",amount:0.250d") && both.contains("heavy_move_head\",amount:-0.100d")
+        cap.broken = true
+        assert !build_tool_snbt(cat, helmet, cap, compute_tool_stats(cat, helmet, cap)).contains("heavy_legacy")
+        let shield = ToolData.default_for(cat, guard)
+        assert tool_add_mod(mut shield, cat.m_heavy_legacy, 1u8)
+        assert !build_tool_snbt(cat, guard, shield, compute_tool_stats(cat, guard, shield)).contains("heavy_legacy")
+    }
+}
+
+test "Armory passives roll Ecological for carried armor and exclude broken, disabled and nonarmor stacks" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    provide { marrow.SimHost(sim) } {
+        let state = TcLiveState.new_boxed()
+        let st = std.Box.view_of_mut<TcLiveState>(mut state)
+        st[0u64].save_blocked = false
+        track_player(mut st[0u64], 1u32)
+        let .Some(ti) = st[0u64].cat.tool_by_hash.lookup(tc_hash("plate_boots")) else { assert false; return }
+        let .Some(pick) = st[0u64].cat.tool_by_hash.lookup(tc_hash("pickaxe")) else { assert false; return }
+        let td = ToolData.default_for(st[0u64].cat, ti)
+        assert tool_add_mod(mut td, st[0u64].cat.m_ecological, 2u8)
+        td.damage = 2i32
+        td.mark = MakerMark.flat(31u64)
+        armor_trait_slot(st[0u64].cat, ti, td, 27u16)
+        td.disabled_mask = 1u32
+        armor_trait_slot(st[0u64].cat, ti, td, 36u16)
+        td.disabled_mask = 0u32
+        td.broken = true
+        armor_trait_slot(st[0u64].cat, ti, td, 1u16)
+        let tool = ToolData.default_for(st[0u64].cat, pick)
+        assert tool_add_mod(mut tool, st[0u64].cat.m_ecological, 1u8)
+        tool.damage = 4i32
+        armor_trait_slot(st[0u64].cat, pick, tool, 0u16)
+        st[0u64].server_tick = 16u64
+        st[0u64].world.rng = MOSS_HIT_SEED
+        tick_inventory(mut st[0u64], 0u64)
+        assert st[0u64].players[0u64].ecological_slots == (1u64 << 27u32)
+        assert st[0u64].players[0u64].moss_slots == 0u64 && st[0u64].pending_inv.len() == 1u64
+        let healed = read_tool_meta(st[0u64].cat, ti, marrow.WorldRead.player_slot_get(1u32, 27u16).aux_val.to_u32())
+        assert healed.damage == 1i32 && healed.mark == td.mark && healed.repairs == 0u16
+        st[0u64].server_tick = 17u64
+        st[0u64].world.rng = MOSS_HIT_SEED
+        tick_passive_equipment(mut st[0u64])
+        let fixed = read_tool_meta(st[0u64].cat, ti, marrow.WorldRead.player_slot_get(1u32, 27u16).aux_val.to_u32())
+        assert fixed.damage == 0i32 && st[0u64].players[0u64].ecological_slots == 0u64
+    }
+}
+
+test "Armory passives share a single Moss and Ecological repair write and skip stale candidates" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    provide { marrow.SimHost(sim) } {
+        let state = TcLiveState.new_boxed()
+        let st = std.Box.view_of_mut<TcLiveState>(mut state)
+        st[0u64].save_blocked = false
+        track_player(mut st[0u64], 1u32)
+        let .Some(ti) = st[0u64].cat.tool_by_hash.lookup(tc_hash("plate_helmet")) else { assert false; return }
+        let td = ToolData.default_for(st[0u64].cat, ti)
+        assert tool_add_mod(mut td, st[0u64].cat.m_ecological, 1u8)
+        assert tool_add_mod(mut td, st[0u64].cat.m_moss, 1u8)
+        td.damage = 5i32
+        armor_trait_slot(st[0u64].cat, ti, td, 39u16)
+        let original = marrow.WorldRead.player_slot_get(1u32, 39u16)
+        st[0u64].server_tick = 16u64
+        st[0u64].world.rng = 0u64
+        tick_inventory(mut st[0u64], 0u64)
+        assert marrow.WorldRead.player_slot_get(1u32, 39u16) == original
+        // The two independent rolls are 16 / 8050 and 0 / 2400.
+        marrow.sim_set_faults(sim, marrow.SimFaultConfig.fail_next(marrow.SIM_FAULT_SET_PLAYER_SLOT, 1u16))
+        st[0u64].world.rng = 709438u64
+        st[0u64].server_tick = 17u64
+        tick_passive_equipment(mut st[0u64])
+        assert marrow.WorldRead.player_slot_get(1u32, 39u16) == original && st[0u64].pending_inv.is_empty()
+        st[0u64].world.rng = 709438u64
+        st[0u64].server_tick = 18u64
+        tick_passive_equipment(mut st[0u64])
+        let after = read_tool_meta(st[0u64].cat, ti, marrow.WorldRead.player_slot_get(1u32, 39u16).aux_val.to_u32())
+        assert after.damage == 3i32 && st[0u64].pending_inv.len() == 1u64
+        td.mark = MakerMark.raised(9u64)
+        armor_trait_slot(st[0u64].cat, ti, td, 39u16)
+        let replacement = marrow.WorldRead.player_slot_get(1u32, 39u16)
+        st[0u64].world.rng = 709438u64
+        st[0u64].server_tick = 19u64
+        tick_passive_equipment(mut st[0u64])
+        assert marrow.WorldRead.player_slot_get(1u32, 39u16) == replacement
+    }
+}

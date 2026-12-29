@@ -1,0 +1,114 @@
+namespace bloodyconstruct
+
+// Intersect the staff ray with one slab of an entity's live bounding box.
+// Distances are measured along a unit ray in blocks.
+@budget(max_heap_allocs: 0)
+priv fn hit_slab(eye: f64, axis: f64, low: f64, high: f64, mut near: f64, mut far: f64) -> bool {
+    if !std.f64.is_finite(low) || !std.f64.is_finite(high) || high <= low { return false }
+    if std.f64.abs(axis) < 0.0000001f64 { return eye >= low && eye <= high }
+    let a = (low - eye) / axis
+    let b = (high - eye) / axis
+    near = std.num.max(near, std.num.min(a, b))
+    far = std.num.min(far, std.num.max(a, b))
+    near <= far
+}
+
+// PlayerVitals.target_entity describes the local crosshair. Resolve the
+// server's nearest hit independently and stop at the first collision.
+priv fn facing_mob(pid: u32, dim: i32, pos: marrow.Vec3d, dir: marrow.Vec3d, range: f32) -> Option<ai.EntityId>
+    needs { marrow.WorldRead } {
+    facing_living(pid, dim, pos, dir, range, false)
+}
+
+priv fn facing_living(pid: u32, dim: i32, pos: marrow.Vec3d, dir: marrow.Vec3d, range: f32, aid: bool) -> Option<ai.EntityId>
+    needs { marrow.WorldRead } {
+    let eye = pos
+    eye.y += (marrow.WorldRead.player_eye_height(pid) ?? 1.62f32).to_f64()
+    let reach = range.to_f64()
+    if marrow.WorldRead.raycast_shapes(dim, eye, dir, range, marrow.RAYCAST_COLLISION) is .Some(hit) {
+        reach = hit.dist.to_f64()
+    }
+    let end = marrow.Vec3d { x: eye.x + dir.x * reach, y: eye.y + dir.y * reach, z: eye.z + dir.z * reach }
+    let low = marrow.Vec3d { x: std.num.min(eye.x, end.x) - 0.1f64, y: std.num.min(eye.y, end.y) - 0.1f64, z: std.num.min(eye.z, end.z) - 0.1f64 }
+    let high = marrow.Vec3d { x: std.num.max(eye.x, end.x) + 0.1f64, y: std.num.max(eye.y, end.y) + 0.1f64, z: std.num.max(eye.z, end.z) + 0.1f64 }
+    let ids = [ai.ENTITY_NULL; 64]
+    let count = marrow.WorldRead.entity_query_box(dim, low, high, mut ids).to_u64()
+    if count >= ids.len() { return .None }
+    let target = ai.ENTITY_NULL
+    let i = 0u64
+    while i < count {
+        let id = ids[i]
+        i += 1u64
+        let .Some(e) = marrow.WorldRead.entity_get(id) else { continue }
+        if (e.flags & marrow.ENTITY_FLAG_PLAYER) != 0u32 && marrow.entity_network_id(id) == .Some(pid) { continue }
+        if e.dim != dim || (e.flags & (marrow.ENTITY_FLAG_LIVING | marrow.ENTITY_FLAG_DEAD | marrow.ENTITY_FLAG_SPECTATOR)) != marrow.ENTITY_FLAG_LIVING { continue }
+        let distance = 0.0f64
+        let far = reach
+        if !hit_slab(eye.x, dir.x, e.bb_min.x, e.bb_max.x, mut distance, mut far)
+            || !hit_slab(eye.y, dir.y, e.bb_min.y, e.bb_max.y, mut distance, mut far)
+            || !hit_slab(eye.z, dir.z, e.bb_min.z, e.bb_max.z, mut distance, mut far) || distance >= reach { continue }
+        reach = distance
+        // Leave player combat and owned creatures to the host. They still
+        // block the ray, so aiming at one cannot push another mob behind it.
+        target = ai.ENTITY_NULL
+        if !aid && (e.flags & (marrow.ENTITY_FLAG_PLAYER | marrow.ENTITY_FLAG_TAMED)) != 0u32 { continue }
+        if marrow.WorldRead.player_may_interact(pid, dim, floor_f64_i32(e.pos.x), floor_f64_i32(e.pos.y), floor_f64_i32(e.pos.z)) {
+            target = id
+        }
+    }
+    if target.bits == 0u64 { return .None }
+    .Some(target)
+}
+
+// None stops the warp. A breakable wall can be crossed, but only two
+// clear cells can receive a standing player.
+priv fn warp_space(pid: u32, p: BlockCoord) -> Option<bool> needs { marrow.WorldRead } {
+    if !marrow.WorldRead.player_may_interact(pid, p.dim, p.x, p.y, p.z) { return .None }
+    let id = marrow.WorldRead.get_block(p.dim, p.x, p.y, p.z)
+    if id == 0u32 { return .Some(true) }
+    if id == marrow.BLOCK_UNLOADED { return .None }
+    let facts = [marrow.block_facts_empty()]
+    if marrow.WorldRead.block_facts([id], mut facts) != 1u32 { return .None }
+    let f = facts[0u64]
+    if (f.flags & (marrow.BLOCK_ENTITY | marrow.BLOCK_KNOWN)) != marrow.BLOCK_KNOWN
+        || !std.f32.is_finite(f.hardness) || f.hardness < 0.0f32 { return .None }
+    .Some(false)
+}
+
+// Advance from the player to each successive voxel boundary. Sampling
+// only the endpoint could cross a thin strip of protected or unbreakable
+// blocks when looking diagonally through a wall.
+@budget(max_heap_allocs: 0)
+priv fn warp_boundary(cell: i32, start: f64, delta: f64) -> f64 {
+    if delta == 0.0f64 { return 2.0f64 }
+    let edge = if delta > 0.0f64 { cell + 1i32 } else { cell }
+    (edge.to_f64() - start) / delta
+}
+
+priv fn warp_target(pid: u32, dim: i32, pos: marrow.Vec3d, offset: marrow.Vec3d) -> Option<marrow.Vec3d>
+    needs { marrow.WorldRead } {
+    let .Some(border) = marrow.WorldRead.world_border(dim) else { return .None }
+    let cell = BlockCoord.new(dim, floor_f64_i32(pos.x), floor_f64_i32(pos.y), floor_f64_i32(pos.z))
+    let goal = BlockCoord.new(dim, floor_f64_i32(pos.x + offset.x), floor_f64_i32(pos.y + offset.y), floor_f64_i32(pos.z + offset.z))
+    let landing: Option<marrow.Vec3d> = .None
+    let steps = 0u32
+    while cell != goal && steps < 96u32 {
+        let x = if cell.x == goal.x { 2.0f64 } else { warp_boundary(cell.x, pos.x, offset.x) }
+        let y = if cell.y == goal.y { 2.0f64 } else { warp_boundary(cell.y, pos.y, offset.y) }
+        let z = if cell.z == goal.z { 2.0f64 } else { warp_boundary(cell.z, pos.z, offset.z) }
+        let next = std.num.min(x, std.num.min(y, z))
+        if next > 1.0f64 { break }
+        if x == next { cell.x += if offset.x > 0.0f64 { 1i32 } else { -1i32 } }
+        if y == next { cell.y += if offset.y > 0.0f64 { 1i32 } else { -1i32 } }
+        if z == next { cell.z += if offset.z > 0.0f64 { 1i32 } else { -1i32 } }
+        steps += 1u32
+        if !mining_loaded(cell) || cell.x.to_f64() < border.min_x || cell.z.to_f64() < border.min_z
+            || cell.x.to_f64() + 1.0f64 > border.max_x || cell.z.to_f64() + 1.0f64 > border.max_z { break }
+        let .Some(feet) = warp_space(pid, cell) else { break }
+        let .Some(head) = warp_space(pid, cell.step(1u8)) else { break }
+        if feet && head {
+            landing = .Some(marrow.Vec3d { x: cell.x.to_f64() + 0.5f64, y: cell.y.to_f64(), z: cell.z.to_f64() + 0.5f64 })
+        }
+    }
+    landing
+}

@@ -1,0 +1,229 @@
+namespace bloodyconstruct
+
+priv fn pack_target(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, species: str, z: f64, slot: u16)
+    -> marrow.EntityInteractEvent needs { marrow.WorldRead } {
+    let rider = marrow.sim_add_entity(sim, species, 0i32, marrow.Vec3d { x: 8.5, y: 64.0, z }, 0.25f32, 1.0f32, 10.0f32)
+    marrow.sim_set_entity_flags(sim, rider, marrow.ENTITY_FLAG_LIVING)
+    let d = marrow.entity_details_empty()
+    d.flags = marrow.ED_FLAG_LIVING
+    d.type_hash = full_hash(species)
+    d.health = 10.0f32
+    d.max_health = 10.0f32
+    marrow.sim_set_entity_details(sim, rider, .Some(d))
+    let ev = shear_event(rider, slot)
+    ev.target_type_hash = d.type_hash
+    ev.hit_pos = marrow.Vec3d { x: 8.5, y: 64.5, z }
+    ev
+}
+
+// SimHost mutates the link alone. A positive case also needs the live
+// server inspection that follows a completed startRiding call.
+priv fn confirm_rider(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, id: ai.EntityId) needs { marrow.WorldRead } {
+    let .Some(current) = marrow.WorldRead.entity_details(id) else { assert false; return }
+    let d = current
+    d.flags |= marrow.ED_FLAG_IS_PASSENGER
+    marrow.sim_set_entity_details(sim, id, .Some(d))
+}
+
+priv fn carry_penalty(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>) -> f64 {
+    std.sync.Shared.with_mutex<marrow.SimState, f64>(sim, |mut host: marrow.SimState| -> f64 {
+        let i = 0u64
+        while i < host.wearables.attr_mods.len() {
+            let entry = host.wearables.attr_mods[i]
+            if entry.mod_id == "bconstruct:carry" {
+                assert !entry.permanent && entry.op == marrow.ATTR_OP_ADD_MULTIPLIED_TOTAL
+                assert entry.attr_hash == full_hash("minecraft:movement_speed")
+                return entry.amount
+            }
+            i += 1u64
+        }
+        0.0f64
+    })
+}
+
+test "Piggyback confirms a ride before exchanging armor and awards only an equipped pig" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    marrow.sim_set_player_eye_height(sim, 1u32, .Some(0.5f32))
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        on_init()
+        on_world_load()
+        defer reset_live_state()
+        let held = TcStack.new(tc_hash("piggy_backpack"), 0u32, 16u16, 4i32)
+        let chest = TcStack.new(full_hash("minecraft:iron_chestplate"), 19u32, 1u16, 1i32)
+        assert marrow.WorldWrite.set_player_slot(1u32, 0u16, stack_to_sh(held))
+        assert marrow.WorldWrite.set_player_slot(1u32, 38u16, stack_to_sh(chest))
+        let player = marrow.player_entity(1u32)
+        let cow = pack_target(sim, "minecraft:cow", 7.6f64, 0u16)
+        assert try_offhand_use(sim, cow)
+        assert try_offhand_use(sim, cow)
+        assert pack_seat(player, cow.target_id)
+        assert marrow.WorldRead.player_slot_get(1u32, 0u16) == stack_to_sh(held)
+        assert marrow.WorldRead.player_slot_get(1u32, 38u16) == stack_to_sh(chest)
+        assert carry_penalty(sim) == 0.0f64
+        confirm_rider(sim, cow.target_id)
+        on_server_tick()
+        assert marrow.WorldRead.player_slot_get(1u32, 38u16) == stack_to_sh(held.with_count(1i32))
+        assert marrow.WorldRead.player_slot_get(1u32, 0u16) == stack_to_sh(held.with_count(3i32))
+        assert marrow.WorldRead.player_slot_get(1u32, 1u16) == stack_to_sh(chest)
+        assert carry_penalty(sim) == -0.05f64
+        assert criterion_count(sim, "used_backpack", "piggy_backpack") == 0u64
+        let pig = pack_target(sim, "minecraft:pig", 7.0f64, 0u16)
+        assert try_offhand_use(sim, pig)
+        on_server_tick()
+        assert pack_seat(cow.target_id, pig.target_id)
+        assert criterion_count(sim, "used_backpack", "piggy_backpack") == 0u64
+        confirm_rider(sim, pig.target_id)
+        on_server_tick()
+        assert criterion_count(sim, "used_backpack", "piggy_backpack") == 1u64
+        let hen = pack_target(sim, "minecraft:chicken", 6.4f64, 0u16)
+        assert try_offhand_use(sim, hen)
+        confirm_rider(sim, hen.target_id)
+        on_server_tick()
+        assert pack_seat(pig.target_id, hen.target_id)
+        assert carry_penalty(sim) == -0.05f64 * 3.0f64
+        let .Some(carry) = marrow.sim_player_effect_get(sim, 1u64, tc_hash("carry")) else { assert false; return }
+        assert carry.duration_ticks == 2i32 && carry.amplifier == 2u8 && carry.ambient && !carry.show_particles
+        let fourth = pack_target(sim, "minecraft:pig", 5.8f64, 0u16)
+        assert try_offhand_use(sim, fourth)
+        on_server_tick()
+        assert pack_seat(hen.target_id, ai.ENTITY_NULL)
+        assert criterion_count(sim, "used_backpack", "piggy_backpack") == 1u64
+        assert marrow.WorldRead.player_slot_get(1u32, 38u16) == stack_to_sh(held.with_count(3i32))
+        assert marrow.WorldRead.player_slot_get(1u32, 0u16) == stack_to_sh(held.with_count(1i32))
+        assert marrow.WorldWrite.set_player_slot(1u32, 38u16, stack_to_sh(held.with_count(1i32)))
+        on_server_tick()
+        assert pack_seat(player, cow.target_id) && pack_seat(cow.target_id, ai.ENTITY_NULL)
+        assert pack_seat(pig.target_id, ai.ENTITY_NULL)
+        assert carry_penalty(sim) == -0.05f64
+        assert marrow.WorldWrite.set_player_slot(1u32, 38u16, marrow.stack_handle_empty())
+        on_server_tick()
+        assert pack_seat(player, ai.ENTITY_NULL) && carry_penalty(sim) == 0.0f64
+        assert marrow.sim_player_effect_get(sim, 1u64, tc_hash("carry")).is_none()
+    }
+}
+
+test "Piggyback rejects invalid targets, denied cells, binding armor and a full inventory" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    marrow.sim_set_player_eye_height(sim, 1u32, .Some(0.5f32))
+    marrow.sim_add_named_tag(sim, marrow.TAG_KIND_ENTITY_TYPE, "bconstruct:piggybackpack_blacklist", [full_hash("minecraft:cow")])
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        on_init()
+        on_world_load()
+        defer reset_live_state()
+        let player = marrow.player_entity(1u32)
+        let held = stack_to_sh(TcStack.new(tc_hash("piggy_backpack"), 0u32, 16u16, 1i32))
+        assert marrow.WorldWrite.set_player_slot(1u32, HK_OFFHAND_SLOT, held)
+        assert !try_offhand_use(sim, pack_target(sim, "minecraft:cow", 7.6f64, HK_OFFHAND_SLOT))
+        let pig = pack_target(sim, "minecraft:pig", 6.5f64, HK_OFFHAND_SLOT)
+        let forged = pig
+        forged.target_type_hash = full_hash("minecraft:chicken")
+        assert !try_offhand_use(sim, forged)
+        marrow.sim_set_player_may_interact(sim, 1u32, 0i32, 8i32, 64i32, 6i32, false)
+        assert !try_offhand_use(sim, pig)
+        marrow.sim_set_player_may_interact(sim, 1u32, 0i32, 8i32, 64i32, 6i32, true)
+        let slot = 0u16
+        while slot < 36u16 {
+            assert marrow.WorldWrite.set_player_slot(1u32, slot, held)
+            slot += 1u16
+        }
+        assert !try_offhand_use(sim, pig)
+        assert marrow.WorldWrite.set_player_slot(1u32, 35u16, marrow.stack_handle_empty())
+        assert marrow.WorldWrite.set_player_slot(1u32, 38u16, stack_to_sh(TcStack.new(full_hash("minecraft:elytra"), 9u32, 1u16, 1i32)))
+        let curse = marrow.ItemEnchantment { hash: full_hash("minecraft:binding_curse"), level: 1u32 }
+        let empty: [str; 0] = []
+        let armor = marrow.sim_item_details_new(1u32, 0u32, 432u32, 0u64, 0u32, "", "", [curse], empty, "", "", empty)
+        marrow.sim_set_player_item_details(sim, 1u32, 38u16, move armor)
+        assert !try_offhand_use(sim, pig)
+        assert pack_seat(player, ai.ENTITY_NULL)
+        marrow.sim_clear_player_item_details(sim, 1u32, 38u16)
+        assert try_offhand_use(sim, pig)
+        confirm_rider(sim, pig.target_id)
+        assert marrow.WorldWrite.set_player_slot(1u32, HK_OFFHAND_SLOT, marrow.stack_handle_empty())
+        on_server_tick()
+        assert pack_seat(player, ai.ENTITY_NULL)
+        assert marrow.WorldRead.player_slot_get(1u32, 38u16).key.bits == full_hash("minecraft:elytra")
+        assert criterion_count(sim, "used_backpack", "piggy_backpack") == 0u64
+    }
+}
+
+test "Piggyback refuses an unconfirmed link and rolls back each failed inventory write" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    marrow.sim_set_player_eye_height(sim, 1u32, .Some(0.5f32))
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        on_init()
+        on_world_load()
+        defer reset_live_state()
+        let held = stack_to_sh(TcStack.new(tc_hash("piggy_backpack"), 0u32, 16u16, 1i32))
+        let chest = stack_to_sh(TcStack.new(full_hash("minecraft:iron_chestplate"), 17u32, 1u16, 1i32))
+        assert marrow.WorldWrite.set_player_slot(1u32, HK_OFFHAND_SLOT, held)
+        assert marrow.WorldWrite.set_player_slot(1u32, 38u16, chest)
+        let player = marrow.player_entity(1u32)
+        let first = pack_target(sim, "minecraft:pig", 7.8f64, HK_OFFHAND_SLOT)
+        assert try_offhand_use(sim, first)
+        on_server_tick()
+        on_server_tick()
+        on_server_tick()
+        assert pack_seat(player, ai.ENTITY_NULL)
+        for after in [0u16, 1u16, 2u16] {
+            let ev = pack_target(sim, "minecraft:pig", 7.3f64 - after.to_f64() * 0.5f64, HK_OFFHAND_SLOT)
+            assert try_offhand_use(sim, ev)
+            confirm_rider(sim, ev.target_id)
+            marrow.sim_set_faults(sim, marrow.SimFaultConfig.fail_after(marrow.SIM_FAULT_SET_PLAYER_SLOT, after, 1u16))
+            on_server_tick()
+            assert pack_seat(player, ai.ENTITY_NULL)
+            assert marrow.WorldRead.player_slot_get(1u32, HK_OFFHAND_SLOT) == held
+            assert marrow.WorldRead.player_slot_get(1u32, 38u16) == chest
+            assert marrow.stack_handle_is_empty(marrow.WorldRead.player_slot_get(1u32, 0u16))
+            assert criterion_count(sim, "used_backpack", "piggy_backpack") == 0u64
+        }
+    }
+}
+
+test "Piggyback reuses equipped capacity and leaves unrelated passengers alone after relog" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    marrow.sim_set_player_eye_height(sim, 1u32, .Some(0.5f32))
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        on_init()
+        on_world_load()
+        defer reset_live_state()
+        let held = stack_to_sh(TcStack.new(tc_hash("piggy_backpack"), 0u32, 16u16, 1i32))
+        assert marrow.WorldWrite.set_player_slot(1u32, HK_OFFHAND_SLOT, held)
+        assert marrow.WorldWrite.set_player_slot(1u32, 38u16, held)
+        let pig = pack_target(sim, "minecraft:pig", 7.5f64, HK_OFFHAND_SLOT)
+        assert try_offhand_use(sim, pig)
+        confirm_rider(sim, pig.target_id)
+        on_server_tick()
+        assert marrow.WorldRead.player_slot_get(1u32, HK_OFFHAND_SLOT) == held
+        assert marrow.WorldRead.player_slot_get(1u32, 38u16) == held
+        assert carry_penalty(sim) == -0.05f64
+        let event = marrow.event_context_empty()
+        event.player_id = 1u32
+        marrow.sim_set_event_context(sim, event)
+        on_player_leave()
+        let player = marrow.player_entity(1u32)
+        assert pack_seat(player, ai.ENTITY_NULL) && carry_penalty(sim) == 0.0f64
+        let hen = pack_target(sim, "minecraft:chicken", 6.8f64, HK_OFFHAND_SLOT)
+        assert marrow.WorldWrite.entity_mount(hen.target_id, player, 0u32)
+        on_player_join()
+        let cow = pack_target(sim, "minecraft:cow", 6.0f64, HK_OFFHAND_SLOT)
+        assert !try_offhand_use(sim, cow)
+        assert marrow.WorldWrite.set_player_slot(1u32, 38u16, marrow.stack_handle_empty())
+        on_server_tick()
+        on_world_load()
+        on_server_tick()
+        assert pack_seat(player, hen.target_id) && carry_penalty(sim) == 0.0f64
+        assert marrow.WorldRead.player_slot_get(1u32, HK_OFFHAND_SLOT) == held
+    }
+}

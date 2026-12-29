@@ -1,0 +1,203 @@
+namespace bloodyconstruct
+
+// Look only at the beginnings of veins. Air and protected blocks between
+// these points let the test check sparse terrain without building a world.
+priv fn ore_start(seed: u64, metal: str, height: u64, skip: u64) -> BlockCoord {
+    let stream = chunk_seed(seed, 0i32, 0i32, 0i32, tc_hash(metal))
+    let i = 0u64
+    while i < skip { let _ = rng_next(mut stream); i += 1u64 }
+    let x = (rng_next(mut stream) % 16u64).to_i32()
+    let y = (rng_next(mut stream) % height).to_i32()
+    let z = (rng_next(mut stream) % 16u64).to_i32()
+    BlockCoord.new(0i32, x, y, z)
+}
+
+test "Stone veins respect provider ownership, independent switches, hill density and substrate" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    marrow.sim_set_chunk_loaded(sim, 0i32, 0i32, 0i32, true)
+    let empty: [f32; 0] = []
+    marrow.sim_register_block_state(sim, 670u32, "minecraft:stone", true, 0u32, 1.5f32, empty)
+    marrow.sim_register_block_state(sim, 671u32, "bconstruct:tin_ore", true, marrow.BLOCK_NEEDS_TOOL, 3.0f32, empty)
+    marrow.sim_register_block_state(sim, 672u32, "bconstruct:aluminum_ore", true, marrow.BLOCK_NEEDS_TOOL, 3.0f32, empty)
+    marrow.sim_add_named_tag(sim, marrow.TAG_KIND_BLOCK, "c:ores/tin", [tc_hash("tin_ore"), tc_hash("tin_gravel_ore")])
+    marrow.sim_add_named_tag(sim, marrow.TAG_KIND_BLOCK, "c:ores/aluminum",
+        [tc_hash("aluminum_ore"), tc_hash("aluminum_gravel_ore"), full_hash("field:aluminum_ore")])
+    let seed = 4021u64
+    let tin = ore_start(seed, "tin_ore", 40u64, 0u64)
+    let extra = ore_start(seed, "tin_ore", 40u64, 33u64)
+    let aluminum = ore_start(seed, "aluminum_ore", 64u64, 0u64)
+    provide { marrow.SimHost(sim) } {
+        let cache = TcWgCache.empty()
+        let cfg = TcConfig.defaults()
+        cfg.gen_oreberries = false
+        cfg.gen_gravel_ores = false
+        cfg.gen_slime_geodes = false
+        cfg.gen_slime_islands = false
+        for p in [tin, extra, aluminum] { marrow.WorldWrite.set_block(0i32, p.x, p.y, p.z, 670u32) }
+        wg_generate_chunk(mut cache, cfg, seed, 0i32, 0i32, 0i32)
+        assert cache.tin_starts == 3u32 && cache.aluminum_starts == 0u32
+        assert marrow.WorldRead.get_block(0i32, tin.x, tin.y, tin.z) == 671u32
+        assert marrow.WorldRead.get_block(0i32, extra.x, extra.y, extra.z) == 670u32
+        assert marrow.WorldRead.get_block(0i32, aluminum.x, aluminum.y, aluminum.z) == 670u32
+        let hills = full_hash("minecraft:windswept_hills")
+        marrow.sim_add_named_tag(sim, marrow.TAG_KIND_BIOME, "minecraft:is_hill", [hills])
+        marrow.sim_set_gen_column(sim, 0i32, marrow.HEIGHTMAP_OCEAN_FLOOR_WG, 0i32, 0i32,
+            marrow.GenColumnSample { height: 97i32, sea_level: 63i32, biome_hash: hills })
+        marrow.WorldWrite.set_block(0i32, tin.x, tin.y, tin.z, 699u32)
+        wg_generate_chunk(mut cache, cfg, seed, 0i32, 0i32, 0i32)
+        assert marrow.WorldRead.get_block(0i32, tin.x, tin.y, tin.z) == 699u32
+        assert marrow.WorldRead.get_block(0i32, extra.x, extra.y, extra.z) == 671u32
+        cfg.tin_veins = 0i32
+        cfg.aluminum_veins = 1i32
+        save_tc_config(cfg)
+        let loaded = load_tc_config()
+        assert loaded.tin_veins == 0i32 && loaded.aluminum_veins == 1i32
+        marrow.WorldWrite.set_block(0i32, tin.x, tin.y, tin.z, 670u32)
+        wg_generate_chunk(mut cache, cfg, seed, 0i32, 0i32, 0i32)
+        assert marrow.WorldRead.get_block(0i32, tin.x, tin.y, tin.z) == 670u32
+        assert marrow.WorldRead.get_block(0i32, aluminum.x, aluminum.y, aluminum.z) == 672u32
+        marrow.sim_add_named_tag(sim, marrow.TAG_KIND_BLOCK, "c:ores/tin", [full_hash("field:tin_ore")])
+        cache.ready = false
+        wg_ensure(mut cache)
+        assert cache.tin_starts == 0u32
+    }
+}
+
+test "Stone veins use provider ores and raw metal without overriding a pack or creating repair ingots" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let tin = full_hash("field:tin")
+    let raw = full_hash("field:raw_aluminum")
+    let alternate = full_hash("field:refined")
+    let hidden = full_hash("field:excluded")
+    let clash = full_hash("field:conflict")
+    marrow.sim_set_registry_ids(sim, full_hash("minecraft:item"),
+        ["field:tin", "field:raw_aluminum", "field:refined", "field:excluded", "field:conflict"])
+    marrow.sim_add_named_tag(sim, marrow.TAG_KIND_ITEM, "c:ores/tin", [tin, alternate, clash, full_hash("field:missing")])
+    marrow.sim_add_named_tag(sim, marrow.TAG_KIND_ITEM, "c:raw_materials/aluminum", [raw, hidden, clash])
+    marrow.sim_push_data_resource(sim, marrow.DATA_DOMAIN_SERVER, "field:bloodyconstruct/materials/aluminum.json",
+        "{\"id\":\"bconstruct:aluminum\",\"ingots\":[\"field:refined\"],\"exclude\":[\"field:excluded\"]}")
+    provide { marrow.SimHost(sim) } {
+        let .Ok(cat) = load_material_catalog() else { assert false; return }
+        let .Some(ore) = cat.find_melting(tin) else { assert false; return }
+        let .Some(chunk) = cat.find_melting(raw) else { assert false; return }
+        let .Some(ingot) = cat.find_melting(alternate) else { assert false; return }
+        assert ore.rate == 1u8 && ore.fluid_hash == tc_hash("molten_tin") && ore.temp_c == 525i32
+        assert chunk.rate == 1u8 && chunk.fluid_hash == tc_hash("molten_aluminum") && chunk.temp_c == 725i32
+        assert ingot.rate == 0u8 && ingot.fluid_hash == chunk.fluid_hash
+        assert cat.mat_item_by_hash.contains(alternate) && !cat.mat_item_by_hash.contains(raw) && !cat.mat_item_by_hash.contains(tin)
+        assert cat.find_melting(hidden).is_none() && cat.find_melting(clash).is_none()
+        assert cat.find_melting(full_hash("field:missing")).is_none()
+    }
+}
+
+test "Slime islands choose the native dimension palette and offer mixed Overworld stock to packs" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let boxes: [f32; 0] = []
+    marrow.sim_register_block_state(sim, 711u32, "bconstruct:sky_slime_tall_grass", false, 0u32, 0.0f32, boxes)
+    marrow.sim_register_block_state(sim, 712u32, "bconstruct:earth_slime_fern", false, 0u32, 0.0f32, boxes)
+    marrow.sim_register_block_state(sim, 713u32, "bconstruct:blood_ichor_slime_grass", true, 0u32, 0.6f32, boxes)
+    marrow.sim_register_block_state(sim, 714u32, "bconstruct:ender_slime_vine[up=true]", false, 0u32, 0.2f32, boxes)
+    provide { marrow.SimHost(sim) } {
+        let c = TcWgCache.empty()
+        wg_ensure(mut c)
+        let cfg = load_tc_config()
+        let rng = 37u64
+        assert !cfg.mixed_slime_islands
+        assert island_palette(c, 0i32, false, mut rng).tuft == 711u32
+        assert island_palette(c, -1i32, true, mut rng).grass == 713u32
+        assert island_palette(c, 1i32, true, mut rng).vine == 714u32
+        assert rng == 37u64
+        cfg.mixed_slime_islands = true
+        save_tc_config(cfg)
+        assert load_tc_config().mixed_slime_islands
+        let pattern = rng
+        let i = 0u64
+        while i < 80u64 {
+            let n = rng_next(mut pattern) % 10u64
+            let blocks = island_palette(c, 0i32, true, mut rng)
+            if n < 2u64 { assert blocks.vine == 714u32 }
+            else if n < 6u64 { assert blocks.tuft == 711u32 }
+            else { assert blocks.fern == 712u32 }
+            i += 1u64
+        }
+    }
+}
+
+test "Slime islands preflight every occupied column and preserve the pool, vegetation and trunk sites" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let p = IslandBlocks {
+        dirt: 731u32, grass: 732u32, gel: 733u32, fluid: 734u32, tuft: 735u32, fern: 736u32, vine: 737u32, family: 1u8,
+    }
+    let c = TcWgCache.empty()
+    c.sky_log = 738u32
+    c.sky_leaves = 739u32
+    c.earth_log = 740u32
+    c.earth_leaves = 741u32
+    provide { marrow.SimHost(sim) } {
+        let rng = 17u64
+        assert !place_slime_island(c, 0i32, 8i32, 130i32, 8i32, p, mut rng)
+        marrow.sim_set_chunk_loaded(sim, 0i32, 0i32, 0i32, true)
+        // The final column contains a foreign block. No earlier column may change.
+        marrow.WorldWrite.set_block(0i32, 8i32, 129i32, 14i32, 799u32)
+        assert !place_slime_island(c, 0i32, 8i32, 130i32, 8i32, p, mut rng)
+        assert marrow.WorldRead.get_block(0i32, 8i32, 129i32, 14i32) == 799u32
+        assert marrow.WorldRead.get_block(0i32, 8i32, 130i32, 8i32) == 0u32
+        assert rng == 17u64
+        marrow.WorldWrite.set_block(0i32, 8i32, 129i32, 14i32, 0u32)
+        assert place_slime_island(c, 0i32, 8i32, 130i32, 8i32, p, mut rng)
+        assert marrow.WorldRead.get_block(0i32, 8i32, 125i32, 8i32) == p.gel
+        assert marrow.WorldRead.get_block(0i32, 8i32, 129i32, 8i32) == p.dirt
+        for pos in [(12i32, 8i32), (5i32, 11i32)] {
+            let trunk = marrow.WorldRead.get_block(0i32, pos.0, 131i32, pos.1)
+            assert trunk == c.sky_log || trunk == c.earth_log
+        }
+        let cells = [0u32; 1183]
+        assert marrow.WorldRead.get_blocks(0i32, 2i32, 125i32, 2i32, 13u32, 7u32, 13u32, mut cells) == 1183u32
+        let grass = 0u64
+        let pool = 0u64
+        let ferns = 0u64
+        let tufts = 0u64
+        let vines = 0u64
+        let i = 0u64
+        while i < cells.len() {
+            if cells[i] == p.grass { grass += 1u64 }
+            if cells[i] == p.fluid { pool += 1u64 }
+            if cells[i] == p.fern { ferns += 1u64; assert cells[i - 169u64] == p.grass }
+            if cells[i] == p.tuft { tufts += 1u64; assert cells[i - 169u64] == p.grass }
+            if cells[i] == p.vine { vines += 1u64; assert cells[i + 169u64] == p.gel }
+            i += 1u64
+        }
+        assert grass == 100u64 && pool == 13u64 && ferns > 0u64 && tufts > 0u64 && vines > 0u64
+        assert !place_slime_island(c, 0i32, 8i32, 130i32, 8i32, p, mut rng)
+    }
+}
+
+test "Slime islands require source lava under the Nether center and all four neighbors" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    marrow.sim_set_chunk_loaded(sim, -1i32, 0i32, 0i32, true)
+    let p = IslandBlocks {
+        dirt: 741u32, grass: 742u32, gel: 743u32, fluid: 744u32, tuft: 745u32, fern: 746u32, vine: 0u32, family: 2u8,
+    }
+    let c = TcWgCache.empty()
+    c.lava = 740u32
+    provide { marrow.SimHost(sim) } {
+        let rng = 23u64
+        for pos in [(8i32, 8i32), (7i32, 8i32), (9i32, 8i32), (8i32, 7i32)] {
+            marrow.WorldWrite.set_block(-1i32, pos.0, 31i32, pos.1, c.lava)
+        }
+        assert !place_slime_island(c, -1i32, 8i32, 34i32, 8i32, p, mut rng)
+        marrow.WorldWrite.set_block(-1i32, 8i32, 31i32, 9i32, c.lava)
+        marrow.WorldWrite.set_block(-1i32, 8i32, 30i32, 8i32, 799u32)
+        assert !place_slime_island(c, -1i32, 8i32, 34i32, 8i32, p, mut rng)
+        assert marrow.WorldRead.get_block(-1i32, 8i32, 31i32, 8i32) == c.lava
+        marrow.WorldWrite.set_block(-1i32, 8i32, 30i32, 8i32, c.lava)
+        assert place_slime_island(c, -1i32, 8i32, 34i32, 8i32, p, mut rng)
+        assert marrow.WorldRead.get_block(-1i32, 8i32, 31i32, 8i32) == p.dirt
+        assert marrow.WorldRead.get_block(-1i32, 8i32, 34i32, 8i32) == p.fluid
+    }
+}

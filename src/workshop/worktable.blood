@@ -1,0 +1,164 @@
+namespace bloodyconstruct
+
+// The wire selects an action and a row. Both the screen and the server derive
+// the price and direction from the physical contents of the two input slots.
+priv const WT_EXTRACT: u8 = 0u8
+priv const WT_REMOVE: u8 = 1u8
+priv const WT_TOGGLE: u8 = 2u8
+priv const WT_SORT: u8 = 3u8
+priv const WT_HIDE: u8 = 4u8
+priv const WT_SHOW: u8 = 5u8
+priv const WT_CONVERT: u8 = 6u8
+priv const WT_BIND: u8 = 7u8
+
+@derive(Copy, Eq)
+priv struct WorktableOffer {
+    pub mode: u8
+    pub remainder: u64
+}
+
+@budget(max_heap_allocs: 0)
+priv fn extraction_base(cat: TcCatalog, me: ModEntry, slot: u8, item: u64) -> bool {
+    let policy = cat.modifiers[me.mod_idx.to_u64()].policy
+    if (policy & BLOCK_EXTRACTION) != 0u16 { return false }
+    if me.mod_idx == cat.m_luck && !luck_crystal_allowed(me) { return false }
+    if item == tc_hash("ender_slime_crystal") { return true }
+    if slot == SLOT_UPGRADE { return item == tc_hash("sky_slime_crystal") }
+    if slot == SLOT_ABILITY { return item == tc_hash("ichor_slime_crystal") }
+    if slot == SLOT_DEFENSE { return item == tc_hash("earth_slime_crystal") }
+    slot == SLOT_NONE && (policy & BLOCK_SLOTLESS) == 0u16 && item == full_hash("minecraft:amethyst_shard")
+}
+
+@budget(max_heap_allocs: 0)
+priv fn worktable_offer(cat: TcCatalog, ti: u16, td: ToolData, row: u8, items: [TcStack]) -> Option<WorktableOffer> {
+    if items.len() != 3u64 || items[0u64].is_empty() || ti.to_u64() >= cat.tools.len()
+        || items[0u64].item_hash != cat.tools[ti.to_u64()].item_hash || items[0u64].count > cat.max_stack_of(items[0u64].item_hash).to_i32()
+        || td.unreadable || tool_has_missing_ids(td) || row >= td.mod_count || td.mod_count.to_u64() > MAX_TOOL_MODS { return .None }
+    let me = td.mods[row.to_u64()]
+    if me.mod_idx.to_u64() >= cat.modifiers.len() { return .None }
+    let a = items[1u64].item_hash
+    let b = items[2u64].item_hash
+    if (a != 0u64 && items[1u64].is_empty()) || (b != 0u64 && items[2u64].is_empty()) { return .None }
+    if a == 0u64 && b == 0u64 { return .Some(WorktableOffer { mode: WT_TOGGLE, remainder: 0u64 }) }
+    let single = a == 0u64 || b == 0u64
+    let main = if a == 0u64 { b } else { a }
+    if single && main == full_hash("minecraft:compass") && td.mod_count >= 2u8 {
+        return .Some(WorktableOffer { mode: WT_SORT, remainder: 0u64 })
+    }
+    let policy = cat.modifiers[me.mod_idx.to_u64()].policy
+    if single && me.level > 0u8 {
+        let hidden = (td.hidden_mask & (1u32 << row.to_u32())) != 0u32
+        if !hidden && (policy & BLOCK_INK) == 0u16 && main == tc_hash("sky_slime_bottle") {
+            return .Some(WorktableOffer { mode: WT_HIDE, remainder: full_hash("minecraft:glass_bottle") })
+        }
+        if hidden && main == full_hash("minecraft:milk_bucket") {
+            return .Some(WorktableOffer { mode: WT_SHOW, remainder: full_hash("minecraft:bucket") })
+        }
+    }
+    // Removal and extraction have separate tags. The default extraction tag includes removal.
+    if me.progress != 0u16 || me.level == 0u8 || accessory_locked(cat, td, me.mod_idx) { return .None }
+    let .Some(receipt) = refund_price(cat, td, row) else { return .None }
+    let sponge = full_hash("minecraft:wet_sponge")
+    if single {
+        if (policy & BLOCK_REMOVAL) != 0u16 { return .None }
+        let container = if main == sponge { full_hash("minecraft:sponge") }
+            else if main == tc_hash("venom_bottle") { full_hash("minecraft:glass_bottle") }
+            else if main == tc_hash("venom_bucket") { full_hash("minecraft:bucket") }
+            else { return .None }
+        return .Some(WorktableOffer { mode: WT_REMOVE, remainder: container })
+    }
+    // A single ammunition stack can represent only part of a crafted batch.
+    if (cat.tools[ti.to_u64()].flags & 64u32) != 0u32 || items[0u64].count != 1i32 { return .None }
+    let base = if a == sponge { b } else if b == sponge { a } else { return .None }
+    if !extraction_base(cat, me, receipt.slot_kind, base) { return .None }
+    .Some(WorktableOffer { mode: WT_EXTRACT, remainder: full_hash("minecraft:sponge") })
+}
+
+@budget(max_heap_allocs: 0)
+priv fn swap_row_bits(mask: u32, a: u32, b: u32) -> u32 {
+    if ((mask & a) != 0u32) != ((mask & b) != 0u32) { mask ^ (a | b) } else { mask }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn move_modifier(mut td: ToolData, row: u8, up: bool) {
+    let last = td.mod_count - 1u8
+    let target = if up { if row == 0u8 { last } else { row - 1u8 } }
+        else { if row == last { 0u8 } else { row + 1u8 } }
+    let a = 1u32 << row.to_u32()
+    let b = 1u32 << target.to_u32()
+    td.disabled_mask = swap_row_bits(td.disabled_mask, a, b)
+    td.hidden_mask = swap_row_bits(td.hidden_mask, a, b)
+    swap_receipts(mut td, row, target)
+    let entry = td.mods[row.to_u64()]
+    td.mods[row.to_u64()] = td.mods[target.to_u64()]
+    td.mods[target.to_u64()] = entry
+}
+
+// Reserve room for every possible failed delivery before consuming inputs.
+// The center either keeps the edited gear or releases the converted item.
+priv fn settle_worktable(mut st: TcLiveState, ni: u64, pid: u32, center: TcStack, spend: [u8; 2], returns: [TcStack])
+    -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    if st.world.pending_drops.len() + returns.len() > TC_SAVE_MAX_DROPS.to_u64() { return false }
+    if !admit_component(mut st.world, center.meta_id) { return false }
+    for output in returns {
+        if output.is_empty() || !admit_component(mut st.world, output.meta_id) { return false }
+    }
+    st.world.nodes[ni].items[0u64] = center
+    for i in [1u64, 2u64] {
+        let n = spend[i - 1u64].to_i32()
+        if n > 0i32 {
+            let input = st.world.nodes[ni].items[i]
+            st.world.nodes[ni].items[i] = input.with_count(input.count - n)
+        }
+    }
+    for output in returns { give_or_drop(mut st, pid, output) }
+    st.world.nodes[ni].state_dirty = true
+    st.world.revision += 1u64
+    true
+}
+
+priv fn worktable_apply(mut st: TcLiveState, ni: u64, pid: u32, mode: u8, row: u8)
+    -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    if st.world.nodes[ni].items.len() != 3u64 { return false }
+    let .Some(tool) = live_stack(st.world.components, st.world.nodes[ni].items[0u64]) else { return false }
+    if mode == WT_CONVERT { return convert_enchantment(mut st, ni, pid, tool, row) }
+    let .Some(ti) = st.cat.tool_by_hash.lookup(tool.item_hash) else { return false }
+    let td = read_tool_meta(st.cat, ti, tool.meta_id)
+    if mode == WT_BIND { return change_button(mut st, ni, pid, ti, mut tool, mut td, row) }
+    let .Some(offer) = worktable_offer(st.cat, ti, td, row, st.world.nodes[ni].items.view_of()) else { return false }
+    if offer.mode != mode { return false }
+    let me = td.mods[row.to_u64()]
+    let outputs = [TcStack.empty(); 2]
+    let n = 0u64
+    if mode == WT_SORT {
+        move_modifier(mut td, row, st.world.nodes[ni].items[1u64].is_empty())
+    } else if mode == WT_HIDE || mode == WT_SHOW {
+        td.hidden_mask = td.hidden_mask ^ (1u32 << row.to_u32())
+    } else if mode == WT_TOGGLE {
+        let next = ToolData.clone_of(td)
+        next.disabled_mask = next.disabled_mask ^ (1u32 << row.to_u32())
+        if !balanced_slots_fit(st.cat, ti, next) || equipment_edit_error(st.cat, ti, td, next).is_some() { return false }
+        td = move next
+    } else {
+        if !detach_modifier(st.cat, ti, mut td, me.mod_idx, false) { return false }
+        if mode == WT_EXTRACT {
+            let crystal = intern_crystal_meta(st.cat, me.mod_idx)
+            if crystal == 0u32 || crystal == META_INVALID { return false }
+            outputs[0u64] = TcStack.new(tc_hash("modifier_crystal"), crystal, 64u16, 1i32)
+            n += 1u64
+        }
+    }
+    let mid = intern_tool_meta(st.cat, ti, td)
+    if mid == 0u32 || mid == META_INVALID { return false }
+    tool.meta_id = mid
+    let spend = [0u8; 2]
+    if offer.remainder != 0u64 {
+        for i in [1u64, 2u64] {
+            if !st.world.nodes[ni].items[i].is_empty() { spend[i - 1u64] = 1u8 }
+        }
+        let limit = if offer.remainder == full_hash("minecraft:bucket") { 16u16 } else { 64u16 }
+        outputs[n] = TcStack.new(offer.remainder, 0u32, limit, 1i32)
+        n += 1u64
+    }
+    settle_worktable(mut st, ni, pid, tool, spend, outputs[0u64..n])
+}

@@ -1,0 +1,400 @@
+namespace bloodyconstruct
+
+// A reversible form owns one melt price and a matching cast. Other products
+// such as dust have only a melt price, never an invented output mold.
+@derive(Copy, Eq)
+priv enum SolidForm { MeltOnly, EmptyContainer, Template, Oreberry, Block, Ingot, Nugget, Gear, Plate, Coin, Wire, Rod, Gem, FieryIngot, FieryBlock, IronwoodIngot, IronwoodBlock }
+
+priv fn solid_price(fluid: u64, temp: i32, amount: i64, factor: f32, form: SolidForm) -> MeltGroup {
+    let time = if factor > 0.0f32 { thermal_time(temp, factor) } else { part_heating_time(temp, amount) }
+    let group = fixed_melt_group(MeltingRecipe {
+        item_hash: 0u64, fluid_hash: fluid, amount, temp_c: temp, time, rate: 0u8,
+        wear_unit: 0u8, bp_wear_unit: 0u8, bp_fluid: 0u64, bp_amount: 0i64, bp_rate: 0u8,
+    })
+    group.form = form
+    group
+}
+
+// Optional named ingredients have no recipe until their item is present.
+// GTNH ore dictionary aliases share this price with the provider berry.
+priv fn claim_metal_items(items: Map<u64, str>, mut claims: MeltClaims, name: str, fluid: u64, temp: i32)
+    -> Option<str> needs { marrow.Data } {
+    let berry = match name {
+        "aluminum" | "copper" | "gold" | "iron" | "lead" | "nickel" | "osmium" | "silver" | "tin" | "uranium" | "zinc" => true,
+        _ => false,
+    }
+    if berry {
+        let price = solid_price(fluid, temp, 10i64, 0.0f32, .Oreberry)
+        let tag = "forge:oreberries/${name}"
+        if claim_melt_group(mut claims, items, tag, price) is .Err(err) { return .Some(err.clone()) }
+        if name == "aluminum" && claim_melt_group(mut claims, items, "forge:oreberries/aluminium", price) is .Err(err) {
+            return .Some(err.clone())
+        }
+        for ns in ["oreberriesreplanted", "bconstruct"] {
+            let id = "${ns}:${name}_oreberry"
+            let item = full_hash(id)
+            if items.contains(item) { claim_melt_item(mut claims, item, id, price) }
+        }
+    }
+    let flakes = match name {
+        "aluminum" | "bendalloy" | "brass" | "bronze" | "cadmium" | "chromium" | "copper" | "duralumin"
+        | "electrum" | "gold" | "iron" | "lead" | "nicrosil" | "pewter" | "silver" | "steel" | "tin" | "zinc" => true,
+        _ => false,
+    }
+    if flakes || name == "knightmetal" {
+        let id = if flakes { "allomancy:${name}_flakes" } else { "twilightforest:knightmetal_ring" }
+        let item = full_hash(id)
+        if items.contains(item) {
+            let price = solid_price(fluid, temp, if flakes { 30i64 } else { 360i64 }, 0.0f32, .MeltOnly)
+            claim_melt_item(mut claims, item, id, price)
+        }
+    }
+    .None
+}
+
+// The same registered item must resolve to one price and one shape across
+// both tag namespaces. Gather the whole matrix before choosing any output.
+priv fn collect_metal_forms(cat: TcCatalog, items: Map<u64, str>, mut claims: MeltClaims, mut ingots: Set<u64>) -> Option<str> needs { marrow.Data } {
+    let i = 0u64
+    while i < cat.fluids.len() {
+        let fi = i
+        i += 1u64
+        let path = cat.fluids[fi].path.clone()
+        let fluid = cat.fluids[fi].hash
+        if !path.starts_with("molten_") || fluid != tc_hash(path)
+            || (cat.fluids[fi].unit_kind != UNIT_METAL && path != "molten_debris") { continue }
+        let name = if path == "molten_debris" { "netherite_scrap" } else { path[7u64..path.len()].clone() }
+        let temp = cat.fluids[fi].temp_k - 300i32
+        let ingot_temp = temp
+        if cat.material_index(name) is .Some(mi) {
+            if cat.bindings.disabled.contains(mi) { continue }
+            // An ingot used to make a part pays that material's own heat.
+            // An explicit pack temperature also prices the other solid forms.
+            if cat.find_mat_melting(mi) is .Some(profile) && profile.fluid_hash == fluid {
+                ingot_temp = profile.temp_c
+                if cat.bindings.sources.contains("${cat.material_key(mi)}#temperature") { temp = ingot_temp }
+            }
+        }
+        if claim_metal_items(items, mut claims, name, fluid, temp) is .Some(err) { return .Some(err.clone()) }
+        if claim_metal_shapes(cat, items, mut claims, mut ingots, name, fluid, temp, ingot_temp, false) is .Some(err) {
+            return .Some(err)
+        }
+    }
+
+    // The declared material supplies the tag suffix. The provider's fluid
+    // can have any registry path, including a single character.
+    for metal in cat.mat_fluids.view_of() {
+        if metal.input_mat != IDX_NONE_U16 || metal.amount != MB_INGOT || metal.output_mat.to_u64() >= cat.materials.len()
+            || cat.bindings.disabled.contains(metal.output_mat) { continue }
+        let id = cat.materials[metal.output_mat.to_u64()].id.clone()
+        if !id.contains(":") { continue }
+        let fields = id.split(":")
+        let name = fields[1u64].clone()
+        if claim_metal_shapes(cat, items, mut claims, mut ingots, name, metal.fluid_hash, metal.temp_c, metal.temp_c, true) is .Some(err) {
+            return .Some(err)
+        }
+        let ore = ore_price(metal.fluid_hash, metal.temp_c, 0u64, 1i64, 1.5f32)
+        if claim_deposits(items, mut claims, name, ore, .None, true) is .Err(err) { return .Some(err.clone()) }
+    }
+    .None
+}
+
+priv fn claim_metal_shapes(cat: TcCatalog, items: Map<u64, str>, mut claims: MeltClaims, mut ingots: Set<u64>,
+    name: str, fluid: u64, temp: i32, ingot_temp: i32, provider: bool) -> Option<str> needs { marrow.Data } {
+    let sheet = match name {
+        "aluminum" | "copper" | "iron" | "gold" | "steel" | "silver" | "lead" | "nickel" | "uranium" | "constantan" | "electrum" => true,
+        _ => provider,
+    }
+    let coin = match name {
+        "tin" | "bronze" | "netherite" | "rose_gold" | "invar" | "signalum" | "lumium" | "enderium" => true,
+        _ => sheet,
+    }
+    let gear = provider || coin || name == "brass" || name == "zinc"
+    let dust = match name {
+        "cobalt" | "cadmium" | "pewter" | "bendalloy" | "platinum" | "duralumin" | "osmium"
+        | "tungsten" | "amethyst_bronze" | "chromium" | "nicrosil" => true,
+        _ => gear,
+    }
+    let wire = provider || name == "aluminum" || name == "copper" || name == "electrum" || name == "lead" || name == "steel"
+    let rod = provider || name == "iron" || name == "aluminum" || name == "steel"
+    let geore = !provider && (name == "iron" || name == "copper" || name == "gold" || name == "zinc")
+    let raw = !provider && (name == "cobalt" || name == "knightmetal" || name == "steel")
+    let common = provider || (name != "ardite" && name != "alumite" && name != "soulsteel")
+    let scrap = !provider && name == "netherite_scrap"
+    for row in [
+        (true, "ingots", 90i64, 0.0f32, SolidForm.Ingot),
+        (common, "nuggets", 10i64, 0.0f32, SolidForm.Nugget),
+        (common && !scrap, "storage_blocks", 810i64, 0.0f32, SolidForm.Block),
+        (gear, "gears", 360i64, 0.0f32, SolidForm.Gear),
+        (gear, "plates", 90i64, 0.0f32, SolidForm.Plate),
+        (coin, "coins", 30i64, 2.0f32 / 3.0f32, SolidForm.Coin),
+        (wire, "wires", 45i64, 0.2f32, SolidForm.Wire),
+        (rod, "rods", 45i64, 0.2f32, SolidForm.Rod),
+        (dust, "dusts", 90i64, 0.75f32, SolidForm.MeltOnly),
+        (sheet, "sheetmetals", 90i64, 0.0f32, SolidForm.MeltOnly),
+        (geore, "geore_blocks", 360i64, 0.0f32, SolidForm.MeltOnly),
+        (geore, "geore_shards", 90i64, 0.0f32, SolidForm.MeltOnly),
+        (raw, "raw_nuggets", 10i64, 0.5f32, SolidForm.MeltOnly),
+        (!provider && name == "knightmetal", "raw_materials", 90i64, 0.0f32, SolidForm.MeltOnly),
+    ] {
+        if !row.0 { continue }
+        let tag = row.1
+        let heat = if row.4 == .Ingot { ingot_temp } else { temp }
+        let price = solid_price(fluid, heat, row.2, row.3, row.4)
+        match claim_melt_group(mut claims, items, "forge:${tag}/${name}", price) {
+            .Err(reason) => return .Some(reason.clone()),
+            .Ok(false) => {
+                if provider || row.4 != .Ingot { continue }
+                // Mekanism registers these solids even when the host
+                // supplies no common tag. Never override an empty tag.
+                let id = "mekanism:ingot_${name}"
+                let native = full_hash(id)
+                if items.contains(native) && !cat.bindings.origins.contains(native) {
+                    claim_melt_item(mut claims, native, id, price)
+                }
+                // Reborn supplies its own untagged tin and aluminum.
+                let item = tc_hash("${name}_ingot")
+                if cat.item_max_stack.contains(item) && !cat.bindings.excluded.contains(item) {
+                    let _ = ingots.insert(fluid)
+                }
+            },
+            .Ok(true) => {},
+        }
+    }
+    .None
+}
+
+priv fn bind_tagged_ingots(mut cat: TcCatalog, items: Map<u64, str>, claims: MeltClaims, mut ingots: Set<u64>) {
+    let i = 0u64
+    while i < claims.candidates.len() {
+        let index = i
+        i += 1u64
+        if claims.candidates[index].conflict { continue }
+        let recipe = claims.candidates[index].recipe
+        let h = recipe.item_hash
+        if cat.bindings.excluded.contains(h) { continue }
+        let form = claims.candidates[index].form
+        if form == .FieryIngot || form == .IronwoodIngot {
+            let .Some(id) = items.get_cloned(h) else { continue }
+            let name = if form == .FieryIngot { "fiery" } else { "ironwood" }
+            let .Some(mi) = cat.material_index(name) else { continue }
+            if cat.bindings.disabled.contains(mi) || cat.mat_item_by_hash.contains(h) { continue }
+            let back = MatMeltingRecipe { mat_idx: mi, fluid_hash: recipe.fluid_hash, amount: recipe.amount, temp_c: recipe.temp_c,
+                bp_fluid: recipe.bp_fluid, bp_amount: recipe.bp_amount }
+            if cat.find_mat_melting(mi) is .Some(old) && old != back { continue }
+            publish_melt(mut cat, recipe, id, claims.candidates[index].source)
+            if cat.find_melting(h) != .Some(recipe) { continue }
+            register_remelt(mut cat, back)
+            register_material_stock(mut cat, mi, h, 1i32, 1i32, 0u64)
+            if form == .FieryIngot { let _ = ingots.insert(recipe.fluid_hash) }
+            continue
+        }
+        if form != .Ingot || cat.bindings.origins.contains(h) { continue }
+        let .Some(fi) = cat.fluid_by_hash.lookup(recipe.fluid_hash) else { continue }
+        let path = cat.fluids[fi.to_u64()].path.clone()
+        let target = if cat.find_mat_fluid(recipe.fluid_hash, IDX_NONE_U16) is .Some(profile) {
+            profile.output_mat
+        } else if path.starts_with("molten_") {
+            cat.material_index(path[7u64..path.len()]) ?? IDX_NONE_U16
+        } else { IDX_NONE_U16 }
+        if target != IDX_NONE_U16 {
+            let mi = target
+            if bind_metal(mut cat, mi, recipe.fluid_hash, recipe.temp_c, h, claims.candidates[index].source) {
+                let id = items.get_cloned(h) ?? ""
+                cat.item_id_by_hash.insert(h, id)
+            } else {
+                let id = items.get_cloned(h) ?? ""
+                let name = cat.material_key(mi)
+                cat.bindings.warnings.push("${id} conflicts with an authored recipe for ${name}")
+                continue
+            }
+        } else if cat.mat_item_by_hash.contains(h) { continue }
+        let _ = ingots.insert(recipe.fluid_hash)
+    }
+}
+
+@derive(Copy, Eq, Hash)
+priv struct IngotSource {
+    material: u16
+    provider: u64
+}
+
+priv fn ingot_source(mi: u16, id: str) -> IngotSource {
+    let names = id.split(":")
+    IngotSource { material: mi, provider: std.hash.xxh64(names[0u64], 0u64) }
+}
+
+// The builder returns ingots for unused block units. Both metal layers
+// must be conserved even if the installed recipes use different heats.
+priv fn priced_stock(cat: TcCatalog, mi: u16, melt: MeltingRecipe, units: i64, needed: i64) -> bool {
+    if melt.rate != 0u8 || melt.wear_unit != 0u8 || melt.bp_rate != 0u8 || melt.bp_wear_unit != 0u8
+        || cat.bindings.disabled.contains(mi) || cat.bindings.excluded.contains(melt.item_hash) { return false }
+    let .Some(material) = cat.find_mat_melting(mi) else { return false }
+    melt.fluid_hash == material.fluid_hash && melt.amount * needed == material.amount * units
+        && melt.bp_amount * needed == material.bp_amount * units && (melt.bp_amount == 0i64 || melt.bp_fluid == material.bp_fluid)
+}
+
+priv fn ingot_sources(cat: TcCatalog, items: Map<u64, str>) -> Map<IngotSource, u64> {
+    let sources = Map.new<IngotSource, u64>()
+    let i = 0u64
+    while i < cat.mat_items.len() {
+        let index = i
+        i += 1u64
+        let row = cat.mat_items[index]
+        let h = row.item_hash
+        if row.value != 1i32 || row.needed != 1i32 || row.leftover_hash != 0u64
+            || cat.mat_item_by_hash.lookup(h) != .Some(index.to_u32())
+            || (!items.contains(h) && !cat.item_max_stack.contains(h)) { continue }
+        let .Some(melt) = cat.find_melting(h) else { continue }
+        if !priced_stock(cat, row.mat_idx, melt, 1i64, 1i64) { continue }
+        let id = items.get_cloned(h) ?? cat.item_id_of(h)
+        if id.is_empty() { continue }
+        let key = ingot_source(row.mat_idx, id)
+        if !sources.contains(key) { sources.insert(key, h) }
+        key.provider = 0u64
+        if !sources.contains(key) { sources.insert(key, h) }
+    }
+    move sources
+}
+
+// Resolve nine small pieces to one unit. Debris is Ancient stock and
+// has no ingot mold. A custom profile must conserve both melt layers.
+priv fn nugget_material(cat: TcCatalog, melt: MeltingRecipe) -> Option<u16> {
+    if melt.amount != MB_INGOT / 9i64 || melt.bp_amount != 0i64 || melt.rate != 0u8 || melt.wear_unit != 0u8 { return .None }
+    if melt.fluid_hash == tc_hash("molten_debris") { return cat.material_index("ancient") }
+    if cat.find_mat_fluid(melt.fluid_hash, IDX_NONE_U16) is .Some(pour) {
+        if priced_stock(cat, pour.output_mat, melt, 1i64, 9i64) { return .Some(pour.output_mat) }
+        return .None
+    }
+    if !cat.metallurgy.force_integration_materials { return .None }
+    let .Some(fi) = cat.fluid_by_hash.lookup(melt.fluid_hash) else { return .None }
+    let name = cat.fluids[fi.to_u64()].path.clone()
+    if !name.starts_with("molten_") || tc_hash(name) != melt.fluid_hash { return .None }
+    let .Some(mi) = cat.material_index(name[7u64..name.len()]) else { return .None }
+    if cat.find_mat_melting(mi).is_some() && !priced_stock(cat, mi, melt, 1i64, 9i64) { return .None }
+    .Some(mi)
+}
+
+// Fiery and Ironwood nuggets are builder and repair stock only. Their
+// ingots have two products, with no valid whole-millibucket ninth.
+priv fn bind_composite_nuggets(mut cat: TcCatalog, items: Map<u64, str>, mut claims: MeltClaims) -> Option<str> needs { marrow.Data } {
+    let stock = MoldClaims { keys: Vec.new<u64>(), shapes: Map.new<u64, u64>() }
+    for name in ["fiery", "ironwood"] {
+        let .Some(mi) = cat.material_index(name) else { continue }
+        if cat.bindings.disabled.contains(mi)
+            || (!cat.metallurgy.force_integration_materials && cat.find_mat_melting(mi).is_none()) { continue }
+        let members = match cast_members(cat, items, "c:nuggets/${name}", "forge:nuggets/${name}", 0u64) {
+            .Err(reason) => return .Some(reason.clone()),
+            .Ok(list) => list,
+        }
+        for h in members { claim_mold(mut stock, h, material_id_key(cat, mi)) }
+    }
+    for h in stock.keys.view_of() {
+        if claims.by_item.lookup(h) is .Some(index) { claims.candidates[index].conflict = true; continue }
+        let .Some(mi) = cat.mat_by_hash.lookup(stock.shapes.lookup(h) ?? 0u64) else { continue }
+        if cat.mat_item_by_hash.contains(h) || cat.melting_by_item.contains(h) { continue }
+        let .Some(id) = items.get_cloned(h) else { continue }
+        register_material_stock(mut cat, mi, h, 1i32, 9i32, 0u64)
+        cat.item_id_by_hash.insert(h, id)
+    }
+    .None
+}
+
+priv fn bind_solid_stock(mut cat: TcCatalog, sources: Map<IngotSource, u64>, form: SolidForm, melt: MeltingRecipe, id: str) {
+    if cat.mat_item_by_hash.contains(melt.item_hash) || cat.bindings.excluded.contains(melt.item_hash) { return }
+    if form == .Nugget {
+        if nugget_material(cat, melt) is .Some(mi) && !cat.bindings.disabled.contains(mi) {
+            register_material_stock(mut cat, mi, melt.item_hash, 1i32, 9i32, 0u64)
+        }
+        return
+    }
+    let mi = match form {
+        .FieryBlock => cat.material_index("fiery") ?? IDX_NONE_U16,
+        .IronwoodBlock => cat.material_index("ironwood") ?? IDX_NONE_U16,
+        .Block => {
+            if melt.amount != 9i64 * MB_INGOT { return }
+            let .Some(pour) = cat.find_mat_fluid(melt.fluid_hash, IDX_NONE_U16) else { return }
+            pour.output_mat
+        },
+        _ => return,
+    }
+    if mi == IDX_NONE_U16 || !priced_stock(cat, mi, melt, 9i64, 1i64) { return }
+    let key = ingot_source(mi, id)
+    let change = sources.lookup(key) ?? 0u64
+    if change == 0u64 {
+        key.provider = 0u64
+        change = sources.lookup(key) ?? 0u64
+    }
+    if change != 0u64 { register_material_stock(mut cat, mi, melt.item_hash, 9i32, 1i32, change) }
+}
+
+priv fn solid_mold(form: SolidForm) -> str {
+    match form {
+        .Gem => "gem",
+        .Ingot => "ingot",
+        .Nugget => "nugget",
+        .Plate => "plate",
+        .Gear => "gear",
+        .Coin => "coin",
+        .Wire => "wire",
+        .Rod => "rod",
+        _ => "",
+    }
+}
+
+// Native casts win. For a new output, take the first registered form in
+// the pack's order. All aliases still melt and can serve as patterns.
+priv fn solid_cast(mut cat: TcCatalog, melt: MeltingRecipe, form: SolidForm) {
+    if form == .MeltOnly || melt.fluid_hash == 0u64 || melt.rate != 0u8 || melt.bp_amount != 0i64
+        || melt.wear_unit != 0u8 || cat.bindings.excluded.contains(melt.item_hash) { return }
+    let job = CastJob.empty()
+    job.kind = 1u8
+    job.fluid_hash = melt.fluid_hash
+    job.target_mb = melt.amount
+    job.result_hash = melt.item_hash
+    job.result_count = 1i32
+    if form == .Template {
+        let key = CastKey { mold: melt.item_hash, fluid: melt.fluid_hash }
+        if cat.cast_items.contains(key.mold) || cat.cast_table.contains(key) || cat.container_fills.contains(key.mold) { return }
+        job.kind = COPY_CAST
+        job.cool_total = melt.time
+        cat.cast_table.insert(key, job)
+        return
+    }
+    job.cool_total = part_heating_time(melt.temp_c, melt.amount)
+    if form == .Block {
+        let key = CastKey { mold: 0u64, fluid: job.fluid_hash }
+        if !cat.cast_basin.contains(key) { cat.cast_basin.insert(key, job) }
+        return
+    }
+    let name = solid_mold(form)
+    if name.is_empty() { return }
+    solid_pattern(mut cat, melt.item_hash, name)
+    for suffix in ["cast", "sand_cast", "red_sand_cast"] {
+        let cast = tc_hash("${name}_${suffix}")
+        let key = CastKey { mold: cast, fluid: job.fluid_hash }
+        job.consume_cast = suffix != "cast"
+        if !cat.cast_table.contains(key) { cat.cast_table.insert(key, job) }
+    }
+}
+
+// A generic pattern supplies the shape alone. It does not create a melting
+// price, material, or reverse casting recipe for the item used as a model.
+priv fn solid_pattern(mut cat: TcCatalog, item: u64, name: str) {
+    if item == tc_hash("fake_ingot") { return }
+    let gold = tc_hash("molten_gold")
+    let mold = CastKey { mold: item, fluid: gold }
+    if !cat.cast_table.contains(mold) {
+        let pattern = paid_cast(gold, MB_INGOT, 57i32, tc_hash("${name}_cast"))
+        pattern.switch_slots = true
+        cat.cast_table.insert(mold, pattern)
+    }
+    for suffix in ["sand_cast", "red_sand_cast"] {
+        let blank = tc_hash("blank_${suffix}")
+        let imprint = MoldKey { blank, pattern: item }
+        if !cat.molding.contains(imprint) {
+            let cast = tc_hash("${name}_${suffix}")
+            cat.molding.insert(imprint, MoldingRecipe { result_hash: cast, consume_pattern: false })
+        }
+    }
+}

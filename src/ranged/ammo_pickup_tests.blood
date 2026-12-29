@@ -1,0 +1,133 @@
+namespace bloodyconstruct
+
+priv fn ammo_return(item: u64, mid: u32) -> marrow.ItemPickupEvent {
+    marrow.ItemPickupEvent {
+        kind: marrow.PICKUP_KIND_ARROW, player_id: 1u32, dim: 0i32,
+        entity: ai.EntityId { bits: (1u64 << 32u64) | 99u64 },
+        item_hash: item, meta_id: mid, count: 1u32,
+        pos: marrow.Vec3d { x: 1.0f64, y: 64.0f64, z: 1.0f64 },
+    }
+}
+
+// The live mailbox resets for every event. SimHost retains the last write.
+priv fn picked_up(
+    sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, ev: marrow.ItemPickupEvent,
+) -> u32 needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite } {
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut st: marrow.SimState| {
+        st.entity_combat.last_pickup_consumed = 0u32
+    })
+    on_item_pickup(ev)
+    std.sync.Shared.with_mutex<marrow.SimState, u32>(sim, |mut st: marrow.SimState| -> u32 {
+        st.entity_combat.last_pickup_consumed
+    })
+}
+
+test "Ammo pickup compares installed grades, hidden shafts and funded modifier state" {
+    let cat = TcCatalog.build()
+    let .Some(ti) = cat.tool_by_hash.lookup(tc_hash("bolt")) else { assert false; return }
+    let .Some(bone) = cat.material_index("bone") else { assert false; return }
+    let .Some(wood) = cat.material_index("wood") else { assert false; return }
+    let td = ToolData.default_for(cat, ti)
+    td.mat_count = 3u8
+    td.mats[2u64] = bone
+    assert tool_add_mod(mut td, cat.m_luck, 1u8)
+    let other = ToolData.clone_of(td)
+    other.custom_name = "Stillwater"
+    other.xp = 21u32
+    other.damage = 1i32
+    assert same_ammo(td, other)
+    other.mats[2u64] = wood
+    assert !same_ammo(td, other)
+    other.mats[2u64] = bone
+    other.qualities[2u64] = 1u8
+    assert !same_ammo(td, other)
+    other.qualities[2u64] = 0u8
+    other.disabled_mask = 1u32
+    assert !same_ammo(td, other)
+    other.disabled_mask = 0u32
+    other.mods[0u64].progress = 1u16
+    assert !same_ammo(td, other)
+    other.mods[0u64].progress = 0u16
+    other.missing.push((5u8, full_hash("field:lost")))
+    assert !same_ammo(td, other)
+}
+
+test "Ammo pickup fills one carrier in hand order and consumes only the available room" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let _ = marrow.sim_add_player(sim, 1u32, 0i32, marrow.Vec3d { x: 1.0, y: 64.0, z: 1.0 })
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        on_init()
+        defer reset_live_state()
+        let cat = TcCatalog.build()
+        let item = tc_hash("arrow")
+        let .Some(ti) = cat.tool_by_hash.lookup(item) else { assert false; return }
+        let td = ToolData.default_for(cat, ti)
+        let ev = ammo_return(item, intern_tool_meta(cat, ti, td))
+        td.custom_name = "Highwater"
+        let mid = bind_bundle(cat, ti, td, 0i32)
+        let carrier = bundle_hash(item)
+        let .Some(empty) = load_bundle(cat, TcStack.new(carrier, mid, 1u16, 1i32)) else { assert false; return }
+        let main = TcStack.new(carrier, set_bundle_count(cat, empty, empty.limit.shots - 1i32), 1u16, 1i32)
+        let off = TcStack.new(carrier, mid, 1u16, 1i32)
+        assert marrow.WorldWrite.set_player_slot(1u32, 0u16, stack_to_sh(main))
+        assert marrow.WorldWrite.set_player_slot(1u32, HK_OFFHAND_SLOT, stack_to_sh(off))
+        assert picked_up(sim, ev) == 1u32
+        let .Some(full) = load_bundle(cat, sh_to_stack(cat, marrow.WorldRead.player_slot_get(1u32, 0u16))) else { assert false; return }
+        assert full.shots == empty.limit.shots && full.td.custom_name == "Highwater"
+        assert sh_to_stack(cat, marrow.WorldRead.player_slot_get(1u32, HK_OFFHAND_SLOT)) == off
+        ev.kind = marrow.PICKUP_KIND_ITEM_ENTITY
+        ev.count = 3u32
+        assert picked_up(sim, ev) == 3u32
+        ev.count = 64u32
+        assert picked_up(sim, ev) == (empty.limit.shots - 3i32).to_u32()
+        let .Some(next) = load_bundle(cat, sh_to_stack(cat, marrow.WorldRead.player_slot_get(1u32, HK_OFFHAND_SLOT))) else { assert false; return }
+        assert next.shots == empty.limit.shots
+        assert picked_up(sim, ev) == 0u32
+        assert !marrow.sim_event_cancelled(sim)
+    }
+}
+
+test "Ammo pickup passes uninstantiated and incompatible shots through and guards stale inventory" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let _ = marrow.sim_add_player(sim, 1u32, 0i32, marrow.Vec3d { x: 1.0, y: 64.0, z: 1.0 })
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        on_init()
+        defer reset_live_state()
+        let cat = TcCatalog.build()
+        let item = tc_hash("bolt")
+        let .Some(ti) = cat.tool_by_hash.lookup(item) else { assert false; return }
+        let .Some(bone) = cat.material_index("bone") else { assert false; return }
+        let .Some(wood) = cat.material_index("wood") else { assert false; return }
+        let td = ToolData.default_for(cat, ti)
+        td.mat_count = 3u8
+        td.mats[2u64] = bone
+        let held = TcStack.new(bundle_hash(item), bind_bundle(cat, ti, td, 2i32), 1u16, 1i32)
+        assert marrow.WorldWrite.set_player_slot(1u32, 25u16, stack_to_sh(held))
+        let shot = intern_tool_meta(cat, ti, td)
+        td.mats[2u64] = wood
+        assert picked_up(sim, ammo_return(item, intern_tool_meta(cat, ti, td))) == 0u32
+        assert picked_up(sim, ammo_return(item, 0u32)) == 0u32
+        assert picked_up(sim, ammo_return(item, META_INVALID)) == 0u32
+        assert picked_up(sim, ammo_return(tc_hash("arrow"), shot)) == 0u32
+        assert picked_up(sim, ammo_return(item, held.meta_id)) == 0u32
+        let filled = with_tool_fluid(cat, shot, FluidStack.new(tc_hash("molten_iron"), 90i64))
+        assert filled != 0u32 && picked_up(sim, ammo_return(item, filled)) == 0u32
+        let patch = component.ComponentPatch.new()
+        patch.set_key(KEY_TC_FLUID, [1u8; 17])
+        let raw = component.encode_patch(patch)
+        let malformed = marrow.WorldWrite.component_merge(shot, raw.view_of())
+        assert malformed != META_INVALID && picked_up(sim, ammo_return(item, malformed)) == 0u32
+        assert sh_to_stack(cat, marrow.WorldRead.player_slot_get(1u32, 25u16)) == held
+        assert picked_up(sim, ammo_return(item, shot)) == 1u32
+        let .Some(next) = load_bundle(cat, sh_to_stack(cat, marrow.WorldRead.player_slot_get(1u32, 25u16))) else { assert false; return }
+        assert next.shots == 3i32
+        // Replay the old host mirror while the accepted slot write is pending.
+        assert marrow.WorldWrite.set_player_slot(1u32, 25u16, stack_to_sh(held))
+        assert picked_up(sim, ammo_return(item, shot)) == 0u32
+        assert sh_to_stack(cat, marrow.WorldRead.player_slot_get(1u32, 25u16)) == held
+    }
+}

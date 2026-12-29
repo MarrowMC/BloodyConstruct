@@ -1,0 +1,169 @@
+namespace bloodyconstruct
+
+priv fn blaze_payment(cat: TcCatalog, ti: u16, count: i32) -> ToolData {
+    let slots = [TcStack.empty(); 6]
+    slots[0u64] = TcStack.new(cat.tools[ti.to_u64()].item_hash, 1u32, 1u16, 1i32)
+    slots[1u64] = TcStack.new(full_hash("minecraft:blaze_powder"), 0u32, 64u16, count)
+    let blank = [IDX_NONE_U16; 6]
+    let td = ToolData.default_for(cat, ti)
+    let station = eval_tinker_station(cat, TcConfig.defaults(), true, slots, td, blank, blank, "")
+    assert station.ok && station.consume[1u64] == count
+    station.tool_data
+}
+
+test "Fiery adds the launcher and arrow before rounding the burn on confirmed damage" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    let pos = marrow.Vec3d { x: 8.5, y: 64.0, z: 7.0 }
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        on_init()
+        on_world_load()
+        defer reset_live_state()
+        let cat = TcCatalog.build()
+        let .Some(ti) = cat.tool_by_hash.lookup(tc_hash("shortbow")) else { assert false; return }
+        let .Some(ai) = cat.tool_by_hash.lookup(tc_hash("arrow")) else { assert false; return }
+        let .Some(blaze) = cat.material_index("blaze") else { assert false; return }
+        for row in [(2i32, false, 0i32), (3i32, false, 20i32), (12i32, true, 140i32), (25i32, false, 100i32), (25i32, true, 200i32)] {
+            let victim = marrow.sim_add_entity(sim, "minecraft:cow", 0i32, pos, 0.4f32, 1.9f32, 20.0f32)
+            let td = blaze_payment(cat, ti, row.0)
+            let bow = TcStack.new(tc_hash("shortbow"), intern_tool_meta(cat, ti, td), 1u16, 1i32)
+            let arrow = ToolData.default_for(cat, ai)
+            if row.1 { arrow.mats[1u64] = blaze }
+            let stack = TcStack.new(tc_hash("arrow"), intern_tool_meta(cat, ai, arrow), 64u16, 1i32)
+            let ammo = RangedAmmo { quiver: false, stack, entity: tc_hash("arrow"), slot: 1u16, tool: ai, supply: .None }
+            let stats = compute_tool_stats(cat, ti, td)
+            let .Some((spec, _)) = launch_spec(cat, 1u32, ti, bow, td, stats, ammo, 1.0f32, false) else { assert false; return }
+            assert spec.fire_secs == if row.1 || row.0 == 25i32 { 100u16 } else { 0u16 }
+            assert (spec.flags & marrow.PROJ_SPAWN_CRIT) != 0u8
+            let hit = shot_hit(spec, victim, pos)
+            on_projectile_event(hit)
+            assert counter_fire(sim, victim.bits) == 0i32
+            hit.kind = marrow.PROJ_EV_POST_HURT
+            on_projectile_event(hit)
+            assert counter_fire(sim, victim.bits) == row.2
+        }
+    }
+}
+
+test "Fiery respects disabled deposits and keeps typed projectiles cold until damage succeeds" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    let pos = marrow.Vec3d { x: 8.5, y: 64.0, z: 7.0 }
+    let victim = marrow.sim_add_entity(sim, "minecraft:cow", 0i32, pos, 0.4f32, 1.9f32, 20.0f32)
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        on_init()
+        on_world_load()
+        defer reset_live_state()
+        let cat = TcCatalog.build()
+        let item = tc_hash("javelin")
+        let .Some(ti) = cat.tool_by_hash.lookup(item) else { assert false; return }
+        let td = blaze_payment(cat, ti, 25i32)
+        for disabled in [true, false] {
+            td.disabled_mask = if disabled { 1u32 } else { 0u32 }
+            let held = TcStack.new(item, intern_tool_meta(cat, ti, td), 1u16, 1i32)
+            let .Some((spec, _)) = thrown_spec(cat, 1u32, held, false, 90u32, 0i32, pos, 0.0f32, 0.0f32)
+                else { assert false; return }
+            assert spec.fire_secs == 0u16 && spec.damage_type_hash == full_hash("minecraft:trident")
+            let hit = shot_hit(spec, victim, pos)
+            on_projectile_event(hit)
+            assert counter_fire(sim, victim.bits) == 0i32
+            hit.kind = marrow.PROJ_EV_POST_HURT
+            on_projectile_event(hit)
+            assert counter_fire(sim, victim.bits) == if disabled { 0i32 } else { 100i32 }
+        }
+    }
+}
+
+test "Fiery burns only on a confirmed direct strike and rounds partial ranks without Fire Aspect" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        on_init()
+        on_world_load()
+        defer reset_live_state()
+        let cat = TcCatalog.build()
+        let .Some(ti) = cat.tool_by_hash.lookup(tc_hash("longsword")) else { assert false; return }
+        let td = blaze_payment(cat, ti, 12i32)
+        armor_trait_slot(cat, ti, td, 0u16)
+        let _ = hit_creature(sim, "minecraft:cow", marrow.COMBAT_FLAG_DIRECT)
+        let hit = melee_loss()
+        assert counter_fire(sim, hit.victim.bits) == 0i32
+        hit.damage = 0.0f32
+        on_living_damaged(hit)
+        hit.damage = 2.0f32
+        hit.flags |= marrow.COMBAT_FLAG_PROJECTILE
+        on_living_damaged(hit)
+        hit.flags = marrow.COMBAT_FLAG_DIRECT
+        hit.weapon_hash = tc_hash("dagger")
+        on_living_damaged(hit)
+        assert counter_fire(sim, hit.victim.bits) == 0i32
+        hit.weapon_hash = tc_hash("longsword")
+        on_living_damaged(hit)
+        assert counter_fire(sim, hit.victim.bits) == 40i32
+        let whole = blaze_payment(cat, ti, 25i32)
+        assert !build_tool_snbt(cat, ti, whole, compute_tool_stats(cat, ti, whole)).contains("minecraft:fire_aspect")
+        seed_contact(1u64, 5u64)
+        armor_trait_slot(cat, ti, whole, 0u16)
+        hit.flags |= marrow.COMBAT_FLAG_FULL_STRENGTH
+        on_living_damaged(hit)
+        assert counter_fire(sim, hit.victim.bits) == 100i32
+    }
+}
+
+test "Fiery and Freezing share one weapon contact and respect cold immunity" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    marrow.sim_add_named_tag(sim, marrow.TAG_KIND_ENTITY_TYPE, "minecraft:immune_to_freezing", [full_hash("arc:elk")])
+    let blanket = full_hash("arc:blanket")
+    marrow.sim_add_named_tag(sim, marrow.TAG_KIND_ITEM, "minecraft:freeze_immune_wearables", [blanket])
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        on_init()
+        on_world_load()
+        defer reset_live_state()
+        let cat = TcCatalog.build()
+        let .Some(ti) = cat.tool_by_hash.lookup(tc_hash("longsword")) else { assert false; return }
+        let fire = blaze_payment(cat, ti, 25i32)
+        let ice = pay_armor_rank(cat, ti, fire, "minecraft:powder_snow_bucket", 1i32)
+        assert ice.ok && ice.consume[1u64] == 1i32
+        armor_trait_slot(cat, ti, ice.tool_data, 0u16)
+        let _ = hit_creature(sim, "minecraft:cow", marrow.COMBAT_FLAG_DIRECT | marrow.COMBAT_FLAG_FULL_STRENGTH)
+        let hit = melee_loss()
+        let cow = hit.victim
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut host: marrow.SimState| {
+            assert host.entity_combat.entity_effects_ex.len() == 0u64
+        })
+        on_living_damaged(hit)
+        assert counter_fire(sim, cow.bits) == 0i32
+        let pos = marrow.Vec3d { x: 8.5, y: 64.0, z: 6.5 }
+        for species in ["arc:elk", "minecraft:horse"] {
+            hit.victim = marrow.sim_add_entity(sim, species, 0i32, pos, 0.5f32, 1.8f32, 20.0f32)
+            if species == "minecraft:horse" {
+                let rug = stack_to_sh(TcStack.new(blanket, 0u32, 1u16, 1i32))
+                marrow.sim_set_entity_item(sim, hit.victim, marrow.ENTITY_ARMOR_BODY, rug)
+            }
+            on_living_damaged(hit)
+            assert counter_fire(sim, hit.victim.bits) == 100i32
+        }
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut host: marrow.SimState| {
+            let frost = 0u32
+            let i = 0u64
+            while i < host.entity_combat.entity_effects_ex.len() {
+                let effect = host.entity_combat.entity_effects_ex[i]
+                if effect.effect_hash == full_hash("minecraft:freezing") {
+                    assert effect.entity_id == cow.bits && effect.duration_ticks == 320i32
+                    frost += 1u32
+                }
+                i += 1u64
+            }
+            assert frost == 1u32
+        })
+    }
+}

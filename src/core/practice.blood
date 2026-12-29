@@ -1,0 +1,164 @@
+namespace bloodyconstruct
+
+/// Only player choices live here. Equipment XP and ranks travel with the item.
+@derive(Copy, Eq)
+pub struct Practice {
+    pub key: u64
+    pub received_book: bool
+    pub actions: u32
+    pub perks: [u8; 4]
+    pub dirty: bool
+}
+
+pub fn Practice.new(key: u64) -> Practice {
+    Practice { key, received_book: false, actions: 0u32, perks: [0u8; 4], dirty: false }
+}
+
+pub fn Practice.available(p: Practice, interval: u32) -> u32 {
+    if interval == 0u32 { return 0u32 }
+    let earned = p.actions / interval
+    let spent = 0u32
+    let i = 0u64
+    while i < 4u64 { spent += p.perks[i].to_u32(); i += 1u64 }
+    if earned > spent { earned - spent } else { 0u32 }
+}
+
+pub fn Practice.choose(mut p: Practice, perk: str, rules: Progression) -> bool {
+    let choice = if perk == "mining" { 0u8 } else if perk == "farming" { 1u8 }
+        else if perk == "combat" { 2u8 } else if perk == "repair" { 3u8 }
+        else if perk == "respec" { TRAIN_RESET } else { return false }
+    p.spend(choice, rules)
+}
+
+pub fn Practice.spend(mut p: Practice, choice: u8, rules: Progression) -> bool {
+    if rules.practice_interval == 0u32 || choice > TRAIN_RESET { return false }
+    if choice == TRAIN_RESET {
+        p.perks = [0u8; 4]
+        p.dirty = true
+        return true
+    }
+    let slot = choice.to_u64()
+    if p.available(rules.practice_interval) == 0u32 || p.perks[slot] >= rules.perk_cap { return false }
+    p.perks[slot] += 1u8
+    p.dirty = true
+    true
+}
+
+/// The receipt and practice profile have a separate lifetime from station inventories.
+pub fn save_practice(mut p: Practice) -> bool needs { marrow.Save } {
+    if !p.dirty { return true }
+    let row = [0u8; 12]
+    wire.put_u16_le(mut row, 0u64, 0x4250u16)
+    row[2u64] = 1u8
+    row[3u64] = if p.received_book { 1u8 } else { 0u8 }
+    wire.put_u32_le(mut row, 4u64, p.actions)
+    let i = 0u64
+    while i < 4u64 { row[8u64 + i] = p.perks[i]; i += 1u64 }
+    if !marrow.Save.save_blob(p.key, row) { return false }
+    p.dirty = false
+    marrow.Save.mark_dirty()
+    true
+}
+
+pub fn load_practice(key: u64) -> Option<Practice> needs { marrow.Save } {
+    let row = [0u8; 12]
+    let n = marrow.Save.load_blob(key, mut row)
+    let p = Practice.new(key)
+    if n == -1i64 { return .Some(p) }
+    if n != 12i64 || wire.get_u16_le(row, 0u64) != 0x4250u16 || row[2u64] != 1u8 || row[3u64] > 1u8 { return .None }
+    p.received_book = row[3u64] == 1u8
+    p.actions = wire.get_u32_le(row, 4u64)
+    let i = 0u64
+    while i < 4u64 {
+        if row[8u64 + i] > 10u8 { return .None }
+        p.perks[i] = row[8u64 + i]
+        i += 1u64
+    }
+    .Some(p)
+}
+
+pub fn practice_slot(st: TcLiveState, pid: u32) -> Option<u64> {
+    let i = 0u64
+    while i < st.practice.len() {
+        if st.practice[i].0 == pid { return .Some(i) }
+        i += 1u64
+    }
+    .None
+}
+
+pub fn practice_join(mut st: TcLiveState, pid: u32) needs { marrow.WorldRead, marrow.WorldWrite, marrow.Save } {
+    if st.save_blocked || pid == 0u32 { return }
+    let (key, legacy) = match marrow.WorldRead.player_uuid(pid) {
+        .Some((hi, lo)) => (full_hash("bconstruct:practice/${hi}/${lo}"), hi ^ lo),
+        .None => (full_hash("bconstruct:practice/local/${pid}"), pid.to_u64()),
+    }
+    if practice_slot(st, pid) is .Some(i) {
+        if st.practice[i].1.key == key { return }
+        if !save_practice(mut st.practice[i].1) { return }
+        drop_practice(mut st, i)
+    }
+    let .Some(p) = load_practice(key) else { return }
+    if !p.received_book && st.cfg.spawn_with_book {
+        let already = st.world.book_given.contains(legacy)
+        let i = 0u16
+        while !already && i < 36u16 {
+            already = marrow.WorldRead.player_slot_get(pid, i).key.bits == tc_hash("materials_and_you")
+            i += 1u16
+        }
+        p.received_book = true
+        p.dirty = true
+        if !save_practice(mut p) { return }
+        if !already { give_or_drop(mut st, pid, TcStack.new(tc_hash("materials_and_you"), 0u32, 1u16, 1i32)) }
+    }
+    st.practice.push((pid, p))
+}
+
+pub fn practice_use(mut st: TcLiveState, pid: u32) {
+    let step = st.cfg.progression.practice_interval
+    if step == 0u32 { return }
+    if practice_slot(st, pid) is .Some(i) {
+        if st.practice[i].1.actions < 4294967295u32 {
+            st.practice[i].1.actions += 1u32
+            st.practice[i].1.dirty = true
+        }
+    }
+}
+
+pub fn practice_bonus(st: TcLiveState, pid: u32, skill: u64) -> u8 {
+    let rules = st.cfg.progression
+    if rules.practice_interval == 0u32 || skill >= 4u64 { return 0u8 }
+    let .Some(i) = practice_slot(st, pid) else { return 0u8 }
+    std.num.min(st.practice[i].1.perks[skill], rules.perk_cap) * rules.perk_percent
+}
+
+pub fn practice_command(mut st: TcLiveState, pid: u32, choice: str) needs { marrow.WorldWrite, marrow.Save } {
+    let .Some(i) = practice_slot(st, pid) else { return }
+    let rules = st.cfg.progression
+    if rules.practice_interval == 0u32 { msg_player(pid, "Practice is disabled in this world.", false); return }
+    let p = st.practice[i].1
+    if !choice.is_empty() {
+        if !p.choose(choice, rules) { msg_player(pid, "No free point or the selected skill has reached its limit.", false); return }
+        if !save_practice(mut p) { msg_player(pid, "Could not save that choice.", false); return }
+        st.practice[i] = (pid, p)
+    }
+    let available = p.available(rules.practice_interval)
+    let next = rules.practice_interval - p.actions % rules.practice_interval
+    msg_player(pid, "Practice   ${available} points free   ${next} uses to next point", false)
+    msg_player(pid, "Mining ${p.perks[0u64]}   Farming ${p.perks[1u64]}   Combat ${p.perks[2u64]}   Repair ${p.perks[3u64]}", false)
+    msg_player(pid, "Each rank adds ${rules.perk_percent}%. Use /bc practice <skill> or /bc practice respec.", false)
+}
+
+priv fn drop_practice(mut st: TcLiveState, i: u64) {
+    let tail = try { st.practice.pop()? } catch { NotFound { .. } => return }
+    if i < st.practice.len() { st.practice[i] = tail }
+}
+
+pub fn practice_leave(mut st: TcLiveState, pid: u32) needs { marrow.Save } {
+    if practice_slot(st, pid) is .Some(i) {
+        if save_practice(mut st.practice[i].1) { drop_practice(mut st, i) }
+    }
+}
+
+pub fn practice_repair(amount: i32, bonus: u8) -> i32 {
+    std.num.min(2147483647i64, amount.to_i64() * (100i64 + bonus.to_i64()) / 100i64).to_i32()
+}

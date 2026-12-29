@@ -1,0 +1,783 @@
+namespace bloodyconstruct
+
+// Publish the same block to the host and the workshop, including its ports.
+priv fn place_fluid_block(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, pos: BlockCoord, id: str, sid: u32)
+    needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Save } {
+    table_block(sim, sid, id)
+    place_workshop_item(sim, pos, sid, table_item(id))
+}
+
+priv fn container_use(pos: BlockCoord, held: TcStack, creative: bool) -> marrow.EventContext {
+    let ev = marrow.event_context_empty()
+    ev.player_id = 1u32
+    ev.item_hash = held.item_hash
+    ev.meta_id = held.meta_id
+    ev.dim = pos.dim
+    ev.x = pos.x
+    ev.y = pos.y
+    ev.z = pos.z
+    if held.meta_id != 0u32 { ev.flags = marrow.EV_FLAG_ITEM_META }
+    if creative { ev.flags |= HK_CREATIVE }
+    ev
+}
+
+priv fn marked_container(item: u64, count: i32) -> TcStack needs { marrow.WorldWrite } {
+    let patch = component.ComponentPatch.new()
+    patch.set_key("field:maker", [7u8, 9u8])
+    let bytes = component.encode_patch(patch)
+    let mid = marrow.WorldWrite.component_merge(0u32, bytes.view_of())
+    assert mid != 0u32 && mid != META_INVALID
+    TcStack.new(item, mid, 16u16, count)
+}
+
+priv fn has_container_mark(mid: u32) -> bool needs { marrow.WorldRead } {
+    let bytes = [0u8; 2]
+    marrow.WorldRead.component_read(mid, full_hash("field:maker"), mut bytes) == 2i64
+        && bytes[0u64] == 7u8 && bytes[1u64] == 9u8
+}
+
+test "Fluid container preserves copper can components and rejects blocked, failed and stale hand interactions" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        on_init()
+        on_world_load()
+        defer reset_live_state()
+        let pos = BlockCoord.new(0i32, 8i32, 64i32, 8i32)
+        let iron = tc_hash("molten_iron")
+        place_fluid_block(sim, pos, "bconstruct:seared_fuel_tank", 817u32)
+        let .Some(lease) = hk_claim() else { assert false; return }
+        let live = std.Box.view_of_mut<TcLiveState>(mut lease.value)
+        let .Some(ni) = live[0u64].world.find(pos) else { assert false; return }
+        assert live[0u64].world.nodes[ni].tank.fill(iron, 300i64, false) == 300i64
+        let before = live[0u64].world.revision
+        marrow.state_release<std.Box<TcLiveState>>(move lease)
+        let can = marked_container(tc_hash("copper_can"), 1i32)
+        assert marrow.WorldWrite.set_player_slot(1u32, 0u16, stack_to_sh(can))
+        marrow.sim_set_event_context(sim, container_use(pos, can, false))
+        marrow.sim_set_player_may_interact(sim, 1u32, pos.dim, pos.x, pos.y, pos.z, false)
+        on_block_interact()
+        assert marrow.WorldRead.player_slot_get(1u32, 0u16) == stack_to_sh(can)
+        marrow.sim_set_player_may_interact(sim, 1u32, pos.dim, pos.x, pos.y, pos.z, true)
+        marrow.sim_set_faults(sim, marrow.SimFaultConfig.fail_next(marrow.SIM_FAULT_SET_PLAYER_SLOT, 1u16))
+        on_block_interact()
+        assert marrow.WorldRead.player_slot_get(1u32, 0u16) == stack_to_sh(can)
+        on_block_interact()
+        let filled = marrow.WorldRead.player_slot_get(1u32, 0u16)
+        assert filled.key.bits == can.item_hash && filled.amount == 1i64 && has_container_mark(filled.aux_val.to_u32())
+        // The old event must not pour back a new stack or refill an old mirror.
+        on_block_interact()
+        assert marrow.WorldRead.player_slot_get(1u32, 0u16) == filled
+        assert marrow.WorldWrite.set_player_slot(1u32, 0u16, stack_to_sh(can))
+        on_block_interact()
+        assert marrow.WorldRead.player_slot_get(1u32, 0u16) == stack_to_sh(can)
+        assert marrow.WorldWrite.set_player_slot(1u32, 0u16, filled)
+        let full = TcStack.new(can.item_hash, filled.aux_val.to_u32(), 16u16, 1i32)
+        marrow.sim_set_event_context(sim, container_use(pos, full, false))
+        on_block_interact()
+        let empty = marrow.WorldRead.player_slot_get(1u32, 0u16)
+        assert has_container_mark(empty.aux_val.to_u32())
+        let .Some(done) = hk_claim() else { assert false; return }
+        defer marrow.state_release<std.Box<TcLiveState>>(move done)
+        let result = std.Box.view_of_mut<TcLiveState>(mut done.value)
+        assert read_fluid_item_meta(result[0u64].cat, full.meta_id) == FluidStack.new(iron, CAP_COPPER_CAN)
+        assert read_fluid_item_meta(result[0u64].cat, empty.aux_val.to_u32()).is_empty()
+        assert result[0u64].world.nodes[ni].tank.total_mb() == 300i64
+        assert result[0u64].world.revision == before + 2u64
+    }
+}
+
+test "Fluid container requires a full active layer and carries bucket components through both item IDs" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    provide { marrow.SimHost(sim) } {
+        let state = TcLiveState.new_boxed()
+        let live = std.Box.view_of_mut<TcLiveState>(mut state)
+        live[0u64].save_blocked = false
+        let pos = BlockCoord.new(0i32, 8i32, 64i32, 8i32)
+        let ni = live[0u64].world.put(TcNode.new(pos, tc_hash("seared_fuel_tank"), .Tank, 2u8, 2500i64, false, true))
+        live[0u64].world.nodes[ni].tank = MultiTank.new(2500i64, 2u8)
+        let water = full_hash("minecraft:water")
+        let lava = full_hash("minecraft:lava")
+        assert live[0u64].world.nodes[ni].tank.fill(water, 900i64, false) == 900i64
+        assert live[0u64].world.nodes[ni].tank.fill(lava, MB_BUCKET, false) == MB_BUCKET
+        let bucket = marked_container(full_hash("minecraft:bucket"), 1i32)
+        assert marrow.WorldWrite.set_player_slot(1u32, 0u16, stack_to_sh(bucket))
+        let click = container_use(pos, bucket, false)
+        assert try_fluid_container_interact(mut live[0u64], click, 0u16, bucket, ni)
+        assert marrow.WorldRead.player_slot_get(1u32, 0u16) == stack_to_sh(bucket)
+        assert live[0u64].world.nodes[ni].tank.total_mb() == 1900i64
+        assert live[0u64].world.nodes[ni].tank.fill(water, 100i64, false) == 100i64
+        assert try_fluid_container_interact(mut live[0u64], click, 0u16, bucket, ni)
+        let full = sh_to_stack(live[0u64].cat, marrow.WorldRead.player_slot_get(1u32, 0u16))
+        assert full.item_hash == full_hash("minecraft:water_bucket") && full.meta_id == bucket.meta_id
+        assert live[0u64].world.nodes[ni].tank.bottom() == FluidStack.new(lava, MB_BUCKET)
+        let pour = container_use(pos, full, false)
+        assert try_fluid_container_interact(mut live[0u64], pour, 0u16, full, ni)
+        assert marrow.WorldRead.player_slot_get(1u32, 0u16) == stack_to_sh(bucket)
+        assert live[0u64].world.nodes[ni].tank.total_mb() == 2000i64
+    }
+}
+
+test "Fluid container splits a stack once and saves only the filled can when inventory and dropping fail" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    provide { marrow.SimHost(sim) } {
+        let state = TcLiveState.new_boxed()
+        let live = std.Box.view_of_mut<TcLiveState>(mut state)
+        live[0u64].save_blocked = false
+        let pos = BlockCoord.new(0i32, 8i32, 64i32, 8i32)
+        let ni = live[0u64].world.put(TcNode.new(pos, tc_hash("seared_fuel_tank"), .Tank, 2u8, 4000i64, false, true))
+        let iron = tc_hash("molten_iron")
+        assert live[0u64].world.nodes[ni].tank.fill(iron, 180i64, false) == 180i64
+        let cans = marked_container(tc_hash("copper_can"), 2i32)
+        assert marrow.WorldWrite.set_player_slot(1u32, 0u16, stack_to_sh(cans))
+        let stone = stack_to_sh(TcStack.new(full_hash("minecraft:stone"), 0u32, 64u16, 64i32))
+        let slot = 1u16
+        while slot < 36u16 {
+            assert marrow.WorldWrite.set_player_slot(1u32, slot, stone)
+            slot += 1u16
+        }
+        let click = container_use(pos, cans, false)
+        marrow.sim_set_faults(sim, marrow.SimFaultConfig.fail_next(marrow.SIM_FAULT_DROP_ITEM, 1u16))
+        assert try_fluid_container_interact(mut live[0u64], click, 0u16, cans, ni)
+        assert marrow.WorldRead.player_slot_get(1u32, 0u16) == stack_to_sh(cans.with_count(1i32))
+        assert live[0u64].world.nodes[ni].tank.total_mb() == CAP_COPPER_CAN
+        assert marrow.sim_dropped_items_ex(sim).is_empty() && live[0u64].world.pending_drops.len() == 1u64
+        let saved = live[0u64].world.pending_drops[0u64].stack
+        assert saved.item_hash == cans.item_hash && saved.count == 1i32 && has_container_mark(saved.meta_id)
+        assert read_fluid_item_meta(live[0u64].cat, saved.meta_id) == FluidStack.new(iron, CAP_COPPER_CAN)
+        flush_pending_drops(mut live[0u64])
+        assert live[0u64].world.pending_drops.is_empty()
+        let drops = marrow.sim_dropped_items_ex(sim)
+        assert drops.len() == 1u64 && drops[0u64].stack == stack_to_sh(saved)
+    }
+}
+
+test "Fluid container creative draws keep the empty stack and pours keep the full one" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    let actor = marrow.player_vitals_empty()
+    actor.health = 20.0f32
+    actor.game_mode = marrow.GAME_MODE_CREATIVE
+    marrow.sim_set_player_vitals(sim, 1u32, .Some(actor))
+    provide { marrow.SimHost(sim) } {
+        let state = TcLiveState.new_boxed()
+        let live = std.Box.view_of_mut<TcLiveState>(mut state)
+        live[0u64].save_blocked = false
+        let pos = BlockCoord.new(0i32, 8i32, 64i32, 8i32)
+        let ni = live[0u64].world.put(TcNode.new(pos, tc_hash("seared_fuel_tank"), .Tank, 2u8, 4000i64, false, true))
+        let lava = full_hash("minecraft:lava")
+        assert live[0u64].world.nodes[ni].tank.fill(lava, MB_BUCKET, false) == MB_BUCKET
+        let buckets = marked_container(full_hash("minecraft:bucket"), 3i32)
+        assert marrow.WorldWrite.set_player_slot(1u32, 0u16, stack_to_sh(buckets))
+        let draw = container_use(pos, buckets, true)
+        assert try_fluid_container_interact(mut live[0u64], draw, 0u16, buckets, ni)
+        assert marrow.WorldRead.player_slot_get(1u32, 0u16) == stack_to_sh(buckets)
+        assert live[0u64].world.nodes[ni].tank.total_mb() == 0i64
+        let received = sh_to_stack(live[0u64].cat, marrow.WorldRead.player_slot_get(1u32, 1u16))
+        assert received.item_hash == full_hash("minecraft:lava_bucket") && received.meta_id == buckets.meta_id
+        assert marrow.WorldWrite.set_player_slot(1u32, 0u16, stack_to_sh(received))
+        let pour = container_use(pos, received, true)
+        assert try_fluid_container_interact(mut live[0u64], pour, 0u16, received, ni)
+        assert marrow.WorldRead.player_slot_get(1u32, 0u16) == stack_to_sh(received)
+        assert live[0u64].world.nodes[ni].tank.total_mb() == MB_BUCKET
+        assert marrow.stack_handle_is_empty(marrow.WorldRead.player_slot_get(1u32, 2u16))
+        assert marrow.sim_dropped_items_ex(sim).is_empty()
+    }
+}
+
+test "Fluid container rejects malformed cans and a refused pour cannot displace a table input" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        on_init()
+        on_world_load()
+        defer reset_live_state()
+        let pos = BlockCoord.new(0i32, 8i32, 64i32, 8i32)
+        let iron = tc_hash("molten_iron")
+        let item = tc_hash("copper_can")
+        place_fluid_block(sim, pos, "bconstruct:seared_table", 818u32)
+        let .Some(lease) = hk_claim() else { assert false; return }
+        let live = std.Box.view_of_mut<TcLiveState>(mut lease.value)
+        let .Some(ni) = live[0u64].world.find(pos) else { assert false; return }
+        let target = TcStack.new(item, 0u32, 16u16, 1i32)
+        let p = component.ComponentPatch.new()
+        p.set_key(KEY_TC_FLUID, [1u8, 2u8, 3u8])
+        let raw = component.encode_patch(p)
+        let bad = TcStack.new(item, marrow.WorldWrite.component_merge(0u32, raw.view_of()), 16u16, 1i32)
+        assert checked_item_fluid(live[0u64].cat, bad.meta_id).is_none()
+        let mid = intern_fluid_item_meta(live[0u64].cat, FluidStack.new(iron, CAP_COPPER_CAN), CAP_COPPER_CAN, true)
+        let source = TcStack.new(item, mid, 16u16, 1i32)
+        let inventory = [TcStack.empty(); 36]
+        inventory[0u64] = target
+        let dirty = 0u64
+        let drained = emptied_container_meta(mid, true)
+        assert drained == 0u32
+        assert inv_insert(mut inventory, TcStack.new(item, drained, 16u16, 1i32), mut dirty).is_empty()
+        assert dirty == 1u64 && inventory[0u64].count == 2i32
+        marrow.state_release<std.Box<TcLiveState>>(move lease)
+        assert marrow.WorldWrite.set_player_slot(1u32, 0u16, stack_to_sh(bad))
+        marrow.sim_set_event_context(sim, container_use(pos, bad, false))
+        on_block_interact()
+        assert marrow.WorldRead.player_slot_get(1u32, 0u16) == stack_to_sh(bad)
+        assert marrow.WorldWrite.set_player_slot(1u32, 0u16, stack_to_sh(target))
+        marrow.sim_set_event_context(sim, container_use(pos, target, false))
+        on_block_interact()
+        assert marrow.stack_handle_is_empty(marrow.WorldRead.player_slot_get(1u32, 0u16))
+        let .Some(ready) = hk_claim() else { assert false; return }
+        let table = std.Box.view_of_mut<TcLiveState>(mut ready.value)
+        table[0u64].server_tick += 5u64
+        assert table[0u64].world.nodes[ni].items[0u64] == target
+        assert match_casting_job(table[0u64].cat, false, false, target, IDX_NONE_U16, iron).target_mb == CAP_COPPER_CAN
+        marrow.state_release<std.Box<TcLiveState>>(move ready)
+        assert marrow.WorldWrite.set_player_slot(1u32, 0u16, stack_to_sh(source))
+        marrow.sim_set_event_context(sim, container_use(pos, source, false))
+        marrow.sim_set_faults(sim, marrow.SimFaultConfig.fail_next(marrow.SIM_FAULT_SET_PLAYER_SLOT, 1u16))
+        on_block_interact()
+        assert marrow.WorldRead.player_slot_get(1u32, 0u16) == stack_to_sh(source)
+        let .Some(done) = hk_claim() else { assert false; return }
+        defer marrow.state_release<std.Box<TcLiveState>>(move done)
+        let result = std.Box.view_of_mut<TcLiveState>(mut done.value)
+        assert result[0u64].world.nodes[ni].items[0u64] == target
+        assert result[0u64].world.nodes[ni].tank.total_mb() == 0i64
+        assert result[0u64].world.nodes[ni].cast.kind == 0u8 && marrow.sim_dropped_items_ex(sim).is_empty()
+    }
+}
+
+test "World bucket placement honors claims and refused inventory writes before replacing a block" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    let item = tc_hash("molten_iron_bucket")
+    marrow.sim_set_fluid_block(sim, tc_hash("molten_iron"), 612u32, item)
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        on_init()
+        on_world_load()
+        defer reset_live_state()
+        let pos = BlockCoord.new(0i32, 8i32, 64i32, 8i32)
+        let bucket = marked_container(item, 1i32)
+        let click = container_use(pos, bucket, false)
+        click.face = 1u8
+        marrow.WorldWrite.set_block(0i32, 8i32, 64i32, 8i32, 600u32)
+        assert marrow.WorldWrite.set_player_slot(1u32, 0u16, stack_to_sh(bucket))
+        marrow.sim_set_event_context(sim, click)
+        marrow.sim_set_player_may_interact(sim, 1u32, 0i32, 8i32, 65i32, 8i32, false)
+        on_block_interact()
+        assert marrow.WorldRead.get_block(0i32, 8i32, 65i32, 8i32) == 0u32
+        marrow.sim_set_player_may_interact(sim, 1u32, 0i32, 8i32, 65i32, 8i32, true)
+        marrow.WorldWrite.set_block(0i32, 8i32, 65i32, 8i32, 602u32)
+        on_block_interact()
+        assert marrow.WorldRead.get_block(0i32, 8i32, 65i32, 8i32) == 602u32
+        marrow.WorldWrite.set_block(0i32, 8i32, 65i32, 8i32, 0u32)
+        marrow.sim_set_faults(sim, marrow.SimFaultConfig.fail_next(marrow.SIM_FAULT_SET_PLAYER_SLOT, 1u16))
+        on_block_interact()
+        assert marrow.WorldRead.player_slot_get(1u32, 0u16) == stack_to_sh(bucket)
+        assert marrow.WorldRead.get_block(0i32, 8i32, 65i32, 8i32) == 0u32
+        on_block_interact()
+        assert marrow.WorldRead.get_block(0i32, 8i32, 65i32, 8i32) == 612u32
+        let result = marrow.WorldRead.player_slot_get(1u32, 0u16)
+        assert result.key.bits == full_hash("minecraft:bucket") && result.amount == 1i64
+        assert has_container_mark(result.aux_val.to_u32())
+    }
+}
+
+test "World bucket dispenser places one source, keeps components and leaves droppers alone" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let item = tc_hash("molten_iron_bucket")
+    marrow.sim_set_fluid_block(sim, tc_hash("molten_iron"), 612u32, item)
+    marrow.sim_set_chunk_loaded(sim, 0i32, 0i32, 0i32, true)
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        on_init()
+        on_world_load()
+        defer reset_live_state()
+        let bucket = marked_container(item, 1i32)
+        let event = marrow.DispenseEvent {
+            dim: 0i32, x: 8i32, y: 64i32, z: 8i32, facing: 5u8, slot: 4u8,
+            item_hash: item, meta_id: bucket.meta_id, count: 1u32, is_dropper: true,
+        }
+        on_dispense(marrow.sim_dispense(sim, event))
+        assert marrow.WorldRead.get_block(0i32, 9i32, 64i32, 8i32) == 0u32
+        event.is_dropper = false
+        marrow.WorldWrite.set_block(0i32, 9i32, 64i32, 8i32, 602u32)
+        on_dispense(marrow.sim_dispense(sim, event))
+        assert marrow.WorldRead.get_block(0i32, 9i32, 64i32, 8i32) == 602u32
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut st: marrow.SimState| -> () {
+            assert st.wearables.dispense_result.is_none()
+        })
+        marrow.WorldWrite.set_block(0i32, 9i32, 64i32, 8i32, 0u32)
+        on_dispense(marrow.sim_dispense(sim, event))
+        assert marrow.WorldRead.get_block(0i32, 9i32, 64i32, 8i32) == 612u32
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut st: marrow.SimState| -> () {
+            assert st.wearables.dispense_result == .Some((full_hash("minecraft:bucket"), bucket.meta_id, 1u32))
+        })
+    }
+}
+
+test "Gauge transfer uses the displayed layer and a fresh cursor token even on a large Smeltery" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    provide { marrow.SimHost(sim) } {
+        let box = TcLiveState.new_boxed()
+        let live = std.Box.view_of_mut<TcLiveState>(mut box)
+        let pos = BlockCoord.new(0i32, 8i32, 64i32, 8i32)
+        let water = full_hash("minecraft:water")
+        let lava = full_hash("minecraft:lava")
+        let node = TcNode.new(pos, tc_hash("smeltery_controller"), .Smeltery, 2u8, 12000i64, false, false)
+        let _ = resize_melting_slots(mut node, 12u32)
+        node.in_structure = true
+        node.shape.dirty = false
+        let _ = node.tank.fill(water, MB_BUCKET, false)
+        let _ = node.tank.fill(lava, MB_BUCKET, false)
+        watch_vessels(mut live[0u64].world)
+        let ni = live[0u64].world.put(move node)
+        open_node_screen(mut live[0u64], 1u32, pos)
+        let sid = live[0u64].screen.session_id
+        let bucket = marked_container(full_hash("minecraft:bucket"), 1i32)
+        assert marrow.WorldWrite.set_player_slot(1u32, 0u16, stack_to_sh(bucket))
+        handle_c2s(mut live[0u64], 1u32, .Click { session_id: sid, zone: ZONE_PLAYER, slot: 0u16, action: CLICK_LEFT, arg: 0u8 })
+        assert live[0u64].screen.carried == bucket
+        let token = live[0u64].screen.quote.id
+        assert token != 0u16
+        let packet: Option<TcC2s> = .None
+        let tip = Vec.new<(str, u32)>()
+        marrow.sim_click(sim, "tc.sm.container")
+        g_vessel_tank(live[0u64].world, live[0u64].cat, live[0u64].cfg, ni, 10.0f32, 10.0f32, live[0u64].screen, mut packet, mut tip)
+        let .Some(request) = packet else { assert false; return }
+        let bytes = encode_c2s(request)
+        assert bytes.len() == 16u64 && decode_c2s(bytes.view_of()[0u64..15u64]).is_none()
+        let .Some(decoded) = decode_c2s(bytes.view_of()) else { assert false; return }
+        // Reordering before the request arrives must not fill the bucket with lava.
+        handle_c2s(mut live[0u64], 1u32, .ReorderFluid { session_id: sid, layer: 1u8, fluid: lava })
+        handle_c2s(mut live[0u64], 1u32, decoded)
+        assert live[0u64].world.nodes[ni].tank.bottom() == FluidStack.new(lava, MB_BUCKET)
+        assert live[0u64].screen.carried == bucket
+        handle_c2s(mut live[0u64], 1u32, .TransferContainer { session_id: sid + 1u32, quote: token, bottom: lava, shift: false })
+        assert live[0u64].screen.carried == bucket
+        handle_c2s(mut live[0u64], 1u32, .TransferContainer { session_id: sid, quote: token, bottom: lava, shift: false })
+        let full = live[0u64].screen.carried
+        assert full.item_hash == full_hash("minecraft:lava_bucket") && full.meta_id == bucket.meta_id
+        assert live[0u64].world.nodes[ni].tank.amount_of(lava) == 0i64
+        let current = live[0u64].screen.quote.id
+        assert current != token
+        handle_c2s(mut live[0u64], 1u32, .TransferContainer { session_id: sid, quote: token, bottom: water, shift: false })
+        assert live[0u64].screen.carried == full
+        handle_c2s(mut live[0u64], 1u32, .TransferContainer { session_id: sid, quote: current, bottom: water, shift: false })
+        assert live[0u64].screen.carried == bucket
+        assert live[0u64].world.nodes[ni].tank.bottom() == FluidStack.new(water, MB_BUCKET)
+        assert live[0u64].world.nodes[ni].tank.amount_of(lava) == MB_BUCKET
+        bytes[15u64] = 2u8
+        assert decode_c2s(bytes.view_of()).is_none()
+    }
+}
+
+test "Gauge transfer sends one marked can to inventory only after a complete authorized exchange" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    provide { marrow.SimHost(sim) } {
+        let box = TcLiveState.new_boxed()
+        let live = std.Box.view_of_mut<TcLiveState>(mut box)
+        let pos = BlockCoord.new(0i32, 8i32, 64i32, 8i32)
+        let iron = tc_hash("molten_iron")
+        let node = TcNode.new(pos, tc_hash("tinker_tank_controller"), .TinkerTank, 2u8, 2000i64, false, false)
+        node.in_structure = true
+        let _ = node.tank.fill(iron, CAP_COPPER_CAN * 2i64, false)
+        watch_vessels(mut live[0u64].world)
+        let ni = live[0u64].world.put(move node)
+        open_node_screen(mut live[0u64], 1u32, pos)
+        let sid = live[0u64].screen.session_id
+        let can = marked_container(tc_hash("copper_can"), 2i32)
+        assert admit_component(mut live[0u64].world, can.meta_id)
+        live[0u64].screen.carried = can
+        let token = live[0u64].screen.quote.id
+        live[0u64].world.nodes[ni].shape.dirty = true
+        handle_c2s(mut live[0u64], 1u32, .TransferContainer { session_id: sid, quote: token, bottom: iron, shift: false })
+        assert live[0u64].screen.carried == can
+        live[0u64].world.nodes[ni].shape.dirty = false
+        marrow.sim_set_faults(sim, marrow.SimFaultConfig.fail_next(marrow.SIM_FAULT_SET_PLAYER_SLOT, 1u16))
+        handle_c2s(mut live[0u64], 1u32, .TransferContainer { session_id: sid, quote: token, bottom: iron, shift: false })
+        assert live[0u64].screen.carried == can && live[0u64].world.nodes[ni].tank.total_mb() == CAP_COPPER_CAN * 2i64
+        assert live[0u64].world.pending_drops.is_empty()
+        handle_c2s(mut live[0u64], 1u32, .TransferContainer { session_id: sid, quote: token, bottom: iron, shift: false })
+        assert live[0u64].screen.carried == can.with_count(1i32)
+        let given = sh_to_stack(live[0u64].cat, marrow.WorldRead.player_slot_get(1u32, 0u16))
+        assert has_container_mark(given.meta_id) && given.count == 1i32
+        assert read_fluid_item_meta(live[0u64].cat, given.meta_id) == FluidStack.new(iron, CAP_COPPER_CAN)
+        let packet: Option<TcC2s> = .None
+        let tip = Vec.new<(str, u32)>()
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut st: marrow.SimState| { st.key_mods = marrow.MOD_SHIFT })
+        marrow.sim_click(sim, "tc.sm.container")
+        g_vessel_tank(live[0u64].world, live[0u64].cat, live[0u64].cfg, ni, 10.0f32, 10.0f32, live[0u64].screen, mut packet, mut tip)
+        let .Some(quick) = packet else { assert false; return }
+        handle_c2s(mut live[0u64], 1u32, quick)
+        assert live[0u64].screen.carried.is_empty() && live[0u64].world.nodes[ni].tank.count == 0u8
+        let held = read_player_inv(live[0u64], 1u32)
+        assert held[0u64].count + held[1u64].count == 2i32
+        assert live[0u64].world.pending_drops.is_empty()
+    }
+}
+
+test "Gauge transfer leaves full inventories and unformed or protected Foundries unchanged" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    provide { marrow.SimHost(sim) } {
+        let box = TcLiveState.new_boxed()
+        let live = std.Box.view_of_mut<TcLiveState>(mut box)
+        let pos = BlockCoord.new(0i32, 8i32, 64i32, 8i32)
+        let water = full_hash("minecraft:water")
+        let node = TcNode.new(pos, tc_hash("foundry_controller"), .Foundry, 2u8, 2000i64, true, false)
+        node.shape.dirty = false
+        let _ = node.tank.fill(water, MB_BUCKET, false)
+        watch_vessels(mut live[0u64].world)
+        let ni = live[0u64].world.put(move node)
+        open_node_screen(mut live[0u64], 1u32, pos)
+        let sid = live[0u64].screen.session_id
+        let token = live[0u64].screen.quote.id
+        let bucket = TcStack.new(full_hash("minecraft:bucket"), 0u32, 16u16, 1i32)
+        live[0u64].screen.carried = bucket
+        handle_c2s(mut live[0u64], 1u32, .TransferContainer { session_id: sid, quote: token, bottom: water, shift: false })
+        assert live[0u64].screen.carried == bucket
+        live[0u64].world.nodes[ni].in_structure = true
+        let slot = 0u16
+        let blocked = TcStack.new(full_hash("minecraft:stone"), 0u32, 64u16, 64i32)
+        while slot < 36u16 {
+            assert marrow.WorldWrite.set_player_slot(1u32, slot, stack_to_sh(blocked))
+            slot += 1u16
+        }
+        handle_c2s(mut live[0u64], 1u32, .TransferContainer { session_id: sid, quote: token, bottom: water, shift: true })
+        assert live[0u64].screen.carried == bucket && live[0u64].world.pending_drops.is_empty()
+        assert marrow.WorldWrite.set_player_slot(1u32, 0u16, marrow.stack_handle_empty())
+        marrow.sim_set_player_may_interact(sim, 1u32, pos.dim, pos.x, pos.y, pos.z, false)
+        handle_c2s(mut live[0u64], 1u32, .TransferContainer { session_id: sid, quote: token, bottom: water, shift: false })
+        assert live[0u64].screen.kind == .None
+        assert marrow.WorldRead.player_slot_get(1u32, 0u16) == stack_to_sh(bucket)
+        assert live[0u64].world.nodes[ni].tank.bottom() == FluidStack.new(water, MB_BUCKET)
+    }
+}
+
+test "Portable tanks take one active layer, return only the accepted volume and retain foreign components" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    provide { marrow.SimHost(sim) } {
+        let box = TcLiveState.new_boxed()
+        let live = std.Box.view_of_mut<TcLiveState>(mut box)
+        live[0u64].save_blocked = false
+        let pos = BlockCoord.new(0i32, 8i32, 64i32, 8i32)
+        let ni = live[0u64].world.put(TcNode.new(pos, tc_hash("seared_fuel_tank"), .Tank, 2u8, 300i64, false, true))
+        let water = full_hash("minecraft:water")
+        let iron = tc_hash("molten_iron")
+        live[0u64].world.nodes[ni].tank = MultiTank.new(300i64, 2u8)
+        assert live[0u64].world.nodes[ni].tank.fill(iron, 113i64, false) == 113i64
+        assert live[0u64].world.nodes[ni].tank.fill(water, 80i64, false) == 80i64
+        let marked = marked_container(tc_hash("scorched_ingot_gauge"), 1i32)
+        assert marrow.WorldWrite.set_player_slot(1u32, 0u16, stack_to_sh(marked))
+        let gauge = sh_to_stack(live[0u64].cat, marrow.WorldRead.player_slot_get(1u32, 0u16))
+        let click = container_use(pos, gauge, false)
+        marrow.sim_set_faults(sim, marrow.SimFaultConfig.fail_next(marrow.SIM_FAULT_SET_PLAYER_SLOT, 1u16))
+        assert try_fluid_container_interact(mut live[0u64], click, 0u16, gauge, ni)
+        assert live[0u64].world.nodes[ni].tank.total_mb() == 193i64
+        assert marrow.WorldRead.player_slot_get(1u32, 0u16) == stack_to_sh(gauge)
+        assert try_fluid_container_interact(mut live[0u64], click, 0u16, gauge, ni)
+        let filled = sh_to_stack(live[0u64].cat, marrow.WorldRead.player_slot_get(1u32, 0u16))
+        assert filled.item_hash == gauge.item_hash && has_container_mark(filled.meta_id)
+        assert read_fluid_item_meta(live[0u64].cat, filled.meta_id) == FluidStack.new(iron, 113i64)
+        assert live[0u64].world.nodes[ni].tank.bottom() == FluidStack.new(water, 80i64)
+        assert live[0u64].world.nodes[ni].tank.fill(water, 213i64, false) == 213i64
+        let pour = container_use(pos, filled, false)
+        assert try_fluid_container_interact(mut live[0u64], pour, 0u16, filled, ni)
+        let rest = sh_to_stack(live[0u64].cat, marrow.WorldRead.player_slot_get(1u32, 0u16))
+        assert has_container_mark(rest.meta_id) && read_fluid_item_meta(live[0u64].cat, rest.meta_id) == FluidStack.new(iron, 106i64)
+        assert live[0u64].world.nodes[ni].tank.amount_of(iron) == 7i64
+        assert try_fluid_container_interact(mut live[0u64], pour, 0u16, filled, ni)
+        assert marrow.WorldRead.player_slot_get(1u32, 0u16) == stack_to_sh(rest)
+        assert live[0u64].world.nodes[ni].tank.total_mb() == 300i64
+    }
+}
+
+test "Portable tanks share the controller gauge, block capacities and stale component refusal" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    provide { marrow.SimHost(sim) } {
+        let box = TcLiveState.new_boxed()
+        let live = std.Box.view_of_mut<TcLiveState>(mut box)
+        let pos = BlockCoord.new(0i32, 8i32, 64i32, 8i32)
+        let fluid = tc_hash("molten_gold")
+        let node = TcNode.new(pos, tc_hash("tinker_tank_controller"), .TinkerTank, 2u8, 8000i64, false, false)
+        node.in_structure = true
+        node.shape.dirty = false
+        assert node.tank.fill(fluid, 5100i64, false) == 5100i64
+        watch_vessels(mut live[0u64].world)
+        let ni = live[0u64].world.put(move node)
+        open_node_screen(mut live[0u64], 1u32, pos)
+        for row in [("seared_lantern", 50i64), ("scorched_ingot_tank", 4320i64), ("seared_fuel_gauge", 4000i64),
+            ("seared_casting_tank", 4000i64), ("scorched_fluid_cannon", 2000i64), ("end_fluid_cannon", 4000i64)] {
+            let item = marked_container(tc_hash(row.0), 1i32)
+            assert admit_component(mut live[0u64].world, item.meta_id)
+            live[0u64].screen.carried = item
+            assert transfer_cursor_container(mut live[0u64], 1u32, ni, false, .Auto)
+            let full = live[0u64].screen.carried
+            assert full.item_hash == item.item_hash && has_container_mark(full.meta_id)
+            assert read_fluid_item_meta(live[0u64].cat, full.meta_id) == FluidStack.new(fluid, row.1)
+            assert live[0u64].world.nodes[ni].tank.total_mb() == 5100i64 - row.1
+            assert transfer_cursor_container(mut live[0u64], 1u32, ni, false, .Auto)
+            let empty = live[0u64].screen.carried
+            assert has_container_mark(empty.meta_id) && read_fluid_item_meta(live[0u64].cat, empty.meta_id).is_empty()
+            assert live[0u64].world.nodes[ni].tank.total_mb() == 5100i64
+        }
+        for name in ["seared_channel", "scorched_faucet", "scorched_proxy_tank"] {
+            assert !measured_item(live[0u64].cat, tc_hash(name))
+        }
+        let old = marked_container(tc_hash("seared_lantern"), 1i32)
+        marrow.sim_clear_interned_components(sim)
+        let reservoir = live[0u64].world.nodes[ni].tank
+        assert tray_exchange(live[0u64].cat, old, mut reservoir).is_none()
+        assert reservoir.total_mb() == 5100i64
+    }
+}
+
+test "Portable tanks leave a partial lantern available for a casting top up only on a matching surface" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    provide { marrow.SimHost(sim) } {
+        let box = TcLiveState.new_boxed()
+        let live = std.Box.view_of_mut<TcLiveState>(mut box)
+        live[0u64].save_blocked = false
+        let pos = BlockCoord.new(0i32, 8i32, 64i32, 8i32)
+        let ni = live[0u64].world.put(TcNode.new(pos, tc_hash("seared_table"), .CastingTable, 2u8, 0i64, false, false))
+        let fluid = full_hash("minecraft:water")
+        let lamp = marked_container(tc_hash("scorched_lantern"), 1i32)
+        let .Some(item) = repack_container(live[0u64].cat, lamp, FluidStack.new(fluid, 46i64)) else { assert false; return }
+        assert marrow.WorldWrite.set_player_slot(1u32, 0u16, stack_to_sh(item))
+        use_casting_surface(mut live[0u64], ni, container_use(pos, item, false), 0u16, item)
+        assert live[0u64].world.nodes[ni].items[0u64] == item
+        assert marrow.stack_handle_is_empty(marrow.WorldRead.player_slot_get(1u32, 0u16))
+        let .Some(rule) = live[0u64].cat.container_fills.lookup(item.item_hash) else { assert false; return }
+        let amount = container_cast(live[0u64].cat, false, item, rule, fluid, .Some(FluidStack.new(fluid, 46i64))).target_mb
+        assert amount == 4i64
+        assert measured_item(live[0u64].cat, item.item_hash)
+        assert measure_container(live[0u64].cat, item, FluidStack.new(fluid, 51i64)).is_none()
+    }
+}
+
+test "Inventory tanks exchange marked buckets from slot and cursor with one atomic result" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    provide { marrow.SimHost(sim) } {
+        defer reset_live_state()
+        let cat = TcCatalog.build()
+        let tank = marked_container(tc_hash("seared_casting_tank"), 1i32)
+        let bucket = marked_container(full_hash("minecraft:water_bucket"), 1i32)
+        let c = bag_click(tank.meta_id, bucket.item_hash, bucket.meta_id, 1u32)
+        c.self_item_hash = tank.item_hash
+        let .Some(filled) = bag_action(sim, c) else { assert false; return }
+        assert filled.self_item_hash == tank.item_hash && has_container_mark(filled.self_meta_id)
+        assert filled.self_count == 1u32 && filled.other_count == 1u32
+        assert read_fluid_item_meta(cat, filled.self_meta_id) == FluidStack.new(full_hash("minecraft:water"), MB_BUCKET)
+        assert filled.other_item_hash == full_hash("minecraft:bucket") && filled.other_meta_id == bucket.meta_id
+        c.kind = marrow.STACK_CLICK_ON_OTHER
+        c.flags = marrow.STACK_CLICK_FLAG_ALLOW_MOD
+        c.self_meta_id = filled.self_meta_id
+        c.other_item_hash = filled.other_item_hash
+        let .Some(poured) = bag_action(sim, c) else { assert false; return }
+        assert poured.other_item_hash == bucket.item_hash && poured.other_meta_id == bucket.meta_id
+        assert has_container_mark(poured.self_meta_id) && read_fluid_item_meta(cat, poured.self_meta_id).is_empty()
+        assert marrow.sim_dropped_items_ex(sim).is_empty()
+    }
+}
+
+test "Inventory tanks divide each dose evenly across stacked lanterns and keep the residue on the cursor" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    provide { marrow.SimHost(sim) } {
+        defer reset_live_state()
+        let cat = TcCatalog.build()
+        let dose = FluidStack.new(tc_hash("molten_iron"), 113i64)
+        let tank = marked_container(tc_hash("scorched_ingot_tank"), 1i32)
+        let .Some(source) = repack_container(cat, tank, dose) else { assert false; return }
+        let c = bag_click(0u32, source.item_hash, source.meta_id, 1u32)
+        c.self_item_hash = tc_hash("seared_lantern")
+        c.self_count = 20u32
+        let .Some(result) = bag_action(sim, c) else { assert false; return }
+        assert result.self_count == 20u32 && result.other_count == 1u32
+        assert read_fluid_item_meta(cat, result.self_meta_id) == FluidStack.new(dose.fluid_hash, 5i64)
+        assert read_fluid_item_meta(cat, result.other_meta_id) == FluidStack.new(dose.fluid_hash, 13i64)
+        assert has_container_mark(result.other_meta_id)
+        c.self_meta_id = result.self_meta_id
+        c.other_meta_id = result.other_meta_id
+        assert bag_action(sim, c).is_none()
+        c.other_meta_id = tank.meta_id
+        let .Some(returned) = bag_action(sim, c) else { assert false; return }
+        assert read_fluid_item_meta(cat, returned.self_meta_id).is_empty()
+        assert read_fluid_item_meta(cat, returned.other_meta_id) == FluidStack.new(dose.fluid_hash, 100i64)
+        c.self_item_hash = tank.item_hash
+        c.self_meta_id = 0u32
+        c.other_meta_id = source.meta_id
+        assert bag_action(sim, c).is_none()
+        c.self_count = 2u32
+        let .Some(pair) = bag_action(sim, c) else { assert false; return }
+        assert read_fluid_item_meta(cat, pair.self_meta_id).amount == 56i64
+        assert read_fluid_item_meta(cat, pair.other_meta_id).amount == 1i64
+    }
+}
+
+test "Inventory tanks respect equipment identity, permission, stale components and pending writes" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    provide { marrow.SimHost(sim) } {
+        defer reset_live_state()
+        let cat = TcCatalog.build()
+        let pick = tc_hash("pickaxe")
+        let .Some(ti) = cat.tool_by_hash.lookup(pick) else { assert false; return }
+        let .Some(tank) = cat.mod_by_hash.lookup(full_hash("tank")) else { assert false; return }
+        let td = ToolData.default_for(cat, ti)
+        assert tool_add_mod(mut td, tank, 1u8)
+        td.damage = 7i32
+        td.mark = MakerMark.flat(42u64)
+        let base = intern_tool_meta(cat, ti, td)
+        let c = bag_click(base, full_hash("minecraft:lava_bucket"), 0u32, 1u32)
+        c.self_item_hash = pick
+        c.flags = marrow.STACK_CLICK_FLAG_SELF_IN_SLOT
+        assert bag_action(sim, c).is_none()
+        c.flags |= marrow.STACK_CLICK_FLAG_ALLOW_MOD
+        c.other_count = 2u32
+        assert bag_action(sim, c).is_none()
+        c.other_count = 1u32
+        let .Some(full) = bag_action(sim, c) else { assert false; return }
+        let got = read_tool_meta(cat, ti, full.self_meta_id)
+        assert got.damage == 7i32 && got.mark == td.mark
+        assert read_fluid_item_meta(cat, full.self_meta_id) == FluidStack.new(full_hash("minecraft:lava"), MB_BUCKET)
+        c.self_meta_id = full.self_meta_id
+        c.other_item_hash = tc_hash("scorched_fuel_tank")
+        c.other_count = 1u32
+        let .Some(out) = bag_action(sim, c) else { assert false; return }
+        assert read_fluid_item_meta(cat, out.other_meta_id) == FluidStack.new(full_hash("minecraft:lava"), MB_BUCKET)
+        assert read_fluid_item_meta(cat, out.self_meta_id).is_empty()
+        let .Some(lease) = hk_claim() else { assert false; return }
+        let live = std.Box.view_of_mut<TcLiveState>(mut lease.value)
+        let expire = live[0u64].server_tick + 1u64
+        live[0u64].pending_inv.push(PendingInv { pid: 1u32, slot: 0u8, stack: TcStack.empty(), expire })
+        marrow.state_release<std.Box<TcLiveState>>(move lease)
+        assert bag_action(sim, c).is_none()
+        c.player_id = 2u32
+        assert bag_action(sim, c).is_some()
+        c.self_item_hash = tc_hash("scorched_ingot_gauge")
+        c.self_meta_id = out.other_meta_id
+        c.other_item_hash = full_hash("minecraft:bucket")
+        marrow.sim_clear_interned_components(sim)
+        assert bag_action(sim, c).is_none()
+    }
+}
+
+test "Gauge layers top up one marked lantern from the selected liquid without reordering the tank" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    provide { marrow.SimHost(sim) } {
+        let box = TcLiveState.new_boxed()
+        let live = std.Box.view_of_mut<TcLiveState>(mut box)
+        let pos = BlockCoord.new(0i32, 8i32, 64i32, 8i32)
+        let iron = tc_hash("molten_iron")
+        let gold = tc_hash("molten_gold")
+        let node = TcNode.new(pos, tc_hash("tinker_tank_controller"), .TinkerTank, 2u8, 2000i64, false, false)
+        node.in_structure = true
+        node.shape.dirty = false
+        let _ = node.tank.fill(iron, MB_INGOT, false)
+        let _ = node.tank.fill(gold, 40i64, false)
+        watch_vessels(mut live[0u64].world)
+        let ni = live[0u64].world.put(move node)
+        open_node_screen(mut live[0u64], 1u32, pos)
+        let sid = live[0u64].screen.session_id
+        let quote = live[0u64].screen.quote.id
+        let blank = marked_container(tc_hash("seared_lantern"), 1i32)
+        let .Some(item) = repack_container(live[0u64].cat, blank, FluidStack.new(gold, 17i64)) else { assert false; return }
+        assert admit_component(mut live[0u64].world, item.meta_id)
+        live[0u64].screen.carried = item
+        let packet: Option<TcC2s> = .None
+        let tip = Vec.new<(str, u32)>()
+        marrow.sim_click(sim, "tc.sm.tk.l.1")
+        g_vessel_tank(live[0u64].world, live[0u64].cat, live[0u64].cfg, ni, 10.0f32, 10.0f32, live[0u64].screen, mut packet, mut tip)
+        let .Some(request) = packet else { assert false; return }
+        let bytes = encode_c2s(request)
+        assert bytes.len() == 17u64 && bytes[0u64] == 19u8
+        assert decode_c2s(bytes.view_of()[0u64..16u64]).is_none()
+        let .Some(decoded) = decode_c2s(bytes.view_of()) else { assert false; return }
+        bytes[7u64] = MAX_TANK_FLUIDS
+        assert decode_c2s(bytes.view_of()).is_none()
+        bytes[7u64] = 1u8
+        bytes[16u64] = 2u8
+        assert decode_c2s(bytes.view_of()).is_none()
+        // One click targets the wrong fluid. The other has a stale index.
+        handle_c2s(mut live[0u64], 1u32, .ExchangeLayer { session_id: sid, quote, layer: 0u8, fluid: iron, shift: false })
+        handle_c2s(mut live[0u64], 1u32, .ExchangeLayer { session_id: sid, quote, layer: 0u8, fluid: gold, shift: false })
+        assert live[0u64].screen.carried == item
+        handle_c2s(mut live[0u64], 1u32, decoded)
+        let full = live[0u64].screen.carried
+        assert has_container_mark(full.meta_id)
+        assert read_fluid_item_meta(live[0u64].cat, full.meta_id) == FluidStack.new(gold, CAP_LANTERN)
+        assert live[0u64].world.nodes[ni].tank.bottom() == FluidStack.new(iron, MB_INGOT)
+        assert live[0u64].world.nodes[ni].tank.amount_of(gold) == 7i64
+        handle_c2s(mut live[0u64], 1u32, .ExchangeLayer { session_id: sid, quote, layer: POUR_CONTAINER, fluid: iron, shift: false })
+        assert live[0u64].screen.carried == full
+        let pour: Option<TcC2s> = .None
+        marrow.sim_advance_frame(sim)
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut st: marrow.SimState| { let _ = st.right_clicks.insert("tc.sm.tk.l.0") })
+        g_vessel_tank(live[0u64].world, live[0u64].cat, live[0u64].cfg, ni, 10.0f32, 10.0f32, live[0u64].screen, mut pour, mut tip)
+        let .Some(right) = pour else { assert false; return }
+        handle_c2s(mut live[0u64], 1u32, right)
+        let empty = live[0u64].screen.carried
+        assert has_container_mark(empty.meta_id) && read_fluid_item_meta(live[0u64].cat, empty.meta_id).is_empty()
+        assert live[0u64].world.nodes[ni].tank.amount_of(gold) == 57i64
+        marrow.sim_advance_frame(sim)
+        let space: Option<TcC2s> = .None
+        marrow.sim_click(sim, "tc.sm.tk.empty")
+        g_vessel_tank(live[0u64].world, live[0u64].cat, live[0u64].cfg, ni, 10.0f32, 10.0f32, live[0u64].screen, mut space, mut tip)
+        let .Some(dump) = space else { assert false; return }
+        handle_c2s(mut live[0u64], 1u32, dump)
+        assert live[0u64].screen.carried == empty && live[0u64].world.nodes[ni].tank.amount_of(iron) == MB_INGOT
+    }
+}
+
+test "Gauge layers support a keyboard fill from the first row and require a complete fixed measure" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    provide { marrow.SimHost(sim) } {
+        let box = TcLiveState.new_boxed()
+        let st = std.Box.view_of_mut<TcLiveState>(mut box)
+        let pos = BlockCoord.new(0i32, 8i32, 64i32, 8i32)
+        let gold = tc_hash("molten_gold")
+        let node = TcNode.new(pos, tc_hash("smeltery_controller"), .Smeltery, 2u8, 2000i64, false, false)
+        node.in_structure = true
+        node.shape.dirty = false
+        let _ = node.tank.fill(gold, MB_INGOT - 1i64, false)
+        let _ = node.tank.fill(tc_hash("molten_iron"), MB_INGOT, false)
+        let sc = TcScreen.closed()
+        sc.session_id = 99u32
+        sc.quote.id = 5u16
+        sc.layer_focus = gold
+        sc.carried = marked_container(tc_hash("copper_can"), 1i32)
+        marrow.sim_tap_key(sim, marrow.KEY_ENTER)
+        let .Some(.ExchangeLayer { session_id, quote, layer, fluid, shift }) = draw_tank_layers(mut sc, node.tank, st[0u64].cat, 112.0f32, 100.0f32)
+            else { assert false; return }
+        assert session_id == 99u32 && quote == 5u16 && layer == 0u8 && fluid == gold && !shift
+        let ni = st[0u64].world.put(move node)
+        let .Some(measure) = measure_container(st[0u64].cat, sc.carried, FluidStack.empty()) else { assert false; return }
+        assert plan_container(mut st[0u64], ni, measure, .Fill { fluid }) is .Blocked
+        assert st[0u64].world.nodes[ni].tank.amount_of(gold) == MB_INGOT - 1i64
+    }
+}

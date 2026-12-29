@@ -1,0 +1,202 @@
+namespace bloodyconstruct
+
+test "Overburn stores only paid doses, preserves other settings and rejects malformed records" {
+    let cat = TcCatalog.build()
+    let .Some(ti) = cat.tool_by_hash.lookup(tc_hash("pickaxe")) else { assert false; return }
+    let td = ToolData.default_for(cat, ti)
+    assert tool_add_mod(mut td, cat.m_overburn, 1u8)
+    td.pick_xp = 18u32
+    td.shields.bark = 17i32
+    td.hidden_mask = 1u32
+    td.buttons = USE_TILL
+    let plain = encode_tool_bytes(cat, td)
+    assert plain[0u64] == 6u8 && plain[1u64] == 9u8
+    td.burn = CoatingFuel { expires: 3210u64, rate: 10u16 }
+    let bytes = encode_tool_bytes(cat, td)
+    assert bytes.len() == plain.len() + 10u64 && bytes[1u64] == 25u8
+    let .Some(saved) = decode_tool_bytes(cat, bytes.view_of()) else { assert false; return }
+    assert saved.burn == td.burn && saved.hidden_mask == 1u32 && saved.buttons == USE_TILL
+    assert saved.pick_xp == 18u32 && saved.shields == td.shields
+    assert encode_tool_bytes(cat, saved) == bytes
+    assert decode_tool_bytes(cat, bytes[0u64..18u64]).is_none()
+    let bad = bytes.clone()
+    bad[15u64] = 128u8
+    assert decode_tool_bytes(cat, bad.view_of()).is_none()
+    bad[15u64] = 0u8
+    bad[16u64] = 0u8
+    assert decode_tool_bytes(cat, bad.view_of()).is_none()
+    bad[17u64] = 255u8
+    assert decode_tool_bytes(cat, bad.view_of()).is_none()
+    td.burn.expires = 0u64
+    assert encode_tool_bytes(cat, td).is_empty()
+    td.burn = empty_coating_fuel()
+    assert encode_tool_bytes(cat, td) == plain
+}
+
+test "Overburn honors the rank cap, fractional heat rates and source interval" {
+    let intervals = [160u64, 80u64, 40u64, 20u64, 10u64, 5u64]
+    let i = 0u64
+    while i < intervals.len() {
+        assert burn_interval(i.to_u8() + 1u8) == intervals[i]
+        i += 1u64
+    }
+    assert burn_interval(255u8) == 5u64
+    let rng = 32u64
+    assert coating_yield(10u16, mut rng) == 1i32 && rng == 32u64
+    let expected = rng
+    i = 0u64
+    while i < 20u64 {
+        let points = if rng_next(mut expected) % 10u64 < 5u64 { 2i32 } else { 1i32 }
+        assert coating_yield(15u16, mut rng) == points
+        i += 1u64
+    }
+    assert rng == expected
+}
+
+test "Overburn spends the last millibucket once and honors full coatings and other liquids" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    marrow.sim_set_world_info(sim, 0i32, marrow.world_info_empty())
+    provide { marrow.SimHost(sim) } {
+        let cat = TcCatalog.build()
+        let .Some(ti) = cat.tool_by_hash.lookup(tc_hash("pickaxe")) else { assert false; return }
+        let td = ToolData.default_for(cat, ti)
+        assert tool_add_mod(mut td, cat.m_overburn, 1u8)
+        assert tool_add_mod(mut td, cat.m_overslime, 1u8)
+        let base = intern_tool_meta(cat, ti, td)
+        let rng = 18u64
+        td.source_meta = with_tool_fluid(cat, base, FluidStack.new(full_hash("minecraft:water"), 100i64))
+        assert td.source_meta != 0u32 && !regrow_coating(cat, ti, mut td, 1u32, 0u8, 1u8, 0u8, mut rng)
+        let fuel = with_tool_fluid(cat, base, FluidStack.new(full_hash("minecraft:lava"), 1i64))
+        td.source_meta = fuel
+        td.overslime = 50i32
+        assert !regrow_coating(cat, ti, mut td, 1u32, 0u8, 1u8, 0u8, mut rng)
+        td.overslime = 48i32
+        // Overgrowth fills the gap first, leaving the fuel untouched.
+        assert regrow_coating(cat, ti, mut td, 1u32, 20u8, 1u8, 1u8, mut rng)
+        assert td.overslime == 50i32 && td.source_meta == fuel
+        td.overslime = 0i32
+        assert regrow_coating(cat, ti, mut td, 1u32, 0u8, 1u8, 0u8, mut rng)
+        assert td.overslime == 1i32 && td.burn == empty_coating_fuel()
+        assert read_fluid_item_meta(cat, td.source_meta).is_empty()
+        assert !regrow_coating(cat, ti, mut td, 1u32, 0u8, 1u8, 0u8, mut rng)
+    }
+}
+
+test "Overburn uses the Cinderslime tank, keeps the last paid pulse and skips a refused debit" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    let world = marrow.world_info_empty()
+    world.game_time = 500i64
+    marrow.sim_set_world_info(sim, 0i32, world)
+    provide { marrow.SimHost(sim) } {
+        let state = TcLiveState.new_boxed()
+        let st = std.Box.view_of_mut<TcLiveState>(mut state)
+        st[0u64].save_blocked = false
+        track_player(mut st[0u64], 1u32)
+        let item = tc_hash("pickaxe")
+        let .Some(ti) = st[0u64].cat.tool_by_hash.lookup(item) else { assert false; return }
+        let .Some(slime) = st[0u64].cat.material_index("cinderslime") else { assert false; return }
+        let td = ToolData.default_for(st[0u64].cat, ti)
+        td.mats[0u64] = slime
+        td.mark = MakerMark.flat(783u64)
+        td.damage = 17i32
+        assert tool_tank_capacity(st[0u64].cat, ti, td) == 1000i64
+        let base = intern_tool_meta(st[0u64].cat, ti, td)
+        let lava = full_hash("minecraft:lava")
+        let mid = with_tool_fluid(st[0u64].cat, base, FluidStack.new(lava, 75i64))
+        let before = stack_to_sh(TcStack.new(item, mid, 1u16, 1i32))
+        assert mid != 0u32 && marrow.WorldWrite.set_player_slot(1u32, 0u16, before)
+        st[0u64].server_tick = 16u64
+        tick_inventory(mut st[0u64], 0u64)
+        assert st[0u64].players[0u64].burn_slots[0u64] == 1u64
+        st[0u64].server_tick = 80u64
+        tick_passive_equipment(mut st[0u64])
+        assert marrow.WorldRead.player_slot_get(1u32, 0u16) == before
+        marrow.sim_set_faults(sim, marrow.SimFaultConfig.fail_next(marrow.SIM_FAULT_SET_PLAYER_SLOT, 1u16))
+        st[0u64].server_tick = 160u64
+        tick_passive_equipment(mut st[0u64])
+        assert marrow.WorldRead.player_slot_get(1u32, 0u16) == before
+        st[0u64].server_tick = 320u64
+        tick_passive_equipment(mut st[0u64])
+        let paid = marrow.WorldRead.player_slot_get(1u32, 0u16).aux_val.to_u32()
+        let first = read_tool_meta(st[0u64].cat, ti, paid)
+        assert first.overslime == 1i32 && first.damage == 17i32 && first.mark == td.mark
+        assert first.burn.expires == 3700u64 && first.burn.rate == 10u16
+        assert read_fluid_item_meta(st[0u64].cat, paid) == FluidStack.new(lava, 25i64)
+        world.game_time = 3700i64
+        marrow.sim_set_world_info(sim, 0i32, world)
+        st[0u64].server_tick = 480u64
+        tick_passive_equipment(mut st[0u64])
+        let last = marrow.WorldRead.player_slot_get(1u32, 0u16).aux_val.to_u32()
+        assert read_tool_meta(st[0u64].cat, ti, last).overslime == 2i32
+        assert read_fluid_item_meta(st[0u64].cat, last).amount == 25i64
+        world.game_time += 160i64
+        marrow.sim_set_world_info(sim, 0i32, world)
+        st[0u64].server_tick = 640u64
+        tick_passive_equipment(mut st[0u64])
+        let next = marrow.WorldRead.player_slot_get(1u32, 0u16).aux_val.to_u32()
+        let second = read_tool_meta(st[0u64].cat, ti, next)
+        assert second.overslime == 3i32 && second.burn.expires == 5460u64
+        assert read_fluid_item_meta(st[0u64].cat, next).is_empty()
+        assert criterion_count(sim, "material_used", "cinderslime") == 1u64
+    }
+}
+
+test "Overburn limits fast updates to the current stack and preserves a paid dose across upgrades" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    let world = marrow.world_info_empty()
+    world.game_time = 100i64
+    marrow.sim_set_world_info(sim, 0i32, world)
+    provide { marrow.SimHost(sim) } {
+        let state = TcLiveState.new_boxed()
+        let st = std.Box.view_of_mut<TcLiveState>(mut state)
+        st[0u64].save_blocked = false
+        track_player(mut st[0u64], 1u32)
+        let id = tc_hash("pickaxe")
+        let .Some(ti) = st[0u64].cat.tool_by_hash.lookup(id) else { assert false; return }
+        let td = ToolData.default_for(st[0u64].cat, ti)
+        assert tool_add_mod(mut td, st[0u64].cat.m_overburn, 9u8)
+        assert tool_add_mod(mut td, st[0u64].cat.m_overslime, 1u8)
+        assert tool_add_mod(mut td, st[0u64].cat.m_overworked, 1u8)
+        let base = intern_tool_meta(st[0u64].cat, ti, td)
+        let mid = with_tool_fluid(st[0u64].cat, base, FluidStack.new(full_hash("minecraft:lava"), 50i64))
+        let first = stack_to_sh(TcStack.new(id, mid, 1u16, 1i32))
+        assert mid != 0u32 && marrow.WorldWrite.set_player_slot(1u32, 0u16, first)
+        st[0u64].server_tick = 16u64
+        tick_inventory(mut st[0u64], 0u64)
+        assert st[0u64].players[0u64].burn_slots[5u64] == 1u64
+        let .Some(v) = marrow.WorldRead.player_vitals(1u32) else { assert false; return }
+        v.flags = marrow.PLAYER_FLAG_USING_ITEM
+        marrow.sim_set_player_vitals(sim, 1u32, .Some(v))
+        st[0u64].server_tick = 20u64
+        tick_passive_equipment(mut st[0u64])
+        assert marrow.WorldRead.player_slot_get(1u32, 0u16) == first
+        v.flags = 0u32
+        marrow.sim_set_player_vitals(sim, 1u32, .Some(v))
+        st[0u64].server_tick = 25u64
+        tick_passive_equipment(mut st[0u64])
+        let paid = marrow.WorldRead.player_slot_get(1u32, 0u16).aux_val.to_u32()
+        let tool = read_tool_meta(st[0u64].cat, ti, paid)
+        assert tool.overslime == 2i32 && tool.burn.expires == 200u64
+        assert tool_add_mod(mut tool, st[0u64].cat.m_diamond, 1u8)
+        let upgraded = intern_tool_meta(st[0u64].cat, ti, tool)
+        let replacement = stack_to_sh(TcStack.new(id, upgraded, 1u16, 1i32))
+        assert marrow.WorldWrite.set_player_slot(1u32, 0u16, replacement)
+        st[0u64].server_tick = 30u64
+        tick_passive_equipment(mut st[0u64])
+        assert marrow.WorldRead.player_slot_get(1u32, 0u16) == replacement
+        st[0u64].server_tick = 36u64
+        tick_inventory(mut st[0u64], 0u64)
+        st[0u64].server_tick = 40u64
+        tick_passive_equipment(mut st[0u64])
+        let latest = marrow.WorldRead.player_slot_get(1u32, 0u16).aux_val.to_u32()
+        let applied = read_tool_meta(st[0u64].cat, ti, latest)
+        assert applied.overslime == 4i32 && applied.burn == tool.burn
+        assert tool_mod_level(st[0u64].cat, ti, applied, st[0u64].cat.m_diamond) == 1u8
+    }
+}

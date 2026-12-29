@@ -1,0 +1,274 @@
+namespace bloodyconstruct
+
+/// A bundle limit is space for shots. Only the loose batch is produced by assembly.
+@derive(Copy, Eq)
+pub enum GuideAmmo {
+    Equipment
+    NeedCore
+    Loose { count: i32 }
+    Bind { count: i32, limit: i32, cast_shaft: u16 }
+}
+
+/// A handbook preview is an ordinary station quote plus a typed Echo recipe.
+/// Keep the published recipe to compare saved quantities after a pack change.
+pub struct GuideQuote {
+    pub plan: echo.Plan
+    pub steps: echo.Reader
+    pub stats: ToolStats
+    pub stock: ToolStats
+    pub layers: Vec<marrow.ItemLayerSpec>
+    pub anvil: bool
+    pub materials: [u16; 5]
+    pub tool: u16
+    pub luck: bool
+    pub ammo: GuideAmmo
+}
+
+priv fn guide_ref(id: str, kind: str) -> echo.Ref {
+    echo.Ref { id: id.clone(), kind: kind.clone(), version: 1u32 }
+}
+
+// Equipment and metalwork publish the same typed Echo offer. Only a player
+// choosing Pin commits the offer to their document.
+priv fn guide_offer(move anchor: echo.Ref, recipe: echo.Ref, move name: str, move rows: Vec<echo.Material>, move note: str) -> Result<(echo.Plan, echo.Snapshot), str> {
+    let catalog = echo.Catalog.new()
+    if catalog.add(anchor, .None).is_err() { return .Err("Invalid plan reference") }
+    if catalog.add_recipe(anchor, echo.Recipe { key: recipe.clone(), name, materials: move rows }).is_err() {
+        return .Err("Invalid recipe")
+    }
+    let offers = echo.Catalog.publish(move catalog)
+    let plan = echo.Plan { anchor: move anchor, note }
+    if plan.choose(offers, recipe).is_err() { return .Err("Recipe unavailable") }
+    .Ok((move plan, move offers))
+}
+
+// A part has its own material contract. Duplicate parts are separate rows so
+// mixed handles and repeated blades can be checked off independently.
+priv fn guide_row(cat: TcCatalog, pi: u16, mi: u16, slot: u64) -> echo.Material {
+    let part = pi.to_u64()
+    let key = guide_ref(cat.material_key(mi), "bloodyconstruct:${cat.parts[part].id}/${slot}")
+    let name = "${cat.materials[mi.to_u64()].name} ${cat.parts[part].name}"
+    if name.len() > echo.NAME_LIMIT { name = cat.parts[part].name.clone() }
+    echo.Material { item: .Some(move key), name, quantity: cat.parts[part].cost.to_u32() }
+}
+
+priv fn guide_assembly(cat: TcCatalog, cfg: TcConfig, ti: u16, mats: [u16; 5]) -> Result<StationEval, str> {
+    let tool = ti.to_u64()
+    if tool >= cat.tools.len() { return .Err("Equipment unavailable") }
+    let count = cat.tools[tool].part_count.to_u64()
+    if count == 0u64 || count > 5u64 { return .Err("No assembly recipe") }
+    let slots = [TcStack.empty(); 6]
+    let parts = [IDX_NONE_U16; 6]
+    let blank = [IDX_NONE_U16; 6]
+    let i = 0u64
+    while i < count {
+        let pi = cat.tools[tool].parts[i]
+        if !accepts_installation(cat, tool, mats[i], pi) { return .Err("Incompatible material in slot ${i + 1u64}") }
+        let h = cat.parts[pi.to_u64()].item_hash
+        slots[i + 1u64] = TcStack.new(h, 0u32, cat.max_stack_of(h), 1i32)
+        parts[i + 1u64] = mats[i]
+        i += 1u64
+    }
+    let anvil = (cat.tools[tool].flags & 1u32) != 0u32
+    let base = ToolData.from_mats([IDX_NONE_U16; 5], 0u8)
+    let built = eval_tinker_station(cat, cfg, anvil, slots, base, parts, blank, "")
+    if !built.ok { return .Err(built.message.clone()) }
+    if built.tool_idx != ti { return .Err("Ambiguous station recipe") }
+    .Ok(move built)
+}
+
+priv fn guide_needs_core(cat: TcCatalog, tool: u64) -> bool {
+    tool < cat.tools.len() && cat.tools[tool].behavior == "bolt" && cat.tools[tool].part_count == 2u8
+        && cat.part_by_hash.lookup(tc_hash("bolt_core")) == .Some(cat.tools[tool].parts[0u64])
+}
+
+priv fn guide_ammo(cat: TcCatalog, tool: u64, td: ToolData, count: i32) -> GuideAmmo {
+    if (cat.tools[tool].flags & 64u32) == 0u32 { return .Equipment }
+    if bundle_hash(cat.tools[tool].item_hash) == 0u64 { return .Loose { count } }
+    if td.mat_count == 2u8 && guide_needs_core(cat, tool) { return .NeedCore }
+    let bolt = cat.tools[tool].behavior == "bolt"
+    let .Some(cap) = ammo_capacity(cat, tool, td) else { return .Loose { count } }
+    let cast_shaft = if bolt { td.mats[2u64] } else { IDX_NONE_U16 }
+    .Bind { count, limit: cap.shots, cast_shaft }
+}
+
+/// Run assembly and any chosen payment through the real station without a write capability.
+pub fn quote_guide(cat: TcCatalog, cfg: TcConfig, ti: u16, mats: [u16; 5], luck: bool) -> Result<GuideQuote, str> {
+    match guide_assembly(cat, cfg, ti, mats) {
+        .Err(msg) => .Err(move msg),
+        .Ok(built) => guide_plan(cat, cfg, mats, luck, move built),
+    }
+}
+
+// The guide never substitutes a default shaft for the material sealed into
+// a bolt core. A valid matching core completes the same quote as the station.
+priv fn guide_with_cores(cat: TcCatalog, cfg: TcConfig, desk: GuideDesk) -> Result<GuideQuote, str> needs { marrow.WorldRead } {
+    let built = match guide_assembly(cat, cfg, desk.tool, desk.mats) {
+        .Err(msg) => return .Err(move msg),
+        .Ok(result) => move result,
+    }
+    let pi = cat.tools[desk.tool.to_u64()].parts[0u64]
+    let slots = [TcStack.empty(); 6]
+    for mid in desk.cores {
+        if mid == 0u32 { continue }
+        let head = read_part_material(cat, pi, mid)
+        if head.material != desk.mats[0u64] { continue }
+        slots[1u64] = TcStack.new(tc_hash("bolt_core"), mid, cat.max_stack_of(tc_hash("bolt_core")), 1i32)
+        if finish_composite_parts(cat, slots, mut built) {
+            fit_equipment_material(mut built.tool_data, 0u64, head.material, head.quality, head.variant)
+            break
+        }
+    }
+    guide_plan(cat, cfg, desk.mats, desk.luck, move built)
+}
+
+priv fn guide_plan(cat: TcCatalog, cfg: TcConfig, mats: [u16; 5], luck: bool, move built: StationEval) -> Result<GuideQuote, str> {
+    let ti = built.tool_idx
+    let tool = ti.to_u64()
+    let anvil = (cat.tools[tool].flags & 1u32) != 0u32
+    let blank = [IDX_NONE_U16; 6]
+    let rows = Vec.new<echo.Material>()
+    let i = 0u64
+    while i < cat.tools[tool].part_count.to_u64() {
+        rows.push(guide_row(cat, cat.tools[tool].parts[i], mats[i], i))
+        i += 1u64
+    }
+    let count = built.out_count
+    let td = move built.tool_data
+    if luck {
+        if cat.guide_lapis.is_empty() { return .Err("No loose lapis is registered") }
+        let lapis = full_hash(cat.guide_lapis)
+        let .Some(cost) = payment_recipe(cat, cfg.progression, ti, lapis) else {
+            return .Err("Lapis upgrade unavailable")
+        }
+        if cost.mod_idx != cat.m_luck || cost.amt_per == 0u16 { return .Err("Lapis upgrade unavailable") }
+        let payment = [TcStack.empty(); 6]
+        payment[0u64] = TcStack.new(cat.tools[tool].item_hash, 0u32, 1u16, 1i32)
+        let amount = (cost.needed_per_lvl.to_i32() + cost.amt_per.to_i32() - 1i32) / cost.amt_per.to_i32()
+        let paid = 0i32
+        while paid < amount {
+            let n = std.num.min(amount - paid, 64i32)
+            payment[1u64] = TcStack.new(lapis, 0u32, 64u16, n)
+            let ev = eval_tinker_station(cat, cfg, anvil, payment, td, blank, blank, "")
+            if !ev.ok { return .Err(ev.message.clone()) }
+            if ev.consume[1u64] != n { return .Err("Lapis payment changed") }
+            paid += ev.consume[1u64]
+            td = move ev.tool_data
+        }
+        if tool_applied_level(td, cat.m_luck) == 0u8 { return .Err("Luck upgrade unavailable") }
+        rows.push(echo.Material {
+            item: .Some(guide_ref(cat.guide_lapis, "minecraft:item")),
+            name: "Lapis Lazuli", quantity: paid.to_u32(),
+        })
+    }
+    let id = cat.item_id_of(cat.tools[tool].item_hash)
+    let anchor = guide_ref(id, "bloodyconstruct:equipment")
+    let recipe = guide_ref("bloodyconstruct:assembly/${cat.tools[tool].item_hash}", "bloodyconstruct:assembly")
+    let name = cat.tools[tool].name.clone()
+    if name.len() > echo.NAME_LIMIT { name = "Equipment" }
+    let hint = cat.tools[tool].dash.hint(design_hint(cat, ti))
+    let bypass = cat.tools[tool].bypass_percent
+    if bypass != 0u8 {
+        let line = armor_bypass_line(bypass)
+        if hint.is_empty() { hint = move line }
+        else if hint.len() + 1u64 + line.len() <= echo.NOTE_LIMIT { hint.push(" "); hint.push(line) }
+    }
+    let note = if hint.len() <= echo.NOTE_LIMIT { hint } else { "See design requirements in Echo." }
+    let .Ok((plan, offers)) = guide_offer(move anchor, recipe, move name, move rows, move note) else { return .Err("Assembly offer unavailable") }
+    let steps = assembly_lesson(cat, ti, mats, plan, move offers)?
+    .Ok(GuideQuote {
+        plan: move plan, steps: move steps, stats: compute_tool_stats(cat, ti, td),
+        stock: compute_tool_stats(cat, ti, ToolData.default_for(cat, ti)), tool: ti, materials: mats, anvil, luck,
+        ammo: guide_ammo(cat, tool, td, count),
+        layers: build_tool_item_layers(cat, ti, td, false),
+    })
+}
+
+/// Client session state. Echo owns the document format and project validation.
+pub struct GuideDesk {
+    pub owner: str
+    pub books: Vec<echo.Projects>
+    pub search: Vec<echo.Reader>
+    pub search_text: str
+    pub search_error: str
+    pub left_page: BookText
+    pub right_page: BookText
+    pub previews: Vec<GuideQuote>
+    pub mixes: Vec<GuideMix>
+    pub chambers: Vec<ChamberGuide>
+    /// Last visible core component IDs, in inventory order. Never saved with a plan.
+    pub cores: [u32; 36]
+    pub queued: Vec<echo.Plan>
+    pub remove: bool
+    pub selected: u64
+    pub tool: u16
+    pub mats: [u16; 5]
+    pub luck: bool
+    pub notice: str
+    pub blocked: bool
+    pub show_hud: bool
+    pub dirty: bool
+    pub policy: Progression
+}
+
+pub fn GuideDesk.new() -> GuideDesk {
+    GuideDesk {
+        owner: "", books: Vec.new<echo.Projects>(), search: Vec.new<echo.Reader>(),
+        search_text: "", search_error: "",
+        left_page: empty_book_text(), right_page: empty_book_text(),
+        previews: Vec.new<GuideQuote>(), mixes: Vec.new<GuideMix>(), chambers: Vec.new<ChamberGuide>(),
+        cores: [0u32; 36],
+        queued: Vec.new<echo.Plan>(), remove: false, selected: 0u64, tool: IDX_NONE_U16,
+        mats: [IDX_NONE_U16; 5], luck: false, notice: "", blocked: false,
+        show_hud: true, dirty: true, policy: Progression.defaults(),
+    }
+}
+
+pub fn queue_plan(mut desk: GuideDesk, plan: echo.Plan, remove: bool) {
+    if desk.books.is_empty() || !desk.queued.is_empty() { return }
+    desk.queued.push(plan.clone())
+    desk.remove = remove
+    desk.notice = "Saving..."
+}
+
+priv fn load_guide(owner: str, key: u64) -> Result<echo.Projects, str> needs { marrow.Save } {
+    let empty: [u8; 0] = []
+    let n = marrow.Save.load_blob(key, mut empty)
+    let raw: Option<str> = .None
+    if n != -1i64 {
+        if n <= 0i64 || n > echo.SAVE_LIMIT.to_i64() { return .Err("Cannot read saved plans") }
+        let buf = Vec.filled<u8>(n.to_u64(), 0u8)
+        if marrow.Save.load_blob(key, mut buf.view_of_mut()) != n { return .Err("Plans changed while loading") }
+        raw = try { .Some(std.text.from_utf8_slice(buf.view_of())?) }
+            catch { std.Malformed { .. } => return .Err("Damaged plan data") }
+    }
+    let .Ok(books) = echo.Projects.open(owner, raw) else { return .Err("Cannot open saved plans") }
+    .Ok(move books)
+}
+
+/// The HUD queues explicit edits. The client tick is the sole writer.
+/// A rejected save leaves the previously accepted Echo document intact.
+pub fn service_guide(mut desk: GuideDesk) needs { marrow.Save } {
+    if desk.owner.is_empty() || desk.blocked { return }
+    if !desk.books.is_empty() && desk.queued.is_empty() { return }
+    let key = full_hash("bconstruct:echo/${desk.owner}")
+    if desk.books.is_empty() {
+        match load_guide(desk.owner, key) {
+            .Ok(book) => { desk.books.push(move book) },
+            .Err(msg) => { desk.notice = move msg; desk.blocked = true },
+        }
+        return
+    }
+    let .Ok(plan) = try desk.queued.pop() else { return }
+    let result = if desk.remove {
+        desk.books[0u64].remove(plan.anchor, { bytes => marrow.Save.save_blob(key, bytes) })
+    } else {
+        desk.books[0u64].put(plan, { bytes => marrow.Save.save_blob(key, bytes) })
+    }
+    if result.is_err() {
+        desk.notice = "Could not save plan"
+        return
+    }
+    desk.selected = desk.books[0u64].index(plan.anchor) ?? 0u64
+    desk.notice = if desk.remove { "Plan removed" } else { "Plan saved" }
+}

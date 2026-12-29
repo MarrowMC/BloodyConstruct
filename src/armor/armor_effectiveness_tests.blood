@@ -1,0 +1,221 @@
+namespace bloodyconstruct
+
+test "Armory effectiveness applies the slot cap, toughness and minimum before combining pieces" {
+    let rating = plain_effectiveness()
+    rating.stone = .Some(true)
+    // At damage 12, two defense and four toughness give one point.
+    // A 20% boost raises it to 2.4 - 12 / 12.8 = 1.4625 points.
+    rating.pieces[2u64] = (200i32, 400i32, 2.0f64)
+    assert std.f64.abs(additional_armor(rating, 12.0f32) - 0.4625f64) < 0.000001f64
+    // The helmet is already at its 12% ceiling.
+    rating.pieces[3u64] = (500i32, 0i32, 8.0f64)
+    assert std.f64.abs(additional_armor(rating, 12.0f32) - 0.4625f64) < 0.000001f64
+    // A hard hit reaches the 20% minimum on both pieces.
+    assert std.f64.abs(additional_armor(rating, 1000.0f32) - 0.88f64) < 0.000001f64
+    assert armor_damage_input(10.0f32, 30u32, 20.0f64, 0.0f32, 0u16, 0u8, 0u8, 0.0f32, 6.0f64) == 10.0f32
+}
+
+test "Armory Prideful uses only a prior confirmed hit for forty ticks and charges once per plate" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        on_init()
+        defer reset_live_state()
+        let .Some(lease) = hk_claim() else { assert false; return }
+        let live = std.Box.view_of_mut<TcLiveState>(mut lease.value)
+        track_player(mut live[0u64], 1u32)
+        marrow.state_release<std.Box<TcLiveState>>(move lease)
+        let cat = TcCatalog.build()
+        let .Some(ti) = cat.tool_by_hash.lookup(tc_hash("wood_chestplate")) else { assert false; return }
+        let td = ToolData.default_for(cat, ti)
+        assert tool_add_mod(mut td, cat.m_prideful, 2u8)
+        armor_trait_slot(cat, ti, td, 38u16)
+        let hit = armor_hit()
+        let ci = marrow.combat_event_info_empty()
+        ci.target_id = hit.victim.bits
+        ci.damage_in = 8.0f32
+        marrow.sim_set_combat_damage_extra(sim, .Some(marrow.CombatDamageExtra {
+            damage_type_hash: hit.damage_type_hash, direct_entity: hit.direct_entity,
+        }))
+        // A preview that never reaches the health callback cannot start the window.
+        assert incoming_hit(sim, ci) == 8.0f32
+        assert incoming_hit(sim, ci) == 8.0f32
+        on_living_damaged(hit)
+        let first = marrow.WorldRead.player_slot_get(1u32, 38u16)
+        assert read_tool_meta(cat, ti, first.aux_val.to_u32()).damage == 2i32
+        ci.flags = marrow.COMBAT_FLAG_BYPASSES_ARMOR
+        assert incoming_hit(sim, ci) == 8.0f32
+        ci.flags = 0u32
+        seed_contact(91u64, 40u64)
+        let boosted = incoming_hit(sim, ci)
+        assert boosted < 8.0f32
+        on_living_damaged(hit)
+        let second = marrow.WorldRead.player_slot_get(1u32, 38u16)
+        assert read_tool_meta(cat, ti, second.aux_val.to_u32()).damage == 7i32
+        seed_contact(92u64, 41u64)
+        assert incoming_hit(sim, ci) == 8.0f32
+    }
+}
+
+test "Armory Prideful preserves recent damage across gear changes but never charges a replacement or a new life" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        on_init()
+        defer reset_live_state()
+        let .Some(lease) = hk_claim() else { assert false; return }
+        let live = std.Box.view_of_mut<TcLiveState>(mut lease.value)
+        track_player(mut live[0u64], 1u32)
+        marrow.state_release<std.Box<TcLiveState>>(move lease)
+        let cat = TcCatalog.build()
+        let hit = armor_hit()
+        on_living_damaged(hit)
+        let .Some(ti) = cat.tool_by_hash.lookup(tc_hash("wood_chestplate")) else { assert false; return }
+        let td = ToolData.default_for(cat, ti)
+        assert tool_add_mod(mut td, cat.m_prideful, 1u8)
+        armor_trait_slot(cat, ti, td, 38u16)
+        let ci = marrow.combat_event_info_empty()
+        ci.target_id = hit.victim.bits
+        ci.damage_in = 8.0f32
+        marrow.sim_set_combat_damage_extra(sim, .Some(marrow.CombatDamageExtra {
+            damage_type_hash: hit.damage_type_hash, direct_entity: hit.direct_entity,
+        }))
+        assert incoming_hit(sim, ci) < 8.0f32
+        td.mark = MakerMark.flat(67u64)
+        armor_trait_slot(cat, ti, td, 38u16)
+        on_living_damaged(hit)
+        let actual = read_tool_meta(cat, ti, marrow.WorldRead.player_slot_get(1u32, 38u16).aux_val.to_u32())
+        assert actual.damage == 2i32 && actual.mark == td.mark
+        assert incoming_hit(sim, ci) < 8.0f32
+        let .Some(respawn) = hk_claim() else { assert false; return }
+        let view = std.Box.view_of_mut<TcLiveState>(mut respawn.value)
+        refresh_respawned_player(mut view[0u64], 1u32, 1u32)
+        marrow.state_release<std.Box<TcLiveState>>(move respawn)
+        assert incoming_hit(sim, ci) == 8.0f32
+    }
+}
+
+test "Armory effectiveness grants Mundane only against a known, directly unarmed attacker" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    let mob = shearable_sheep(sim, 8.5f64, 64.0f64)
+    let arrow = marrow.sim_add_entity(sim, "minecraft:arrow", 0i32,
+        marrow.Vec3d { x: 8.5, y: 64.0, z: 5.4 }, 0.2f32, 0.2f32, 0.0f32)
+    marrow.sim_set_entity_flags(sim, arrow, 0u32)
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        on_init()
+        defer reset_live_state()
+        let cat = TcCatalog.build()
+        let .Some(v) = marrow.WorldRead.player_vitals(1u32) else { assert false; return }
+        v.armor = 2u32
+        marrow.sim_set_player_vitals(sim, 1u32, .Some(v))
+        let .Some(ti) = cat.tool_by_hash.lookup(tc_hash("wood_chestplate")) else { assert false; return }
+        let td = ToolData.default_for(cat, ti)
+        assert tool_add_mod(mut td, cat.m_mundane, 3u8)
+        armor_trait_slot(cat, ti, td, 38u16)
+        let ci = marrow.combat_event_info_empty()
+        ci.target_id = marrow.player_entity(1u32).bits
+        ci.attacker_id = mob.bits
+        ci.damage_in = 8.0f32
+        assert incoming_hit(sim, ci) == 8.0f32
+        let extra = marrow.CombatDamageExtra { damage_type_hash: full_hash("minecraft:mob_attack"), direct_entity: mob }
+        marrow.sim_set_combat_damage_extra(sim, .Some(extra))
+        // The two native armor points already absorb 0.4. Add only
+        // 1.2 from Mundane III and let the host apply its original 0.4.
+        assert std.f32.abs(incoming_hit(sim, ci) * 0.984f32 - 7.488f32) < 0.00001f32
+        marrow.sim_set_entity_item(sim, mob, 0u8, stack_to_sh(TcStack.new(full_hash("minecraft:stick"), 0u32, 64u16, 1i32)))
+        assert incoming_hit(sim, ci) == 8.0f32
+        marrow.sim_set_entity_item(sim, mob, 0u8, marrow.stack_handle_empty())
+        extra.direct_entity = arrow
+        marrow.sim_set_combat_damage_extra(sim, .Some(extra))
+        assert incoming_hit(sim, ci) == 8.0f32
+        extra.direct_entity = mob
+        marrow.sim_set_combat_damage_extra(sim, .Some(extra))
+        ci.flags = marrow.COMBAT_FLAG_BYPASSES_ARMOR
+        assert incoming_hit(sim, ci) == 8.0f32
+        ci.flags = 0u32
+        td.disabled_mask = 1u32
+        armor_trait_slot(cat, ti, td, 38u16)
+        assert incoming_hit(sim, ci) == 8.0f32
+    }
+}
+
+test "Armory effectiveness samples the wearer's cell and six neighbors from a typed rock tag" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    marrow.sim_add_named_tag(sim, marrow.TAG_KIND_ITEM, "bconstruct:petravidity", [full_hash("minecraft:stone")])
+    marrow.sim_add_named_tag(sim, marrow.TAG_KIND_BLOCK, "bconstruct:petravidity", [full_hash("arc:timber")])
+    provide { marrow.SimHost(sim) } {
+        let .Ok(cat) = load_material_catalog() else { assert false; return }
+        let center = BlockCoord.new(0i32, 8i32, 64i32, 5i32)
+        marrow.WorldWrite.set_block(0i32, 9i32, 65i32, 5i32, 604u32)
+        marrow.WorldWrite.set_block(0i32, 8i32, 63i32, 5i32, 600u32)
+        assert !beside_stone(cat, 1u32)
+        for face in [0u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8] {
+            let p = center.step(face)
+            marrow.WorldWrite.set_block(0i32, p.x, p.y, p.z, 604u32)
+            assert beside_stone(cat, 1u32)
+            marrow.WorldWrite.set_block(0i32, p.x, p.y, p.z, 0u32)
+            assert !beside_stone(cat, 1u32)
+        }
+    }
+}
+
+test "Armory effectiveness repairs Petravidity on one matching hit and shares the Voltaic receipt" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    marrow.sim_add_named_tag(sim, marrow.TAG_KIND_BLOCK, "bconstruct:petravidity", [full_hash("minecraft:stone")])
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        on_init()
+        on_world_load()
+        defer reset_live_state()
+        let cat = TcCatalog.build()
+        let .Some(ti) = cat.tool_by_hash.lookup(tc_hash("plate_chestplate")) else { assert false; return }
+        let td = ToolData.default_for(cat, ti)
+        assert tool_add_mod(mut td, cat.m_petravidity, 1u8)
+        assert tool_add_mod(mut td, cat.m_voltaic, 1u8)
+        td.damage = 7i32
+        armor_trait_slot(cat, ti, td, 38u16)
+        let hit = armor_hit()
+        let ci = marrow.combat_event_info_empty()
+        ci.target_id = hit.victim.bits
+        ci.damage_in = 32.0f32
+        marrow.sim_set_combat_damage_extra(sim, .Some(marrow.CombatDamageExtra {
+            damage_type_hash: hit.damage_type_hash, direct_entity: hit.direct_entity,
+        }))
+        let plain = incoming_hit(sim, ci)
+        marrow.WorldWrite.set_block(0i32, 8i32, 63i32, 5i32, 600u32)
+        assert incoming_hit(sim, ci) < plain
+        td.mark = MakerMark.flat(57u64)
+        armor_trait_slot(cat, ti, td, 38u16)
+        seed_contact(10u64, 0u64)
+        on_living_damaged(hit)
+        let replacement = marrow.WorldRead.player_slot_get(1u32, 38u16)
+        let changed = read_tool_meta(cat, ti, replacement.aux_val.to_u32())
+        assert changed.damage == 9i32 && changed.voltaic == 0.0f32
+        let _ = incoming_hit(sim, ci)
+        marrow.sim_set_faults(sim, marrow.SimFaultConfig.fail_next(marrow.SIM_FAULT_SET_PLAYER_SLOT, 1u16))
+        seed_contact(10u64, 0u64)
+        on_living_damaged(hit)
+        assert marrow.WorldRead.player_slot_get(1u32, 38u16) == replacement
+        let _ = incoming_hit(sim, ci)
+        marrow.WorldWrite.set_block(0i32, 8i32, 63i32, 5i32, 0u32)
+        seed_contact(10u64, 0u64)
+        on_living_damaged(hit)
+        let paid = read_tool_meta(cat, ti, marrow.WorldRead.player_slot_get(1u32, 38u16).aux_val.to_u32())
+        assert paid.damage == 8i32 && paid.voltaic == 8.0f32 && paid.mark == td.mark
+        seed_contact(10u64, 0u64)
+        on_living_damaged(hit)
+        let next = read_tool_meta(cat, ti, marrow.WorldRead.player_slot_get(1u32, 38u16).aux_val.to_u32())
+        assert next.damage == 10i32 && next.voltaic == 10.0f32
+    }
+}

@@ -1,0 +1,139 @@
+namespace bloodyconstruct
+
+priv fn lightable_state(name: str) -> Option<u32> needs { marrow.WorldRead } {
+    if name.contains("waterlogged=true") { return .None }
+    let id = state_block_id(name)
+    if id != "minecraft:campfire" && id != "minecraft:soul_campfire" && id != "minecraft:candle"
+        && id != "minecraft:candle_cake" && !id.ends_with("_candle") && !id.ends_with("_candle_cake") { return .None }
+    let pos = try { name.find("lit=false")? } catch { NotFound { .. } => return .None }
+    marrow.WorldRead.block_state_id("${name[0u64..pos]}lit=true${name[pos + 9u64..name.len()]}")
+}
+
+priv fn supported_placement(p: BlockCoord, state: u32) -> bool needs { marrow.WorldRead } {
+    if state == 0u32 || state == marrow.BLOCK_UNLOADED { return false }
+    let mask = marrow.BLOCK_CHECK_LOADED | marrow.BLOCK_CHECK_IN_BOUNDS | marrow.BLOCK_CHECK_CAN_SURVIVE
+    (marrow.WorldRead.block_can_survive(p.dim, p.x, p.y, p.z, state) & mask) == mask
+}
+
+priv fn surface_fire(p: BlockCoord) -> Option<u32> needs { marrow.WorldRead } {
+    let floor = marrow.WorldRead.get_block(p.dim, p.x, p.y - 1i32, p.z)
+    if floor == marrow.BLOCK_UNLOADED { return .None }
+    let base = state_block_hash(floor)
+    let soul = base == full_hash("minecraft:soul_sand") || base == full_hash("minecraft:soul_soil")
+    let state = marrow.WorldRead.block_state_id(if soul { "minecraft:soul_fire" } else { "minecraft:fire" })?
+    if !supported_placement(p, state) { return .None }
+    .Some(state)
+}
+
+priv fn lighting_edit(st: TcLiveState, pid: u32, p: BlockCoord, face: u8, fire: bool) -> Option<FieldChange> needs { marrow.WorldRead } {
+    if !mining_loaded(p) || !marrow.WorldRead.player_may_interact(pid, p.dim, p.x, p.y, p.z) { return .None }
+    let state = marrow.WorldRead.get_block(p.dim, p.x, p.y, p.z)
+    if state == 0u32 || state == marrow.BLOCK_UNLOADED { return .None }
+    if fire {
+        let name = state_name_of(state)
+        if lightable_state(name) is .Some(lit) {
+            if !supported_placement(p, lit) { return .None }
+            return .Some(single_change(FieldEdit { pos: p, before: state, after: lit }))
+        }
+        if state_block_id(name) == "minecraft:tnt" {
+            if marrow.WorldRead.game_rule_bool(p.dim, full_hash("minecraft:tnt_explodes")) != .Some(true)
+                || st.world.find(p).is_some() || mining_storage(p, pid) { return .None }
+            let (hi, lo) = marrow.WorldRead.entity_uuid(marrow.player_entity(pid))?
+            if hi == 0u64 && lo == 0u64 { return .None }
+            let cell = FieldEdit { pos: p, before: state, after: 0u32 }
+            return .Some(FieldChange { cell, above: .None, delivery: .Prime { hi, lo } })
+        }
+    }
+    .Some(single_change(light_destination(st, pid, p.step(face), face, fire)?))
+}
+
+// Hand the fuse to the native entity only after the block and equipment
+// writes succeed. The game owns motion, subsequent ticks and attribution.
+priv fn prime_tnt(p: BlockCoord, pid: u32, hi: u64, lo: u64, mut rng: u64) -> bool needs { marrow.WorldWrite } {
+    let owner = entity_owner_uuid(hi, lo)
+    let angle = rng_fraction(mut rng).to_f64() * 6.2831854820251465f64
+    let vx = -std.f64.sin(angle) * 0.02f64
+    let vz = -std.f64.cos(angle) * 0.02f64
+    let tag = "{owner:${owner},fuse:80s,Motion:[${vx}d,0.2d,${vz}d]}"
+    let at = marrow.Vec3d { x: p.x.to_f64() + 0.5f64, y: p.y.to_f64(), z: p.z.to_f64() + 0.5f64 }
+    if marrow.WorldWrite.spawn_entity_nbt(p.dim, at, full_hash("minecraft:tnt"), tag).bits == 0u64 { return false }
+    play_snd(p, "minecraft:entity.tnt.primed", 1.0f32, 1.0f32)
+    let _ = marrow.WorldWrite.emit_game_event(p.dim, at, full_hash("minecraft:prime_fuse"), marrow.player_entity(pid))
+    true
+}
+
+priv fn light_destination(st: TcLiveState, pid: u32, to: BlockCoord, face: u8, fire: bool) -> Option<FieldEdit> needs { marrow.WorldRead } {
+    if pid == 0u32 || !slime_growth_allowed(pid, to) || st.world.find(to).is_some() { return .None }
+    let before = marrow.WorldRead.get_block(to.dim, to.x, to.y, to.z)
+    if before != 0u32 && (fire || !field_cover_replaceable(st, pid, to, before)) { return .None }
+    let after = if fire { surface_fire(to)? } else { glow_target(pid, to, face)? }
+    .Some(FieldEdit { pos: to, before, after })
+}
+
+// Projectiles have already paid for the light at launch. An entity hit
+// tries the floor first, then the same fallback faces as a block hit.
+priv fn place_shot_light(mut st: TcLiveState, pid: u32, p: BlockCoord, ev: marrow.ProjectileEvent, glow: bool) -> bool
+    needs { marrow.WorldRead, marrow.WorldWrite } {
+    let face = if ev.kind == marrow.PROJ_EV_HIT_BLOCK { ev.face } else { 1u8 }
+    let .Some(edit) = light_destination(st, pid, p, face, !glow) else { return false }
+    if !set_field(edit, false) { return false }
+    invalidate_vessels(mut st.world, p)
+    if !glow {
+        marrow.WorldWrite.play_sound(full_hash("minecraft:item.firecharge.use"), 0u64, p.dim, ev.pos, 1.0f32, 0.8f32, 0u16)
+    }
+    true
+}
+
+priv fn try_light_block(
+    mut st: TcLiveState, ev: marrow.EventContext, pos: BlockCoord, slot: u16,
+    stack: TcStack, ti: u16, data: ToolData, buttons: u16
+) -> bool needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite } {
+    let fire = (buttons & USE_FIRE) != 0u16 && tool_mod_level(st.cat, ti, data, st.cat.m_firestarter) > 0u8
+    if !fire && ((buttons & USE_GLOW) == 0u16 || tool_mod_level(st.cat, ti, data, st.cat.m_glowing) == 0u8) { return false }
+    let pid = ev.player_id
+    if stack.count != 1i32 || ev.face > 5u8 { return false }
+    if slot == 38u16 {
+        let hand = marrow.WorldRead.player_selected_slot(pid.to_u64()).to_u16()
+        if !current_hand(st, pid, slot, stack) || !block_hand_access(st, ev, hand, TcStack.empty(), pos) { return false }
+    } else if !block_hand_access(st, ev, slot, stack, pos) { return false }
+    let .Some(v) = marrow.WorldRead.player_vitals(pid) else { return false }
+    if slot == 38u16 && (v.flags & marrow.PLAYER_FLAG_SNEAKING) != 0u32 { return false }
+    let creative = v.game_mode == marrow.GAME_MODE_CREATIVE
+    if creative != ((ev.flags & HK_CREATIVE) != 0u32) { return false }
+    let held = stack
+    let td = ToolData.clone_of(data)
+    let center = pos
+    let range = 0u8
+    if fire {
+        let primer = tool_mod_level(st.cat, ti, data, find_mod_or_none(st.cat.mod_by_hash, "fireprimer"))
+        let expanded = tool_mod_level(st.cat, ti, data, st.cat.m_expanded)
+        range = std.num.min(5u16, expanded.to_u16() + primer.to_u16()).to_u8()
+        let block = state_block_hash(marrow.WorldRead.get_block(pos.dim, pos.x, pos.y, pos.z))
+        if block == full_hash("minecraft:fire") || block == full_hash("minecraft:soul_fire") {
+            center = pos.step(dir_opposite(ev.face))
+        }
+    }
+    let wear = if fire { modifier_wear(st.cat, st.cat.m_firestarter, 1i32) }
+        else { modifier_wear(st.cat, st.cat.m_glowing, 5i32) }
+    let sound = if fire { "minecraft:item.flintandsteel.use" } else { "minecraft:block.wool.place" }
+    let used = false
+    let depth = 0i32
+    let radius = (range.to_i32() + 1i32) / 2i32
+    while depth <= radius && !td.broken {
+        let rows = mining_face(CIRCLE_VOLUME, range, depth)
+        let cursor = 0i32
+        while !td.broken {
+            let .Some(p) = next_field_cell(center, ev.face, rows, mut cursor) else { break }
+            let .Some(change) = lighting_edit(st, pid, p, ev.face, fire) else { continue }
+            if !apply_field_change(mut st, change, pid, slot, ti, mut held, mut td, wear, !used, creative) { return used }
+            if !used {
+                used = true
+                if !creative { practice_use(mut st, pid) }
+            }
+            play_snd(change.cell.pos, sound, 1.0f32, 1.0f32)
+        }
+        center = center.step(dir_opposite(ev.face))
+        depth += 1i32
+    }
+    used
+}

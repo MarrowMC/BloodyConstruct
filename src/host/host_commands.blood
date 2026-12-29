@@ -1,0 +1,319 @@
+namespace bloodyconstruct
+
+/// Handles `/bconstruct` (alias `/bc`) Brigadier commands with strict `perm_level` enforcement.
+pub fn on_command_exec() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Save, marrow.Net } {
+    let ev: marrow.CommandEvent = marrow.current_command_event()
+    let raw: str = ev.text.trim().clone()
+    let body: str = if raw.starts_with("/") { raw[1u64..raw.len()].clone() } else { raw }
+    let tok: Vec<str> = body.split(" ")
+    if tok.is_empty() { return }
+    if tok[0u64] != "bconstruct" && tok[0u64] != "bc" { return }
+    marrow.Core.cancel_event()
+
+    let .Some(lease) = hk_claim() else { return }
+    defer marrow.state_release<std.Box<TcLiveState>>(move lease)
+    let sl: [TcLiveState] = std.Box.view_of_mut<TcLiveState>(mut lease.value)
+    let pid: u32 = ev.sender_id
+    let perm: u8 = ev.perm_level
+    let sub: str = if tok.len() >= 2u64 { tok[1u64].clone() } else { "help" }
+
+    if sub == "practice" {
+        let choice = if tok.len() > 2u64 { tok[2u64].clone() } else { "" }
+        practice_command(mut sl[0u64], pid, choice)
+        return
+    }
+    if sub == "help" {
+        msg_player(pid, "BloodyConstruct: /bconstruct [help|config|practice|stats|smeltery|spawns|modifiers|materials|slots|durability|give|reload]", false)
+        return
+    }
+    if sub == "config" {
+        close_player_workshop(mut sl[0u64], pid)
+        if sl[0u64].has_server && (pid == sl[0u64].local_pid || sl[0u64].local_pid == 0u32) {
+            let sc: TcScreen = TcScreen.closed()
+            sc.kind = .Config; sc.cfg_draft = sl[0u64].cfg
+            sc.pending_local_open = 2u8; sc.pending_local_id = TC_SCREEN_CONFIG
+            sl[0u64].screen = sc
+        }
+        if pid != 0u32 {
+            let pkt: [u8; 1] = [S2C_OPEN_CONFIG]
+            let _ = marrow.Net.send_player(pid, sl[0u64].net_ch, pkt)
+        }
+        return
+    }
+    if sub == "smeltery" {
+        let formed: u32 = 0u32
+        let i: u64 = 0u64
+        while i < sl[0u64].world.nodes.len() {
+            let k: NodeKind = sl[0u64].world.nodes[i].kind
+            if vessel_controller(k) && sl[0u64].world.nodes[i].in_structure { formed += 1u32 }
+            i += 1u64
+        }
+        msg_player(pid, "Nodes: ${sl[0u64].world.nodes.len()}, formed smelteries/foundries: ${formed}", false)
+        return
+    }
+    if sub == "spawns" {
+        let dim: i32 = if pid != 0u32 { marrow.WorldRead.player_dim(pid) } else { 0i32 }
+        let bx: i32 = 0i32
+        let by: i32 = 64i32
+        let bz: i32 = 0i32
+        if pid != 0u32 && (marrow.WorldRead.player_pose(pid) is .Some((pp, _py, _pt))) {
+            bx = floor_f64_i32(pp.x)
+            by = floor_f64_i32(pp.y)
+            bz = floor_f64_i32(pp.z)
+        }
+        let entries: Vec<marrow.MobSpawnEntry> = Vec.filled<marrow.MobSpawnEntry>(128u64, marrow.mob_spawn_entry_empty())
+        let cnt: u32 = marrow.WorldRead.biome_mobs_at(dim, bx, by, bz, marrow.MOB_CAT_MONSTER, mut entries.view_of_mut())
+        let h_sky: u64 = std.hash.xxh64("bconstruct:sky_slime", 0u64)
+        let h_end: u64 = std.hash.xxh64("bconstruct:ender_slime", 0u64)
+        let h_ter: u64 = std.hash.xxh64("bconstruct:terracube", 0u64)
+        let s_sky: str = "none"
+        let s_end: str = "none"
+        let s_ter: str = "none"
+        let i: u64 = 0u64
+        while i < cnt.to_u64() && i < entries.len() {
+            let e: marrow.MobSpawnEntry = entries[i]
+            if e.type_hash == h_sky { s_sky = "${e.weight}(${e.min_count}..${e.max_count})" }
+            else if e.type_hash == h_end { s_end = "${e.weight}(${e.min_count}..${e.max_count})" }
+            else if e.type_hash == h_ter { s_ter = "${e.weight}(${e.min_count}..${e.max_count})" }
+            i += 1u64
+        }
+        msg_player(pid, "Spawns dim=${dim} (${bx},${by},${bz}) total=${cnt} sky_slime=${s_sky} ender_slime=${s_end} terracube=${s_ter}", false)
+        return
+    }
+    if sub == "reload" {
+        if perm < 2u8 { msg_player(pid, "Permission level 2 required.", false); return }
+        reload_tc_config(mut sl[0u64])
+        msg_player(pid, "Reloaded Tinkers' Construct config.", false)
+        return
+    }
+    if sub == "give" {
+        if perm < 2u8 { msg_player(pid, "Permission level 2 required.", false); return }
+        if tok.len() < 3u64 || pid == 0u32 { msg_player(pid, "Usage: /bconstruct give <tool|part> [mat0,mat1,...]", false); return }
+        let raw_id: str = tok[2u64].clone()
+        let id: str = if raw_id.starts_with("bconstruct:") { raw_id[11u64..raw_id.len()].clone() } else { raw_id }
+        let ih: u64 = tc_hash(id)
+        if sl[0u64].cat.tool_by_hash.lookup(ih) is .Some(ti) {
+            let td: ToolData = ToolData.default_for(sl[0u64].cat, ti)
+            if tok.len() >= 4u64 {
+                let ms: Vec<str> = tok[3u64].split(",")
+                let k: u64 = 0u64
+                while k < ms.len() && k < 5u64 {
+                    let part = named_part_material(sl[0u64].cat, ms[k])
+                    if part.material == IDX_NONE_U16 {
+                        msg_player(pid, "Unknown material: ${ms[k]}", false)
+                        return
+                    }
+                    fit_equipment_material(mut td, k, part.material, part.quality, part.variant)
+                    k += 1u64
+                }
+            }
+            let mid: u32 = intern_tool_meta(sl[0u64].cat, ti, td)
+            if mid == 0u32 || mid == META_INVALID { return }
+            give_or_drop(mut sl[0u64], pid, TcStack.new(ih, mid, sl[0u64].cat.max_stack_of(ih), 1i32))
+            msg_player(pid, "Gave ${tool_display_name(sl[0u64].cat, ti, td)}", false)
+            return
+        }
+        if sl[0u64].cat.part_by_hash.lookup(ih) is .Some(pi) {
+            let mi = if tok.len() >= 4u64 {
+                let .Some(material) = sl[0u64].cat.material_index(tok[3u64]) else {
+                    msg_player(pid, "Unknown material: ${tok[3u64]}", false)
+                    return
+                }
+                material
+            } else { read_part_meta(sl[0u64].cat, pi, 0u32) }
+            if !sl[0u64].cat.accepts_part(mi, pi) {
+                msg_player(pid, "That material cannot make this part.", false)
+                return
+            }
+            let mid: u32 = intern_part_meta(sl[0u64].cat, pi, mi)
+            if mid == 0u32 || mid == META_INVALID { return }
+            give_or_drop(mut sl[0u64], pid, TcStack.new(ih, mid, 64u16, 1i32))
+            msg_player(pid, "Gave ${sl[0u64].cat.materials[mi.to_u64()].name} ${sl[0u64].cat.parts[pi.to_u64()].name}", false)
+            return
+        }
+        let tank_cap: i64 = if id == "copper_can" { CAP_COPPER_CAN } else {
+            match classify_node_block(ih) { .Some((_a, c, _b, _d)) => c, .None => 0i64 }
+        }
+        if tank_cap > 0i64 {
+            let arg: str = if tok.len() >= 4u64 { tok[3u64].clone() } else { "lava" }
+            let ap: Vec<str> = arg.split(",")
+            let fnm: str = ap[0u64].clone()
+            let fh: u64 = if fnm == "lava" { full_hash("minecraft:lava") }
+                else if fnm == "water" { full_hash("minecraft:water") }
+                else if fnm.contains(":") { full_hash(fnm) }
+                else { tc_hash(fnm) }
+            let amt: i64 = if ap.len() >= 2u64 { std.num.clamp(parse_i32_or(ap[1u64], tank_cap.to_i32()).to_i64(), 1i64, tank_cap) } else { tank_cap }
+            let mid: u32 = intern_fluid_item_meta(sl[0u64].cat, FluidStack.new(fh, amt), tank_cap, id == "copper_can")
+            give_or_drop(mut sl[0u64], pid, TcStack.new(ih, mid, sl[0u64].cat.max_stack_of(ih), 1i32))
+            msg_player(pid, "Gave ${id} (${amt} mB ${sl[0u64].cat.fluid_name(fh)})", false)
+            return
+        }
+        msg_player(pid, "Unknown tool, part, or tank: ${id}", false)
+        return
+    }
+
+    // Held-tool subcommands
+    if pid == 0u32 { return }
+    let sel: u16 = marrow.WorldRead.player_selected_slot(pid.to_u64()).to_u16()
+    let held: TcStack = sh_to_stack(sl[0u64].cat, marrow.WorldRead.player_slot_get(pid, sel))
+    let .Some(ti) = sl[0u64].cat.tool_by_hash.lookup(held.item_hash) else {
+        msg_player(pid, "Hold a Tinkers' tool in your main hand.", false)
+        return
+    }
+    let td: ToolData = read_tool_meta(sl[0u64].cat, ti, held.meta_id)
+    if td.unreadable || tool_has_missing_ids(td) {
+        msg_player(pid, "Restore unavailable equipment data before editing this item.", false)
+        return
+    }
+    if sub == "stats" {
+        if tok.len() >= 3u64 {
+            if perm < 2u8 { msg_player(pid, "Permission level 2 required.", false); return }
+            let action = tok[2u64]
+            if action == "reset" {
+                let target: Option<u8> = if tok.len() >= 4u64 {
+                    let .Some(s) = parse_stat_id(tok[3u64]) else {
+                        msg_player(pid, "Unknown stat: ${tok[3u64]}", false); return
+                    }
+                    .Some(s)
+                } else { .None }
+                if reset_stat_overrides(sl[0u64].cat, mut td, target) {
+                    let ts_after = compute_tool_stats(sl[0u64].cat, ti, td)
+                    if td.damage > ts_after.max_dur { td.damage = ts_after.max_dur }
+                    let mid: u32 = intern_tool_meta(sl[0u64].cat, ti, td)
+                    if !commit_tool_edit(mut sl[0u64], pid, sel, held, mid) { return }
+                    let what = match target { .Some(s) => stat_display_name(s), .None => "all stats" }
+                    msg_player(pid, "Reset stat overrides for ${what}.", false)
+                } else {
+                    msg_player(pid, "No matching stat overrides to reset.", false)
+                }
+                return
+            }
+            if action == "bonus" && tok.len() >= 6u64 {
+                let .Some(op) = parse_stat_override_op(tok[3u64]) else {
+                    msg_player(pid, "Usage: /bconstruct stats bonus <add|multiply|set> <stat> <value>", false); return
+                }
+                let .Some(stat) = parse_stat_id(tok[4u64]) else {
+                    msg_player(pid, "Unknown stat: ${tok[4u64]}", false); return
+                }
+                let .Some(val) = parse_stat_override_value(stat, op, tok[5u64]) else {
+                    msg_player(pid, "Invalid value '${tok[5u64]}' for ${stat_display_name(stat)}.", false); return
+                }
+                if apply_stat_override(sl[0u64].cat, mut td, StatOverride { stat, op, val_x100: val }) {
+                    let ts_after = compute_tool_stats(sl[0u64].cat, ti, td)
+                    if td.damage > ts_after.max_dur { td.damage = ts_after.max_dur }
+                    let mid: u32 = intern_tool_meta(sl[0u64].cat, ti, td)
+                    if !commit_tool_edit(mut sl[0u64], pid, sel, held, mid) { return }
+                    msg_player(pid, "Updated ${stat_display_name(stat)} (${tok[3u64]} ${tok[5u64]}).", false)
+                } else {
+                    msg_player(pid, "Stat override limit reached.", false)
+                }
+                return
+            }
+            msg_player(pid, "Usage: /bconstruct stats [bonus <add|multiply|set> <stat> <value> | reset [stat]]", false)
+            return
+        }
+        let ts: ToolStats = compute_tool_stats(sl[0u64].cat, ti, td)
+        msg_player(pid, "${tool_display_name(sl[0u64].cat, ti, td)}: dur ${ts.max_dur - td.damage}/${ts.max_dur}, spd ${fmt_x100(ts.mspd_x100)}, atk ${fmt_x100(ts.atk_x100 + 100i32)}, tier ${tier_name(ts.harvest_tier)}, upg ${ts.free_upg}, abl ${ts.free_abl}", false)
+        return
+    }
+    if sub == "modifiers" && tok.len() >= 3u64 {
+        if tok[2u64] == "list" {
+            msg_player(pid, "Applied modifiers: ${td.mod_count}", false); return
+        }
+        if perm < 2u8 { msg_player(pid, "Permission level 2 required.", false); return }
+        if tok[2u64] == "add" && tok.len() >= 4u64 {
+            let .Some(mi) = sl[0u64].cat.mod_by_hash.lookup(std.hash.xxh64(tok[3u64], 0u64)) else {
+                msg_player(pid, "Unknown modifier: ${tok[3u64]}", false); return
+            }
+            let lv: u8 = if tok.len() >= 5u64 { std.num.clamp(parse_i32_or(tok[4u64], 1i32), 1i32, 10i32).to_u8() } else { 1u8 }
+            if pending_payment(td, mi).is_some() {
+                msg_player(pid, "Finish this modifier payment before adding ranks.", false)
+                return
+            }
+            if grant_ranks(sl[0u64].cat, mut td, mi, lv) {
+                if mi == sl[0u64].cat.m_overslime && td.overslime == 0i32 {
+                    let ts_os: ToolStats = compute_tool_stats(sl[0u64].cat, ti, td)
+                    if ts_os.overslime_cap > 0i32 { td.overslime = std.num.max(1i32, (ts_os.overslime_cap * 3i32) / 4i32) }
+                }
+                let mid: u32 = intern_tool_meta(sl[0u64].cat, ti, td)
+                if !commit_tool_edit(mut sl[0u64], pid, sel, held, mid) { return }
+                msg_player(pid, "Added ${sl[0u64].cat.modifiers[mi.to_u64()].name} +${lv}", false)
+            }
+        } else if tok[2u64] == "remove" && tok.len() >= 4u64 {
+            if sl[0u64].cat.mod_by_hash.lookup(std.hash.xxh64(tok[3u64], 0u64)) is .Some(mi) {
+                if detach_modifier(sl[0u64].cat, ti, mut td, mi, true) {
+                    let mid: u32 = intern_tool_meta(sl[0u64].cat, ti, td)
+                    if !commit_tool_edit(mut sl[0u64], pid, sel, held, mid) { return }
+                    msg_player(pid, "Removed ${tok[3u64]}", false)
+                }
+            }
+        }
+        return
+    }
+    if sub == "materials" && tok.len() >= 3u64 {
+        if tok[2u64] == "list" {
+            let count = equipment_part_count(sl[0u64].cat, ti.to_u64(), td)
+            msg_player(pid, "Materials: ${count} parts", false); return
+        }
+        if perm < 2u8 { msg_player(pid, "Permission level 2 required.", false); return }
+        if tok[2u64] == "set" && tok.len() >= 5u64 {
+            let idx: u32 = parse_u32_or(tok[3u64], 99u32)
+            if idx < 5u32 && (sl[0u64].cat.material_index(tok[4u64]) is .Some(mi)) {
+                let next = ToolData.clone_of(td)
+                next.mats[idx.to_u64()] = mi
+                if idx + 1u32 > next.mat_count.to_u32() { next.mat_count = (idx + 1u32).to_u8() }
+                if equipment_edit_error(sl[0u64].cat, ti, td, next) is .Some(reason) {
+                    msg_player(pid, reason, false)
+                    return
+                }
+                if !balanced_slots_fit(sl[0u64].cat, ti, next) {
+                    msg_player(pid, "Free the affected modifier slots first.", false)
+                    return
+                }
+                let mid: u32 = intern_tool_meta(sl[0u64].cat, ti, next)
+                if !commit_tool_edit(mut sl[0u64], pid, sel, held, mid) { return }
+                msg_player(pid, "Set part ${idx} to ${tok[4u64]}", false)
+            }
+        }
+        return
+    }
+    if sub == "slots" && tok.len() >= 3u64 {
+        if tok[2u64] == "list" {
+            let ts: ToolStats = compute_tool_stats(sl[0u64].cat, ti, td)
+            msg_player(pid, "Slots: upg=${ts.free_upg} abl=${ts.free_abl} def=${ts.free_def} soul=${ts.free_soul}", false); return
+        }
+        if perm < 2u8 { msg_player(pid, "Permission level 2 required.", false); return }
+        if tok[2u64] == "add" && tok.len() >= 5u64 {
+            let c: i16 = std.num.clamp(parse_i32_or(tok[4u64], 1i32), -50i32, 50i32).to_i16()
+            let applied = if tok[3u64] == "upgrades" { adjust_slot_bonus(mut td.bonus_upg, c) }
+                else if tok[3u64] == "abilities" { adjust_slot_bonus(mut td.bonus_abl, c) }
+                else if tok[3u64] == "defense" { adjust_slot_bonus(mut td.bonus_def, c) }
+                else if tok[3u64] == "souls" { adjust_slot_bonus(mut td.bonus_soul, c) }
+                else { msg_player(pid, "Choose upgrades, abilities, defense or souls.", false); return }
+            if !applied { msg_player(pid, "Slot limit reached.", false); return }
+            let mid: u32 = intern_tool_meta(sl[0u64].cat, ti, td)
+            if !commit_tool_edit(mut sl[0u64], pid, sel, held, mid) { return }
+            msg_player(pid, "Added ${c} ${tok[3u64]} slot(s)", false)
+        }
+        return
+    }
+    if sub == "durability" && tok.len() >= 3u64 {
+        if perm < 2u8 { msg_player(pid, "Permission level 2 required.", false); return }
+        let ts: ToolStats = compute_tool_stats(sl[0u64].cat, ti, td)
+        if tok[2u64] == "repair" { td.damage = 0i32; td.broken = false }
+        else if tok[2u64] == "damage" && tok.len() >= 4u64 {
+            let amt: i32 = std.num.max(0i32, parse_i32_or(tok[3u64], 10i32))
+            let rng: u64 = sl[0u64].world.rng
+            let _ = damage_tool(sl[0u64].cat, ti, mut td, amt, mut rng)
+            sl[0u64].world.rng = rng
+        } else if tok[2u64] == "set" && tok.len() >= 4u64 {
+            let rem: i32 = std.num.clamp(parse_i32_or(tok[3u64], ts.max_dur), 0i32, ts.max_dur)
+            td.damage = ts.max_dur - rem
+            td.broken = rem == 0i32
+        }
+        let mid: u32 = intern_tool_meta(sl[0u64].cat, ti, td)
+        if !commit_tool_edit(mut sl[0u64], pid, sel, held, mid) { return }
+        let btag: str = if td.broken { " (BROKEN)" } else { "" }
+        msg_player(pid, "Durability: ${ts.max_dur - td.damage}/${ts.max_dur}${btag}", false)
+    }
+}

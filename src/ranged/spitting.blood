@@ -1,0 +1,90 @@
+namespace bloodyconstruct
+
+// A charged Spitting shot carries a real dose. Only launch recipes with
+// an implemented contact or block effect. Unsupported fluids remain in the tank.
+priv fn spit_supply(cat: TcCatalog, ti: u16, td: ToolData) -> Option<(FluidStack, u8)> needs { marrow.WorldRead } {
+    let (fluid, shots) = tank_ability(cat, ti, td, "spitting")?
+    if fluid.amount < shots.to_i64() { return .None }
+    if spill_unit(cat, fluid.fluid_hash) == 0i64 { return .None }
+    .Some((fluid, shots))
+}
+
+priv fn release_spit(mut st: TcLiveState, pid: u32, ti: u16, slot: u16, held: TcStack, elapsed: u32)
+    needs { marrow.WorldRead, marrow.WorldWrite, marrow.Data } {
+    if st.save_blocked || elapsed == 0u32 || !current_hand(st, pid, slot, held) { return }
+    let .Some(v) = sling_ready(pid, held.item_hash) else { return }
+    let td = read_tool_meta(st.cat, ti, held.meta_id)
+    let .Some((fluid, shots)) = spit_supply(st.cat, ti, td) else { return }
+    let stats = draw_stats(st.cat, ti, td, pid)
+    let charge = sling_charge(sling_duration(stats, false), elapsed)
+    let power = staff_power(st.cat.tools[ti.to_u64()].behavior).to_f64() + stats.projectile_x100.to_f64() / 100.0f64
+    let amount = std.num.min(fluid.amount / shots.to_i64(), (spill_unit(st.cat, fluid.fluid_hash).to_f64() * power * charge).to_i64())
+    if amount <= 0i64 { return }
+    let dose = FluidStack.new(fluid.fluid_hash, amount)
+    let mid = intern_fluid_item_meta(st.cat, dose, amount, false)
+    if mid == 0u32 || mid == META_INVALID { return }
+    let ammo = RangedAmmo {
+        quiver: false, slot: IDX_NONE_U16, stack: TcStack.new(tc_hash("glow_ball"), mid, 64u16, shots.to_i32()),
+        entity: tc_hash("fluid_spit"), tool: IDX_NONE_U16, supply: .Some(.Fluid),
+    }
+    shoot_bow(mut st, pid, slot, held, ti, mut td, stats, mut ammo, charge.to_f32(), v.game_mode == marrow.GAME_MODE_CREATIVE)
+}
+
+priv fn debit_spit(cat: TcCatalog, ti: u16, td: ToolData, before: u32, updated: u32, payload: u32) -> u32 needs { marrow.WorldRead, marrow.WorldWrite } {
+    let dose = read_fluid_item_meta(cat, payload)
+    let fluid = read_fluid_item_meta(cat, before)
+    if dose.is_empty() || dose.fluid_hash != fluid.fluid_hash || dose.amount > fluid.amount { return 0u32 }
+    with_tool_fluid_for(cat, ti, td, updated, FluidStack.new(fluid.fluid_hash, fluid.amount - dose.amount))
+}
+
+priv fn spit_contact(mut st: TcLiveState, ev: marrow.ProjectileEvent) needs { marrow.WorldRead, marrow.WorldWrite, marrow.Data } {
+    let cannon = cannon_profile(ev.weapon_hash).is_some()
+    let pid = marrow.entity_player_id(ev.owner) ?? 0u32
+    let fluid = read_fluid_item_meta(st.cat, ev.item_meta_id)
+    let kind = reaction(st.cat, fluid.fluid_hash)
+    let unit = if cannon { cannon_unit(kind) } else { reaction_unit(kind, true) }
+    if (cannon && ev.owner.bits != 0u64) || (!cannon && pid == 0u32) || fluid.is_empty() || unit == 0i64 {
+        let _ = discard_projectile(ev)
+        return
+    }
+    let block = ev.kind == marrow.PROJ_EV_HIT_BLOCK
+    if block {
+        let stock = (kind is .Ichor) || (kind is .Interact)
+        let eligible = (if cannon { stock || (kind is .Solid { .. }) } else { block_dose(st.cat, fluid.fluid_hash) })
+            && (!(kind is .Ichor) || fluid.amount >= SPILL_UNIT)
+        if st.save_blocked || (cannon && !eligible) {
+            let _ = discard_projectile(ev)
+            return
+        }
+        if !spend_projectile(ev, .Dose) { return }
+        if cannon {
+            if kind is .Solid { recipe } {
+                let .Some((hit, to)) = current_spill_face(ev) else { return }
+                let _ = solid_face(mut st, 0u32, ev, recipe, fluid.amount, hit, to)
+            } else { use_cannon_stock(mut st, ev, kind is .Interact) }
+            return
+        }
+        if eligible { let _ = smash_face(mut st, pid, ev, fluid) }
+    } else {
+        // Capture flight direction before removal. Only a consumed projectile
+        // can publish a dose, with no implicit player attached to cannon shots.
+        let dose = resolve_dose(st.cat, pid, ev.target, ev.dim, fluid, fluid.amount, ev.projectile)
+        if !spend_projectile(ev, if carries_bricks(st.cat, fluid) { .Dose } else { .Discard }) { return }
+        if dose is .Some((target, effects)) {
+            let _ = apply_projectile_dose(mut st, ev.target, target, effects)
+        }
+    }
+    if !cannon && st.cat.tool_by_hash.lookup(ev.weapon_hash) is .Some(ti) {
+        let td = read_tool_meta(st.cat, ti, ev.weapon_meta_id)
+        if !td.broken && !td.unreadable && !tool_has_missing_ids(td) {
+            if !block {
+                let fx = item_hit_effects(st.cat, ti, td)
+                apply_hit_effects(ev.target, fx, .None, mut st.world.rng)
+            }
+            if tool_mod_level(st.cat, ti, td, st.cat.m_glowing) > 0u8
+                || (block && tool_mod_level(st.cat, ti, td, st.cat.m_spectral) > 0u8) {
+                let _ = illuminate_hit(mut st, pid, ev)
+            }
+        }
+    }
+}

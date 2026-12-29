@@ -1,0 +1,390 @@
+namespace bloodyconstruct
+
+// Store the catalog's deterministic name hashes, never its current offsets.
+// Keys for absent content stay on the item. Resolving on read allows the
+// original material or modifier to return without touching the world save.
+@budget(max_heap_allocs: 0)
+pub fn material_id_key(cat: TcCatalog, idx: u16) -> u64 {
+    if idx.to_u64() >= cat.materials.len() { return 0u64 }
+    cat.materials[idx.to_u64()].id_hash
+}
+
+/// Returns true while a provider needed to edit this item is unavailable.
+@budget(max_heap_allocs: 0)
+pub fn tool_has_missing_ids(td: ToolData) -> bool {
+    !td.missing.is_empty()
+}
+
+// Slots 0..4 are materials. The next 24 are modifiers, including partially
+// paid ones. The common case stores no additional keys on the heap.
+priv fn missing_key(td: ToolData, slot: u8) -> u64 {
+    let i: u64 = 0u64
+    while i < td.missing.len() {
+        if td.missing[i].0 == slot { return td.missing[i].1 }
+        i += 1u64
+    }
+    0u64
+}
+
+// The first two bytes of a loose part or crystal were the entire v1 index.
+// Use a marker outside both legacy tables so a truncated v2 cannot alias v1.
+pub fn encode_loose_id(key: u64, quality: u8) -> [u8; 11] {
+    let raw: [u8; 11] = [0u8; 11]
+    wire.put_u16_le(mut raw, 0u64, 0xBC02u16)
+    raw[2u64] = quality
+    wire.put_u64_le(mut raw, 3u64, key)
+    raw
+}
+
+/// Read a loose part or modifier crystal without consuming an unknown record.
+pub fn read_loose_id(cat: TcCatalog, meta_id: u32, crystal: bool) -> (u16, u8) needs { marrow.WorldRead } {
+    let (key, quality) = loose_key(cat, meta_id, crystal)
+    if key == 0u64 { return (IDX_NONE_U16, 0u8) }
+    let idx: u16 = if crystal { cat.mod_by_hash.lookup(key) ?? IDX_NONE_U16 } else { resolve_part_material(cat, key, quality).material }
+    (idx, quality)
+}
+
+// A finished block may outlive its provider. Preserve the original key even
+// if this pack cannot currently resolve it to an editable material.
+priv fn loose_key(cat: TcCatalog, meta_id: u32, crystal: bool) -> (u64, u8) needs { marrow.WorldRead } {
+    if meta_id == 0u32 || meta_id == META_INVALID { return (0u64, 0u8) }
+    let buf: [u8; 11] = [0u8; 11]
+    let field: u64 = if crystal { cat.k_crystal } else { cat.k_part }
+    let n: i64 = marrow.WorldRead.component_read(meta_id, field, mut buf)
+    let quality: u8 = 0u8
+    let key: u64 = if n == 2i64 {
+        let idx: u16 = wire.get_u16_le(buf, 0u64)
+        if crystal { legacy_modifier_key(idx) } else { legacy_material_key(idx) }
+    } else if n == 11i64 && wire.get_u16_le(buf, 0u64) == 0xBC02u16 {
+        quality = buf[2u64]
+        if quality > 2u8 || (crystal && quality != 0u8) { return (0u64, 0u8) }
+        wire.get_u64_le(buf, 3u64)
+    } else {
+        return (0u64, 0u8)
+    }
+    (key, quality)
+}
+
+// The reserved byte after the five grades distinguishes paid ammunition
+// from ordinary durability. Only the matching carrier may read a bundle.
+@derive(Copy, Eq)
+priv enum ToolRecord {
+    Equipment
+    ArrowBundle
+    BoltBundle
+}
+
+priv fn record_tag(kind: ToolRecord) -> u8 {
+    match kind {
+        .Equipment => 0u8,
+        .ArrowBundle => 0x11u8,
+        .BoltBundle => 0x12u8,
+    }
+}
+
+pub fn encode_tool_bytes(cat: TcCatalog, td: ToolData) -> Vec<u8> {
+    encode_bound_record(cat, IDX_NONE_U16, td, .Equipment)
+}
+
+// The base buffer holds 50 layout bytes, 44 settings bytes and 508 bytes
+// of tool data. Large receipts take the overflow path in both readers.
+@budget(max_heap_allocs: 0)
+priv fn tool_record_buffer() -> [u8; 602] { [0u8; 602] }
+
+priv fn load_tool_record(cat: TcCatalog, ti: u16, mid: u32, expected: ToolRecord) -> Option<ToolData> needs { marrow.WorldRead } {
+    let buf = tool_record_buffer()
+    let n = marrow.WorldRead.component_read(mid, cat.k_tool, mut buf)
+    if n <= 0i64 { return .None }
+    if n.to_u64() <= buf.len() { return decode_bound_record(cat, ti, buf[0u64..n.to_u64()], expected) }
+    let bytes = extended_tool_record(mid, cat.k_tool, n)?
+    decode_bound_record(cat, ti, bytes.view_of(), expected)
+}
+
+// A v4 custom layout wraps an ordinary v2, mining v3 or shielded v5 payload.
+priv fn encode_bound_record(cat: TcCatalog, ti: u16, td: ToolData, kind: ToolRecord) -> Vec<u8> {
+    if td.unreadable || td.mat_count > 5u8 || td.mod_count.to_u64() > MAX_TOOL_MODS || td.custom_name.len() > MAX_TOOL_NAME_BYTES {
+        return Vec.new<u8>()
+    }
+    if td.damage < 0i32 || td.damage > 10_000_000i32 || td.overslime < 0i32 || td.overslime > 1_000_000i32
+        || ((td.disabled_mask | td.hidden_mask) >> td.mod_count.to_u32()) != 0u32 { return Vec.new<u8>() }
+    let count = 0u8
+    if ti != IDX_NONE_U16 {
+        if ti.to_u64() >= cat.tools.len() { return Vec.new<u8>() }
+        if cat.tools[ti.to_u64()].replaced_parts.is_some() {
+            count = cat.tools[ti.to_u64()].part_count
+            if count == 0u8 || count > 5u8 { return Vec.new<u8>() }
+            if requires_trim(cat, ti.to_u64()) && !complete_layers(td) { return Vec.new<u8>() }
+        }
+    }
+    let shielded = td.shields != empty_shields()
+    if shielded && (kind != .Equipment || !valid_shields(td.shields)) { return Vec.new<u8>() }
+    let size = if shielded { 113u64 } else if td.pick_xp > 0u32 { 101u64 } else { 97u64 }
+    if count > 0u8 { size += 10u64 + 8u64 * count.to_u64() }
+    if (td.buttons & ~DUAL_ACTIONS) != 0u16 || !valid_finish(cat, td, kind) || !td.mark.valid() { return Vec.new<u8>() }
+    let paid = td.burn != empty_coating_fuel()
+    if paid && (kind != .Equipment || !valid_coating_fuel(td.burn)) { return Vec.new<u8>() }
+    if td.repairs > MAX_REPAIRS || (td.repairs != 0u16 && kind != .Equipment) { return Vec.new<u8>() }
+    // Keep a disabled ability's receipt, clear it on removal of the last
+    // contributing part or modifier. Unbound exports have no tool identity.
+    let keep_fuel = paid && (ti == IDX_NONE_U16 || tool_applied_level(td, cat.m_overburn) != 0u8
+        || tool_mod_level(cat, ti, td, cat.m_overburn) != 0u8)
+    if !std.f32.is_finite(td.voltaic) || td.voltaic < 0.0f32 || td.voltaic > VOLTAIC_LIMIT
+        || (td.voltaic > 0.0f32 && kind != .Equipment) { return Vec.new<u8>() }
+    let charged = td.voltaic > 0.0f32 && (ti == IDX_NONE_U16 || (cat.tools[ti.to_u64()].armor_slot != 0u8
+        && (tool_applied_level(td, cat.m_voltaic) > 0u8 || tool_mod_level(cat, ti, td, cat.m_voltaic) > 0u8)))
+    if charged { size += 4u64 }
+    if td.alien is .Some(g) {
+        if kind != .Equipment || !valid_alien(g) { return Vec.new<u8>() }
+        size += 7u64
+    }
+    if !valid_receipts(td) { return Vec.new<u8>() }
+    if !td.stat_overrides.is_empty() && (kind != .Equipment || !valid_stat_overrides(td.stat_overrides)) {
+        return Vec.new<u8>()
+    }
+    let (flags, extra) = equipment_settings(td, keep_fuel)
+    size += extra + stat_overrides_wire_len(td)
+    let b = std.bytes.Bytes.with_capacity(size + td.mod_count.to_u64() * 14u64 + td.custom_name.len())
+    if count > 0u8 {
+        b.push_byte(4u8)
+        b.push_byte(count)
+        b.push_u64_le(cat.tools[ti.to_u64()].item_hash)
+        let slot = 0u64
+        while slot < count.to_u64() {
+            let pi = cat.tools[ti.to_u64()].parts[slot].to_u64()
+            if pi >= cat.parts.len() { return Vec.new<u8>() }
+            b.push_u64_le(cat.parts[pi].item_hash)
+            slot += 1u64
+        }
+    }
+    put_stat_overrides(mut b, td)
+    put_settings(mut b, flags, td)
+    b.push_byte(if shielded { 5u8 } else if td.pick_xp > 0u32 { 3u8 } else { 2u8 })
+    b.push_byte(td.mat_count)
+    let status = (if td.broken { 1u8 } else { 0u8 }) | (if td.mark == MakerMark.raised(td.mark.bits) { 2u8 } else { 0u8 })
+    if charged { status |= 4u8 }
+    if td.alien.is_some() { status |= 8u8 }
+    b.push_byte(status)
+    b.push_byte(td.mod_count)
+    let i: u64 = 0u64
+    while i < 5u64 {
+        let key: u64 = if td.mats[i] == IDX_NONE_U16 { missing_key(td, i.to_u8()) } else { part_key(cat, td.mats[i], td.variants[i]) }
+        if td.qualities[i] > 2u8 || (td.mats[i] != IDX_NONE_U16 && key == 0u64) { return Vec.new<u8>() }
+        b.push_u64_le(key)
+        i += 1u64
+    }
+    // Bundle format 2 stores repairs and partial shots in the unused
+    // damage word. A fired projectile always writes ordinary equipment.
+    let history = kind != .Equipment && (td.ammo_repairs != 0u8 || td.ammo_credit != 0u8)
+    b.push_bytes(td.qualities)
+    b.push_byte(if history { record_tag(kind) + 0x10u8 } else { record_tag(kind) })
+    b.push_u16_le(td.level)
+    b.push_u32_le(td.xp)
+    b.push_u64_le(td.mark.bits)
+    if shielded || td.pick_xp > 0u32 { b.push_u32_le(td.pick_xp) }
+    if shielded {
+        b.push_u32_le(td.shields.bark.to_u32())
+        b.push_u32_le(td.shields.stone.to_u32())
+        b.push_u32_le(td.shields.frost.to_u32())
+    }
+    if charged { b.push_u32_le(td.voltaic.to_bits()) }
+    if td.alien is .Some(g) { write_alien(mut b, g) }
+    if history {
+        if td.damage != 0i32 || td.ammo_repairs > 100u8
+            || td.ammo_credit.to_i32() >= AMMO_WEAR { return Vec.new<u8>() }
+        b.push_byte(td.ammo_repairs)
+        b.push_byte(td.ammo_credit)
+        b.push_u16_le(0u16)
+    } else { b.push_u32_le(td.damage.to_u32()) }
+    b.push_u32_le(td.overslime.to_u32())
+    let slots = [td.bonus_upg, td.bonus_abl, td.bonus_def, td.bonus_soul,
+                 td.used_upg, td.used_abl, td.used_def, td.used_soul]
+    i = 0u64
+    while i < slots.len() {
+        if slots[i] < -1000i16 { return Vec.new<u8>() }
+        b.push_u16_le((slots[i].to_i32() + 1000i32).to_u16())
+        i += 1u64
+    }
+    b.push_u32_le(td.dye_rgb)
+    b.push_u32_le(td.disabled_mask)
+    i = 0u64
+    while i < td.mod_count.to_u64() {
+        let m: ModEntry = td.mods[i]
+        if m.mod_idx == cat.m_armor_embossment && (kind != .Equipment || !valid_imprint(td, m)
+            || (ti != IDX_NONE_U16 && !has_armory_slots(cat, ti.to_u64()))) { return Vec.new<u8>() }
+        let key: u64 = if m.mod_idx.to_u64() < cat.modifiers.len() {
+            cat.modifiers[m.mod_idx.to_u64()].id_hash
+        } else { missing_key(td, 5u8 + i.to_u8()) }
+        if key == 0u64 { return Vec.new<u8>() }
+        b.push_u64_le(key)
+        b.push_byte(m.level)
+        b.push_byte(m.flags)
+        b.push_u16_le(m.progress)
+        b.push_u16_le(m.needed)
+        i += 1u64
+    }
+    b.push_byte(td.custom_name.len().to_u8())
+    b.push_bytes(td.custom_name)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Parse either released index-based records or stable-key records. Reject
+/// malformed items as a whole. Dropping entries would also move toggle bits.
+pub fn decode_tool_bytes(cat: TcCatalog, raw: [u8]) -> Option<ToolData> {
+    decode_tool_record(cat, raw, .Equipment)
+}
+
+// Resolve shape identity before interpreting a single slot. An unmarked
+// record is valid only against an ordinary native layout, and vice versa.
+priv fn decode_bound_record(cat: TcCatalog, ti: u16, raw: [u8], expected: ToolRecord) -> Option<ToolData> {
+    let t = ti.to_u64()
+    if t >= cat.tools.len() { return .None }
+    let offset = 0u64
+    if cat.tools[t].replaced_parts.is_some() {
+        let count = cat.tools[t].part_count
+        offset = 10u64 + 8u64 * count.to_u64()
+        if count == 0u8 || count > 5u8 || raw.len() <= offset || raw[0u64] != 4u8 || raw[1u64] != count
+            || wire.get_u64_le(raw, 2u64) != cat.tools[t].item_hash || raw[offset] == 1u8 { return .None }
+        let slot = 0u64
+        while slot < count.to_u64() {
+            let pi = cat.tools[t].parts[slot].to_u64()
+            if pi >= cat.parts.len() || wire.get_u64_le(raw, 10u64 + 8u64 * slot) != cat.parts[pi].item_hash { return .None }
+            slot += 1u64
+        }
+    }
+    let td = decode_tool_record(cat, raw[offset..raw.len()], expected)?
+    if offset > 0u64 && requires_trim(cat, t) && !complete_layers(td) { return .None }
+    if td.voltaic > 0.0f32 && cat.tools[t].armor_slot == 0u8 { return .None }
+    if td.mat_count == 5u8 && !has_armory_slots(cat, t) && applied_row(td, cat.m_armor_embossment).is_some() { return .None }
+    .Some(td)
+}
+
+priv fn decode_tool_record(cat: TcCatalog, raw: [u8], expected: ToolRecord) -> Option<ToolData> {
+    // Optional tag-7 stat-override prefix wraps optional tag-6 settings and base records.
+    if !raw.is_empty() && raw[0u64] == 7u8 { return read_stat_overrides(cat, raw, expected) }
+    // A single optional prefix follows any layout binding. Older equipment
+    // and tools whose ink was washed off retain their exact original bytes.
+    if raw.is_empty() || raw[0u64] != 6u8 { return decode_base_record(cat, raw, expected) }
+    read_settings(cat, raw, expected)
+}
+
+priv fn decode_base_record(cat: TcCatalog, raw: [u8], expected: ToolRecord) -> Option<ToolData> {
+    if raw.len() < 47u64 { return .None }
+    let shielded = raw[0u64] == 5u8 && expected == .Equipment
+    if !shielded && (raw[0u64] < 1u8 || raw[0u64] > 3u8) { return .None }
+    let legacy: bool = raw[0u64] == 1u8
+    if legacy && expected != .Equipment { return .None }
+    let mc: u8 = raw[1u64]
+    let mdc: u8 = raw[3u64]
+    let charged = (raw[2u64] & 4u8) != 0u8
+    let alien = (raw[2u64] & 8u8) != 0u8
+    if mc > 5u8 || raw[2u64] > (if legacy { 1u8 } else { 15u8 }) || mdc.to_u64() > MAX_TOOL_MODS
+        || ((charged || alien) && expected != .Equipment) { return .None }
+    let stats: u64 = if legacy { 14u64 } else if shielded { 80u64 } else if raw[0u64] == 3u8 { 68u64 } else { 64u64 }
+    let charge_offset = stats
+    if charged { stats += 4u64 }
+    if alien { stats += 7u64 }
+    let width: u64 = if legacy { 2u64 } else { 8u64 }
+    let label: u64 = stats + 32u64 + mdc.to_u64() * (width + 6u64)
+    if label >= raw.len() || raw[label].to_u64() > MAX_TOOL_NAME_BYTES || raw.len() != label + 1u64 + raw[label].to_u64() {
+        return .None
+    }
+    let td: ToolData = ToolData.from_mats([IDX_NONE_U16; 5], mc)
+    if charged {
+        td.voltaic = wire.get_f32_le(raw, charge_offset)
+        if !std.f32.is_finite(td.voltaic) || td.voltaic <= 0.0f32 || td.voltaic > VOLTAIC_LIMIT { return .None }
+    }
+    if alien { td.alien = .Some(read_alien(raw, stats - 7u64)?) }
+    td.broken = (raw[2u64] & 1u8) != 0u8
+    if !legacy {
+        if raw[49u64] != record_tag(expected) {
+            if expected == .Equipment || raw[49u64] != record_tag(expected) + 0x10u8
+                || raw[stats] > 100u8 || raw[stats + 1u64].to_i32() >= AMMO_WEAR
+                || wire.get_u16_le(raw, stats) == 0u16
+                || wire.get_u16_le(raw, stats + 2u64) != 0u16 { return .None }
+            td.ammo_repairs = raw[stats]
+            td.ammo_credit = raw[stats + 1u64]
+        }
+        td.level = wire.get_u16_le(raw, 50u64)
+        td.xp = wire.get_u32_le(raw, 52u64)
+        let bits = wire.get_u64_le(raw, 56u64)
+        td.mark = if (raw[2u64] & 2u8) != 0u8 { MakerMark.raised(bits) } else { MakerMark.flat(bits) }
+        if shielded {
+            td.pick_xp = wire.get_u32_le(raw, 64u64)
+            td.shields = ToolShields {
+                bark: wire.get_u32_le(raw, 68u64).to_i32(),
+                stone: wire.get_u32_le(raw, 72u64).to_i32(),
+                frost: wire.get_u32_le(raw, 76u64).to_i32(),
+            }
+            if !valid_shields(td.shields) || td.shields == empty_shields() { return .None }
+        } else if raw[0u64] == 3u8 {
+            td.pick_xp = wire.get_u32_le(raw, 64u64)
+            if td.pick_xp == 0u32 { return .None }
+        }
+    }
+    let i: u64 = 0u64
+    while i < 5u64 {
+        let off: u64 = 4u64 + i * width
+        let key: u64 = if legacy {
+            let idx: u16 = wire.get_u16_le(raw, off)
+            let h: u64 = legacy_material_key(idx)
+            if h == 0u64 && idx != IDX_NONE_U16 { return .None }
+            h
+        } else {
+            td.qualities[i] = raw[44u64 + i]
+            if td.qualities[i] > 2u8 { return .None }
+            wire.get_u64_le(raw, off)
+        }
+        if key != 0u64 {
+            let part = resolve_part_material(cat, key, 0u8)
+            td.mats[i] = part.material
+            td.variants[i] = part.variant
+            if td.mats[i] == IDX_NONE_U16 { td.missing.push((i.to_u8(), key)) }
+        }
+        i += 1u64
+    }
+    let damage: u32 = if td.ammo_repairs > 0u8 || td.ammo_credit > 0u8 { 0u32 } else { wire.get_u32_le(raw, stats) }
+    let overslime: u32 = wire.get_u32_le(raw, stats + 4u64)
+    if damage > 10_000_000u32 || overslime > 1_000_000u32 { return .None }
+    td.damage = damage.to_i32()
+    td.overslime = overslime.to_i32()
+    i = 8u64
+    while i < 24u64 {
+        if wire.get_u16_le(raw, stats + i) > 33_767u16 { return .None }
+        i += 2u64
+    }
+    td.bonus_upg = (wire.get_u16_le(raw, stats + 8u64).to_i32() - 1000i32).to_i16()
+    td.bonus_abl = (wire.get_u16_le(raw, stats + 10u64).to_i32() - 1000i32).to_i16()
+    td.bonus_def = (wire.get_u16_le(raw, stats + 12u64).to_i32() - 1000i32).to_i16()
+    td.bonus_soul = (wire.get_u16_le(raw, stats + 14u64).to_i32() - 1000i32).to_i16()
+    td.used_upg = (wire.get_u16_le(raw, stats + 16u64).to_i32() - 1000i32).to_i16()
+    td.used_abl = (wire.get_u16_le(raw, stats + 18u64).to_i32() - 1000i32).to_i16()
+    td.used_def = (wire.get_u16_le(raw, stats + 20u64).to_i32() - 1000i32).to_i16()
+    td.used_soul = (wire.get_u16_le(raw, stats + 22u64).to_i32() - 1000i32).to_i16()
+    td.dye_rgb = wire.get_u32_le(raw, stats + 24u64)
+    td.disabled_mask = wire.get_u32_le(raw, stats + 28u64)
+    if (td.disabled_mask >> mdc.to_u32()) != 0u32 { return .None }
+    td.mod_count = mdc
+    let off: u64 = stats + 32u64
+    i = 0u64
+    while i < mdc.to_u64() {
+        let key: u64 = if legacy { legacy_modifier_key(wire.get_u16_le(raw, off)) } else { wire.get_u64_le(raw, off) }
+        if key == 0u64 { return .None }
+        off += width
+        let mi: u16 = cat.mod_by_hash.lookup(key) ?? IDX_NONE_U16
+        if mi == IDX_NONE_U16 { td.missing.push((5u8 + i.to_u8(), key)) }
+        td.mods[i] = ModEntry {
+            mod_idx: mi, level: raw[off], flags: raw[off + 1u64],
+            progress: wire.get_u16_le(raw, off + 2u64), needed: wire.get_u16_le(raw, off + 4u64),
+        }
+        if mi == cat.m_armor_embossment && (expected != .Equipment || !valid_imprint(td, td.mods[i])
+            || applied_row(td, mi) != .Some(i)) { return .None }
+        i += 1u64
+        off += 6u64
+    }
+    if raw[label] != 0u8 {
+        let ns: Option<str> = try { .Some(std.text.from_utf8_slice(raw[(label + 1u64)..raw.len()])?) } catch { std.Malformed { .. } => .None }
+        let .Some(name) = ns else { return .None }
+        td.custom_name = name
+    }
+    .Some(td)
+}

@@ -1,0 +1,208 @@
+namespace bloodyconstruct
+
+// A bit represents one trimmed slot. Each ingredient contributes all its
+// positions to a single lookup per item. A click never reads JSON or tags.
+pub struct WorkshopPattern {
+    pub output: u64
+    pub width: u8
+    pub height: u8
+    pub occupied: u16
+    pub texture: u16
+    pub gauge: u16
+    pub forge: bool
+    pub reuse: bool
+    pub allowed: Map<u64, u16>
+}
+
+priv fn allow_workshop_item(mut grid: WorkshopPattern, item: u64, slots: u16) {
+    if item == grid.output { return }
+    let prior = grid.allowed.lookup(item) ?? 0u16
+    grid.allowed.insert(item, prior | slots)
+}
+
+priv fn workshop_tag(mut grid: WorkshopPattern, name: str, slots: u16, mut members: [u64]) -> Option<str>
+    needs { marrow.Data } {
+    if !content.is_strict_resource_id(name) { return .Some("invalid item tag ${name}") }
+    let n = marrow.Data.tag_entries(marrow.TAG_KIND_ITEM, full_hash(name), mut members)
+    if n < 0i64 || n > members.len().to_i64() { return .Some("invalid or oversized workshop tag ${name}") }
+    let i = 0u64
+    while i < n.to_u64() {
+        allow_workshop_item(mut grid, members[i], slots)
+        i += 1u64
+    }
+    .None
+}
+
+priv fn workshop_key(mut grid: WorkshopPattern, ingredient: std.json.DocNode, slots: u16, mut members: [u64])
+    -> Option<str> needs { marrow.Data } {
+    if ingredient.is_array() {
+        if ingredient.len() == 0u64 || ingredient.len() > 4096u64 { return .Some("invalid item list size") }
+        let iter = ingredient.elems()
+        loop {
+            let .Some(value) = iter.next(ingredient) else { break }
+            let .Some(name) = value.as_str() else { return .Some("expected an item ID") }
+            if !content.is_strict_resource_id(name) { return .Some("invalid item ${name}") }
+            allow_workshop_item(mut grid, full_hash(name), slots)
+        }
+        return .None
+    }
+    let .Some(name) = ingredient.as_str() else { return .Some("expected an item or tag") }
+    if name.starts_with("#") {
+        // Legacy packs add tables directly to the broader group. Keep its
+        // members when the display uses the default nested tag.
+        if grid.reuse && name == "#bconstruct:tables/reusable" {
+            if workshop_tag(mut grid, "bconstruct:tables", slots, mut members) is .Some(e) { return .Some(e) }
+        }
+        return workshop_tag(mut grid, name[1u64..name.len()], slots, mut members)
+    }
+    if !content.is_strict_resource_id(name) { return .Some("invalid item ${name}") }
+    allow_workshop_item(mut grid, full_hash(name), slots)
+    .None
+}
+
+priv fn compile_workshop_grid(mut grid: WorkshopPattern, doc: std.json.DocNode, finish: str, mut members: [u64])
+    -> Option<str> needs { marrow.Data } {
+    let .Some(rows) = doc.get("pattern") else { return .Some("missing pattern") }
+    let .Some(keys) = doc.get("key") else { return .Some("missing key") }
+    if !rows.is_array() || rows.len() == 0u64 || rows.len() > 3u64 || !keys.is_object() || keys.len() > 9u64 {
+        return .Some("expected a grid up to three by three")
+    }
+    // Vanilla strips a completely empty border but keeps interior gaps.
+    let cells = [32u8; 9]
+    let width = 0u64
+    let left = 3u64
+    let right = 0u64
+    let top = 3u64
+    let bottom = 0u64
+    let y = 0u64
+    while y < rows.len() {
+        let .Some(value) = rows.at(y) else { return .Some("missing pattern row") }
+        let .Some(row) = value.as_str() else { return .Some("expected a pattern row") }
+        if row.len() == 0u64 || row.len() > 3u64 || (y != 0u64 && row.len() != width) {
+            return .Some("invalid pattern width")
+        }
+        width = row.len()
+        let x = 0u64
+        while x < width {
+            let ch = row.byte(x)
+            if ch < 32u8 || ch > 126u8 { return .Some("expected printable ASCII symbols") }
+            if ch != 32u8 {
+                cells[y * 3u64 + x] = ch
+                if x < left { left = x }
+                if x >= right { right = x + 1u64 }
+                if y < top { top = y }
+                bottom = y + 1u64
+            }
+            x += 1u64
+        }
+        y += 1u64
+    }
+    if bottom == 0u64 { return .Some("empty pattern") }
+    grid.width = (right - left).to_u8()
+    grid.height = (bottom - top).to_u8()
+    let masks = [0u16; 128]
+    let bit = 1u16
+    y = top
+    while y < bottom {
+        let x = left
+        while x < right {
+            let ch = cells[y * 3u64 + x].to_u64()
+            if ch != 32u64 {
+                masks[ch] = masks[ch] | bit
+                grid.occupied = grid.occupied | bit
+            }
+            bit = bit << 1u16
+            x += 1u64
+        }
+        y += 1u64
+    }
+    let seen = 0u16
+    let iter = keys.fields()
+    loop {
+        let .Some(pair) = iter.next(keys) else { break }
+        let symbol = pair.key_str()
+        if symbol.len() != 1u64 { return .Some("invalid key") }
+        let slots = masks[symbol.byte(0u64).to_u64()]
+        if slots == 0u16 || (seen & slots) != 0u16 { return .Some("unused or duplicate key ${symbol}") }
+        seen = seen | slots
+        if symbol == finish {
+            if finish == "G" { grid.gauge = slots } else { grid.texture = slots }
+        }
+        if workshop_key(mut grid, pair.value, slots, mut members) is .Some(err) { return .Some(err) }
+    }
+    if seen != grid.occupied { return .Some("missing ingredient") }
+    if !finish.is_empty() && (grid.texture | grid.gauge) == 0u16 { return .Some("missing ${finish} ingredient") }
+    .None
+}
+
+// The ID fixes what metadata the server must produce. Ingredients, costs
+// and their positions belong to the active recipe, including its mirror.
+priv fn load_workshop_recipes(mut cat: TcCatalog) -> Option<str> needs { marrow.Data } {
+    let recipes = [
+        ("tables/part_builder", "part_builder", "w"),
+        ("tables/tinker_station", "tinker_station", "w"),
+        ("tables/crafting_station", "crafting_station", ""),
+        ("tables/crafting_station_from_logs", "crafting_station", "w"),
+        ("tables/crafting_station_from_tables", "crafting_station", "w"),
+        ("tables/modifier_worktable", "modifier_worktable", "r"),
+        ("tables/tinkers_anvil", "tinkers_anvil", "m"),
+        ("tables/scorched_anvil", "scorched_anvil", "m"),
+        ("tables/tinkers_forge", "tinkers_anvil", "m"),
+        ("tables/scorched_forge", "scorched_anvil", "m"),
+        ("tables/tinkers_anvil_material", "tinkers_anvil", "m"),
+        ("tables/scorched_anvil_material", "scorched_anvil", "m"),
+        ("tables/seared_forge_material", "tinkers_anvil", "m"),
+        ("tables/scorched_forge_material", "scorched_anvil", "m"),
+        ("smeltery/seared/melter", "seared_melter", "G"),
+        ("smeltery/scorched/alloyer", "scorched_alloyer", "G"),
+        ("smeltery/seared/fluid_cannon", "seared_fluid_cannon", "G"),
+        ("smeltery/scorched/fluid_cannon", "scorched_fluid_cannon", "G"),
+        ("smeltery/seared/chute_retextured", "seared_chute", "#"),
+        ("smeltery/seared/drain_retextured", "seared_drain", "#"),
+        ("smeltery/seared/duct_retextured", "seared_duct", "#"),
+        ("smeltery/scorched/chute_retextured", "scorched_chute", "#"),
+        ("smeltery/scorched/drain_retextured", "scorched_drain", "#"),
+        ("smeltery/scorched/duct_retextured", "scorched_duct", "#"),
+    ]
+    let selected = Set.new<u64>()
+    for row in recipes { let _ = selected.insert(tc_hash("recipe/${row.0}.json")) }
+    let files = Vec.new<PackResource>()
+    for dir in ["recipe/tables", "recipe/smeltery/seared", "recipe/smeltery/scorched"] {
+        if read_pack_resources(dir, selected, mut files) is .Some(err) { return .Some(err) }
+    }
+    if files.is_empty() { return .None }
+    let members = Vec.filled<u64>(4096u64, 0u64)
+    let i = 0u64
+    while i < files.len() {
+        let file = files[i].file
+        let doc = try {
+            std.json.Doc.parse_bytes_with(files[i].bytes.view_of(), std.json.ParseOptions { max_depth: 16u64, surrogates: .Reject })?
+        } catch { e => return .Some("${file} invalid recipe ${e.format()}") }
+        i += 1u64
+        let root = doc.root()
+        if rule_string(root, "type") != "marrow:custom_crafting" { continue }
+        let name = rule_string(root, "id")
+        let .Some(result) = root.get("result") else { return .Some("${file} missing result") }
+        for row in recipes {
+            let (id, item, finish) = row
+            if name != "bconstruct:${id}" { continue }
+            if file != "bconstruct:recipe/${id}.json" || rule_string(result, "id") != "bconstruct:${item}" {
+                return .Some("${file} does not match ${name}")
+            }
+            if result.get("count") is .Some(count) && count.as_u64() != .Some(1u64) {
+                return .Some("${file} must produce one station")
+            }
+            let grid = WorkshopPattern {
+                output: tc_hash(item), width: 0u8, height: 0u8, occupied: 0u16, texture: 0u16, gauge: 0u16,
+                forge: id.ends_with("_forge") || id.ends_with("_forge_material"),
+                reuse: id == "tables/crafting_station_from_tables", allowed: Map.new<u64, u16>(),
+            }
+            if compile_workshop_grid(mut grid, root, finish, mut members.view_of_mut()) is .Some(e) {
+                return .Some("${file} ${e}")
+            }
+            cat.workshop_patterns.insert(tc_hash(id), move grid)
+            break
+        }
+    }
+    .None
+}

@@ -1,0 +1,164 @@
+namespace bloodyconstruct
+
+// Port 0 is heat from below, 1 is the main tank. An Alloyer additionally
+// exposes faces 1 to 5 as ports 2 to 6. Never trust a client display index.
+@budget(max_heap_allocs: 0)
+priv fn compact_port(w: TcWorld, cat: TcCatalog, ni: u64, port: u8) -> Option<u64> {
+    let kind = w.nodes[ni].kind
+    if w.nodes[ni].unloaded || (kind != .Melter && kind != .Alloyer) { return .None }
+    if port == 1u8 { return .Some(ni) }
+    if port == 0u8 {
+        let idx = w.find(w.nodes[ni].pos.step(0u8))?
+        if w.nodes[idx].unloaded { return .None }
+        if w.projected || tank_fuel(cat, kind, w.nodes[idx].block_hash) { return .Some(idx) }
+    } else if kind == .Alloyer && port <= 6u8 {
+        let idx = w.find(w.nodes[ni].pos.step(port - 1u8))?
+        if w.nodes[idx].unloaded { return .None }
+        if w.projected || mixer_feed(cat, w.nodes[idx]) { return .Some(idx) }
+    }
+    .None
+}
+
+// Reach is checked against the open controller. A wall may extend farther
+// away, so check permission and current block identity at each actual debit.
+priv fn gauge_access(pid: u32, node: TcNode) -> bool needs { marrow.WorldRead } {
+    let p = node.pos
+    live_workshop_block(node) && marrow.WorldRead.player_may_interact(pid, p.dim, p.x, p.y, p.z)
+}
+
+// Only a server-authorized heater is projected. On the live world recheck
+// the actual blocks before exposing the item or accepting a click.
+priv fn compact_heater(w: TcWorld, cat: TcCatalog, ni: u64, pid: u32) -> Option<u64> needs { marrow.WorldRead } {
+    let i = compact_port(w, cat, ni, 0u8)?
+    if w.nodes[i].kind != .Heater || w.nodes[i].items.len() != 1u64 { return .None }
+    if !w.projected && (!gauge_access(pid, w.nodes[ni]) || !gauge_access(pid, w.nodes[i])) { return .None }
+    .Some(i)
+}
+
+priv fn heater_slot(w: TcWorld, cat: TcCatalog, ni: u64, pid: u32) -> Option<TcStack> needs { marrow.WorldRead } {
+    let i = compact_heater(w, cat, ni, pid)?
+    .Some(w.nodes[i].items[0u64])
+}
+
+// Each visitor keeps a separate quote. Consuming coal changes it. Burning
+// the paid charge alone leaves it valid. A remote client keeps the server ID.
+priv fn offer_heater(mut sc: TcScreen, w: TcWorld, cat: TcCatalog, ni: u64) needs { marrow.WorldRead } {
+    let item = heater_slot(w, cat, ni, sc.player_id)
+    if sc.quote.heater != item {
+        if !w.projected { sc.quote.capture(w.nodes[ni]) }
+        sc.quote.heater = item
+    }
+}
+
+// Resolve the only extra target before the normal workshop transaction
+// snapshots any slots. A quick move must never split between two machines.
+priv fn heater_click(st: TcLiveState, ni: u64, zone: u8, quote: u16, action: u8, arg: u8,
+    inv: [TcStack; 36]) -> Option<(u64, u8, u16, i32)> needs { marrow.WorldRead } {
+    if quote == 0u16 || quote != st.screen.quote.id || st.screen.quote.kind != st.world.nodes[ni].kind { return .None }
+    let i = compact_heater(st.world, st.cat, ni, st.screen.player_id)?
+    if st.screen.quote.heater != .Some(st.world.nodes[i].items[0u64]) { return .None }
+    if zone == ZONE_HEATER { return .Some((i, ZONE_NODE, 0u16, 0i32)) }
+    if zone != ZONE_HEATER_QUICK || action != CLICK_SHIFT || arg >= 36u8 { return .None }
+    let src = inv[arg.to_u64()]
+    if src.is_empty() { return .None }
+    // Keep meltable and modular inputs on the Melter side even if a
+    // provider also assigns them a burn time.
+    let item = src.item_hash
+    if (st.world.nodes[ni].kind == .Alloyer || !st.cat.melting_by_item.contains(item))
+        && !st.cat.part_by_hash.contains(item) && !st.cat.tool_by_hash.contains(item) {
+        let limit = insertion_limit(st.cat, st.world.nodes[i], src)
+        if limit > 0i32 { return .Some((i, ZONE_PLAYER, arg.to_u16(), limit)) }
+    }
+    .Some((ni, ZONE_PLAYER, arg.to_u16(), 0i32))
+}
+
+@budget(max_heap_allocs: 0)
+priv fn first_gauge_layer(w: TcWorld, i: u64, owner: u64, face: u8) -> Option<FluidStack> {
+    if w.nodes[i].kind == .Channel && !channel_accepts(w.nodes[i], face) { return .None }
+    let (first, count) = exposed_layers(w.nodes[i], w.nodes[owner].tank)
+    if count == 0u64 { return .Some(FluidStack.empty()) }
+    .Some(w.nodes[owner].tank.layers[first])
+}
+
+// Reading the first exposed tank is independent of the ability to drain it.
+// Local ports must stay in-process while this hook owns the workshop lease.
+priv fn gauge_sample(w: TcWorld, pid: u32, at: BlockCoord, face: u8) -> Option<FluidStack> needs { marrow.WorldRead } {
+    if face > 5u8 || !workshop_access(pid, at) { return .None }
+    let back = dir_opposite(face)
+    let p = at.step(back)
+    if w.find(p) is .Some(i) {
+        if !gauge_access(pid, w.nodes[i]) { return .None }
+        let owner = tank_owner(w, i)?
+        if owner != i && !gauge_access(pid, w.nodes[owner]) { return .None }
+        return first_gauge_layer(w, i, owner, face)
+    }
+    if !mining_loaded(p) || !marrow.WorldRead.player_may_interact(pid, p.dim, p.x, p.y, p.z) { return .None }
+    let port = marrow.WorldRead.port_query_neighbor(at.dim, at.x, at.y, at.z, back, marrow.PORT_DOMAIN_FLUID)
+    if !port.present || port.access == marrow.PORT_ACCESS_NONE || (port.flags & marrow.PORT_FLAG_LOCKED) != 0u32 { return .None }
+    let entry = marrow.PortSlotView { resource_hash: port.resource_hash, meta_id: port.meta_id, amount: port.amount,
+        capacity: port.capacity, flags: port.flags }
+    if (port.flags & marrow.PORT_FLAG_DYNAMIC) != 0u32 {
+        let slots = [marrow.port_slot_view_empty()]
+        if marrow.WorldRead.port_slots_query(p.dim, p.x, p.y, p.z, face, marrow.PORT_DOMAIN_FLUID, 0u32, mut slots) == 0u32 { return .None }
+        entry = slots[0u64]
+    }
+    if (entry.flags & marrow.PORT_FLAG_LOCKED) != 0u32 || entry.meta_id != 0u32 || entry.amount < 0i64 || entry.amount > entry.capacity {
+        return .None
+    }
+    if entry.amount == 0i64 { return .Some(FluidStack.empty()) }
+    if entry.resource_hash == 0u64 { return .None }
+    .Some(FluidStack.new(entry.resource_hash, entry.amount))
+}
+
+priv fn exchange_gauge(mut st: TcLiveState, pid: u32, ni: u64, port: u8, source: BlockCoord,
+    fluid: u64, pour: bool, shift: bool) -> bool needs { marrow.WorldRead, marrow.WorldWrite, marrow.Save } {
+    let kind = st.world.nodes[ni].kind
+    if kind == .Melter || kind == .Alloyer {
+        let .Some(target) = compact_port(st.world, st.cat, ni, port) else { return false }
+        if st.world.nodes[target].kind == .Heater || st.world.nodes[target].pos != source
+            || st.world.nodes[target].tank.bottom().fluid_hash != fluid || (!pour && fluid == 0u64)
+            || !gauge_access(pid, st.world.nodes[ni]) || (target != ni && !gauge_access(pid, st.world.nodes[target])) { return false }
+        let direction: ContainerDirection = if pour { .Empty } else { .Fill { fluid } }
+        return transfer_single_gauge(mut st, pid, target, shift, direction)
+    }
+    if port != 0u8 || (kind != .Smeltery && kind != .Foundry && kind != .Furnace) { return false }
+    watch_vessels(mut st.world)
+    let .Some(meter) = wall_gauge(st.world, st.cat, ni) else { return false }
+    if st.world.nodes[meter.source].pos != source || meter.fluid.fluid_hash != fluid || (!pour && fluid == 0u64) { return false }
+    let .Some((held, measure)) = cursor_measure(st) else { return false }
+    let id = if pour { measure.current.fluid_hash } else { fluid }
+    let requested = if pour { measure.current.amount } else { measure.capacity - measure.current.amount }
+    if requested <= 0i64 || id == 0u64 || (!measure.current.is_empty() && measure.current.fluid_hash != id) { return false }
+
+    // The fuel module transfers across matching tanks in survey order.
+    // Heat still comes from one complete charge in a single physical tank.
+    let parts = Vec.new<(u64, i64)>()
+    let remaining = requested
+    let i = 0u64
+    while remaining > 0i64 && i < st.world.nodes[ni].fuel_tanks.len() {
+        let pos = st.world.nodes[ni].fuel_tanks[i]
+        i += 1u64
+        let .Some(fi) = st.world.find(pos) else { return false }
+        if st.world.nodes[fi].kind != .Tank || !tank_fuel(st.cat, st.world.nodes[ni].kind, st.world.nodes[fi].block_hash) { return false }
+        let amount = if pour { st.world.nodes[fi].tank.fill(id, remaining, true) }
+            else { st.world.nodes[fi].tank.drain(id, remaining, true).amount }
+        if amount == 0i64 { continue }
+        if !gauge_access(pid, st.world.nodes[fi]) { return false }
+        parts.push((fi, amount))
+        remaining -= amount
+    }
+    if remaining == requested || (!measure.partial && remaining > 0i64) { return false }
+    let moved = FluidStack.new(id, requested - remaining)
+    if !pay_cursor_transfer(mut st, pid, shift, held, measure, moved, pour) { return false }
+    i = 0u64
+    while i < parts.len() {
+        let (fi, amount) = parts[i]
+        if pour { let _ = st.world.nodes[fi].tank.fill(id, amount, false) }
+        else { let _ = st.world.nodes[fi].tank.drain(id, amount, false) }
+        st.world.nodes[fi].state_dirty = true
+        i += 1u64
+    }
+    st.world.revision += 1u64
+    finish_container(st.world.nodes[ni].pos, measure, pour)
+    true
+}

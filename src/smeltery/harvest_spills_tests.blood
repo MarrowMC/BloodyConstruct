@@ -1,0 +1,112 @@
+namespace bloodyconstruct
+
+test "Harvest spills separate block shots from contacts and leave an ownerless cannon charged" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    provide { marrow.SimHost(sim) } {
+        let cat = TcCatalog.build()
+        let world = TcWorld.new()
+        let p = BlockCoord.new(0i32, 8i32, 64i32, 8i32)
+        let cannon = TcNode.new(p, tc_hash("seared_fluid_cannon"), .Tank, 2u8, CAP_FLUID_CANNON, true, false)
+        let ni = world.put(move cannon)
+        let ti = cat.tool_by_hash.lookup(tc_hash("arrow")) ?? IDX_NONE_U16
+        let td = ToolData.default_for(cat, ti)
+        td.mats[0u64] = cat.material_index("glass") ?? IDX_NONE_U16
+        for name in ["molten_quartz", "molten_amethyst", "molten_diamond", "molten_emerald", "molten_debris"] {
+            let id = tc_hash(name)
+            let cost = if name == "molten_debris" { 10i64 } else { 25i64 }
+            assert payload_capacity(cat, ti, td, id) == cost
+            assert block_dose(cat, id) && contact_unit(cat, id) == 0i64
+            assert world.nodes[ni].tank.fill(id, cost, false) == cost
+            assert !fire_cannon(mut world, cat, ni)
+            assert world.nodes[ni].tank.bottom() == FluidStack.new(id, cost)
+            assert world.nodes[ni].tank.drain(id, cost, false).amount == cost
+        }
+    }
+}
+
+test "Harvest spills compare tier, fractional hardness and permissions before removing a single dry block" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    marrow.sim_add_named_tag(sim, marrow.TAG_KIND_BLOCK, "minecraft:incorrect_for_stone_tool", [full_hash("minecraft:diamond_ore")])
+    marrow.sim_register_block_state(sim, 620u32, "arc:planks[waterlogged=true]", true, marrow.BLOCK_FLUID_WATER, 1.0f32, [])
+    provide { marrow.SimHost(sim) } {
+        let state = TcLiveState.new_boxed()
+        let v = std.Box.view_of_mut<TcLiveState>(mut state)
+        v[0u64].save_blocked = false
+        let id = tc_hash("molten_amethyst")
+        let hit = glass_block_hit(sim, v[0u64].cat, id)
+        let dose = FluidStack.new(id, 25i64)
+        for sid in [601u32, 602u32, 603u32, 605u32, 620u32] {
+            hit.block_state_id = sid
+            marrow.WorldWrite.set_block(hit.dim, hit.bx, hit.by, hit.bz, sid)
+            assert !release_smashing(mut v[0u64], hit, dose, false)
+            assert marrow.WorldRead.get_block(hit.dim, hit.bx, hit.by, hit.bz) == sid
+        }
+        hit.block_state_id = 600u32
+        marrow.WorldWrite.set_block(hit.dim, hit.bx, hit.by, hit.bz, 600u32)
+        assert !release_smashing(mut v[0u64], hit, FluidStack.new(id, 12i64), false)
+        marrow.sim_set_player_may_interact(sim, 1u32, hit.dim, hit.bx, hit.by, hit.bz, false)
+        assert !release_smashing(mut v[0u64], hit, dose, false)
+        marrow.sim_set_player_may_interact(sim, 1u32, hit.dim, hit.bx, hit.by, hit.bz, true)
+        assert shot_state(hit.projectile) == .Some(0u32)
+        assert release_smashing(mut v[0u64], hit, FluidStack.new(id, 13i64), false)
+        assert marrow.WorldRead.get_block(hit.dim, hit.bx, hit.by, hit.bz) == 0u32
+        let debris = tc_hash("molten_debris")
+        let second = glass_block_hit(sim, v[0u64].cat, debris)
+        second.block_state_id = 601u32
+        marrow.WorldWrite.set_block(hit.dim, hit.bx, hit.by, hit.bz, 601u32)
+        assert !release_smashing(mut v[0u64], second, FluidStack.new(debris, 9i64), false)
+        assert release_smashing(mut v[0u64], second, FluidStack.new(debris, 10i64), false)
+        assert marrow.sim_player_stat_total(sim, 1u32, marrow.STAT_BLOCK_MINED, full_hash("minecraft:obsidian")) == 1i64
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut host: marrow.SimState| {
+            assert host.automation.spawn_after_break_calls.len() == 2u64
+            let after = host.automation.spawn_after_break_calls[1u64]
+            assert after.drop_xp && after.tool_item_hash == 0u64 && after.tool_meta_id == 0u32
+        })
+    }
+}
+
+test "Harvest spills quote Silk Touch or Fortune III once, preserving components on refused delivery" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    let normal = marrow.LootStack { item_hash: full_hash("minecraft:cobblestone"), count: 3u32, meta_id: 47u32 }
+    let silk = marrow.LootStack { item_hash: full_hash("minecraft:stone"), count: 1u32, meta_id: 52u32 }
+    marrow.sim_set_roll_block_loot(sim, 600u32, false, [normal])
+    marrow.sim_set_roll_block_loot(sim, 600u32, true, [silk])
+    provide { marrow.SimHost(sim) } {
+        let state = TcLiveState.new_boxed()
+        let v = std.Box.view_of_mut<TcLiveState>(mut state)
+        v[0u64].save_blocked = false
+        for row in [("molten_diamond", "minecraft:fortune", 3i32), ("molten_emerald", "minecraft:silk_touch", 1i32)] {
+            let id = tc_hash(row.0)
+            let hit = glass_block_hit(sim, v[0u64].cat, id)
+            let dose = FluidStack.new(id, 25i64)
+            let i = v[0u64].world.pending_drops.len()
+            marrow.sim_set_faults(sim, marrow.SimFaultConfig.fail_next(marrow.SIM_FAULT_DROP_ITEM, 1u16))
+            assert release_smashing(mut v[0u64], hit, dose, false)
+            marrow.WorldWrite.set_block(hit.dim, hit.bx, hit.by, hit.bz, 600u32)
+            assert release_smashing(mut v[0u64], hit, dose, false)
+            assert marrow.WorldRead.get_block(hit.dim, hit.bx, hit.by, hit.bz) == 600u32
+            assert v[0u64].world.pending_drops.len() == i + 1u64
+            let expected = if i == 0u64 { normal } else { silk }
+            let queued = v[0u64].world.pending_drops[i].stack
+            assert queued.item_hash == expected.item_hash && queued.count == expected.count.to_i32() && queued.meta_id == expected.meta_id
+            let after = std.sync.Shared.with_mutex<marrow.SimState, marrow.SimSpawnAfterBreakCall>(sim, |mut host: marrow.SimState| -> marrow.SimSpawnAfterBreakCall {
+                assert host.automation.spawn_after_break_calls.len() == i + 1u64
+                host.automation.spawn_after_break_calls[i]
+            })
+            assert after.tool_item_hash == full_hash("minecraft:stick") && after.drop_xp
+            let tool = TcStack.new(after.tool_item_hash, after.tool_meta_id, 64u16, 1i32)
+            let .Some((patch, entries)) = read_enchantments(tool) else { assert false; return }
+            assert entries.len() == 1u64 && entries[0u64].level == row.2 && patch.entries.len() == 1u64
+            let .Named(name) = entries[0u64].id else { assert false; return }
+            assert name == row.1
+        }
+        assert marrow.sim_dropped_items_ex(sim).is_empty()
+        assert marrow.sim_player_stat_total(sim, 1u32, marrow.STAT_BLOCK_MINED, full_hash("minecraft:stone")) == 2i64
+    }
+}

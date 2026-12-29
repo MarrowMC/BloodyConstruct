@@ -1,0 +1,162 @@
+namespace bloodyconstruct
+
+// Station parts, lining and liquid replacements all fit one position.
+// Their payment and experience rules depend on the operation.
+@budget(max_heap_allocs: 0)
+priv fn fit_equipment_material(mut td: ToolData, slot: u64, material: u16, quality: u8, variant: u16 = 0u16) {
+    td.mats[slot] = material
+    td.qualities[slot] = quality
+    td.variants[slot] = variant
+    td.mat_count = std.num.max(td.mat_count, (slot + 1u64).to_u8())
+}
+
+@budget(max_heap_allocs: 0)
+priv fn replacement_slots_fit(stats: ToolStats) -> bool {
+    stats.free_upg >= 0i16 && stats.free_abl >= 0i16 && stats.free_def >= 0i16 && stats.free_soul >= 0i16
+}
+
+// The item damage hook identifies the victim and source, but the active
+// modifiers belong to the dropped stack. Never infer them from its item ID
+// or the attacker's held tool.
+priv fn protect_dropped_equipment(ci: marrow.CombatEventInfo) needs { marrow.Core, marrow.WorldRead } {
+    if ci.target_id == 0u64 || ci.damage_in <= 0.0f32 || (ci.flags & marrow.COMBAT_FLAG_BYPASSES_INVULN) != 0u32 { return }
+    let ev = marrow.Core.event_context()
+    if ev.item_hash == 0u64 || ev.block_hash != ci.weapon_hash { return }
+    let .Some(lease) = hk_claim() else { return }
+    defer marrow.state_release<std.Box<TcLiveState>>(move lease)
+    let sl = std.Box.view_of_mut<TcLiveState>(mut lease.value)
+    let .Some(ti) = sl[0u64].cat.tool_by_hash.lookup(ev.item_hash) else { return }
+    let raw = marrow.WorldRead.entity_item(ai.EntityId { bits: ci.target_id }, marrow.ENTITY_HAND_MAIN)
+    if raw.key.bits != ev.item_hash || raw.aux_val == 0u64 || raw.aux_val >= META_INVALID.to_u64()
+        || raw.amount <= 0i64 || raw.amount > sl[0u64].cat.max_stack_of(ev.item_hash).to_i64() { return }
+    let td = read_tool_meta(sl[0u64].cat, ti, raw.aux_val.to_u32())
+    if compute_tool_stats(sl[0u64].cat, ti, td).fireproof { marrow.Core.cancel_event() }
+}
+
+// Installation counts active ranks. Once paid, toggling a modifier keeps
+// the payment installed, but removing a required rank must be refused.
+@budget(max_heap_allocs: 0)
+priv fn unbreakable_supported(cat: TcCatalog, ti: u16, td: ToolData, include_disabled: bool) -> bool {
+    let cursor = trait_cursor()
+    cursor.include_disabled = include_disabled
+    let netherite = false
+    let reinforced = 0u32
+    while true {
+        let .Some(entry) = next_trait(cat, ti, td, mut cursor) else { break }
+        if entry.mod_idx == cat.m_netherite && entry.level > 0u8 { netherite = true }
+        if entry.mod_idx == cat.m_reinforced { reinforced += entry.level.to_u32() }
+        if netherite && reinforced >= 5u32 { return true }
+    }
+    false
+}
+
+// Older gear may predate prerequisites. Reject a change only if it would
+// remove existing support for a paid ability that remains on the tool.
+priv fn equipment_edit_error(cat: TcCatalog, ti: u16, before: ToolData, after: ToolData) -> Option<str> needs { marrow.WorldRead } {
+    let stored: Option<FluidStack> = if before.mats == after.mats { .Some(FluidStack.empty()) }
+        else { checked_item_fluid(cat, before.source_meta) }
+    validate_equipment_edit(cat, ti, before, after, stored)
+}
+
+// A material can supply a tank as well as pockets. Check the stored
+// volume once for all candidates when a casting surface accepts gear.
+priv fn validate_equipment_edit(cat: TcCatalog, ti: u16, before: ToolData, after: ToolData, stored: Option<FluidStack>)
+    -> Option<str> needs { marrow.WorldRead } {
+    if before.mats != after.mats && cat.tools[ti.to_u64()].armor_slot == 4u8
+        && sole_conflict(cat, ti, after, IDX_NONE_U16) is .Some(conflict)
+        && sole_conflict(cat, ti, before, IDX_NONE_U16).is_none() {
+        return .Some(move conflict)
+    }
+    if cat.tools[ti.to_u64()].unbreakable_requirements && tool_applied_level(after, cat.m_unbreakable) > 0u8
+        && !unbreakable_supported(cat, ti, after, true) && unbreakable_supported(cat, ti, before, true) {
+        return .Some("Remove Unbreakable before removing Netherite or Reinforced V")
+    }
+    if !retained_storage(cat, ti, before, after) { return .Some("Empty the affected pockets first") }
+    let .Some(fluid) = stored else { return .Some("Restore the equipment's fluid data first") }
+    if !fluid.is_empty() {
+        let capacity = tool_tank_capacity(cat, ti, after)
+        if fluid.amount > capacity && capacity < tool_tank_capacity(cat, ti, before) {
+            return .Some("Drain the excess fluid before replacing this material")
+        }
+    }
+    .None
+}
+
+// Keep the highest active rarity in the same pass that resolves the
+// cosmetic glint. A charged plate can glow without changing rarity.
+priv fn write_rarity(mut out: str, cat: TcCatalog, ti: u16, td: ToolData) {
+    let rare = false
+    let uncommon = false
+    let charged = false
+    let cursor = trait_cursor()
+    while true {
+        let .Some(entry) = next_trait(cat, ti, td, mut cursor) else { break }
+        let mi = entry.mod_idx
+        if entry.level == 0u8 || mi.to_u64() >= cat.modifiers.len() { continue }
+        if mi == cat.m_shiny {
+            out.push(",\"minecraft:rarity\":\"epic\",\"minecraft:enchantment_glint_override\":1b")
+            return
+        }
+        if mi == cat.m_voltaic && td.voltaic >= VOLTAIC_LIMIT { charged = true }
+        if mi == cat.m_netherite || mi == cat.m_worldbound { rare = true }
+        if rare || uncommon { continue }
+        let id = cat.modifiers[mi.to_u64()].id
+        uncommon = mi == cat.m_diamond || mi == cat.m_emerald || id == "husk_disguise"
+            || id == "drowned_disguise" || id == "wither_skeleton_disguise" || id == "piglin_disguise"
+    }
+    if rare { out.push(",\"minecraft:rarity\":\"rare\"") }
+    else if uncommon { out.push(",\"minecraft:rarity\":\"uncommon\"") }
+    out.push(if charged { ",\"minecraft:enchantment_glint_override\":1b" } else { ",\"minecraft:enchantment_glint_override\":0b" })
+}
+
+/// Only the station may combine equipment or transfer modifier effects.
+/// A vanilla rename with an empty right slot has no second source of effects.
+pub fn on_anvil_eval(ev: marrow.AnvilEvalEvent) needs { marrow.Core } {
+    if marrow.stack_handle_is_empty(ev.left) || marrow.stack_handle_is_empty(ev.right) { return }
+    let .Some(lease) = hk_claim() else { return }
+    defer marrow.state_release<std.Box<TcLiveState>>(move lease)
+    let sl = std.Box.view_of_mut<TcLiveState>(mut lease.value)
+    if sl[0u64].cat.tool_by_hash.contains(ev.left.key.bits) || sl[0u64].cat.tool_by_hash.contains(ev.right.key.bits) {
+        marrow.Core.cancel_event()
+    }
+}
+
+/// Round spent durability upward to avoid restoring wear by cycling through
+/// material definitions. Preserve the last use and the broken state separately.
+@budget(max_heap_allocs: 0)
+priv fn scaled_damage(td: ToolData, maximum: i32) -> i32 {
+    if td.broken { return maximum }
+    if td.damage <= 0i32 || td.wear_basis <= 0i32 || td.wear_basis == maximum { return td.damage }
+    let old = td.wear_basis.to_i64()
+    let scaled = (td.damage.to_i64() * maximum.to_i64() + old - 1i64) / old
+    std.num.min(scaled, maximum.to_i64() - 1i64).to_i32()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn adjust_saved_wear(mut td: ToolData, maximum: i32) {
+    if maximum <= 0i32 { return }
+    td.damage = scaled_damage(td, maximum)
+    td.wear_basis = maximum
+}
+
+// Armor, projectiles and tools share this replacement policy. The original
+// patch is the base so unrelated components survive. Remove stale optional
+// effects before the current set of active modifiers renders its own effects.
+priv fn reset_equipment_effects(mut patch: component.ComponentPatch, td: ToolData) {
+    patch.remove_key("minecraft:enchantable")
+    patch.remove_key(component.KEY_STORED_ENCHANTMENTS)
+    if td.source_meta == 0u32 { return }
+    patch.remove_key(component.KEY_ENCHANTMENTS)
+    patch.remove_key("minecraft:glider")
+    patch.remove_key("minecraft:blocks_attacks")
+    patch.remove_key("minecraft:damage_resistant")
+    patch.remove_key("minecraft:rarity")
+}
+
+@budget(max_heap_allocs: 0)
+priv fn adjust_slot_bonus(mut bonus: i16, delta: i16) -> bool {
+    let next = bonus.to_i32() + delta.to_i32()
+    if next < -1000i32 || next > 32767i32 { return false }
+    bonus = next.to_i16()
+    true
+}

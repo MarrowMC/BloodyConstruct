@@ -1,0 +1,124 @@
+namespace bloodyconstruct
+
+priv fn counter_fire(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, id: u64) -> i32 {
+    std.sync.Shared.with_mutex<marrow.SimState, i32>(sim, |mut host: marrow.SimState| -> i32 {
+        host.ei.fire_ticks.lookup(id) ?? 0i32
+    })
+}
+
+test "Flammable on a tool needs its exact active hand and a confirmed direct attacker" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        on_init()
+        on_world_load()
+        defer reset_live_state()
+        let cat = TcCatalog.build()
+        let .Some(mat) = cat.material_index("ichor") else { assert false; return }
+        let ev = armed_use(sim, cat, "cutlass")
+        let .Some(ti) = cat.tool_by_hash.lookup(ev.item_hash) else { assert false; return }
+        let td = ToolData.default_for(cat, ti)
+        td.mats[1u64] = mat
+        td.mats[2u64] = mat
+        assert flammable_tool(cat, ti, td)
+        armor_trait_slot(cat, ti, td, 0u16)
+        let held = marrow.WorldRead.player_slot_get(1u32, 0u16)
+        ev.meta_id = held.aux_val.to_u32()
+        let source = round_hit(sim, 6.0f64, 8.0f32)
+        let hit = armor_hit()
+        hit.flags = marrow.COMBAT_FLAG_DIRECT
+        hit.attacker = ai.EntityId { bits: source.attacker_id }
+        hit.direct_entity = hit.attacker
+        on_living_damaged(hit)
+        assert counter_fire(sim, source.attacker_id) == 0i32
+        hold_weapon(sim, mut ev, 2u32)
+        let invalid = hit
+        invalid.flags |= marrow.COMBAT_FLAG_PROJECTILE
+        on_living_damaged(invalid)
+        invalid = hit
+        invalid.damage_type_hash = full_hash("minecraft:thorns")
+        on_living_damaged(invalid)
+        invalid = hit
+        invalid.damage = 0.0f32
+        on_living_damaged(invalid)
+        assert counter_fire(sim, source.attacker_id) == 0i32
+        on_living_damaged(hit)
+        assert counter_fire(sim, source.attacker_id) == 60i32
+        assert marrow.WorldRead.player_slot_get(1u32, 0u16) == held
+        assert marrow.WorldWrite.entity_set_fire(hit.attacker, 200i32)
+        marrow.sim_set_entity_flags(sim, hit.attacker, marrow.ENTITY_FLAG_LIVING | marrow.ENTITY_FLAG_ON_FIRE)
+        on_living_damaged(hit)
+        assert counter_fire(sim, source.attacker_id) == 200i32
+        marrow.sim_set_entity_flags(sim, hit.attacker, marrow.ENTITY_FLAG_LIVING)
+        assert marrow.WorldWrite.set_player_slot(1u32, HK_OFFHAND_SLOT, held)
+        assert marrow.WorldWrite.set_player_slot(1u32, 0u16, marrow.stack_handle_empty())
+        on_living_damaged(hit)
+        assert counter_fire(sim, source.attacker_id) == 200i32
+    }
+}
+
+test "Flammable uses the same Round Shield transaction for a direct fire block and its extra wear" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        on_init()
+        on_world_load()
+        defer reset_live_state()
+        let cat = TcCatalog.build()
+        let .Some(mat) = cat.material_index("ichor") else { assert false; return }
+        let (ev, ti) = armed_round(sim, cat)
+        let td = ToolData.default_for(cat, ti)
+        td.mats[2u64] = mat
+        assert flammable_tool(cat, ti, td)
+        armor_trait_slot(cat, ti, td, 0u16)
+        let held = marrow.WorldRead.player_slot_get(1u32, 0u16)
+        ev.meta_id = held.aux_val.to_u32()
+        hold_weapon(sim, mut ev, 3u32)
+        let rear = round_hit(sim, 4.0f64, 8.0f32)
+        rear.flags |= marrow.COMBAT_FLAG_IS_FIRE
+        assert incoming_hit(sim, rear) == 8.0f32
+        assert counter_fire(sim, rear.attacker_id) == 0i32
+        let front = round_hit(sim, 6.0f64, 8.0f32)
+        front.flags |= marrow.COMBAT_FLAG_IS_FIRE
+        let shot = front
+        shot.flags |= marrow.COMBAT_FLAG_PROJECTILE
+        assert incoming_hit(sim, shot) == 8.0f32
+        marrow.sim_set_faults(sim, marrow.SimFaultConfig.fail_next(marrow.SIM_FAULT_SET_PLAYER_SLOT, 1u16))
+        assert incoming_hit(sim, front) == 8.0f32 && !marrow.sim_event_cancelled(sim)
+        assert counter_fire(sim, front.attacker_id) == 0i32
+        assert marrow.WorldRead.player_slot_get(1u32, 0u16) == held
+        assert incoming_hit(sim, front) == 0.0f32 && marrow.sim_event_cancelled(sim)
+        assert counter_fire(sim, front.attacker_id) == 60i32
+        let paid = marrow.WorldRead.player_slot_get(1u32, 0u16)
+        assert read_tool_meta(cat, ti, paid.aux_val.to_u32()).damage == 11i32
+    }
+}
+
+test "Flammable stays off Ichor heads, arrows, staffs and armor and accepts a binding veto" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    marrow.sim_push_data_resource(sim, marrow.DATA_DOMAIN_SERVER, "atelier:bloodyconstruct/materials/ichor.json",
+        "{\"id\":\"bconstruct:ichor\",\"role_traits\":{\"binding\":{}}}")
+    provide { marrow.SimHost(sim) } {
+        let .Ok(cat) = load_material_catalog() else { assert false; return }
+        let .Some(mat) = cat.material_index("ichor") else { assert false; return }
+        let .Some(tool) = cat.tool_by_hash.lookup(tc_hash("pickaxe")) else { assert false; return }
+        let td = ToolData.default_for(cat, tool)
+        td.mats[0u64] = mat
+        td.mats[2u64] = mat
+        assert !flammable_tool(cat, tool, td) && melee_traits(cat, tool, td).superheat
+        td.mats[1u64] = mat
+        assert flammable_tool(cat, tool, td)
+        for family in ["arrow", "slime_boots", "ichor_staff", "longbow"] {
+            let .Some(ti) = cat.tool_by_hash.lookup(tc_hash(family)) else { assert false; return }
+            let gear = ToolData.default_for(cat, ti)
+            if family == "slime_boots" { gear.mats[1u64] = mat }
+            else if family != "ichor_staff" { gear.mats[0u64] = mat }
+            assert flammable_tool(cat, ti, gear) == (family == "longbow")
+        }
+    }
+}

@@ -1,0 +1,100 @@
+namespace bloodyconstruct
+
+// Unknown resistance and blocks requiring a special explosion callback
+// are protected. A remote blast must never activate an unowned TNT chain.
+priv fn blast_cost(cat: TcCatalog, state: u32) -> f32 needs { marrow.WorldRead } {
+    let .Some((hash, _)) = dry_block(state) else { return 6.0f32 }
+    if hash == full_hash("minecraft:tnt") { return 6.0f32 }
+    let .Some(profile) = cat.bindings.blasting.lookup(hash) else { return 6.0f32 }
+    (profile.resistance + 0.3f32) * 0.3f32
+}
+
+// Rays use only the loaded snapshot. Travel loses 0.225 units of power
+// at each 0.3-block step. No ray can escape the cube even through air.
+@budget(max_heap_allocs: 0)
+priv fn blast_rays(radius: f32, start: marrow.Vec3d, width: u64, costs: [f32], mut hits: [bool], mut rng: u64) {
+    let limit = width.to_f64()
+    let ray = 0u64
+    while ray < 4096u64 {
+        let a = ray / 256u64
+        let b = ray / 16u64 % 16u64
+        let c = ray % 16u64
+        ray += 1u64
+        if a != 0u64 && a != 15u64 && b != 0u64 && b != 15u64 && c != 0u64 && c != 15u64 { continue }
+        let dx = a.to_f64() * 2.0f64 / 15.0f64 - 1.0f64
+        let dy = b.to_f64() * 2.0f64 / 15.0f64 - 1.0f64
+        let dz = c.to_f64() * 2.0f64 / 15.0f64 - 1.0f64
+        let scale = 0.3f32.to_f64() / std.f64.sqrt(dx * dx + dy * dy + dz * dz)
+        let p = start
+        let power = radius * (0.7f32 + rng_fraction(mut rng) * 0.6f32)
+        while power > 0.0f32 {
+            if p.x < 0.0f64 || p.y < 0.0f64 || p.z < 0.0f64 || p.x >= limit || p.y >= limit || p.z >= limit { break }
+            let i = p.x.to_u64() + width * (p.z.to_u64() + width * p.y.to_u64())
+            power -= costs[i]
+            if power > 0.0f32 && costs[i] > 0.0f32 { hits[i] = true }
+            p.x += dx * scale
+            p.y += dy * scale
+            p.z += dz * scale
+            power -= 0.225f32
+        }
+    }
+}
+
+// Natural shots use radius two or three. Cap pack ranks at three for
+// terrain and entities, giving a maximum ray reach of seven blocks.
+// Each state is priced before tracing and each cell is removed at most once.
+priv fn blast_terrain(mut st: TcLiveState, pid: u32, center: BlockCoord, pos: marrow.Vec3d, radius: f32, fins: bool)
+    needs { marrow.WorldRead, marrow.WorldWrite } {
+    let extent = if fins { std.f32.ceil(radius).to_i32() - 1i32 }
+        else { std.f32.ceil(radius * 1.3f32 * 0.3f32 / 0.225f32).to_i32() }
+    if extent < 0i32 || extent > 7i32 { return }
+    let low = BlockCoord.new(center.dim, center.x - extent, center.y - extent, center.z - extent)
+    let n = (2i32 * extent + 1i32).to_u32()
+    let width = n.to_u64()
+    let size = width * width * width
+    let cells = [0u32; 3375]
+    if marrow.WorldRead.get_blocks(low.dim, low.x, low.y, low.z, n, n, n, mut cells).to_u64() != size { return }
+    let states = [0u32; 16]
+    let cache = [6.0f32; 16]
+    let costs = [0.0f32; 3375]
+    let hits = [false; 3375]
+    let i = 0u64
+    while i < size {
+        let index = i
+        i += 1u64
+        let state = cells[index]
+        if state == 0u32 { continue }
+        if state == marrow.BLOCK_UNLOADED { costs[index] = 6.0f32; continue }
+        let strength = radius
+        if fins {
+            let x = (index % width).to_i32() - extent
+            let z = (index / width % width).to_i32() - extent
+            let y = (index / (width * width)).to_i32() - extent
+            let distance = (x * x + y * y + z * z).to_f32()
+            strength *= 1.0f32 - distance / (radius * radius)
+            if strength <= 0.0f32 { continue }
+        }
+        let slot = state.to_u64() & 15u64
+        if states[slot] != state {
+            states[slot] = state
+            cache[slot] = blast_cost(st.cat, state)
+        }
+        if fins { hits[index] = strength > cache[slot] }
+        else { costs[index] = cache[slot] }
+    }
+    if !fins {
+        let start = marrow.Vec3d { x: pos.x - low.x.to_f64(), y: pos.y - low.y.to_f64(), z: pos.z - low.z.to_f64() }
+        blast_rays(radius, start, width, costs, mut hits, mut st.world.rng)
+    }
+    i = 0u64
+    while i < size {
+        let index = i
+        i += 1u64
+        if !hits[index] { continue }
+        let p = BlockCoord.new(low.dim, low.x + (index % width).to_i32(),
+            low.y + (index / (width * width)).to_i32(), low.z + (index / width % width).to_i32())
+        if !marrow.WorldRead.player_may_interact(pid, p.dim, p.x, p.y, p.z)
+            || st.world.find(p).is_some() || mining_storage(p, pid) { continue }
+        let _ = break_without_tool(mut st, pid, p, cells[index], false)
+    }
+}

@@ -1,0 +1,218 @@
+namespace bloodyconstruct
+
+test "Voltaic preserves old equipment bytes and rejects malformed or transplanted charge" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    provide { marrow.SimHost(sim) } {
+        let cat = TcCatalog.build()
+        let .Some(ti) = cat.tool_by_hash.lookup(tc_hash("plate_helmet")) else { assert false; return }
+        let .Some(pick) = cat.tool_by_hash.lookup(tc_hash("pickaxe")) else { assert false; return }
+        let td = ToolData.default_for(cat, ti)
+        let plain = encode_tool_bytes(cat, td)
+        assert plain.len() == 97u64 && plain[0u64] == 2u8 && plain[2u64] == 0u8
+        let .Some(old) = decode_tool_bytes(cat, plain.view_of()) else { assert false; return }
+        assert old.voltaic == 0.0f32 && encode_tool_bytes(cat, old) == plain
+        let legacy = legacy_pick_fixture()
+        legacy[2u64] = 4u8
+        assert decode_tool_bytes(cat, legacy).is_none()
+        assert tool_add_mod(mut td, cat.m_voltaic, 1u8)
+        td.damage = 7i32
+        td.mark = MakerMark.raised(11u64)
+        td.voltaic = 3.8125f32
+        let bytes = encode_tool_bytes(cat, td)
+        assert bytes.len() == 115u64 && bytes[2u64] == 6u8 && wire.get_f32_le(bytes.view_of(), 64u64) == 3.8125f32
+        let .Some(saved) = decode_tool_bytes(cat, bytes.view_of()) else { assert false; return }
+        assert saved == td
+        assert decode_bound_record(cat, pick, bytes.view_of(), .Equipment).is_none()
+        let mid = intern_tool_meta(cat, ti, td)
+        assert mid != 0u32 && read_tool_meta(cat, ti, mid).voltaic == 3.8125f32
+        for bits in [0u32, 0xBF80_0000u32, 0x41D0_0000u32, 0x7F80_0000u32, 0x7FC0_0001u32] {
+            wire.put_u32_le(mut bytes.view_of_mut(), 64u64, bits)
+            assert decode_tool_bytes(cat, bytes.view_of()).is_none()
+            let patch = component.ComponentPatch.new()
+            patch.set_key(KEY_TC_TOOL, bytes.view_of())
+            let invalid = marrow.WorldWrite.component_merge(mid, component.encode_patch(patch).view_of())
+            let broken = read_tool_meta(cat, ti, invalid)
+            assert broken.unreadable && intern_tool_meta(cat, ti, broken) == invalid
+        }
+        td.voltaic = 25.125f32
+        assert encode_tool_bytes(cat, td).is_empty()
+        td.voltaic = 25.0f32
+        td.pick_xp = 4u32
+        td.shields.stone = 5i32
+        td.repairs = 3u16
+        td.mark = MakerMark { bits: 3u64, relief: 1u64 }
+        td.custom_name = "Copperstorm"
+        let extended = encode_tool_bytes(cat, td)
+        assert decode_tool_bytes(cat, extended.view_of()) == .Some(td)
+    }
+}
+
+test "Voltaic keeps charge through a part swap while a contributing trait remains and clears it on removal" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    marrow.sim_push_data_resource(sim, marrow.DATA_DOMAIN_SERVER, "arc:bloodyconstruct/materials/bone.json",
+        "{\"id\":\"bconstruct:bone\",\"role_traits\":{\"trim\":{\"bconstruct:voltaic\":1}}}")
+    marrow.sim_push_data_resource(sim, marrow.DATA_DOMAIN_SERVER, "arc:bloodyconstruct/materials/wood.json",
+        "{\"id\":\"bconstruct:wood\",\"role_traits\":{\"trim\":{\"bconstruct:voltaic\":1}}}")
+    provide { marrow.SimHost(sim) } {
+        let .Ok(cat) = load_material_catalog() else { assert false; return }
+        let .Some(ti) = cat.tool_by_hash.lookup(tc_hash("plate_chestplate")) else { assert false; return }
+        let .Some(bone) = cat.material_index("bone") else { assert false; return }
+        let .Some(wood) = cat.material_index("wood") else { assert false; return }
+        let .Some(iron) = cat.material_index("iron") else { assert false; return }
+        let first = fit_suit_part(cat, ti, ToolData.default_for(cat, ti), "armor_trim", bone, 0u8)
+        assert first.ok && tool_mod_level(cat, ti, first.tool_data, cat.m_voltaic) == 1u8
+        first.tool_data.voltaic = 25.0f32
+        first.tool_data.mark = MakerMark.raised(37u64)
+        let charged = read_tool_meta(cat, ti, intern_tool_meta(cat, ti, first.tool_data))
+        let next = fit_suit_part(cat, ti, charged, "armor_trim", wood, 1u8)
+        assert next.ok && next.swap_return_mat == bone
+        let worn = read_tool_meta(cat, ti, intern_tool_meta(cat, ti, next.tool_data))
+        assert worn.voltaic == 25.0f32 && worn.mark == charged.mark
+        assert build_tool_snbt(cat, ti, worn, compute_tool_stats(cat, ti, worn)).contains("\"minecraft:enchantment_glint_override\":1b")
+        let last = fit_suit_part(cat, ti, worn, "armor_trim", iron, 1u8)
+        assert last.ok && last.swap_return_mat == wood
+        let plain = read_tool_meta(cat, ti, intern_tool_meta(cat, ti, last.tool_data))
+        assert plain.voltaic == 0.0f32 && plain.mark == charged.mark
+        assert build_tool_snbt(cat, ti, plain, compute_tool_stats(cat, ti, plain)).contains("\"minecraft:enchantment_glint_override\":0b")
+    }
+}
+
+test "Voltaic lightning resistance counts worn pieces once and shares Armory's mitigation cap" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        on_init()
+        defer reset_live_state()
+        let cat = TcCatalog.build()
+        let ci = marrow.combat_event_info_empty()
+        ci.target_id = marrow.player_entity(1u32).bits
+        ci.damage_in = 100.0f32
+        ci.weapon_hash = full_hash("minecraft:lightning_bolt")
+        for row in [("plate_helmet", 39u16), ("plate_chestplate", 38u16), ("plate_leggings", 37u16), ("plate_boots", 36u16)] {
+            let .Some(ti) = cat.tool_by_hash.lookup(tc_hash(row.0)) else { assert false; return }
+            let td = ToolData.default_for(cat, ti)
+            assert tool_add_mod(mut td, cat.m_voltaic, 2u8)
+            if row.1 == 39u16 {
+                assert tool_add_mod(mut td, cat.m_resistances[0u64], 1u8)
+                armor_trait_slot(cat, ti, td, 0u16)
+                assert incoming_hit(sim, ci) == 100.0f32
+            }
+            armor_trait_slot(cat, ti, td, row.1)
+            let expected = if row.1 == 39u16 { 73.0f32 } else if row.1 == 38u16 { 48.0f32 }
+                else if row.1 == 37u16 { 23.0f32 } else { 20.0f32 }
+            assert std.f32.abs(incoming_hit(sim, ci) - expected) < 0.001f32
+        }
+        ci.weapon_hash = full_hash("minecraft:in_fire")
+        assert incoming_hit(sim, ci) == 98.0f32
+        ci.flags = marrow.COMBAT_FLAG_BYPASSES_INVULN
+        ci.weapon_hash = full_hash("minecraft:lightning_bolt")
+        assert incoming_hit(sim, ci) == 100.0f32
+    }
+}
+
+test "Voltaic credits original hit strength once to the same piece and never spends a refused charge" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    let mob = shearable_sheep(sim, 8.5f64, 64.0f64)
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        on_init()
+        defer reset_live_state()
+        let cat = TcCatalog.build()
+        let .Some(ti) = cat.tool_by_hash.lookup(tc_hash("plate_helmet")) else { assert false; return }
+        let td = ToolData.default_for(cat, ti)
+        assert tool_add_mod(mut td, cat.m_voltaic, 1u8)
+        td.voltaic = 24.0f32
+        armor_trait_slot(cat, ti, td, 39u16)
+        let hit = armor_hit()
+        hit.damage = 1.0f32
+        hit.post_mitigation = hit.damage
+        let ci = marrow.combat_event_info_empty()
+        ci.target_id = hit.victim.bits
+        ci.damage_in = 10.0f32
+        marrow.sim_set_combat_damage_extra(sim, .Some(marrow.CombatDamageExtra {
+            damage_type_hash: hit.damage_type_hash, direct_entity: hit.direct_entity,
+        }))
+        assert incoming_hit(sim, ci) == 10.0f32
+        td.mark = MakerMark.raised(7u64)
+        armor_trait_slot(cat, ti, td, 39u16)
+        on_living_damaged(hit)
+        let replaced = read_tool_meta(cat, ti, marrow.WorldRead.player_slot_get(1u32, 39u16).aux_val.to_u32())
+        assert replaced.voltaic == 24.0f32 && replaced.mark == td.mark
+        assert incoming_hit(sim, ci) == 10.0f32
+        on_living_damaged(hit)
+        let ready = marrow.WorldRead.player_slot_get(1u32, 39u16)
+        assert read_tool_meta(cat, ti, ready.aux_val.to_u32()).voltaic == 25.0f32
+        assert incoming_hit(sim, ci) == 10.0f32
+        marrow.sim_set_faults(sim, marrow.SimFaultConfig.fail_next(marrow.SIM_FAULT_SET_PLAYER_SLOT, 1u16))
+        on_living_damaged(hit)
+        assert marrow.WorldRead.player_slot_get(1u32, 39u16) == ready
+        assert incoming_hit(sim, ci) == 10.0f32
+        on_living_damaged(hit)
+        let fresh = read_tool_meta(cat, ti, marrow.WorldRead.player_slot_get(1u32, 39u16).aux_val.to_u32())
+        assert fresh.voltaic == 2.5f32 && fresh.mark == td.mark
+        // Without a matching pre-damage event only the confirmed loss is available.
+        on_living_damaged(hit)
+        let partial = read_tool_meta(cat, ti, marrow.WorldRead.player_slot_get(1u32, 39u16).aux_val.to_u32())
+        assert partial.voltaic == 2.75f32
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut host: marrow.SimState| {
+            assert host.automation.damage_ex_calls.len() == 1u64
+            let impact = host.automation.damage_ex_calls[0u64]
+            assert impact.damage_type == full_hash("minecraft:lightning_bolt") && impact.amount == 2.0f32
+            assert impact.target.bits == mob.bits && impact.attacker.bits == marrow.player_entity(1u32).bits
+        })
+    }
+}
+
+test "Voltaic discharges on the next hit with separate reach from Combustible and skips protected targets" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    let near = shearable_sheep(sim, 8.5f64, 64.0f64)
+    let far = shearable_sheep(sim, 11.5f64, 64.0f64)
+    let pet = shearable_sheep(sim, 8.3f64, 64.0f64)
+    marrow.sim_set_entity_flags(sim, pet, marrow.ENTITY_FLAG_LIVING | marrow.ENTITY_FLAG_TAMED)
+    let _ = shearable_sheep(sim, 9.2f64, 64.0f64)
+    marrow.sim_set_player_may_interact(sim, 1u32, 0i32, 9i32, 64i32, 6i32, false)
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        on_init()
+        defer reset_live_state()
+        let cat = TcCatalog.build()
+        for row in [("plate_helmet", 39u16), ("plate_boots", 36u16)] {
+            let .Some(ti) = cat.tool_by_hash.lookup(tc_hash(row.0)) else { assert false; return }
+            let td = ToolData.default_for(cat, ti)
+            assert tool_add_mod(mut td, cat.m_voltaic, 2u8)
+            assert tool_add_mod(mut td, find_mod_or_none(cat.mod_by_hash, "combustible"), 1u8)
+            armor_trait_slot(cat, ti, td, row.1)
+        }
+        let hit = armor_hit()
+        hit.damage_type_hash = full_hash("minecraft:lightning_bolt")
+        on_living_damaged(hit)
+        let .Some(helmet) = cat.tool_by_hash.lookup(tc_hash("plate_helmet")) else { assert false; return }
+        assert read_tool_meta(cat, helmet, marrow.WorldRead.player_slot_get(1u32, 39u16).aux_val.to_u32()).voltaic == 25.0f32
+        hit.flags = marrow.COMBAT_FLAG_IS_FIRE
+        hit.damage_type_hash = full_hash("minecraft:in_fire")
+        on_living_damaged(hit)
+        assert read_tool_meta(cat, helmet, marrow.WorldRead.player_slot_get(1u32, 39u16).aux_val.to_u32()).voltaic == 2.0f32
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut host: marrow.SimState| {
+            let sparks = 0u8
+            assert host.automation.damage_ex_calls.len() == 3u64
+            for impact in host.automation.damage_ex_calls.view_of() {
+                if impact.damage_type == tc_hash("firewood") {
+                    assert impact.amount == 2.0f32 && impact.target.bits == near.bits
+                } else {
+                    assert impact.damage_type == full_hash("minecraft:lightning_bolt") && impact.amount == 4.0f32
+                    assert impact.target.bits == near.bits || impact.target.bits == far.bits
+                    sparks += 1u8
+                }
+            }
+            assert sparks == 2u8 && !host.ei.fire_ticks.contains(far.bits)
+        })
+    }
+}

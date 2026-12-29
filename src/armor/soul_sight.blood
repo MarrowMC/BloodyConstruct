@@ -1,0 +1,117 @@
+namespace bloodyconstruct
+
+priv fn soul_sight_active(cat: TcCatalog, ti: u16, td: ToolData) -> bool {
+    if !active_armor_piece(cat, ti, td, 39u16) { return false }
+    let mi = cat.m_soul_sight
+    accessory_state(cat, td, mi, tool_mod_level(cat, ti, td, mi)) == .Active
+}
+
+// Each observed creature owns at most one fading mark. These client-only
+// observations never set Glowing on a target or draw on the server RNG.
+priv const SOUL_MARK_LIMIT: u64 = 64u64
+
+@derive(Copy)
+priv struct SoulMark {
+    entity: u64
+    pos: marrow.Vec3d
+    size: f32
+    age: u8
+    life: u8
+}
+
+priv struct SoulField {
+    owner: u32
+    dim: i32
+    marks: Vec<SoulMark>
+}
+
+priv fn empty_souls() -> SoulField {
+    SoulField { owner: 0u32, dim: 0i32, marks: Vec.new<SoulMark>() }
+}
+
+priv fn observe_souls(mut field: SoulField, pid: u32, tick: u64) needs { marrow.WorldRead } {
+    let dim = marrow.WorldRead.player_dim(pid)
+    if pid != field.owner || dim != field.dim {
+        field.marks.clear()
+        field.owner = pid
+        field.dim = dim
+    }
+    let .Some(v) = marrow.WorldRead.player_vitals(pid) else { field.marks.clear(); return }
+    let origin = marrow.WorldRead.player_pos(pid)
+    if pid == 0u32 || !marrow.entity_nav_pos_valid(origin) || v.health <= 0.0f32
+        || (v.flags & marrow.PLAYER_FLAG_DEAD) != 0u32 || v.game_mode == marrow.GAME_MODE_SPECTATOR {
+        field.marks.clear()
+        return
+    }
+    let i = 0u64
+    while i < field.marks.len() {
+        field.marks[i].age += 1u8
+        if field.marks[i].age >= field.marks[i].life {
+            let .Ok(_) = try field.marks.swap_remove(i) else { return }
+        } else { i += 1u64 }
+    }
+    let x = std.f64.floor(origin.x)
+    let y = std.f64.floor(origin.y)
+    let z = std.f64.floor(origin.z)
+    let lo = marrow.Vec3d { x: x - 20.0f64, y: y - 20.0f64, z: z - 20.0f64 }
+    let hi = marrow.Vec3d { x: x + 20.0f64, y: y + 20.0f64, z: z + 20.0f64 }
+    let entities = [ai.ENTITY_NULL; 128]
+    let count = std.num.min(entities.len(), marrow.WorldRead.entity_query_box(dim, lo, hi, mut entities).to_u64())
+    let wearer = marrow.player_entity(pid)
+    let rng = tick ^ (pid.to_u64() << 32u32)
+    i = 0u64
+    while i < count {
+        let id = entities[i]
+        i += 1u64
+        if id.bits == wearer.bits || rng_next(mut rng) % 5u64 != 0u64 { continue }
+        let .Some(body) = marrow.WorldRead.entity_get(id) else { continue }
+        if body.dim != dim || (body.flags & (marrow.ENTITY_FLAG_DEAD | marrow.ENTITY_FLAG_SPECTATOR)) != 0u32
+            || (body.flags & (marrow.ENTITY_FLAG_LIVING | marrow.ENTITY_FLAG_PLAYER)) == 0u32
+            || !std.f32.is_finite(body.health) || body.health <= 0.0f32 { continue }
+        let pos = body.pos
+        pos.y += (body.bb_max.y - body.bb_min.y) * 0.8f64
+        if !marrow.entity_nav_pos_valid(pos) { continue }
+        let at = 0u64
+        while at < field.marks.len() && field.marks[at].entity != id.bits { at += 1u64 }
+        if at >= SOUL_MARK_LIMIT { continue }
+        let size = std.num.min(1.6f32, 0.1f32 * std.f32.sqrt(body.health))
+        let life = 4u8 + (8.0f32 / (0.2f32 + rng_fraction(mut rng) * 0.8f32)).to_u8()
+        let mark = SoulMark { entity: id.bits, pos, size, age: 0u8, life }
+        if at == field.marks.len() { field.marks.push(mark) } else { field.marks[at] = mark }
+    }
+}
+
+// A narrow diamond and its central glint remain readable through terrain
+// without obscuring the creature. Batch them with other world-space lines.
+priv fn soul_lines(mut lines: Vec<marrow.BeamSegment>, marks: [SoulMark], cam: marrow.CameraPose) {
+    if marks.is_empty() || !std.f32.is_finite(cam.yaw) || !std.f32.is_finite(cam.pitch) { return }
+    let yaw = cam.yaw.to_f64() * 0.017453292519943295f64
+    let pitch = cam.pitch.to_f64() * 0.017453292519943295f64
+    let sx = std.f64.cos(yaw).to_f32()
+    let sz = std.f64.sin(yaw).to_f32()
+    let tilt = std.f64.sin(pitch).to_f32()
+    let up = [-sz * tilt, std.f64.cos(pitch).to_f32(), sx * tilt]
+    for mark in marks {
+        let age = (mark.age.to_f32() + cam.partial_tick) / mark.life.to_f32()
+        let r = mark.size * (1.0f32 - age * age * 0.5f32)
+        let alpha = (89.0f32 * std.num.clamp(1.0f32 - age * age, 0.0f32, 1.0f32)).to_u32()
+        let tint = marrow.pack_rgba_le(0x83EFF000u32 | alpha)
+        let bright = marrow.pack_rgba_le(0xFFFFFF00u32 | alpha)
+        let x = (mark.pos.x - cam.x).to_f32()
+        let y = (mark.pos.y - cam.y).to_f32()
+        let z = (mark.pos.z - cam.z).to_f32()
+        let top = [x + up[0u64] * r, y + up[1u64] * r, z + up[2u64] * r]
+        let bottom = [x - up[0u64] * r, y - up[1u64] * r, z - up[2u64] * r]
+        let left = [x - sx * r * 0.55f32, y, z - sz * r * 0.55f32]
+        let right = [x + sx * r * 0.55f32, y, z + sz * r * 0.55f32]
+        let core = r * 0.35f32
+        let a = [x + up[0u64] * core, y + up[1u64] * core, z + up[2u64] * core]
+        let b = [x - up[0u64] * core, y - up[1u64] * core, z - up[2u64] * core]
+        for edge in [(top, left), (top, right), (bottom, left), (bottom, right), (a, b)] {
+            lines.push(marrow.BeamSegment {
+                rel_start: edge.0, rel_end: edge.1, width: 1.5f32, glow_or_dash: 0.0f32,
+                rgba_start: bright, rgba_end: tint, uv_flags: [marrow.BEAM_PIXEL_WIDTH | marrow.BEAM_NO_DEPTH, 0u16, 0u16, 0u16],
+            })
+        }
+    }
+}

@@ -1,0 +1,115 @@
+namespace bloodyconstruct
+
+// A finished core is a normal loose head plus the shaft consumed by its recipe.
+// Both parts use stable material identities so a catalog reorder is harmless.
+priv const BOLT_SHAFT_KEY: str = "bconstruct:bolt_shaft"
+
+@budget(max_heap_allocs: 0)
+priv fn valid_bolt_cast(cat: TcCatalog, shaft: u16, head: u16) -> bool {
+    let .Some(si) = cat.part_by_hash.lookup(tc_hash("arrow_shaft")) else { return false }
+    let .Some(hi) = cat.part_by_hash.lookup(tc_hash("bolt_core")) else { return false }
+    cat.accepts_part(shaft, si) && cat.accepts_part(head, hi)
+}
+
+priv fn intern_bolt_core(cat: TcCatalog, core: u16, shaft: PartMaterial, head: PartMaterial) -> u32 needs { marrow.WorldWrite } {
+    if !valid_bolt_cast(cat, shaft.material, head.material) || shaft.quality > 2u8 || head.quality > 2u8 { return 0u32 }
+    let shaft_key = part_key(cat, shaft.material, shaft.variant)
+    if shaft_key == 0u64 { return 0u32 }
+    let base = intern_part_meta_quality(cat, core, head.material, head.quality, head.variant)
+    if base == 0u32 || base == META_INVALID { return 0u32 }
+    let patch = component.ComponentPatch.new()
+    let key = encode_loose_id(shaft_key, shaft.quality)
+    component.ComponentPatch.set_key(mut patch, BOLT_SHAFT_KEY, key)
+    let layers: [marrow.ItemLayerSpec; 2] = [
+        make_mat_item_layer(cat, "bconstruct:item/tool/bolt/shaft", shaft.material, 0.0f32, 0.0f32, 0u8, shaft.variant),
+        make_mat_item_layer(cat, "bconstruct:item/tool/bolt/head", head.material, 0.0f32, 0.0f32, 0u8, head.variant),
+    ]
+    let sprites = marrow.encode_item_layers_text(layers)
+    if sprites.is_empty() { return 0u32 }
+    component.ComponentPatch.set_key(mut patch, marrow.ITEM_LAYERS_KEY, sprites.view_of())
+    let data = component.encode_patch(patch)
+    let mid = marrow.WorldWrite.component_merge(base, data.view_of())
+    if mid == META_INVALID { 0u32 } else { mid }
+}
+
+priv fn showcase_bolt_core(cat: TcCatalog, pi: u16, head: u16) -> u32 needs { marrow.WorldWrite } {
+    let .Some(wood) = cat.material_index("wood") else { return 0u32 }
+    intern_bolt_core(cat, pi, base_part_material(wood, 0u8), base_part_material(head, 0u8))
+}
+
+// Packs opt in by adding a custom crafting recipe. Each occupied cell
+// contributes one part. The material must fit both the input and its role
+// in the finished core, which is indistinguishable from a cast one.
+priv fn craft_bolt_core(cat: TcCatalog, ci: marrow.CraftInput) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let id = tc_hash("bolt_core")
+    let .Some(core) = cat.part_by_hash.lookup(id) else { return }
+    let .Some(tip) = cat.part_by_hash.lookup(tc_hash("arrow_head")) else { return }
+    let .Some(handle) = cat.part_by_hash.lookup(tc_hash("tool_handle")) else { return }
+    // Remelting a core returns its head material at the current part price.
+    // A rod can never pay for extra metal, even when the two costs differ.
+    let cost = cat.parts[core.to_u64()].cost
+    let unit = cat.parts[tip.to_u64()].cost
+    if cost < 1i32 || unit < 1i32 { return }
+    let required = 1i32 + (cost - 1i32) / unit
+    if required.to_u64() + 1u64 > ci.slots.len() { return }
+    let shaft = base_part_material(IDX_NONE_U16, 0u8)
+    let head = shaft
+    let count = 0i32
+    let i = 0u64
+    while i < ci.slots.len() {
+        let sh = ci.slots[i]
+        i += 1u64
+        if sh == marrow.stack_handle_empty() { continue }
+        let rod = sh.key.bits == tc_hash("tool_handle")
+        if (rod && shaft.material != IDX_NONE_U16) || (!rod && (sh.key.bits != tc_hash("arrow_head") || count >= required)) { return }
+        let pi = if rod { handle } else { tip }
+        let .Some(part) = craft_loose_part(cat, sh, pi) else { return }
+        if rod { shaft = part }
+        else {
+            if count != 0i32 && head != part { return }
+            head = part
+            count += 1i32
+        }
+    }
+    if count != required || shaft.material == IDX_NONE_U16 { return }
+    let mid = intern_bolt_core(cat, core, shaft, head)
+    if mid == 0u32 || mid == META_INVALID { return }
+    let output = TcStack.new(id, mid, cat.max_stack_of(id), 1i32)
+    let _ = marrow.WorldWrite.set_craft_output(stack_to_sh(output), [])
+}
+
+/// Validate the actual shaft again at the point of publication. The ordinary
+/// cast transaction retains both inputs whenever metadata cannot be written.
+priv fn cast_bolt_core(n: TcNode, cat: TcCatalog) -> u32 needs { marrow.WorldRead, marrow.WorldWrite } {
+    let input = n.items[0u64]
+    if input.item_hash != tc_hash("arrow_shaft") || input.count != 1i32 { return 0u32 }
+    let .Some(si) = cat.part_by_hash.lookup(input.item_hash) else { return 0u32 }
+    let .Some(pi) = cat.part_by_hash.lookup(n.cast.result_hash) else { return 0u32 }
+    let shaft = read_part_material(cat, si, input.meta_id)
+    if shaft.material != n.pending_cast_base_mat || part_key(cat, shaft.material, shaft.variant) != n.cast.base_key { return 0u32 }
+    intern_bolt_core(cat, pi, shaft, base_part_material(n.pending_cast_mat, n.pending_cast_quality))
+}
+
+/// The two user-facing slots are the cast core and the fletching. The third
+/// material is the shaft inside the core, which needs no extra station slot.
+priv fn finish_composite_parts(cat: TcCatalog, slots: [TcStack; 6], mut result: StationEval) -> bool needs { marrow.WorldRead } {
+    let tool = result.tool_idx.to_u64()
+    if cat.tools[tool].behavior != "bolt" { return true }
+    let i = 1u64
+    while i < 6u64 {
+        if result.consume[i] != 0i32 && slots[i].item_hash == tc_hash("bolt_core") {
+            let raw = [0u8; 11]
+            let key = component.component_key_hash(BOLT_SHAFT_KEY)
+            let n = marrow.WorldRead.component_read(slots[i].meta_id, key, mut raw)
+            if n != 11i64 || wire.get_u16_le(raw, 0u64) != 0xBC02u16 || raw[2u64] > 2u8 { return false }
+            let shaft = resolve_part_material(cat, wire.get_u64_le(raw, 3u64), raw[2u64])
+            if !valid_bolt_cast(cat, shaft.material, result.tool_data.mats[0u64]) { return false }
+            fit_equipment_material(mut result.tool_data, 2u64, shaft.material, shaft.quality, shaft.variant)
+            result.out_count = ammo_batch(cat, tool, result.tool_data)
+            return true
+        }
+        i += 1u64
+    }
+    // Packs may intentionally replace the composite part with a plain head.
+    true
+}

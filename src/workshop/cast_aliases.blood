@@ -1,0 +1,227 @@
+namespace bloodyconstruct
+
+// Resolve shape and consumption together. Conflicting tags cannot choose a
+// cheaper recipe by changing tag order. Zero is a refusal, never a bare pour.
+priv struct MoldClaims {
+    keys: Vec<u64>
+    shapes: Map<u64, u64>
+}
+
+priv fn claim_mold(mut claims: MoldClaims, item: u64, shape: u64) {
+    if claims.shapes.lookup(item) is .Some(old) {
+        if old != shape { claims.shapes.insert(item, 0u64) }
+    } else {
+        claims.keys.push(item)
+        claims.shapes.insert(item, shape)
+    }
+}
+
+priv fn valid_recipe_stock(cat: TcCatalog, items: Map<u64, str>, item: u64) -> bool {
+    item != 0u64 && item != full_hash("minecraft:air") && (items.contains(item) || cat.item_max_stack.contains(item))
+        && !cat.bindings.excluded.contains(item) && !cat.container_fills.contains(item)
+        && !cat.tool_by_hash.contains(item) && !cat.part_by_hash.contains(item)
+}
+
+priv fn collect_molds(mut cat: TcCatalog, items: Map<u64, str>, mut claims: MoldClaims, name: str) -> Option<str>
+    needs { marrow.Data } {
+    let gold = tc_hash("${name}_cast")
+    if !cat.cast_items.contains(gold) { return .None }
+    let members = [0u64; 512]
+    for single in [false, true] {
+        let usage = if single { "single_use" } else { "multi_use" }
+        let canonical = if single { tc_hash("${name}_sand_cast") } else { gold }
+        let red = if single { tc_hash("${name}_red_sand_cast") } else { 0u64 }
+        let n = match item_tag_override("casts/${usage}/${name}", mut members) {
+            .Err(reason) => return .Some(reason.clone()),
+            .Ok(.None) => {
+                claim_mold(mut claims, canonical, canonical)
+                if single { claim_mold(mut claims, red, red) }
+                continue
+            },
+            .Ok(.Some(count)) => count,
+        }
+        // An explicit tag replaces the local choices, even when empty.
+        cat.cast_aliases.insert(canonical, 0u64)
+        if single { cat.cast_aliases.insert(red, 0u64) }
+        for item in members[0u64..n] {
+            if valid_recipe_stock(cat, items, item) {
+                claim_mold(mut claims, item, if item == red { red } else { canonical })
+            }
+        }
+    }
+    .None
+}
+
+priv fn cast_shapes() -> [SolidForm; 8] {
+    [SolidForm.Ingot, SolidForm.Nugget, SolidForm.Plate, SolidForm.Gear,
+     SolidForm.Coin, SolidForm.Wire, SolidForm.Rod, SolidForm.Gem]
+}
+
+priv fn bind_cast_aliases(mut cat: TcCatalog, items: Map<u64, str>, mut melts: MeltClaims) -> Option<str> needs { marrow.Data } {
+    let claims = MoldClaims { keys: Vec.new<u64>(), shapes: Map.new<u64, u64>() }
+    for form in cast_shapes() {
+        if collect_molds(mut cat, items, mut claims, solid_mold(form)) is .Some(reason) { return .Some(reason) }
+    }
+    let i = 0u64
+    while i < cat.parts.len() {
+        let name = cat.parts[i].id.clone()
+        if collect_molds(mut cat, items, mut claims, name) is .Some(reason) { return .Some(reason) }
+        i += 1u64
+    }
+    for style in ["splash", "lingering"] {
+        let bottle = tc_hash("${style}_bottle")
+        let tag = "forge:bottles/${style}"
+        let entries = match cast_inputs(cat, items, "c:bottles/${style}", tag) {
+            .Err(reason) => return .Some(reason.clone()),
+            .Ok(.None) => {
+                if valid_recipe_stock(cat, items, bottle) { claim_mold(mut claims, bottle, bottle) }
+                else { cat.cast_aliases.insert(bottle, 0u64) }
+                continue
+            },
+            .Ok(.Some(list)) => list,
+        }
+        cat.cast_aliases.insert(bottle, 0u64)
+        let group = replace_melt_stock(mut cat, full_hash("minecraft:glass_bottle"), bottle, entries, .EmptyContainer)
+        for item in entries {
+            if brew_container(item).is_some() && item != bottle { continue }
+            claim_mold(mut claims, item, bottle)
+            if group is .Some(price) { claim_melt_item(mut melts, item, tag, price) }
+        }
+    }
+    // Store only deviations. Recipes stay indexed once for every fluid.
+    for item in claims.keys.view_of() {
+        let shape = claims.shapes.lookup(item) ?? 0u64
+        if item == shape { let _ = cat.cast_aliases.remove(item) }
+        else { cat.cast_aliases.insert(item, shape) }
+        if shape != 0u64 && brew_container(shape).is_none() { let _ = cat.cast_items.insert(item) }
+    }
+    .None
+}
+
+// An optional shape appears once in each existing Part Builder group.
+// A sand block yields four impressions. Reshaping a blank yields one.
+priv fn enable_sand_shape(mut cat: TcCatalog, name: str) {
+    for row in [("sand", 4i32), ("red_sand", 4i32), ("blank_sand_cast", 1i32), ("blank_red_sand_cast", 1i32)] {
+        let input = if row.1 == 4i32 { full_hash("minecraft:${row.0}") } else { tc_hash(row.0) }
+        let .Some(group) = cat.builder_groups.lookup(input) else { continue }
+        let sand = if row.0.contains("red_sand") { "red_sand" } else { "sand" }
+        let result = tc_hash("${name}_${sand}_cast")
+        if cat.cast_aliases.contains(result) { continue }
+        cat.builder_items[group].push(.Fixed { recipe: ItemPartRecipe {
+            material: IDX_NONE_U16, shape: IDX_NONE_U16, cost: 1i32, result_hash: result, result_count: row.1,
+        } })
+    }
+}
+
+priv fn bind_pattern_items(mut cat: TcCatalog, items: Map<u64, str>, melts: MeltClaims) -> Option<str>
+    needs { marrow.Data } {
+    let shapes = cast_shapes()
+    let patterns = MoldClaims { keys: Vec.new<u64>(), shapes: Map.new<u64, u64>() }
+    let members = [0u64; 512]
+    let i = 0u64
+    while i < shapes.len() {
+        let name = solid_mold(shapes[i])
+        i += 1u64
+        for tag in melt_tags("forge:${name}s") {
+            let n = match item_tag_override(tag, mut members) {
+                .Err(reason) => return .Some(reason.clone()),
+                .Ok(.None) => continue,
+                .Ok(.Some(count)) => count,
+            }
+            for item in members[0u64..n] {
+                if !valid_recipe_stock(cat, items, item) || cat.cast_items.contains(item) || cat.cast_aliases.contains(item) { continue }
+                if melts.by_item.lookup(item) is .Some(index) {
+                    let claim = melts.candidates[index]
+                    if claim.conflict || claim.form == .Oreberry { continue }
+                }
+                // One-based shape indices reserve zero for conflicting tags.
+                claim_mold(mut patterns, item, i)
+            }
+        }
+    }
+    let active = Set.new<u64>()
+    let gold = tc_hash("molten_gold")
+    for item in patterns.keys.view_of() {
+        let shape = patterns.shapes.lookup(item) ?? 0u64
+        if shape == 0u64 { continue }
+        let name = solid_mold(shapes[shape - 1u64])
+        solid_pattern(mut cat, item, name)
+        if cat.cast_table.lookup(CastKey { mold: item, fluid: gold }) is .Some(job) {
+            let _ = active.insert(job.result_hash)
+        }
+    }
+    // A provider can publish a typed child tag without its umbrella tag.
+    // Count only forms which actually produced a valid pattern recipe.
+    for claim in melts.candidates.view_of() {
+        if claim.conflict { continue }
+        if cat.cast_table.lookup(CastKey { mold: claim.recipe.item_hash, fluid: gold }) is .Some(job) {
+            let _ = active.insert(job.result_hash)
+        }
+    }
+    for name in ["coin", "gear", "plate", "wire"] {
+        if active.contains(tc_hash("${name}_cast")) { enable_sand_shape(mut cat, name) }
+    }
+    .None
+}
+
+// Casting sand and a block of sand have different yields. Resolve both
+// together so no alias can spend one impression to mint four more.
+priv fn bind_sand_materials(mut cat: TcCatalog, items: Map<u64, str>) -> Option<str> needs { marrow.Data } {
+    let claims = MoldClaims { keys: Vec.new<u64>(), shapes: Map.new<u64, u64>() }
+    let members = [0u64; 512]
+    let sand = full_hash("minecraft:sand")
+    let red = full_hash("minecraft:red_sand")
+    for shade in ["sand", "red_sand"] {
+        let blank = tc_hash("blank_${shade}_cast")
+        let color = if shade == "sand" { "colorless" } else { "red" }
+        let block = if shade == "sand" { sand } else { red }
+        match item_tag_override("casts/${shade}", mut members) {
+            .Err(reason) => return .Some(reason.clone()),
+            .Ok(.None) => {
+                for item in cat.sand_blank.keys_view() {
+                    if cat.sand_blank.lookup(item) == .Some(blank) { claim_mold(mut claims, item, blank) }
+                }
+            },
+            .Ok(.Some(count)) => {
+                for item in members[0u64..count] {
+                    if !valid_recipe_stock(cat, items, item) || item == tc_hash("pattern") { continue }
+                    let shape = cat.cast_aliases.lookup(item) ?? item
+                    if cat.cast_items.contains(item) && !cat.sand_blank.contains(shape) { continue }
+                    claim_mold(mut claims, item, blank)
+                }
+            },
+        }
+        let tagged = false
+        for tag in ["c:sands/${color}", "forge:sand/${color}"] {
+            let n = match item_tag_override(tag, mut members) {
+                .Err(reason) => return .Some(reason.clone()),
+                .Ok(.None) => continue,
+                .Ok(.Some(count)) => count,
+            }
+            tagged = true
+            for item in members[0u64..n] {
+                if !valid_recipe_stock(cat, items, item) || cat.cast_items.contains(item) || cat.cast_aliases.contains(item) { continue }
+                if cat.builder_groups.contains(item) && item != sand && item != red { continue }
+                claim_mold(mut claims, item, block)
+            }
+        }
+        if !tagged { claim_mold(mut claims, block, block) }
+    }
+    let .Some(normal_group) = cat.builder_groups.remove(sand) else { return .Some("missing sand recipes") }
+    let .Some(red_group) = cat.builder_groups.remove(red) else { return .Some("missing red sand recipes") }
+    // Zero also suppresses the direct blank recipe when a tag was cleared.
+    cat.sand_blank = Map.new<u64, u64>()
+    cat.sand_blank.insert(tc_hash("blank_sand_cast"), 0u64)
+    cat.sand_blank.insert(tc_hash("blank_red_sand_cast"), 0u64)
+    for item in claims.keys.view_of() {
+        let shape = claims.shapes.lookup(item) ?? 0u64
+        if shape == 0u64 { continue }
+        if shape == sand || shape == red {
+            cat.builder_groups.insert(item, if shape == sand { normal_group } else { red_group })
+        } else {
+            cat.sand_blank.insert(item, shape)
+            let _ = cat.cast_items.insert(item)
+        }
+    }
+    .None
+}

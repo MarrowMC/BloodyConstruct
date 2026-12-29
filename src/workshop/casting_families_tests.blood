@@ -1,0 +1,123 @@
+namespace bloodyconstruct
+
+priv fn casting_family_fixture(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>) {
+    let ids = ["arc:nectar", "arc:other", "arc:slime", "arc:gel", "arc:jewel", "arc:stone", "arc:hot",
+        "arc:ender", "arc:stew", "arc:ambiguous", "arc:untyped"]
+    marrow.sim_set_registry_ids(sim, full_hash("minecraft:fluid"), ids)
+    let .Some(base) = marrow.vanilla_fluid_info(full_hash("minecraft:water")) else { return }
+    let info = base
+    info.bucket_item_hash = 0u64
+    for id in ids {
+        if id != "arc:untyped" { marrow.sim_set_fluid_info(sim, full_hash(id), info) }
+    }
+    for pair in [("bconstruct:molten_diamond", "arc:jewel"), ("bconstruct:molten_obsidian", "arc:stone"),
+            ("c:magma", "arc:hot"), ("forge:slime", "arc:slime"), ("forge:ender", "arc:ender"),
+            ("forge:mushroom_stew", "arc:stew"), ("bconstruct:slime", "arc:gel"), ("c:molten_iron", "arc:ambiguous")] {
+        marrow.sim_add_named_tag(sim, marrow.TAG_KIND_FLUID, pair.0, [full_hash(pair.1)])
+    }
+    marrow.sim_add_named_tag(sim, marrow.TAG_KIND_FLUID, "forge:honey",
+        [full_hash("arc:nectar"), full_hash("arc:ambiguous"), full_hash("arc:other"), full_hash("arc:untyped")])
+    marrow.sim_add_named_tag(sim, marrow.TAG_KIND_FLUID, "bconstruct:honey", [full_hash("arc:nectar")])
+}
+
+test "Casting families share physical volumes and reject a conflicting or unverified provider" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    casting_family_fixture(sim)
+    provide { marrow.SimHost(sim) } {
+        let .Ok(cat) = load_material_catalog() else { assert false; return }
+        let bowl = full_hash("minecraft:bowl")
+        let bottle = full_hash("minecraft:glass_bottle")
+        for row in [
+            ("arc:jewel", "molten_diamond", tc_hash("gem_cast"), "minecraft:diamond", 100i64),
+            ("arc:ender", "molten_ender", full_hash("minecraft:blaze_powder"), "minecraft:ender_eye", 250i64),
+            ("arc:nectar", "honey", bottle, "minecraft:honey_bottle", 250i64),
+            ("arc:slime", "earth_slime", 0u64, "minecraft:slime_ball", 250i64),
+            ("arc:hot", "magma", full_hash("minecraft:flint"), "bconstruct:scorched_brick", 125i64),
+            ("arc:stew", "mushroom_stew", bowl, "minecraft:mushroom_stew", 250i64),
+        ] {
+            let liquid = full_hash(row.0)
+            let primary = tc_hash(row.1)
+            assert cat.cast_fluids.lookup(liquid) == .Some(primary)
+            assert cat.fluid_unit(liquid) == cat.fluid_unit(primary)
+            let mold = if row.2 == 0u64 { TcStack.empty() } else { TcStack.new(row.2, 0u32, 64u16, 1i32) }
+            let job = match_casting_job(cat, false, false, mold, IDX_NONE_U16, liquid)
+            assert job.result_hash == full_hash(row.3) && job.target_mb == row.4 && job.fluid_hash == liquid
+            let canonical = match_casting_job(cat, false, false, mold, IDX_NONE_U16, primary)
+            assert job.cool_total == canonical.cool_total && job.consume_cast == canonical.consume_cast
+        }
+        for id in ["arc:ambiguous", "arc:gel", "arc:untyped"] {
+            assert !cat.fluid_by_hash.contains(full_hash(id)) && !cat.cast_fluids.contains(full_hash(id))
+        }
+        assert spill_unit(cat, full_hash("arc:hot")) == 0i64
+        assert cat.find_fuel(full_hash("arc:hot")).is_none()
+    }
+}
+
+test "Casting families charge one provider layer per alloy ingredient and never pool partial honey doses" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    casting_family_fixture(sim)
+    let first = full_hash("arc:nectar")
+    let other = full_hash("arc:other")
+    provide { marrow.SimHost(sim) } {
+        let .Ok(cat) = load_material_catalog() else { assert false; return }
+        let tank = MultiTank.new(2000i64, 5u8)
+        let _ = tank.fill(tc_hash("molten_iron"), 90i64, false)
+        let _ = tank.fill(tc_hash("meat_soup"), 500i64, false)
+        let _ = tank.fill(first, 150i64, false)
+        let _ = tank.fill(other, 100i64, false)
+        assert next_reaction(cat, tank, 811i32).is_none()
+        let _ = tank.fill(other, 175i64, false)
+        let .Some(paid) = next_reaction(cat, tank, 811i32) else { assert false; return }
+        assert paid.out_fluid == tc_hash("molten_pig_iron") && paid.inputs[2u64] == FluidStack.new(other, 250i64)
+        let .Some(result) = react(tank, paid) else { assert false; return }
+        assert result.amount_of(other) == 25i64 && result.amount_of(first) == 150i64
+        assert result.amount_of(paid.out_fluid) == 180i64 && result.total_mb() == 355i64
+    }
+}
+
+test "Casting families resume templates and textured controllers only when the paid provider returns" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    casting_family_fixture(sim)
+    table_block(sim, 845u32, "bconstruct:scorched_road")
+    provide { marrow.SimHost(sim) } {
+        let .Ok(cat) = load_material_catalog() else { assert false; return }
+        let absent = TcCatalog.build()
+        let cfg = TcConfig.defaults()
+        let at = BlockCoord.new(0i32, 4i32, 64i32, 4i32)
+        let w = TcWorld.new()
+        let table = w.put(TcNode.new(at, tc_hash("seared_table"), .CastingTable, 2u8, 0i64, false, false))
+        let liquid = full_hash("arc:jewel")
+        let original = marked_container(full_hash("minecraft:eye_armor_trim_smithing_template"), 1i32)
+        w.nodes[table].items[0u64] = original
+        assert world_fluid_fill(mut w, cat, at, liquid, 350i64, false) == 350i64
+        assert world_fluid_fill(mut w, absent, at, liquid, 150i64, false) == 0i64
+        assert world_fluid_fill(mut w, cat, at, tc_hash("molten_diamond"), 150i64, false) == 0i64
+        assert world_fluid_fill(mut w, cat, at, liquid, 150i64, false) == 150i64
+        w.nodes[table].cast.cool_ticks = 185i32
+        let _ = budget_tick_once(mut w, absent, cfg, 1u64)
+        assert w.nodes[table].items[1u64].is_empty() && w.nodes[table].tank.amount_of(liquid) == 500i64
+        let _ = budget_tick_once(mut w, cat, cfg, 2u64)
+        assert w.nodes[table].items[0u64] == original && w.nodes[table].items[1u64].item_hash == original.item_hash
+        assert w.nodes[table].items[1u64].meta_id == original.meta_id && w.nodes[table].tank.total_mb() == 0i64
+        let below = at.step(0u8)
+        let basin = w.put(TcNode.new(below, tc_hash("seared_basin"), .CastingBasin, 2u8, 0i64, false, false))
+        let stone = full_hash("arc:stone")
+        let mold = TcStack.new(tc_hash("scorched_road"), 0u32, 64u16, 1i32)
+        w.nodes[basin].items[0u64] = mold
+        assert world_fluid_fill(mut w, cat, below, stone, 1000i64, false) == 1000i64
+        w.nodes[basin].cast.cool_ticks = 220i32
+        let pending = budget_tick_once(mut w, cat, cfg, 3u64)
+        assert pending.has_pending_meta
+        complete_casts(mut w, absent, mut pending)
+        assert w.nodes[basin].items[0u64] == mold && w.nodes[basin].tank.amount_of(stone) == 1000i64
+        let ready = budget_tick_once(mut w, cat, cfg, 4u64)
+        complete_casts(mut w, cat, mut ready)
+        let controller = w.nodes[basin].items[1u64]
+        assert controller.item_hash == tc_hash("foundry_controller") && controller.meta_id != 0u32
+        assert controller.meta_id == intern_retex_meta("bricks", "bconstruct:scorched_road")
+        assert w.nodes[basin].items[0u64].is_empty() && w.nodes[basin].tank.total_mb() == 0i64
+    }
+}

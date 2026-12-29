@@ -1,0 +1,235 @@
+namespace bloodyconstruct
+
+priv fn craft_grid_output(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, grid: marrow.CraftInput)
+    -> Option<marrow.CraftOutput> needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite } {
+    marrow.sim_set_craft_input(sim, .Some(marrow.CraftInput {
+        recipe_hash: grid.recipe_hash, width: grid.width, height: grid.height, slots: grid.slots.clone(),
+    }))
+    on_craft_eval()
+    marrow.sim_take_craft_output(sim)
+}
+
+priv fn craft_grid_result(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, grid: marrow.CraftInput)
+    -> marrow.StackHandle needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite } {
+    let .Some(out) = craft_grid_output(sim, grid) else { return marrow.stack_handle_empty() }
+    out.result
+}
+
+test "a stored stencil works for either visitor, never turns iron into a wooden part and leaves with the item" {
+    let cat = TcCatalog.build()
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let world = TcWorld.new()
+    let pos = BlockCoord.new(0i32, 0i32, 60i32, 0i32)
+    let builder = world.put(TcNode.new(pos, tc_hash("part_builder"), .PartBuilder, 2u8, 0i64, false, false))
+    let bench = world.put(TcNode.new(pos.step(5u8), tc_hash("tinker_station"), .TinkerStation, 2u8, 0i64, false, false))
+    let chest = world.put(TcNode.new(pos.step(5u8).step(5u8), tc_hash("part_chest"), .PartChest, 2u8, 0i64, false, false))
+    let pick = tc_hash("pick_head")
+    let .Some(idx) = builder_shape(cat, pick) else { assert false; return }
+    world.nodes[builder].sel_idx = idx
+    world.nodes[builder].items[0u64] = TcStack.new(tc_hash("pattern"), 0u32, 64u16, 1i32)
+    provide { marrow.SimHost(sim) } {
+        let cut = quote_builder(cat, world, builder)
+        assert cut.ok && cut.output.item_hash == tc_hash("pattern") && cut.cons_pattern == 1i32 && cut.cons_mat == 0i32
+        let stencil = cut.output.stack(cat)
+        assert !stencil.is_empty() && stencil.meta_id != 0u32
+        assert stencil_key(stencil) == pick && node_accepts_item(cat, .PartChest, 0u64, stencil.item_hash)
+        world.nodes[chest].items[0u64] = stencil
+        world.nodes[builder].items[0u64] = TcStack.empty()
+        world.nodes[builder].items[1u64] = TcStack.new(full_hash("minecraft:oak_planks"), 0u32, 64u16, 4i32)
+        let visitor = quote_builder(cat, world, builder)
+        assert visitor.ok && visitor.output.item_hash == pick && visitor.cons_pattern == 0i32 && visitor.cons_mat == 2i32
+        assert quote_builder(cat, world, builder) == visitor
+        world.nodes[builder].items[1u64] = TcStack.new(full_hash("minecraft:iron_ingot"), 0u32, 64u16, 4i32)
+        assert !quote_builder(cat, world, builder).ok
+        world.nodes[builder].items[1u64] = TcStack.new(full_hash("minecraft:oak_planks"), 0u32, 64u16, 4i32)
+        world.nodes[chest].items[0u64] = TcStack.empty()
+        assert !quote_builder(cat, world, builder).ok
+        world.nodes[builder].items[0u64] = stencil
+        world.nodes[builder].sel_idx = 999u32
+        let pinned = builder_choices(cat, world.nodes[builder])
+        assert pinned.count == 1u64 && pinned.icon(cat, 0u64) == pick && pinned.icon(cat, 1u64) == 0u64
+        assert quote_builder(cat, world, builder) == visitor
+    }
+    world.nodes[bench].items[1u64] = TcStack.new(pick, 45u32, 64u16, 1i32)
+    let before = world.nodes[bench].items[1u64]
+    assert upgrade_station(mut world, bench, tc_hash("tinkers_anvil"))
+    assert world.nodes[bench].items[1u64] == before && world.nodes[bench].kind == .TinkersAnvil
+    assert !upgrade_station(mut world, bench, tc_hash("scorched_anvil"))
+}
+
+test "the workshop refreshes stale inputs and spends each accepted preview once" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let _ = marrow.sim_add_player(sim, 1u32, 0i32, marrow.Vec3d { x: 0.5, y: 0.0, z: 0.5 })
+    provide { marrow.SimHost(sim) } {
+        let state = TcLiveState.new_boxed()
+        let v = std.Box.view_of_mut<TcLiveState>(mut state)
+        let at = BlockCoord.new(0i32, 0i32, 0i32, 0i32)
+        let b = v[0u64].world.put(TcNode.new(at, tc_hash("part_builder"), .PartBuilder, 2u8, 0i64, false, false))
+        let .Some(shape) = builder_shape(v[0u64].cat, tc_hash("pick_head")) else { assert false; return }
+        v[0u64].world.nodes[b].sel_idx = shape
+        v[0u64].world.nodes[b].items[0u64] = TcStack.new(tc_hash("pattern"), 0u32, 64u16, 3i32)
+        v[0u64].world.nodes[b].items[1u64] = TcStack.new(full_hash("minecraft:oak_planks"), 0u32, 64u16, 6i32)
+        open_node_screen(mut v[0u64], 1u32, at)
+        let sid = v[0u64].screen.session_id
+        assert v[0u64].screen.station_preview.item_hash == tc_hash("pick_head")
+        let id = v[0u64].screen.quote.id
+        let old = TcC2s.Click { session_id: sid, zone: ZONE_RESULT, slot: id, action: CLICK_LEFT, arg: 0u8 }
+        v[0u64].world.nodes[b].items[1u64].count = 5i32
+        handle_c2s(mut v[0u64], 1u32, old)
+        assert v[0u64].screen.carried.is_empty()
+        assert v[0u64].world.nodes[b].items[0u64].count == 3i32
+        assert v[0u64].world.nodes[b].items[1u64].count == 5i32
+        let current = v[0u64].screen.quote.id
+        assert current != 0u16 && id != current
+        handle_c2s(mut v[0u64], 1u32, .Click { session_id: sid, zone: ZONE_RESULT, slot: id, action: CLICK_LEFT, arg: 0u8 })
+        assert v[0u64].screen.carried.is_empty()
+        let packet = encode_c2s(.Click { session_id: sid, zone: ZONE_RESULT, slot: current, action: CLICK_LEFT, arg: 0u8 })
+        let .Some(take) = decode_c2s(packet.view_of()) else { assert false; return }
+        handle_c2s(mut v[0u64], 1u32, take)
+        assert v[0u64].screen.carried.item_hash == tc_hash("pick_head")
+        let .Some(repeat) = decode_c2s(packet.view_of()) else { assert false; return }
+        handle_c2s(mut v[0u64], 1u32, repeat)
+        assert v[0u64].screen.carried.count == 1i32
+        assert v[0u64].world.nodes[b].items[0u64].count == 2i32
+        assert v[0u64].world.nodes[b].items[1u64].count == 3i32
+    }
+}
+
+test "result packets carry the full preview ID without weakening inventory bounds" {
+    let result = encode_c2s(.Click { session_id: 1u32, zone: ZONE_RESULT, slot: 65535u16, action: CLICK_SHIFT, arg: 0u8 })
+    assert decode_c2s(result.view_of()) is .Some(_)
+    let empty = encode_c2s(.Click { session_id: 1u32, zone: ZONE_RESULT, slot: 0u16, action: CLICK_SHIFT, arg: 0u8 })
+    assert decode_c2s(empty.view_of()) is .None
+    let chest = encode_c2s(.Click { session_id: 1u32, zone: ZONE_SIDE_CHEST, slot: 512u16, action: CLICK_SHIFT, arg: 0u8 })
+    assert decode_c2s(chest.view_of()) is .None
+}
+
+test "a full inventory rejects the whole batch and leaves the cursor untouched" {
+    let out = TcStack.new(tc_hash("pick_head"), 32u32, 64u16, 4i32)
+    let slots = [out.with_count(64i32); 36]
+    slots[0u64].count = 62i32
+    let cursor = TcStack.empty()
+    let dirty = 0u64
+    assert !receive_result(mut slots, mut dirty, mut cursor, out, CLICK_SHIFT)
+    assert slots[0u64].count == 62i32 && dirty == 0u64 && cursor.is_empty()
+    slots[2u64].count = 60i32
+    assert receive_result(mut slots, mut dirty, mut cursor, out, CLICK_SHIFT)
+    assert slots[0u64].count == 64i32 && slots[2u64].count == 62i32 && dirty == 5u64
+    assert receive_result(mut slots, mut dirty, mut cursor, out, CLICK_LEFT)
+    assert cursor == out
+    assert !receive_result(mut slots, mut dirty, mut cursor, out.with_count(61i32), CLICK_LEFT)
+    assert cursor == out
+}
+
+test "every assembled family resolves in reverse slot order and a different part key cannot impersonate it" {
+    let cat = TcCatalog.build()
+    let cfg = TcConfig.defaults()
+    let empty = ToolData.from_mats([IDX_NONE_U16; 5], 0u8)
+    let i = 0u64
+    let checked = 0u64
+    while i < cat.tools.len() {
+        let count = cat.tools[i].part_count.to_u64()
+        if count != 0u64 {
+            let slots = [TcStack.empty(); 6]
+            let mats = [IDX_NONE_U16; 6]
+            let p = 0u64
+            while p < count {
+                let part = cat.tools[i].parts[p]
+                let key = cat.parts[part.to_u64()].item_hash
+                slots[count - p] = TcStack.new(key, 0u32, 64u16, 1i32)
+                mats[count - p] = cat.tools[i].def_mats[p]
+                assert accepts_installation(cat, i, mats[count - p], part)
+                p += 1u64
+            }
+            let .Ok(guide) = quote_guide(cat, cfg, i.to_u16(), cat.tools[i].def_mats, false) else { assert false; return }
+            assert guide.tool.to_u64() == i && guide.plan.row_count() == count
+            let result = eval_tinker_station(cat, cfg, true, slots, empty, mats, [IDX_NONE_U16; 6], "")
+            assert result.ok && result.tool_idx.to_u64() == i
+            checked += 1u64
+            slots[1u64].item_hash = slots[1u64].item_hash ^ 1u64
+            assert !eval_tinker_station(cat, cfg, true, slots, empty, mats, [IDX_NONE_U16; 6], "").ok
+        }
+        i += 1u64
+    }
+    assert checked >= 20u64
+}
+
+test "Equipment showcases use complete ranged examples and preserve old material records" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    provide { marrow.SimHost(sim) } {
+        let cat = TcCatalog.build()
+        let .Some(wood) = cat.material_index("wood") else { assert false; return }
+        let .Some(hide) = cat.material_index("leather") else { assert false; return }
+        let .Some(cobalt) = cat.material_index("cobalt") else { assert false; return }
+        let .Some(rgold) = cat.material_index("rose_gold") else { assert false; return }
+        for id in ["longbow", "crossbow", "javelin"] {
+            let .Some(ti) = cat.tool_by_hash.lookup(tc_hash(id)) else { assert false; return }
+            let td = read_tool_meta(cat, ti, 0u32)
+            assert !td.unreadable && td.mat_count == cat.tools[ti.to_u64()].part_count
+            let grip = if id == "crossbow" || id == "javelin" { 1u64 } else { 2u64 }
+            assert td.mats[grip] == wood
+            if id == "javelin" {
+                assert td.mats[0u64] == cobalt && td.mats[2u64] == cobalt && td.mats[3u64] == rgold
+            }
+            // Before this change the built-in examples used a leather grip.
+            td.mats[grip] = hide
+            td.custom_name = "Keepsake"
+            let mid = intern_tool_meta(cat, ti, td)
+            let saved = read_tool_meta(cat, ti, mid)
+            assert saved.custom_name == "Keepsake" && saved.mats[grip] == hide
+        }
+    }
+}
+
+test "Equipment showcases follow an optional provider and suspend an unavailable role across reloads" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let registry = full_hash("minecraft:item")
+    let base = TcCatalog.build()
+    let i = 0u64
+    while i < base.materials.len() {
+        if (base.materials[i].stat_mask & 32u32) != 0u32 {
+            let id = base.material_key(i.to_u16())
+            marrow.sim_push_data_resource(sim, marrow.DATA_DOMAIN_SERVER, "field:bloodyconstruct/materials/off_${i}.json",
+                "{\"id\":\"${id}\",\"enabled\":false}")
+        }
+        i += 1u64
+    }
+    marrow.sim_set_registry_ids(sim, registry, ["field:wire_ingot"])
+    marrow.sim_push_data_resource(sim, marrow.DATA_DOMAIN_SERVER, "field:bloodyconstruct/materials/wire.json",
+        "{\"id\":\"field:wire\",\"name\":\"Wire\",\"template\":\"bconstruct:iron\",\"ingots\":[\"field:wire_ingot\"],\"fluid\":\"bconstruct:molten_nickel\",\"roles\":[\"bowstring\"],\"optional\":true}")
+    provide { marrow.SimHost(sim) } {
+        let .Ok(before) = load_material_catalog() else { assert false; return }
+        let .Some(ti) = before.tool_by_hash.lookup(tc_hash("shortbow")) else { assert false; return }
+        let .Some(wire) = before.material_index("field:wire") else { assert false; return }
+        let td = read_tool_meta(before, ti, 0u32)
+        assert td.mats[2u64] == wire
+        assert quote_guide(before, TcConfig.defaults(), ti, td.mats, false) is .Ok(_)
+        let saved = intern_tool_meta(before, ti, td)
+        assert saved != 0u32 && saved != META_INVALID
+        assert marrow.sim_remove_registry_ids(sim, registry)
+        marrow.sim_set_data_revision(sim, 2u64)
+        let .Ok(after) = load_material_catalog() else { assert false; return }
+        let missing = read_tool_meta(after, ti, 0u32)
+        assert after.material_index("field:wire").is_none() && missing.unreadable && missing.broken
+        assert intern_tool_meta(after, ti, missing) == 0u32
+        assert quote_guide(after, TcConfig.defaults(), ti, after.tools[ti.to_u64()].def_mats, false) is .Err(_)
+        let held = read_tool_meta(after, ti, saved)
+        assert tool_has_missing_ids(held) && intern_tool_meta(after, ti, held) == saved
+        for id in ["earth_staff", "wood_helmet"] {
+            let .Some(other) = after.tool_by_hash.lookup(tc_hash(id)) else { assert false; return }
+            let intrinsic = read_tool_meta(after, other, 0u32)
+            assert !intrinsic.unreadable && !intrinsic.broken
+            assert intrinsic.mat_count == (if id == "earth_staff" { 0u8 } else { 1u8 })
+        }
+        marrow.sim_set_registry_ids(sim, registry, ["field:wire_ingot"])
+        marrow.sim_set_data_revision(sim, 3u64)
+        let .Ok(restored) = load_material_catalog() else { assert false; return }
+        let prior = read_tool_meta(restored, ti, saved)
+        assert !tool_has_missing_ids(prior) && prior.mats == td.mats
+        assert read_tool_meta(restored, ti, 0u32).mats == prior.mats
+    }
+}

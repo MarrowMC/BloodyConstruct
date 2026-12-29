@@ -1,0 +1,72 @@
+namespace bloodyconstruct
+
+priv struct SweepCenter {
+    victim: marrow.EntityInfo
+    player: marrow.Vec3d
+    aim: marrow.Vec3d
+    circle: bool
+}
+
+// Offhand damage calls hurtServer directly. Only Player.attack supplies
+// the main-hand sweep. A lethal hit or Enderport can move either party.
+priv fn sweep_center(family: str, ev: marrow.EntityInteractEvent, v: marrow.PlayerVitals)
+    -> Option<SweepCenter> needs { marrow.WorldRead } {
+    let circle = family == "kama" || family == "scythe"
+    if !circle {
+        if family != "sword" && family != "cleaver" { return .None }
+        if (v.flags & (marrow.PLAYER_FLAG_ON_GROUND | marrow.PLAYER_FLAG_SPRINTING)) != marrow.PLAYER_FLAG_ON_GROUND { return .None }
+        let speed = marrow.WorldRead.entity_attr_value(marrow.player_entity(ev.player_id), full_hash("minecraft:movement_speed")) ?? 0.1f64
+        let limit = speed * 2.5f64
+        if !std.f64.is_finite(limit) || limit <= 0.0f64 || !(v.vx * v.vx + v.vz * v.vz < limit * limit) { return .None }
+    }
+    let (player, yaw, _) = marrow.WorldRead.player_pose(ev.player_id)?
+    if !marrow.entity_nav_pos_valid(player) || !std.f32.is_finite(yaw) { return .None }
+    let victim = marrow.WorldRead.entity_get(ev.target_id)?
+    .Some(SweepCenter { victim, player, aim: sling_aim(yaw, 0.0f32), circle })
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sweep_damage(damage: f32, milli: i32) -> f32 {
+    if milli <= 0i32 { return 1.0f32 }
+    std.num.min(damage, 1.0f32 + damage * (milli.to_f32() / 1000.0f32))
+}
+
+priv fn offhand_sweep(mut st: TcLiveState, ev: marrow.EntityInteractEvent, center: SweepCenter,
+    swing: OffhandSwing, td: ToolData, damage: f32) needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Data } {
+    let pid = ev.player_id
+    let ti = swing.ti
+    let pos = center.player
+    let aim = center.aim
+    let family = st.cat.tools[ti.to_u64()].behavior
+    let base = if family == "cleaver" || family == "scythe" { 2.0f64 } else { 1.0f64 }
+    let radius = base + tool_mod_level(st.cat, ti, td, st.cat.m_expanded).to_f64()
+    let origin = if center.circle { center.victim.pos } else { pos }
+    let range = if center.circle { radius } else { 2.0f64 + radius }
+    let amount = if center.circle { 0.0f32 } else { sweep_damage(damage, sweep_ratio(st.cat, ti, td)) }
+    let ids = [ai.ENTITY_NULL; 64]
+    let n = interaction_neighbors(center.victim, radius, mut ids)
+    for id in ids[0u64..n] {
+        let .Some(mob) = interaction_neighbor(ev, id, false) else { continue }
+        if mob.type_hash == full_hash("minecraft:armor_stand") { continue }
+        let dx = mob.pos.x - origin.x
+        let dy = mob.pos.y - origin.y
+        let dz = mob.pos.z - origin.z
+        if dx * dx + dy * dy + dz * dz >= range * range { continue }
+        if center.circle {
+            // Read the last accepted payment, including any tank change.
+            // Extra contacts cannot crit or open another circle.
+            let held = pending_slot(st, pid, HK_OFFHAND_SLOT) ?? sh_to_stack(st.cat, marrow.WorldRead.player_slot_get(pid, HK_OFFHAND_SLOT))
+            if held.item_hash != ev.item_hash || held.count != 1i32 { break }
+            let live = read_tool_meta(st.cat, ti, held.meta_id)
+            if !offhand_weapon(st.cat, ti, live) { break }
+            let .Some((_, broken)) = offhand_contact(mut st, swing, held, live, id, 0.0f32) else { break }
+            let _ = tool_knockback(st, id, 0.4f32, -aim.x, -aim.z)
+            if broken { break }
+        } else if marrow.WorldWrite.apply_damage_ex(id, full_hash("minecraft:player_attack"), amount, marrow.player_entity(pid), 0u32, 0u8) {
+            let _ = tool_knockback(st, id, 0.4f32, -aim.x, -aim.z)
+        }
+    }
+    let arc = marrow.Vec3d { x: pos.x + aim.x, y: pos.y + 0.9f64, z: pos.z + aim.z }
+    let _ = marrow.WorldWrite.spawn_particle(ev.dim, full_hash("minecraft:sweep_attack"), arc, aim, 0.0f32, 0u32, 0u64, 0u32)
+    marrow.WorldWrite.play_sound(full_hash("minecraft:entity.player.attack.sweep"), 0u64, ev.dim, pos, 1.0f32, 1.0f32, 0u16)
+}

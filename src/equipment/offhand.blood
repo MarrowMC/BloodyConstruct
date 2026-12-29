@@ -1,0 +1,361 @@
+namespace bloodyconstruct
+
+// The generated recipe masks combine different kinds of held items.
+// Match the right-click families, including their provider derivatives.
+@budget(max_heap_allocs: 0)
+priv fn right_click_tool(family: str) -> bool {
+    if throwing_family(family) { return true }
+    match family {
+        "bolas" | "chakram" | "javelin" | "fishing_rod" | "flint_and_brick" | "battleaxe" | "longsword"
+            | "rapier" | "cutlass" | "mace" => true,
+        _ => false,
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn dual_weapon(family: str) -> bool {
+    right_click_tool(family) && family != "dagger" && family != "swasher" && family != "melting_pan"
+}
+
+@budget(max_heap_allocs: 0)
+priv fn dual_damage_factor(family: str) -> i64 {
+    if broad_tool(family) { 7i64 } else { 8i64 }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn dual_penalty(family: str, mut stats: [i64; 12]) {
+    let damage = dual_damage_factor(family)
+    let speed = if damage == 7i64 { 9i64 } else { 8i64 }
+    stats[1u64] = stats[1u64] * damage / 10i64
+    stats[2u64] = stats[2u64] * speed / 10i64
+}
+
+// Rank one gives the occupied offhand priority. It cannot disable
+// itself when held there. Rank two disables use in either hand.
+priv fn defer_use(st: TcLiveState, pid: u32, hand: u8, ti: u16, td: ToolData) -> bool needs { marrow.WorldRead } {
+    let rank = tool_mod_level(st.cat, ti, td, st.cat.m_offhanded)
+    if rank >= 2u8 { return true }
+    if rank == 0u8 || hand == marrow.HAND_OFF { return false }
+    if pending_slot(st, pid, HK_OFFHAND_SLOT) is .Some(pending) { return !pending.is_empty() }
+    marrow.WorldRead.player_slot_get(pid, HK_OFFHAND_SLOT).amount > 0i64
+}
+
+priv fn offhand_weapon(cat: TcCatalog, ti: u16, td: ToolData) -> bool {
+    if td.broken || td.unreadable || tool_has_missing_ids(td) { return false }
+    let family = cat.tools[ti.to_u64()].behavior
+    family == "dagger" || (dual_weapon(family) && tool_mod_level(cat, ti, td, cat.m_dual_wielding) > 0u8)
+}
+
+priv fn swing_offhand(mut st: TcLiveState, pid: u32, speed: f32, parry: bool) needs { marrow.WorldWrite } {
+    let recovery = std.f32.ceil(2000.0f32 / speed).to_u64()
+    st.offhand_ready.insert(pid, st.server_tick + recovery)
+    let _ = marrow.WorldWrite.player_swing(pid, marrow.HAND_OFF)
+    if parry { let _ = marrow.WorldWrite.player_start_using_item(pid, marrow.HAND_OFF) }
+}
+
+// A player has one native bobber. Vanilla identifies its hand from the
+// current main stack, so a second rod must not cast from the offhand.
+priv fn main_hand_rod(st: TcLiveState, pid: u32) -> bool needs { marrow.WorldRead } {
+    let selected = marrow.WorldRead.player_selected_slot(pid.to_u64())
+    if selected > 8u32 { return false }
+    let slot = selected.to_u16()
+    let main = pending_slot(st, pid, slot) ?? sh_to_stack(st.cat, marrow.WorldRead.player_slot_get(pid, slot))
+    if main.is_empty() { return false }
+    if main.item_hash == full_hash("minecraft:fishing_rod") { return true }
+    let .Some(ti) = st.cat.tool_by_hash.lookup(main.item_hash) else { return false }
+    st.cat.tools[ti.to_u64()].behavior == "fishing_rod"
+}
+
+// Consume a missed swing once. A plain useOn must still give a block and
+// the other hand an opportunity to handle the click.
+priv fn route_hand_use(mut st: TcLiveState, ev: marrow.EventContext, ti: u16, slot: u16, hand: marrow.StackHandle) -> bool
+    needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite } {
+    let rod = st.cat.tools[ti.to_u64()].behavior == "fishing_rod"
+    if hand.amount != 1i64 || hand.key.bits != ev.item_hash || hand.aux_val >= META_INVALID.to_u64() {
+        if rod { marrow.Core.cancel_event() }
+        return rod
+    }
+    let pid = ev.player_id
+    let td = read_tool_meta(st.cat, ti, hand.aux_val.to_u32())
+    if rod && (td.broken || td.unreadable || tool_has_missing_ids(td)
+        || (ev.hand == marrow.HAND_OFF && main_hand_rod(st, pid))) {
+        marrow.Core.cancel_event()
+        return true
+    }
+    if defer_use(st, pid, ev.hand, ti, td) {
+        // The rod calls vanilla cast on PASS. Other held actions can defer.
+        if rod { marrow.Core.cancel_event() }
+        return true
+    }
+    let held = sh_to_stack(st.cat, hand)
+    if (attack_bindings(st.cat, ti, td) & USE_BUCKET) == 0u16 && draw_source(mut st, ev, slot, held, ti, td) { marrow.Core.cancel_event(); return true }
+    if ev.hand != marrow.HAND_OFF || ev.block_state_id != 0u32 || ev.block_hash != 0u64
+        || !offhand_weapon(st.cat, ti, td) { return false }
+    if st.save_blocked || hand.aux_val != ev.meta_id.to_u64() || !current_hand(st, pid, HK_OFFHAND_SLOT, held)
+        || (st.offhand_ready.lookup(pid) ?? 0u64) > st.server_tick { return true }
+    let .Some(v) = sling_ready(pid, ev.item_hash) else { return true }
+    if (v.flags & marrow.PLAYER_FLAG_USING_ITEM) != 0u32 { return true }
+    let parry = st.cat.tools[ti.to_u64()].behavior == "dagger" && has_guard(st.cat, ti, td)
+    let speed = offhand_speed(pid, compute_tool_stats(st.cat, ti, td).aspd_x100, offhand_modifiers(st, pid))
+    swing_offhand(mut st, pid, speed, parry)
+    marrow.Core.cancel_event()
+    true
+}
+
+priv fn interaction_slot(ev: marrow.EntityInteractEvent) -> Option<u16> needs { marrow.WorldRead } {
+    if ev.hand == marrow.HAND_OFF { return .Some(HK_OFFHAND_SLOT) }
+    let selected = marrow.WorldRead.player_selected_slot(ev.player_id.to_u64())
+    if selected > 8u32 { return .None }
+    .Some(selected.to_u16())
+}
+
+priv fn interaction_hand(st: TcLiveState, ev: marrow.EntityInteractEvent, slot: u16) -> Option<TcStack> needs { marrow.WorldRead } {
+    let hand = marrow.WorldRead.player_slot_get(ev.player_id, slot)
+    if hand.key.bits != ev.item_hash || hand.amount != ev.item_count.to_i64() || hand.aux_val != ev.item_meta_id.to_u64() {
+        return .None
+    }
+    if hand.key.bits == 0u64 && hand.amount == 0i64 { return .Some(TcStack.empty()) }
+    if hand.amount != 1i64 || ev.item_meta_id == META_INVALID { return .None }
+    let held = sh_to_stack(st.cat, hand)
+    if !current_hand(st, ev.player_id, slot, held) { return .None }
+    .Some(held)
+}
+
+priv fn offhand_equipment(st: TcLiveState, ev: marrow.EntityInteractEvent) -> Option<(u16, ToolData, TcStack)>
+    needs { marrow.WorldRead } {
+    let pid = ev.player_id
+    let held = interaction_hand(st, ev, HK_OFFHAND_SLOT)?
+    if held.is_empty() {
+        let .Some((ti, td, _)) = fist_equipment(st, pid, HK_OFFHAND_SLOT) else { return .None }
+        if tool_mod_level(st.cat, ti, td, st.cat.m_ambidextrous) == 0u8 { return .None }
+        return .Some((ti, move td, TcStack.empty()))
+    }
+    let .Some(ti) = st.cat.tool_by_hash.lookup(ev.item_hash) else { return .None }
+    let td = read_tool_meta(st.cat, ti, ev.item_meta_id)
+    if !offhand_weapon(st.cat, ti, td) || defer_use(st, pid, ev.hand, ti, td) { return .None }
+    .Some((ti, move td, held))
+}
+
+@budget(max_heap_allocs: 0)
+priv fn melee_wear(family: str) -> i32 {
+    match family {
+        "pickaxe" | "pickadze" | "vein_hammer" | "mattock" | "excavator" | "shovel"
+            | "kama" | "flint_and_brick" | "fishing_rod" => 2i32,
+        _ => 1i32,
+    }
+}
+
+// Damage and shearing are synchronous. Reserve the complete tool change
+// before the host acts, then restore the previous stack on refusal.
+priv fn reserve_contact(mut st: TcLiveState, pid: u32, slot: u16, held: TcStack, ti: u16, paid: ToolData,
+    mid: u32, heat: f32, mut rng: u64) -> Option<(u32, Option<u32>)> needs { marrow.WorldRead, marrow.WorldWrite } {
+    let next = if mid == 0u32 { held.meta_id } else { mid }
+    let xp = smelt_tool(st.cat, ti, paid, pid, mut next, heat, mut rng)
+    if next != held.meta_id && !commit_tool_edit(mut st, pid, slot, held, next) { return .None }
+    .Some((next, xp))
+}
+
+priv fn restore_contact(mut st: TcLiveState, pid: u32, slot: u16, held: TcStack, next: u32) needs { marrow.Core, marrow.WorldWrite } {
+    if next != held.meta_id && !try_write_slot(mut st, pid, slot, held) {
+        marrow.Core.log(marrow.LogLevel.Error, "Could not restore held tool for player ${pid} in slot ${slot}")
+    }
+}
+
+// The synchronous hit bypasses our damage hooks. One pair of health
+// readings confirms the actual loss and whether this strike was lethal.
+priv fn offhand_damage(st: TcLiveState, pid: u32, target: ai.EntityId, raw: f32, fx: MeleeTraits, measure: bool, loot: u16)
+    -> Option<(f32, bool)> needs { marrow.WorldRead, marrow.WorldWrite, marrow.Data } {
+    let source = full_hash("minecraft:player_attack")
+    let (damage, pierce) = exposed_damage(target, source, raw, true, fx.effects.pierce)
+    let amount = pierced_damage(target, damage, pierce, fx.bypass)
+    let before = 0.0f32
+    let strike = fx.effects.strike
+    if (measure || fx.necrotic > 0u8 || fx.melting || fx.slimey != 0u8 || strike.lacerating > 0u16)
+        && marrow.WorldRead.entity_details(target) is .Some(info) { before = info.health }
+    // MC264 applies this floor before the attacker's worn Looting bonus.
+    let floor = std.num.min(loot, marrow.DMG_EX_MAX_LOOTING.to_u16()).to_u8()
+    if !marrow.WorldWrite.apply_damage_ex(target, source, amount, marrow.player_entity(pid), 0u32, floor) { return .None }
+    if before > 0.0f32 && std.f32.is_finite(before) && marrow.WorldRead.entity_details(target) is .Some(after)
+        && std.f32.is_finite(after.health) {
+        let loss = std.num.max(0.0f32, before - std.num.max(0.0f32, after.health))
+        lifesteal(st.cat, pid, target, fx.necrotic.to_u16(), loss)
+        if loss > 0.0f32 && after.health > 0.0f32 {
+            lacerate(st, target, .Some(pid), strike.lacerating, loot)
+        }
+        return .Some((loss, after.health <= 0.0f32))
+    }
+    .Some((0.0f32, false))
+}
+
+// One input establishes the attacker, the tool and base damage. Circle
+// attacks share those values but settle wear against each new balance.
+priv struct OffhandSwing {
+    pid: u32
+    vitals: marrow.PlayerVitals
+    ti: u16
+    fx: MeleeTraits
+    base: f32
+}
+
+priv fn strike_offhand(mut st: TcLiveState, ev: marrow.EntityInteractEvent, v: marrow.PlayerVitals, held: TcStack,
+    ti: u16, td: ToolData, hit: OffhandStrike) -> bool
+    needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Data } {
+    let pid = ev.player_id
+    let family = st.cat.tools[ti.to_u64()].behavior
+    let dagger = family == "dagger"
+    let parry = dagger && has_guard(st.cat, ti, td)
+    let fx = melee_traits(st.cat, ti, td)
+    if fx.blunted {
+        blunted_sound(pid)
+        swing_offhand(mut st, pid, hit.speed, parry)
+        return true
+    }
+    let swing = OffhandSwing { pid, vitals: v, ti, fx, base: hit.base }
+    let center = sweep_center(family, ev, v)
+    let .Some((damage, broken)) = offhand_contact(mut st, swing, held, td, ev.target_id, hit.critical_bonus) else { return false }
+    if center is .Some(origin) { offhand_sweep(mut st, ev, origin, swing, td, damage) }
+    swing_offhand(mut st, pid, hit.speed, parry && !broken)
+    true
+}
+
+priv fn offhand_contact(mut st: TcLiveState, swing: OffhandSwing, held: TcStack, td: ToolData,
+    target: ai.EntityId, critical: f32) -> Option<(f32, bool)>
+    needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Data } {
+    let pid = swing.pid
+    let v = swing.vitals
+    let ti = swing.ti
+    let fx = swing.fx
+    let rng = st.world.rng
+    let damage = melee_strike(st, ti, fx, pid, v, target, swing.base, mut rng) + critical
+    if !std.f32.is_finite(damage) || damage <= 0.0f32 { return .None }
+    let creative = v.game_mode == marrow.GAME_MODE_CREATIVE
+    let rules = st.cfg.progression
+    let training = !creative && rules.damage_xp && td.level < rules.max_level
+    let next = held.meta_id
+    let paid = ToolData.clone_of(td)
+    let gift: Option<BarkGift> = .None
+    let xp: Option<u32> = .None
+    if !creative {
+        let wear = melee_wear(st.cat.tools[ti.to_u64()].behavior)
+        if fx.insatiable > 0u8 && st.cfg.reborn_insatiable {
+            wear += std.num.min(10u8, insatiable_rank(st, pid, false) + 1u8).to_i32() / 3i32
+        }
+        let points = if rules.damage_xp { 0u32 } else { 1u32 }
+        let .Some((mid, reserved)) = prepare_weapon_use(mut st, pid, HK_OFFHAND_SLOT, ti, mut paid, wear, points, luck_hit_rolls(rules, damage), mut rng)
+            else { return .None }
+        let .Some(payment) = reserve_contact(mut st, pid, HK_OFFHAND_SLOT, held, ti, paid, mid, damage, mut rng)
+            else { restore_bark(mut st, pid, reserved); return .None }
+        gift = reserved
+        next = payment.0
+        xp = payment.1
+    }
+    let strike = fx.effects.strike
+    let loot = strike.looting + (if st.cat.tools[ti.to_u64()].behavior == "fishing_rod" { 0u16 } else { strike.luck.to_u16() })
+    let contact = contact_kind(st.cat.tools[ti.to_u64()].behavior)
+    let .Some((lost, lethal)) = offhand_damage(st, pid, target, damage, fx, training || contact != .Ordinary, loot) else {
+        restore_contact(mut st, pid, HK_OFFHAND_SLOT, held, next)
+        restore_bark(mut st, pid, gift)
+        return .None
+    }
+    st.world.rng = rng
+    if !creative {
+        practice_use(mut st, pid)
+        if fx.insatiable > 0u8 { let _ = gain_insatiable(mut st, pid, false) }
+        award_smelt(pid, xp)
+        if fx.melting || training {
+            let reserved = TcStack.new(held.item_hash, next, held.max_stack, 1i32)
+            next = settle_contact(mut st, pid, HK_OFFHAND_SLOT, reserved, ti, mut paid, target, lost, training)
+        }
+        if lethal && !paid.broken && fx.slimey != 0u8 && marrow.WorldRead.entity_get(target) is .Some(mob)
+            && (mob.flags & marrow.ENTITY_FLAG_PLAYER) == 0u32 {
+            release_slimey(mut st, pid, mob.dim, mob.pos, fx.slimey)
+        }
+    }
+    if lost > 0.0f32 { weapon_contact(contact, pid, target, !lethal) }
+    if fx.enderporting { let _ = switch_places(st, pid, target) }
+    if fx.enderclearance {
+        let level = tool_mod_level(st.cat, ti, td, st.cat.m_enderclearance)
+        enderclearance(pid, target, level.to_u16(), mut st.world.rng)
+    }
+    if !paid.broken {
+        let after = TcStack.new(held.item_hash, next, held.max_stack, 1i32)
+        magnetize_tool(st.cat, ti, td, pid)
+        spill_on_hit(mut st, pid, HK_OFFHAND_SLOT, after, stack_to_sh(held), ti, td, target, creative)
+    }
+    manual_contact(mut st, fx, pid, target, .Some(v))
+    let _ = marrow.WorldWrite.player_add_exhaustion(pid, 0.1f32)
+    .Some((damage, paid.broken))
+}
+
+priv fn interaction_target(ev: marrow.EntityInteractEvent) -> bool needs { marrow.WorldRead } {
+    can_reach_living(ev, false)
+}
+
+priv fn can_reach_living(ev: marrow.EntityInteractEvent, aid: bool) -> bool needs { marrow.WorldRead } {
+    let pid = ev.player_id
+    let flags = marrow.ENTITY_INTERACT_FLAG_TARGET_LIVING
+    if !aid { flags |= marrow.ENTITY_INTERACT_FLAG_TARGET_PLAYER | marrow.ENTITY_INTERACT_FLAG_TARGET_TAMED }
+    if ev.kind != marrow.ENTITY_INTERACT_EV_INTERACT_ON
+        || (ev.flags & flags) != marrow.ENTITY_INTERACT_FLAG_TARGET_LIVING || ev.target_id.bits == 0u64
+        || marrow.WorldRead.player_dim(pid) != ev.dim { return false }
+    let .Some(target) = aimed_living(pid, ev.dim, aid) else { return false }
+    target.bits == ev.target_id.bits
+}
+
+priv fn aimed_living(pid: u32, dim: i32, aid: bool) -> Option<ai.EntityId> needs { marrow.WorldRead } {
+    let .Some((pos, yaw, pitch)) = marrow.WorldRead.player_pose(pid) else { return .None }
+    if !marrow.entity_nav_pos_valid(pos) || !std.f32.is_finite(yaw) || !std.f32.is_finite(pitch) { return .None }
+    let actor = marrow.player_entity(pid)
+    let reach = marrow.WorldRead.entity_attr_value(actor, full_hash("minecraft:entity_interaction_range")) ?? 3.0f64
+    if !std.f64.is_finite(reach) || reach <= 0.0f64 { return .None }
+    facing_living(pid, dim, pos, sling_aim(yaw, pitch), std.num.min(64.0f64, reach).to_f32(), aid)
+}
+
+priv fn interaction_neighbors(center: marrow.EntityInfo, r: f64, mut ids: [ai.EntityId; 64]) -> u64 needs { marrow.WorldRead } {
+    let low = marrow.Vec3d { x: center.bb_min.x - r, y: center.bb_min.y - 0.25f64, z: center.bb_min.z - r }
+    let high = marrow.Vec3d { x: center.bb_max.x + r, y: center.bb_max.y + 0.25f64, z: center.bb_max.z + r }
+    std.num.min(ids.len(), marrow.WorldRead.entity_query_box(center.dim, low, high, mut ids).to_u64())
+}
+
+priv fn interaction_neighbor(ev: marrow.EntityInteractEvent, id: ai.EntityId, aid: bool)
+    -> Option<marrow.EntityInfo> needs { marrow.WorldRead } {
+    if id.bits == ev.target_id.bits { return .None }
+    permitted_living(ev.player_id, ev.dim, id, aid)
+}
+
+priv fn permitted_living(pid: u32, dim: i32, id: ai.EntityId, aid: bool)
+    -> Option<marrow.EntityInfo> needs { marrow.WorldRead } {
+    if id.bits == marrow.player_entity(pid).bits { return .None }
+    let e = marrow.WorldRead.entity_get(id)?
+    let blocked = marrow.ENTITY_FLAG_DEAD | marrow.ENTITY_FLAG_SPECTATOR
+    if !aid { blocked |= marrow.ENTITY_FLAG_PLAYER | marrow.ENTITY_FLAG_TAMED }
+    if e.dim != dim || (e.flags & (blocked | marrow.ENTITY_FLAG_LIVING)) != marrow.ENTITY_FLAG_LIVING
+        || !marrow.entity_nav_pos_valid(e.pos) { return .None }
+    if !marrow.WorldRead.player_may_interact(pid, e.dim, floor_f64_i32(e.pos.x), floor_f64_i32(e.pos.y), floor_f64_i32(e.pos.z)) { return .None }
+    .Some(e)
+}
+
+priv fn offhand_attack(mut st: TcLiveState, ev: marrow.EntityInteractEvent) -> bool
+    needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Data } {
+    let pid = ev.player_id
+    if st.save_blocked || (st.offhand_ready.lookup(pid) ?? 0u64) > st.server_tick { return false }
+    let .Some((ti, td, held)) = offhand_equipment(st, ev) else { return false }
+    let .Some(v) = sling_ready(pid, st.cat.tools[ti.to_u64()].item_hash) else { return false }
+    if (v.flags & marrow.PLAYER_FLAG_USING_ITEM) != 0u32 || !interaction_target(ev) { return false }
+    let target = ev.target_id
+    let hit = offhand_strike(st, pid, v, compute_tool_stats(st.cat, ti, td), held.is_empty())
+    if !held.is_empty() { return strike_offhand(mut st, ev, v, held, ti, td, hit) }
+    let fx = melee_traits(st.cat, ti, td)
+    let damage = (hit.base + melee_bonus(st.cat, ti, fx, pid, v, target, hit.base)) * conducting_scale(pid, fx.conducting)
+        + hit.critical_bonus
+    if !std.f32.is_finite(damage) || damage <= 0.0f32 { return false }
+    let .Some((lost, _)) = offhand_damage(st, pid, target, damage, fx, false, 0u16) else { return false }
+    if fx.melting && v.game_mode != marrow.GAME_MODE_CREATIVE {
+        let chest = TcStack.new(st.cat.tools[ti.to_u64()].item_hash, td.source_meta, 1u16, 1i32)
+        let _ = settle_contact(mut st, pid, 38u16, chest, ti, mut td, target, lost, false)
+    }
+    swing_offhand(mut st, pid, hit.speed, false)
+    manual_contact(mut st, fx, pid, target, .Some(v))
+    let _ = marrow.WorldWrite.player_add_exhaustion(pid, 0.1f32)
+    true
+}

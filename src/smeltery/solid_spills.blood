@@ -1,0 +1,86 @@
+namespace bloodyconstruct
+
+// A quarter bucket makes one pane or brick. A half bucket of masonry
+// makes a slab. At a bucket both families place their full block.
+priv const SOLID_DOSE: i64 = MB_BUCKET / 4i64
+
+@derive(Copy, Eq)
+pub struct SolidSpill {
+    brick: u64
+    partial: u64
+    block: u64
+    damage: u8
+}
+
+priv fn solid_recipe(path: str) -> Option<SolidSpill> {
+    let recipe = match path {
+        "molten_glass" => SolidSpill { brick: 0u64, partial: tc_hash("clear_glass_pane"), block: tc_hash("clear_glass"), damage: 1u8 },
+        "liquid_soul" => SolidSpill { brick: 0u64, partial: tc_hash("soul_glass_pane"), block: tc_hash("soul_glass"), damage: 1u8 },
+        "molten_obsidian" => SolidSpill { brick: 0u64, partial: tc_hash("obsidian_pane"), block: full_hash("minecraft:obsidian"), damage: 2u8 },
+        "molten_clay" => SolidSpill { brick: full_hash("minecraft:brick"), partial: full_hash("minecraft:brick_slab"), block: full_hash("minecraft:bricks"), damage: 2u8 },
+        "seared_stone" => SolidSpill { brick: tc_hash("seared_brick"), partial: tc_hash("seared_bricks_slab"), block: tc_hash("seared_bricks"), damage: 3u8 },
+        "scorched_stone" => SolidSpill { brick: tc_hash("scorched_brick"), partial: tc_hash("scorched_bricks_slab"), block: tc_hash("scorched_bricks"), damage: 3u8 },
+        _ => return .None,
+    }
+    .Some(recipe)
+}
+
+// A repeated contact can otherwise mint another brick even if the
+// projectile already disappeared. Mark these shots before any effects.
+@budget(max_heap_allocs: 0)
+priv fn carries_bricks(cat: TcCatalog, fluid: FluidStack) -> bool {
+    if fluid.amount < SOLID_DOSE { return false }
+    let .Solid { recipe } = reaction(cat, fluid.fluid_hash) else { return false }
+    recipe.brick != 0u64
+}
+
+priv fn solid_effects(pid: u32, victim: ai.EntityId, target: marrow.EntityInfo, recipe: SolidSpill, amount: i64)
+    -> [SpillEffect; 4] needs { marrow.WorldRead } {
+    let result = [SpillEffect.Skip; 4]
+    let (melee, ranged) = metal_sources(if recipe.brick != 0u64 { MetalDamage.Impact } else { MetalDamage.Spike })
+    let damage = recipe.damage.to_f32() * amount.to_f32() / SOLID_DOSE.to_f32()
+    result[0u64] = direct_fluid_damage(pid, victim, target.type_hash, damage, melee, ranged)
+    if recipe.brick != 0u64 && amount >= SOLID_DOSE {
+        result[1u64] = .Bricks { item: recipe.brick, count: (amount / SOLID_DOSE).to_i32() }
+    }
+    result
+}
+
+// The item's location is the exact impact point. If the host refuses
+// a drop, keep the paid output in the workshop's saved delivery queue.
+priv fn cast_bricks(mut st: TcLiveState, dim: i32, pos: marrow.Vec3d, item: u64, count: i32)
+    -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    if st.save_blocked || count <= 0i32 || !marrow.entity_nav_pos_valid(pos) { return false }
+    let cell = BlockCoord.new(dim, floor_f64_i32(pos.x), floor_f64_i32(pos.y), floor_f64_i32(pos.z))
+    if !mining_loaded(cell) || st.world.pending_drops.len() + (count.to_u64() + 63u64) / 64u64 > TC_SAVE_MAX_DROPS.to_u64() { return false }
+    let vel = marrow.Vec3d { x: 0.0f64, y: 0.12f64, z: 0.0f64 }
+    let left = count
+    while left > 0i32 {
+        let next = std.num.min(left, 64i32)
+        let stack = TcStack.new(item, 0u32, 64u16, next)
+        if !marrow.WorldWrite.drop_item_ex(dim, pos, vel, stack_to_sh(stack), 10i32) {
+            queue_pending_drop(mut st.world, cell, stack)
+        }
+        left -= next
+    }
+    true
+}
+
+priv fn solid_face(mut st: TcLiveState, pid: u32, ev: marrow.ProjectileEvent, recipe: SolidSpill, amount: i64,
+    hit: BlockCoord, to: BlockCoord) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    if amount < SOLID_DOSE { return false }
+    if recipe.brick != 0u64 && amount < 2i64 * SOLID_DOSE {
+        return cast_bricks(mut st, hit.dim, ev.pos, recipe.brick, 1i32)
+    }
+    let item = if amount >= MB_BUCKET { recipe.block } else { recipe.partial }
+    if pid == 0u32 {
+        let .Some(returned) = cannon_placement(mut st, ev, hit, to, hit, TcStack.new(item, 0u32, 64u16, 1i32)) else { return false }
+        if !marrow.stack_handle_is_empty(returned) && returned.key.bits != item {
+            let rem = sh_to_stack(st.cat, returned)
+            drop_or_queue(mut st, hit, rem)
+        }
+        return true
+    }
+    let p = if ev.block_state_id == 0u32 { hit } else { to }
+    place_spill_block(mut st, pid, ev, p, item)
+}

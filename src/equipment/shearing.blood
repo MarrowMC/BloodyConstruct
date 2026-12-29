@@ -1,0 +1,120 @@
+namespace bloodyconstruct
+
+// None leaves the interaction to other modifiers. Zero is a working
+// single-target shear. Legacy Silky Shears+ has a fixed one-block bonus.
+@budget(max_heap_allocs: 0)
+priv fn shearing_action(cat: TcCatalog, ti: u16, td: ToolData, attack: bool) -> Option<(u8, WearCost)> {
+    let buttons = attack_bindings(cat, ti, td)
+    if !attack { buttons = ~buttons }
+    if td.broken || td.unreadable || tool_has_missing_ids(td) { return .None }
+    let plain = 0u16
+    let gated = 0u16
+    let legacy = IDX_NONE_U16
+    let plain_id = IDX_NONE_U16
+    let gated_id = IDX_NONE_U16
+    let silky = false
+    let expanded = 0u16
+    let cursor = trait_cursor()
+    while true {
+        let .Some(entry) = next_trait(cat, ti, td, mut cursor) else { break }
+        let mi = entry.mod_idx
+        if entry.level == 0u8 || mi.to_u64() >= cat.modifiers.len() { continue }
+        if mi == cat.m_silky { silky = true }
+        else if mi == cat.m_expanded { expanded += entry.level.to_u16() }
+        else {
+            match cat.modifiers[mi.to_u64()].id {
+                "shears" => { if (buttons & USE_SHEARS) != 0u16 { plain += entry.level.to_u16(); plain_id = mi } },
+                "silky_shears" => { if (buttons & USE_SILKY) != 0u16 { gated += entry.level.to_u16(); gated_id = mi } },
+                "silky_aoe_shears" => { if !attack { legacy = mi } },
+                _ => {},
+            }
+        }
+    }
+    let rank = plain
+    let mi = plain_id
+    if silky && gated > rank { rank = gated; mi = gated_id }
+    if silky && legacy != IDX_NONE_U16 && rank < 2u16 { rank = 2u16; mi = legacy }
+    if rank == 0u16 { return .None }
+    .Some((std.num.min(8u16, rank - 1u16 + expanded).to_u8(), modifier_wear(cat, mi, 1i32)))
+}
+
+priv fn ready_to_shear(id: ai.EntityId) -> bool needs { marrow.WorldRead } {
+    let .Some(d) = marrow.WorldRead.entity_details(id) else { return false }
+    let required = marrow.ED_FLAG_SHEARABLE | marrow.ED_FLAG_LIVING
+    let blocked = marrow.ED_FLAG_IS_PLAYER | marrow.ED_FLAG_SPECTATOR | marrow.ED_FLAG_TAMED
+    (d.flags & (required | blocked)) == required
+}
+
+// All drops and entity changes belong to the host. One successful
+// shear buys one use and one unit of heat, even on an expanded tool.
+priv fn shear_one(mut st: TcLiveState, pid: u32, slot: u16, ti: u16, mut td: ToolData, mut held: TcStack,
+    target: ai.EntityId, e: marrow.EntityInfo, cost: WearCost, creative: bool) -> bool needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite } {
+    let next = held.meta_id
+    let rng = st.world.rng
+    let gift: Option<BarkGift> = .None
+    let accepted = false
+    defer { if !accepted { restore_bark(mut st, pid, gift) } }
+    let xp: Option<u32> = .None
+    if !creative {
+        let price = st.cfg.progression.for_item(st.cat, ti, td)
+        let earned = earn_use(mut td, price, 1u32)
+        if reserve_action_wear(mut st, pid, slot, ti, mut td, cost, mut gift, mut rng) || earned {
+            next = intern_tool_meta(st.cat, ti, td)
+            if next == 0u32 || next == META_INVALID { return false }
+        }
+        let .Some(payment) = reserve_contact(mut st, pid, slot, held, ti, td, next, 1.0f32, mut rng)
+            else { return false }
+        next = payment.0
+        xp = payment.1
+    }
+    let drops: [marrow.LootStack; 0] = []
+    if marrow.WorldWrite.entity_shear(target, held.item_hash, held.meta_id, false, mut drops) < 0i32 {
+        restore_contact(mut st, pid, slot, held, next)
+        return false
+    }
+    accepted = true
+    if !creative {
+        st.world.rng = rng
+        // The next cut must merge into the latest oven and inventory.
+        held.meta_id = next
+        td.source_meta = next
+        award_smelt(pid, xp)
+        practice_use(mut st, pid)
+    }
+    let _ = marrow.WorldWrite.emit_game_event(e.dim, e.pos, full_hash("minecraft:shear"), marrow.player_entity(pid))
+    true
+}
+
+priv fn shear_interaction(mut st: TcLiveState, ev: marrow.EntityInteractEvent, attack: bool) -> bool
+    needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite } {
+    if ev.kind != marrow.ENTITY_INTERACT_EV_INTERACT_ON || ev.item_hash == 0u64 || ev.target_id.bits == 0u64 { return false }
+    let .Some(ti) = st.cat.tool_by_hash.lookup(ev.item_hash) else { return false }
+    if !ready_to_shear(ev.target_id) { return false }
+    // PASS would invoke ShearsItem a second time on a refused Kama use.
+    let native = ev.item_hash == tc_hash("kama")
+    let pid = ev.player_id
+    let .Some(slot) = interaction_slot(ev) else { return native }
+    let .Some(held) = interaction_hand(st, ev, slot) else { return native }
+    let td = read_tool_meta(st.cat, ti, held.meta_id)
+    let .Some((radius, cost)) = shearing_action(st.cat, ti, td, attack) else { return native }
+    if st.save_blocked || defer_use(st, pid, ev.hand, ti, td) { return native }
+    let .Some(v) = sling_ready(pid, held.item_hash) else { return true }
+    let creative = v.game_mode == marrow.GAME_MODE_CREATIVE
+    if (!creative && v.game_mode != marrow.GAME_MODE_SURVIVAL)
+        || (v.flags & marrow.PLAYER_FLAG_USING_ITEM) != 0u32 || !interaction_target(ev) { return true }
+    let .Some(center) = marrow.WorldRead.entity_get(ev.target_id) else { return true }
+    if !shear_one(mut st, pid, slot, ti, mut td, mut held, ev.target_id, center, cost, creative) { return true }
+    let _ = marrow.WorldWrite.player_swing(pid, ev.hand)
+    if radius == 0u8 || td.broken { return true }
+    let ids = [ai.ENTITY_NULL; 64]
+    let count = interaction_neighbors(center, radius.to_f64(), mut ids)
+    let i = 0u64
+    while i < count {
+        let id = ids[i]
+        i += 1u64
+        if id.bits == ev.target_id.bits || !ready_to_shear(id) { continue }
+        let .Some(e) = interaction_neighbor(ev, id, false) else { continue }
+        if !shear_one(mut st, pid, slot, ti, mut td, mut held, id, e, cost, creative) || td.broken { break }
+    }
+    true
+}

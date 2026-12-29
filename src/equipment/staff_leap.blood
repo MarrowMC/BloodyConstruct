@@ -1,0 +1,250 @@
+namespace bloodyconstruct
+
+@derive(Copy, Eq)
+priv enum SlingAction { Spring, Fling, Warp, Bonk }
+
+priv struct StaffAbilities {
+    spring: u8
+    fling: u8
+    warp: u8
+    bonk: u8
+}
+
+@budget(max_heap_allocs: 0)
+priv fn staff_abilities(cat: TcCatalog, ti: u16, td: ToolData) -> Option<StaffAbilities> {
+    let spring = tool_mod_level(cat, ti, td, cat.m_springing)
+    let fling = tool_mod_level(cat, ti, td, cat.m_flinging)
+    let warp = tool_mod_level(cat, ti, td, cat.m_warping)
+    let bonk = tool_mod_level(cat, ti, td, cat.m_bonking)
+    if spring == 0u8 && fling == 0u8 && warp == 0u8 && bonk == 0u8 { return .None }
+    .Some(StaffAbilities { spring, fling, warp, bonk })
+}
+
+// The projectile stat is stored as a bonus. Earth and Ender start one
+// point either side of the normal two damage before applying that bonus.
+@budget(max_heap_allocs: 0)
+priv fn sling_force(family: str, stats: ToolStats, ticks: u32, action: SlingAction, rank: u8, knockback: f64) -> f64 {
+    let base = staff_power(family).to_f64()
+    let power = (base + stats.projectile_x100.to_f64() / 100.0f64) * stats.vel_x100.to_f64() / 200.0f64
+    if action != .Warp { power += knockback * 0.25f64 }
+    if power <= 0.0f64 || rank == 0u8 { return 0.0f64 }
+    let draw = sling_duration(stats, action == .Spring)
+    power * sling_scale(action, rank) * sling_charge(draw, ticks)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sling_duration(stats: ToolStats, spring: bool) -> u32 {
+    let draw = if spring { 2000u32 } else { 3000u32 }
+    let speed = std.num.max(10i32, stats.draw_x100).to_u32()
+    (draw + speed - 1u32) / speed
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sling_charge(full: u32, ticks: u32) -> f64 {
+    let time = std.num.min(full, ticks).to_f64() / full.to_f64()
+    time * (time + 2.0f64) / 3.0f64
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sling_scale(action: SlingAction, rank: u8) -> f64 {
+    match action {
+        .Fling => -2.0f64 * (1.0f64 + rank.to_f64()),
+        .Spring => 1.05f64 * rank.to_f64(),
+        .Warp => 2.0f64 + 4.0f64 * rank.to_f64(),
+        .Bonk => 1.0f64 + 2.0f64 * rank.to_f64(),
+    }
+}
+
+// Box-Muller with a uniform radius sample in (0, 1]. Use the world's
+// deterministic stream and advance it only when the launch succeeds.
+@budget(max_heap_allocs: 0)
+priv fn sling_scatter(mut rng: u64, spread: f64) -> f64 {
+    if spread <= 0.0f64 { return 0.0f64 }
+    let r = std.f64.sqrt(-2.0f64 * std.f64.ln(1.0f64 - rng_fraction(mut rng).to_f64()))
+    r * std.f64.cos(6.283185307179586f64 * rng_fraction(mut rng).to_f64()) * spread
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sling_aim(yaw: f32, pitch: f32) -> marrow.Vec3d {
+    let heading = yaw.to_f64() * 0.017453292519943295f64
+    let angle = std.num.clamp(pitch, -90.0f32, 90.0f32).to_f64() * 0.017453292519943295f64
+    let horizontal = std.f64.cos(angle)
+    marrow.Vec3d { x: -std.f64.sin(heading) * horizontal, y: -std.f64.sin(angle), z: std.f64.cos(heading) * horizontal }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sling_vector(aim: marrow.Vec3d, action: SlingAction, force: f64, grounded: bool, accuracy: i32, mut rng: u64) -> marrow.Vec3d {
+    let spread = 0.0225f64 * (100.0f64 / std.num.clamp(accuracy, 10i32, 100i32).to_f64() - 1.0f64)
+    if action == .Bonk {
+        let x = -aim.x + sling_scatter(mut rng, spread)
+        let z = -aim.z + sling_scatter(mut rng, spread)
+        return marrow.Vec3d { x, y: 0.0f64, z }
+    }
+    let vertical = aim.y
+    if action == .Spring { vertical += std.num.max(0.0f64, 0.5f64 - force * 0.1f64) }
+    let length = std.f64.sqrt(aim.x * aim.x + vertical * vertical + aim.z * aim.z)
+    let x = (aim.x / length + sling_scatter(mut rng, spread)) * force
+    let y = (vertical / length + sling_scatter(mut rng, spread)) * force
+    let z = (aim.z / length + sling_scatter(mut rng, spread)) * force
+    if action == .Warp { return marrow.Vec3d { x, y: y + 1.0f64, z } }
+    let lift = y / (if action == .Fling { 3.0f64 } else { 2.0f64 })
+    // A jump impulse lets the host resolve ceilings and other collisions.
+    if grounded && action == .Spring { lift = std.num.max(lift, 0.42f64) }
+    marrow.Vec3d { x, y: lift, z }
+}
+
+// The handheld sling has a fixed draw curve and wears out as a regular
+// item. Slime boots still own bounce and fall protection on landing.
+priv fn release_slime_sling(mut st: TcLiveState, pid: u32, active: WeaponUse) -> bool
+    needs { marrow.WorldRead, marrow.WorldWrite } {
+    if st.save_blocked || active.elapsed == 0u32 { return false }
+    let .Some(slot) = weapon_use_slot(st, pid, active) else { return false }
+    let .Some(v) = sling_ready(pid, active.item) else { return false }
+    if (v.flags & marrow.PLAYER_FLAG_ON_GROUND) == 0u32 { return false }
+    let .Some((pos, yaw, pitch)) = marrow.WorldRead.player_pose(pid) else { return false }
+    if !marrow.entity_nav_pos_valid(pos) || !std.f32.is_finite(yaw) || !std.f32.is_finite(pitch) { return false }
+    let dim = marrow.WorldRead.player_dim(pid)
+    let aim = sling_aim(yaw, pitch)
+    if aimed_block_from(pid, dim, pos, aim, false).is_none() { return false }
+    let power = std.num.min(active.elapsed, 36u32).to_f64() / 20.0f64
+    let lift = std.num.min(2.0f64, -aim.y * power * 2.0f64)
+    let paid = false
+    if v.game_mode != marrow.GAME_MODE_CREATIVE {
+        paid = marrow.WorldWrite.damage_player_item(pid, slot, 1u32).applied
+        if !paid {
+            let .Some(details) = marrow.WorldRead.player_item_details(pid, slot) else { return false }
+            if (details.flags & marrow.ITEM_FLAG_UNBREAKABLE) == 0u32 { return false }
+        }
+    }
+    if !marrow.player_add_impulse(pid, (-aim.x * power).to_f32(), lift.to_f32(), (-aim.z * power).to_f32()) {
+        if paid { let _ = try_write_slot(mut st, pid, slot, TcStack.new(active.item, active.meta, 1u16, 1i32)) }
+        return false
+    }
+    play_snd(BlockCoord.new(dim, floor_f64_i32(pos.x), floor_f64_i32(pos.y), floor_f64_i32(pos.z)),
+        "bconstruct:slime_sling", 1.0f32, 1.0f32)
+    true
+}
+
+priv fn release_staff(mut st: TcLiveState, pid: u32, ti: u16, active: WeaponUse) -> bool
+    needs { marrow.WorldRead, marrow.WorldWrite } {
+    let .Some(slot) = weapon_use_slot(st, pid, active) else { return false }
+    release_sling(mut st, pid, ti, slot, TcStack.new(active.item, active.meta, 1u16, 1i32), active.elapsed)
+}
+
+priv fn release_sling(mut st: TcLiveState, pid: u32, ti: u16, slot: u16, held: TcStack, elapsed: u32) -> bool
+    needs { marrow.WorldRead, marrow.WorldWrite } {
+    if st.save_blocked { return false }
+    let .Some(v) = sling_ready(pid, held.item_hash) else { return false }
+    let td = read_tool_meta(st.cat, ti, held.meta_id)
+    if td.broken || td.unreadable || tool_has_missing_ids(td) { return false }
+    let .Some((pos, yaw, pitch)) = marrow.WorldRead.player_pose(pid) else { return false }
+    if !marrow.entity_nav_pos_valid(pos) || !std.f32.is_finite(yaw) || !std.f32.is_finite(pitch) { return false }
+    let .Some(abilities) = staff_abilities(st.cat, ti, td) else { return false }
+    let dim = marrow.WorldRead.player_dim(pid)
+    let at = BlockCoord.new(dim, floor_f64_i32(pos.x), floor_f64_i32(pos.y), floor_f64_i32(pos.z))
+    let grounded = (v.flags & marrow.PLAYER_FLAG_ON_GROUND) != 0u32
+    let aim = sling_aim(yaw, pitch)
+    let warp = abilities.warp > 0u8 && (v.flags & marrow.PLAYER_FLAG_SNEAKING) != 0u32
+    let target: Option<ai.EntityId> = if !warp && abilities.bonk > 0u8 { facing_mob(pid, dim, pos, aim, 5.0f32) } else { .None }
+    let fling = !warp && target.is_none() && abilities.fling > 0u8 && grounded && mining_aim(pid, dim).is_some()
+    let action: SlingAction = if warp { .Warp } else if target.is_some() { .Bonk }
+        else if fling { .Fling }
+        else if abilities.spring > 0u8 { .Spring } else if abilities.warp > 0u8 { .Warp }
+        else if abilities.bonk > 0u8 { .Bonk } else { .Fling }
+    let rank = match action {
+        .Bonk => if target.is_some() { abilities.bonk } else { 0u8 },
+        .Spring => if (v.flags & marrow.PLAYER_FLAG_FALL_FLYING) == 0u32 { abilities.spring } else { 0u8 },
+        .Warp => if v.vehicle.bits == 0u64 { abilities.warp } else { 0u8 },
+        .Fling => if fling { abilities.fling } else { 0u8 },
+    }
+    let sound = if action == .Bonk { "bconstruct:bonk" } else if action == .Warp { "bconstruct:slime_sling.teleport" }
+        else { "bconstruct:slime_sling" }
+    let stats = draw_stats(st.cat, ti, td, pid)
+    if target is .Some(mob) {
+        let bonus = empty_shot_bonus()
+        collect_shot_traits(st.cat, ti, td, stats, mut bonus)
+        let power = target_power(bonus.power, sample_target(st.cat, bonus.power, mob, 0u32))
+        stats.projectile_x100 += (power * 100.0f32 + 0.5f32).to_i32()
+    }
+    let knockback = tool_mod_level(st.cat, ti, td, st.cat.m_knockback).to_f64()
+    if knockback > 0.0f64 && (action == .Spring || action == .Fling) {
+        let resist = marrow.WorldRead.entity_attr_value(marrow.player_entity(pid), full_hash("minecraft:knockback_resistance")) ?? 0.0f64
+        if std.f64.is_finite(resist) { knockback *= 1.0f64 - std.num.clamp(resist, 0.0f64, 1.0f64) }
+    }
+    let force = sling_force(st.cat.tools[ti.to_u64()].behavior, stats, elapsed, action, rank, knockback)
+    if action != .Warp { force *= padded_scale(st.cat, ti, td).to_f64() / 1000.0f64 }
+    if force == 0.0f64 {
+        play_snd(at, sound, 1.0f32, if action == .Bonk { 1.0f32 } else { 0.5f32 })
+        return false
+    }
+    let rng = st.world.rng
+    let vector = sling_vector(aim, action, force, grounded, stats.acc_x100, mut rng)
+    if stats.crystalbound > 0u8 { restrict_direction(mut vector, stats.crystalbound) }
+    if action == .Warp {
+        let .Some(destination) = warp_target(pid, dim, pos, vector) else {
+            play_snd(at, sound, 1.0f32, 0.5f32)
+            return false
+        }
+        vector = destination
+    }
+    let drill = (action == .Spring || action == .Fling)
+        && tool_mod_level(st.cat, ti, td, find_mod_or_none(st.cat.mod_by_hash, "drill_attack")) > 0u8
+    let paid = false
+    let gift: Option<BarkGift> = .None
+    let accepted = false
+    defer { if !accepted { restore_bark(mut st, pid, gift) } }
+    let xp: Option<u32> = .None
+    if v.game_mode != marrow.GAME_MODE_CREATIVE {
+        let price = st.cfg.progression.for_item(st.cat, ti, td)
+        let earned = earn_use(mut td, price, 1u32)
+        let mi = match action {
+            .Bonk => st.cat.m_bonking,
+            .Spring => st.cat.m_springing,
+            .Warp => st.cat.m_warping,
+            .Fling => st.cat.m_flinging,
+        }
+        let cost = modifier_wear(st.cat, mi, 1i32)
+        let worn = reserve_action_wear(mut st, pid, slot, ti, mut td, cost, mut gift, mut rng)
+        let mid = if earned || worn { intern_tool_meta(st.cat, ti, td) } else { held.meta_id }
+        let heat = (force * 2.0f64 / sling_scale(action, rank)).to_f32()
+        xp = smelt_tool(st.cat, ti, td, pid, mut mid, heat, mut rng)
+        if mid != held.meta_id {
+            if !commit_tool_edit(mut st, pid, slot, held, mid) { return false }
+            paid = true
+        }
+    }
+    let applied = match action {
+        .Warp => marrow.WorldWrite.player_teleport(pid, dim, vector, yaw, pitch),
+        .Bonk => tool_knockback(st, target ?? ai.ENTITY_NULL, force.to_f32(), vector.x, vector.z),
+        _ => slime_impulse(pid, vector.x.to_f32(), vector.y.to_f32(), vector.z.to_f32()),
+    }
+    if !applied {
+        if paid { let _ = try_write_slot(mut st, pid, slot, held) }
+        return false
+    }
+    accepted = true
+    st.world.rng = rng
+    award_smelt(pid, xp)
+    if v.game_mode != marrow.GAME_MODE_CREATIVE { spiny_recoil(pid, stats.spiny) }
+    let decay = tool_mod_level(st.cat, ti, td, st.cat.m_decay)
+    accept_launch(mut st, pid, decay, stats.momentum > 0u8)
+    let _ = marrow.WorldWrite.player_add_exhaustion(pid, 0.2f32)
+    let _ = marrow.WorldWrite.player_set_item_cooldown(pid, held.item_hash, 3i32)
+    if drill {
+        let attack = marrow.WorldRead.entity_attr_value(marrow.player_entity(pid), full_hash("minecraft:attack_damage"))
+            ?? (1.0f64 + stats.atk_x100.to_f64() / 100.0f64)
+        if std.f64.is_finite(attack) && attack > 0.0f64 {
+            let _ = marrow.WorldWrite.player_spin_attack(pid, 20i32, attack.to_f32())
+        }
+    }
+    if !st.cfg.reborn_insatiable && tool_mod_level(st.cat, ti, td, st.cat.m_insatiable) > 0u8 {
+        let _ = gain_insatiable(mut st, pid, true)
+    }
+    if action == .Warp {
+        at = BlockCoord.new(dim, floor_f64_i32(vector.x), floor_f64_i32(vector.y), floor_f64_i32(vector.z))
+        let _ = marrow.WorldWrite.spawn_particle(dim, full_hash("minecraft:portal"), vector,
+            marrow.Vec3d { x: 0.0f64, y: 1.0f64, z: 0.0f64 }, 1.0f32, 32u32, 0u64, 0u32)
+    }
+    play_snd(at, sound, 1.0f32, if action == .Bonk { 0.5f32 } else { 1.0f32 })
+    true
+}

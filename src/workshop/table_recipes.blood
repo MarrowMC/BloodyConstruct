@@ -1,0 +1,136 @@
+namespace bloodyconstruct
+
+// These are the metals with an authored storage block face. A provider can
+// name its own block in the material file without adding another alloy state.
+priv fn alloy_skin(key: u64) -> str {
+    if key == full_hash("bronze") { return "bronze" }
+    if key == full_hash("constantan") { return "constantan" }
+    if key == full_hash("electrum") { return "electrum" }
+    if key == full_hash("invar") { return "invar" }
+    if key == full_hash("nicrosil") { return "nicrosil" }
+    if key == full_hash("pewter") { return "pewter" }
+    ""
+}
+
+priv fn anvil_item(h: u64) -> bool {
+    h == tc_hash("tinkers_anvil") || h == tc_hash("scorched_anvil")
+}
+
+priv fn brick_casing(h: u64) -> bool {
+    textured_controller(h) || h == tc_hash("seared_chute") || h == tc_hash("scorched_chute")
+        || h == tc_hash("seared_duct") || h == tc_hash("scorched_duct")
+        || h == tc_hash("seared_drain") || h == tc_hash("scorched_drain")
+}
+
+priv fn textured_workshop_block(h: u64) -> bool {
+    brick_casing(h) || anvil_item(h) || h == tc_hash("tinker_station") || h == tc_hash("part_builder")
+        || h == tc_hash("crafting_station") || h == tc_hash("modifier_worktable")
+}
+
+priv fn valid_forge_node(n: TcNode) -> bool {
+    ((n.kind == .TinkersAnvil && n.block_hash == tc_hash("tinkers_anvil"))
+        || (n.kind == .ScorchedAnvil && n.block_hash == tc_hash("scorched_anvil")))
+        && content.is_strict_resource_id(n.retex_id)
+}
+
+// Crafting, mining and loot rolls all produce the same canonical item.
+priv fn table_item_meta(block: u64, material: str, forge: bool) -> u32 needs { marrow.WorldWrite } {
+    workshop_item_meta(block, material, forge, .None)
+}
+
+priv fn workshop_item_meta(block: u64, material: str, forge: bool, metal: Option<(u64, u8)>) -> u32 needs { marrow.WorldWrite } {
+    let slot = if brick_casing(block) { "bricks" } else if anvil_item(block) { "top" } else { "leg" }
+    let mid = intern_retex_meta(slot, material)
+    if mid == 0u32 || mid == META_INVALID { return mid }
+    if metal is .Some(top) {
+        let patch = component.ComponentPatch.new()
+        let raw = encode_loose_id(top.0, top.1)
+        component.ComponentPatch.set_key(mut patch, KEY_TC_PART, raw)
+        let bytes = component.encode_patch(patch)
+        mid = marrow.WorldWrite.component_merge(mid, bytes.view_of())
+        if mid == META_INVALID || mid == 0u32 { return mid }
+        if material == "bconstruct:fake_storage_block" {
+            let skin = alloy_skin(top.0)
+            if !skin.is_empty() {
+                mid = marrow.WorldWrite.component_intern_snbt(mid, marrow.SNBT_ITEM_COMPONENTS,
+                    "{\"minecraft:custom_model_data\":{strings:[\"${skin}\"]}}")
+            }
+        }
+    }
+    if !forge || mid == 0u32 || mid == META_INVALID { return mid }
+    marrow.WorldWrite.component_intern_snbt(mid, marrow.SNBT_ITEM_COMPONENTS,
+        "{\"minecraft:custom_name\":{\"translate\":\"block.bconstruct.tool_forge\"}}")
+}
+
+// Recognize the exact translated result without persisting transient meta IDs.
+priv fn place_table_finish(mut n: TcNode, cat: TcCatalog, mid: u32) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let material = read_retex_meta(cat, mid)
+    if material.len() > 120u64 || !content.is_strict_resource_id(material) { return }
+    if anvil_item(n.block_hash) {
+        let metal = loose_key(cat, mid, false)
+        if metal.0 != 0u64 { n.anvil_metal = .Some(metal) }
+        n.tool_forge = workshop_item_meta(n.block_hash, material, true, n.anvil_metal) == mid
+    }
+    n.retex_id = move material
+}
+
+// Only item tags authorize ingredients. Block tags of the same name may
+// have different members. A single item can qualify in several recipes.
+priv fn workshop_inputs(cat: TcCatalog, grid: WorkshopPattern, ci: marrow.CraftInput, mirror: bool)
+    -> Option<marrow.StackHandle> needs { marrow.WorldRead } {
+    let width = grid.width.to_u64()
+    let source = marrow.stack_handle_empty()
+    let i = 0u64
+    while i < ci.slots.len() {
+        let cell = if mirror { i + width - 1u64 - 2u64 * (i % width) } else { i }
+        let slot = 1u16 << cell.to_u16()
+        let sh = ci.slots[i]
+        i += 1u64
+        if (grid.occupied & slot) == 0u16 {
+            if sh != marrow.stack_handle_empty() { return .None }
+            continue
+        }
+        let h = sh.key.bits
+        if h == 0u64 || sh.amount < 1i64 || sh.amount > cat.max_stack_of(h).to_i64()
+            || sh.aux_val >= META_INVALID.to_u64() || ((grid.allowed.lookup(h) ?? 0u16) & slot) == 0u16 { return .None }
+        if (grid.gauge & slot) != 0u16 {
+            let gauge = checked_item_fluid(cat, sh.aux_val.to_u32())?
+            if !gauge.is_empty() { return .None }
+        }
+        if (grid.texture & slot) != 0u16 {
+            if source.key.bits == 0u64 { source = sh }
+            else if source.key.bits != h || source.aux_val != sh.aux_val { return .None }
+        }
+    }
+    .Some(source)
+}
+
+priv fn craft_workshop_block(cat: TcCatalog, ci: marrow.CraftInput) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let .Some(grid) = cat.workshop_patterns.get_view(ci.recipe_hash) else { return }
+    if ci.width != grid.width || ci.height != grid.height || ci.slots.len() != ci.height.to_u64() * ci.width.to_u64() { return }
+    let input = workshop_inputs(cat, grid, ci, false)
+    if input.is_none() && ci.width > 1u8 { input = workshop_inputs(cat, grid, ci, true) }
+    let .Some(source) = input else { return }
+    let output = grid.output
+    let forge = grid.forge
+    let mid = 0u32
+    if source.key.bits == tc_hash("fake_storage_block") && anvil_item(output) {
+        let (key, grade) = loose_key(cat, source.aux_val.to_u32(), false)
+        let mi = resolve_part_material(cat, key, grade).material
+        if mi == IDX_NONE_U16 || cat.bindings.disabled.contains(mi) { return }
+        let mat = mi.to_u64()
+        if cat.materials[mat].anvil_top.is_empty() { return }
+        mid = workshop_item_meta(output, cat.materials[mat].anvil_top, forge, .Some((key, grade)))
+        if mid == 0u32 || mid == META_INVALID { return }
+    } else if grid.texture != 0u16 {
+        let material = if grid.reuse { read_retex_meta(cat, source.aux_val.to_u32()) } else { "" }
+        if material.is_empty() {
+            let .Some(sid) = marrow.WorldRead.item_to_block(source.key.bits) else { return }
+            material = state_block_id(state_name_of(sid))
+        }
+        if material.len() > 120u64 || !content.is_strict_resource_id(material) { return }
+        mid = table_item_meta(output, material, forge)
+        if mid == 0u32 || mid == META_INVALID { return }
+    }
+    let _ = marrow.WorldWrite.set_craft_output(stack_to_sh(TcStack.new(output, mid, cat.max_stack_of(output), 1i32)), [])
+}

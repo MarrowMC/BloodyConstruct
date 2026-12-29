@@ -1,0 +1,821 @@
+namespace bloodyconstruct
+
+priv fn bow_ticks(family: str, draw: i32) -> u32 {
+    LaunchProfile.for_family(family).ticks(draw)
+}
+
+priv fn observed_draw(ev: marrow.EventContext, elapsed: u32) -> Option<WeaponUse> {
+    let active = next_weapon_use(.None, ev, 0u64)
+    active.elapsed = elapsed
+    .Some(active)
+}
+
+priv fn release_bow(
+    sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, ev: marrow.EventContext, ticks: u32,
+) -> bool needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Data, marrow.Net } {
+    let draw = ev
+    hold_weapon(sim, mut draw, ticks)
+    draw.flags = marrow.EV_FLAG_ITEM_RELEASE_USE
+    marrow.sim_set_event_cancelled(sim, false)
+    marrow.sim_set_event_context(sim, draw)
+    on_item_action()
+    marrow.sim_event_cancelled(sim)
+}
+
+priv fn press_bow(
+    sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, ev: marrow.EventContext,
+) -> bool needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Data, marrow.Net } {
+    let press = ev
+    press.flags = 0u32
+    marrow.sim_set_event_context(sim, press)
+    marrow.sim_set_event_cancelled(sim, false)
+    on_item_action()
+    marrow.sim_event_cancelled(sim)
+}
+
+priv fn launch_supply(cat: TcCatalog, family: str, shots: i32) -> TcStack needs { marrow.WorldRead, marrow.WorldWrite } {
+    let item = tc_hash(family)
+    let .Some(ti) = cat.tool_by_hash.lookup(item) else { assert false; return TcStack.empty() }
+    let .Some(bone) = cat.material_index("bone") else { assert false; return TcStack.empty() }
+    let .Some(leaves) = cat.material_index("leaves") else { assert false; return TcStack.empty() }
+    let td = ToolData.default_for(cat, ti)
+    td.mat_count = 3u8
+    td.mats[1u64] = if family == "bolt" { leaves } else { bone }
+    td.mats[2u64] = if family == "bolt" { bone } else { leaves }
+    td.qualities[0u64] = 1u8
+    let mid = bind_bundle(cat, ti, td, shots)
+    assert mid != 0u32 && mid != META_INVALID
+    TcStack.new(bundle_hash(item), mid, 1u16, 1i32)
+}
+
+test "Ranged glass arrows spend one of a hundred shots only on a successful survival release" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        on_init()
+        defer reset_live_state()
+        let cat = TcCatalog.build()
+        let ev = armed_use(sim, cat, "shortbow")
+        let full = TcStack.new(tc_hash("glass_arrow_bundle"), 0u32, 1u16, 1i32)
+        assert glass_shots(cat, full) == .Some(100i32)
+        assert marrow.WorldWrite.set_player_slot(1u32, HK_OFFHAND_SLOT, stack_to_sh(full))
+        assert press_bow(sim, ev)
+        marrow.sim_set_faults(sim, marrow.SimFaultConfig.fail_after(marrow.SIM_FAULT_SET_PLAYER_SLOT, 1u16, 1u16))
+        assert release_bow(sim, ev, 12u32)
+        assert sh_to_stack(cat, marrow.WorldRead.player_slot_get(1u32, HK_OFFHAND_SLOT)) == full
+        assert marrow.WorldRead.player_slot_get(1u32, 0u16).aux_val == ev.meta_id.to_u64()
+        assert marrow.sim_dropped_items_ex(sim).is_empty()
+        assert release_bow(sim, ev, 12u32)
+        let paid = sh_to_stack(cat, marrow.WorldRead.player_slot_get(1u32, HK_OFFHAND_SLOT))
+        assert glass_shots(cat, paid) == .Some(99i32)
+        let ctx = marrow.tooltip_context_empty()
+        ctx.item_hash = paid.item_hash
+        ctx.meta_id = paid.meta_id
+        ctx.count = 1u32
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut state: marrow.SimState| {
+            marrow.sim_set_tooltip_context(mut state, .Some(ctx))
+        })
+        on_item_tooltip()
+        let creative = marrow.player_vitals_empty()
+        creative.health = 20.0f32
+        creative.game_mode = marrow.GAME_MODE_CREATIVE
+        marrow.sim_set_player_vitals(sim, 1u32, .Some(creative))
+        ev.meta_id = marrow.WorldRead.player_slot_get(1u32, 0u16).aux_val.to_u32()
+        assert release_bow(sim, ev, 12u32)
+        assert sh_to_stack(cat, marrow.WorldRead.player_slot_get(1u32, HK_OFFHAND_SLOT)) == paid
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut state: marrow.SimState| {
+            assert state.tooltip.lines.len() == 1u64 && state.tooltip.lines[0u64].text == "99 / 100 shots"
+            assert state.entity_combat.projectiles.len() == 2u64
+            for i in [0u64, 1u64] {
+                let shot = state.entity_combat.projectiles[i].spec
+                assert shot.item_hash == tc_hash("glass_arrow") && shot.entity_type_hash == shot.item_hash
+                assert shot.meta_id == 0u32 && shot.pickup_mode == marrow.PROJ_PICKUP_DISALLOWED
+                assert shot.base_damage == 10.0f32 && shot.inaccuracy > 2.9999f32 && shot.inaccuracy < 3.0f32
+            }
+        })
+    }
+}
+
+test "Ranged glass arrows reject foreign bars and yield to loose stock once empty" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    let glass = tc_hash("glass_arrow")
+    marrow.sim_add_tag(sim, full_hash("minecraft:arrows"), resource.key_from_bits(glass))
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        on_init()
+        defer reset_live_state()
+        let cat = TcCatalog.build()
+        let ev = armed_use(sim, cat, "longbow")
+        let .Some(ti) = cat.tool_by_hash.lookup(ev.item_hash) else { assert false; return }
+        let stats = compute_tool_stats(cat, ti, read_tool_meta(cat, ti, ev.meta_id))
+        let spread = 0.8f32 * (100i32 - stats.acc_x100).to_f32() / 25.0f32
+        let loose = TcStack.new(glass, 0u32, 64u16, 2i32)
+        assert marrow.WorldWrite.set_player_slot(1u32, 2u16, stack_to_sh(loose))
+        let carrier = TcStack.new(tc_hash("glass_arrow_bundle"), 0u32, 1u16, 1i32)
+        for mid in [replace_shot_bar(0u32, 1i32, 99i32), replace_shot_bar(ev.meta_id, 1i32, 100i32)] {
+            carrier.meta_id = mid
+            assert marrow.WorldWrite.set_player_slot(1u32, 1u16, stack_to_sh(carrier))
+            assert first_ammo(cat, 1u32, 0u16, false) is .Refuse
+        }
+        carrier.meta_id = replace_shot_bar(0u32, 1i32, 100i32)
+        assert marrow.WorldWrite.set_player_slot(1u32, 1u16, stack_to_sh(carrier))
+        assert release_bow(sim, ev, 20u32)
+        let empty = sh_to_stack(cat, marrow.WorldRead.player_slot_get(1u32, 1u16))
+        assert glass_shots(cat, empty) == .Some(0i32)
+        let slots = [TcStack.empty(); 6]
+        slots[0u64] = empty
+        slots[1u64] = loose
+        assert quote_bundle(cat, TcConfig.defaults(), slots, 3u64, 0u8).is_none()
+        ev.meta_id = marrow.WorldRead.player_slot_get(1u32, 0u16).aux_val.to_u32()
+        assert release_bow(sim, ev, 20u32)
+        assert sh_to_stack(cat, marrow.WorldRead.player_slot_get(1u32, 1u16)) == empty
+        assert marrow.WorldRead.player_slot_get(1u32, 2u16).amount == 1i64
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut state: marrow.SimState| {
+            assert state.entity_combat.projectiles.len() == 2u64
+            let shot = state.entity_combat.projectiles[0u64].spec
+            assert shot.inaccuracy - spread > 2.4999f32 && shot.inaccuracy - spread < 2.5f32
+            assert state.entity_combat.projectiles[1u64].spec.inaccuracy == shot.inaccuracy
+        })
+    }
+}
+
+test "Ranged bundle starts an offhand draw and spends the last arrow without losing its materials" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        on_init()
+        defer reset_live_state()
+        let cat = TcCatalog.build()
+        let ev = armed_use(sim, cat, "shortbow")
+        ev.hand = marrow.USE_HAND_OFF
+        let bow = marrow.WorldRead.player_slot_get(1u32, 0u16)
+        let supply = launch_supply(cat, "arrow", 1i32)
+        let .Some(full) = load_bundle(cat, supply) else { assert false; return }
+        let .Some((arrow, _)) = bundle_shot(cat, full) else { assert false; return }
+        assert marrow.WorldWrite.set_player_slot(1u32, HK_OFFHAND_SLOT, bow)
+        assert marrow.WorldWrite.set_player_slot(1u32, 0u16, stack_to_sh(supply))
+        assert press_bow(sim, ev)
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut state: marrow.SimState| {
+            assert state.entity_combat.last_use_hand == marrow.USE_HAND_OFF
+            assert state.entity_combat.projectiles.is_empty()
+        })
+        assert release_bow(sim, ev, 1u32)
+        assert marrow.WorldRead.player_slot_get(1u32, 0u16).aux_val == supply.meta_id.to_u64()
+        assert release_bow(sim, ev, 12u32)
+        let spent = sh_to_stack(cat, marrow.WorldRead.player_slot_get(1u32, 0u16))
+        let .Some(empty) = load_bundle(cat, spent) else { assert false; return }
+        assert spent.item_hash == supply.item_hash && spent.count == 1i32 && empty.shots == 0i32
+        assert empty.td.mats == full.td.mats && empty.td.qualities == full.td.qualities
+        let .Some(ti) = cat.tool_by_hash.lookup(ev.item_hash) else { assert false; return }
+        let worn = marrow.WorldRead.player_slot_get(1u32, HK_OFFHAND_SLOT)
+        let td = read_tool_meta(cat, ti, worn.aux_val.to_u32())
+        assert td.damage == 1i32 && td.xp == 1u32
+        ev.meta_id = worn.aux_val.to_u32()
+        assert release_bow(sim, ev, 12u32)
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut state: marrow.SimState| {
+            assert state.entity_combat.projectiles.len() == 1u64
+            let shot = state.entity_combat.projectiles[0u64].spec
+            assert shot.item_hash == tc_hash("arrow") && shot.meta_id == arrow.meta_id
+            assert shot.pickup_mode == marrow.PROJ_PICKUP_ALLOWED && shot.inaccuracy > 2.0f32
+        })
+    }
+}
+
+test "Ranged bundle crossbow stores tension without spending a bolt and pays only on a successful shot" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        on_init()
+        defer reset_live_state()
+        let cat = TcCatalog.build()
+        let ev = armed_use(sim, cat, "crossbow")
+        let bolts = launch_supply(cat, "bolt", 2i32)
+        assert marrow.WorldWrite.set_player_slot(1u32, 9u16, stack_to_sh(bolts))
+        assert press_bow(sim, ev)
+        assert release_bow(sim, ev, 40u32)
+        ev.meta_id = marrow.WorldRead.player_slot_get(1u32, 0u16).aux_val.to_u32()
+        assert crossbow_drawn(ev.meta_id)
+        assert marrow.WorldRead.player_slot_get(1u32, 9u16).aux_val == bolts.meta_id.to_u64()
+        assert marrow.WorldWrite.set_player_slot(1u32, 9u16, marrow.stack_handle_empty())
+        assert press_bow(sim, ev)
+        assert marrow.WorldWrite.set_player_slot(1u32, HK_OFFHAND_SLOT, stack_to_sh(bolts))
+        marrow.sim_set_faults(sim, marrow.SimFaultConfig.fail_next(marrow.SIM_FAULT_SET_PLAYER_SLOT, 1u16))
+        assert press_bow(sim, ev)
+        marrow.sim_set_faults(sim, marrow.SimFaultConfig.fail_after(marrow.SIM_FAULT_SET_PLAYER_SLOT, 1u16, 1u16))
+        assert press_bow(sim, ev)
+        assert marrow.WorldRead.player_slot_get(1u32, 0u16).aux_val == ev.meta_id.to_u64()
+        assert marrow.WorldRead.player_slot_get(1u32, HK_OFFHAND_SLOT).aux_val == bolts.meta_id.to_u64()
+        assert press_bow(sim, ev)
+        let spent = sh_to_stack(cat, marrow.WorldRead.player_slot_get(1u32, HK_OFFHAND_SLOT))
+        let .Some(left) = load_bundle(cat, spent) else { assert false; return }
+        assert left.shots == 1i32 && left.td.mat_count == 3u8
+        assert !crossbow_drawn(marrow.WorldRead.player_slot_get(1u32, 0u16).aux_val.to_u32())
+        assert marrow.sim_dropped_items_ex(sim).is_empty()
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut state: marrow.SimState| {
+            assert state.entity_combat.projectiles.len() == 1u64
+            let shot = state.entity_combat.projectiles[0u64].spec
+            assert shot.item_hash == tc_hash("bolt") && shot.entity_type_hash == tc_hash("bolt")
+            assert shot.weapon_meta_id == ev.meta_id && shot.armor_pierce_pct == 0.2f32
+        })
+    }
+}
+
+test "Ranged bundle rollback restores the carrier or compensates with exactly one loose paid arrow" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    provide { marrow.SimHost(sim) } {
+        let state = TcLiveState.new_boxed()
+        let live = std.Box.view_of_mut<TcLiveState>(mut state)
+        let ev = armed_use(sim, live[0u64].cat, "longbow")
+        let bow = TcStack.new(ev.item_hash, ev.meta_id, 1u16, 1i32)
+        let supply = launch_supply(live[0u64].cat, "arrow", 4i32)
+        assert marrow.WorldWrite.set_player_slot(1u32, 2u16, stack_to_sh(supply))
+        let .Ready { ammo } = first_ammo(live[0u64].cat, 1u32, 0u16, false) else { assert false; return }
+        let .Some(ti) = live[0u64].cat.tool_by_hash.lookup(ev.item_hash) else { assert false; return }
+        let td = read_tool_meta(live[0u64].cat, ti, bow.meta_id)
+        let stats = compute_tool_stats(live[0u64].cat, ti, td)
+        let .Some((shot, _)) = launch_spec(live[0u64].cat, 1u32, ti, bow, td, stats, ammo, 1.0f32, false) else { assert false; return }
+        td.damage = 1i32
+        let used = intern_tool_meta(live[0u64].cat, ti, td)
+        shot.inaccuracy = std.f32.NAN
+        assert !commit_shot(mut live[0u64], 1u32, 0u16, bow, used, ammo, shot, false, 71u64)
+        assert marrow.WorldRead.player_slot_get(1u32, 0u16).aux_val == ev.meta_id.to_u64()
+        assert marrow.WorldRead.player_slot_get(1u32, 2u16).aux_val == supply.meta_id.to_u64()
+        assert marrow.sim_dropped_items_ex(sim).is_empty()
+
+        // The fourth write is the supply restoration after a refused spawn.
+        marrow.sim_set_faults(sim, marrow.SimFaultConfig.fail_after(marrow.SIM_FAULT_SET_PLAYER_SLOT, 3u16, 1u16))
+        assert !commit_shot(mut live[0u64], 1u32, 0u16, bow, used, ammo, shot, false, 71u64)
+        let kept = sh_to_stack(live[0u64].cat, marrow.WorldRead.player_slot_get(1u32, 2u16))
+        let .Some(left) = load_bundle(live[0u64].cat, kept) else { assert false; return }
+        assert kept.count == 1i32 && left.shots == 3i32
+        let drops = marrow.sim_dropped_items_ex(sim)
+        assert drops.len() == 1u64 && drops[0u64].stack.amount == 1i64
+        assert drops[0u64].stack.key.bits == tc_hash("arrow") && drops[0u64].stack.aux_val == shot.meta_id.to_u64()
+        assert marrow.WorldRead.player_slot_get(1u32, 0u16).aux_val == ev.meta_id.to_u64()
+        assert live[0u64].world.pending_drops.is_empty()
+    }
+}
+
+test "Ranged bundle wear selects the projectile profile and rolls once per use" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    provide { marrow.SimHost(sim) } {
+        let cat = TcCatalog.build()
+        let .Some(bundle) = load_bundle(cat, launch_supply(cat, "bolt", 5i32)) else { assert false; return }
+        assert tool_add_mod(mut bundle.td, cat.m_reinforced, 1u8)
+        let rng = 17u64
+        assert bundle_wear(cat, bundle, load_tc_config().ammo_wear, 0i32, mut rng) == 10i32 && rng == 17u64
+        marrow.Save.cfg_set("bloodyconstruct.ammo_wear", "gtnh")
+        let classic = load_tc_config()
+        assert classic.ammo_repair == .Standard && classic.ammo_wear == .Gtnh
+        // The GTNH roll is nine. A level one projectile saves this charge.
+        let once = rng
+        let _ = rng_next(mut once)
+        assert bundle_wear(cat, bundle, classic.ammo_wear, 0i32, mut rng) == 0i32 && rng == once
+        rng = 4u64
+        assert bundle_wear(cat, bundle, .Gtnh, 0i32, mut rng) == 10i32
+        marrow.Save.cfg_set("bloodyconstruct.ammo_wear", "reborn")
+        rng = 17u64
+        assert bundle_wear(cat, bundle, load_tc_config().ammo_wear, 0i32, mut rng) == 10i32 && rng == once
+        rng = 3u64
+        assert bundle_wear(cat, bundle, .Reborn, 0i32, mut rng) == 0i32
+        assert tool_add_mod(mut bundle.td, cat.m_reinforced, 4u8)
+        rng = 17u64
+        assert bundle_wear(cat, bundle, .Reborn, 0i32, mut rng) == 0i32
+        bundle.td.disabled_mask = 1u32
+        assert bundle_wear(cat, bundle, .Reborn, 0i32, mut rng) == 10i32
+        assert tool_add_mod(mut bundle.td, cat.m_unbreakable, 1u8)
+        assert bundle_wear(cat, bundle, .Reborn, 0i32, mut rng) == 0i32
+        assert bundle_wear(cat, bundle, .Gtnh, 0i32, mut rng) == 0i32
+        marrow.Save.cfg_set("bloodyconstruct.ammo_wear", "other")
+        assert load_tc_config().ammo_wear == .Standard
+    }
+}
+
+test "Ranged bundle Dense pays one recoverable charge for two half-cost shots" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    provide { marrow.SimHost(sim) } {
+        let state = TcLiveState.new_boxed()
+        let live = std.Box.view_of_mut<TcLiveState>(mut state)
+        live[0u64].cfg.ammo_wear = .Reborn
+        let ev = armed_use(sim, live[0u64].cat, "shortbow")
+        let .Some(bow) = live[0u64].cat.tool_by_hash.lookup(ev.item_hash) else { assert false; return }
+        let .Some(ti) = live[0u64].cat.tool_by_hash.lookup(tc_hash("arrow")) else { assert false; return }
+        let td = ToolData.default_for(live[0u64].cat, ti)
+        assert tool_add_mod(mut td, find_mod_or_none(live[0u64].cat.mod_by_hash, "dense"), 1u8)
+        let stock = TcStack.new(tc_hash("arrow_bundle"), bind_bundle(live[0u64].cat, ti, td, 2i32), 1u16, 1i32)
+        assert marrow.WorldWrite.set_player_slot(1u32, 2u16, stack_to_sh(stock))
+        for credit in [5u8, 0u8] {
+            // 0.113 is below both chances for this nearly empty carrier.
+            live[0u64].world.rng = 3u64
+            bow_action(mut live[0u64], ev, bow, observed_draw(ev, 12u32))
+            let after = sh_to_stack(live[0u64].cat, marrow.WorldRead.player_slot_get(1u32, 2u16))
+            let .Some(left) = load_bundle(live[0u64].cat, after) else { assert false; return }
+            assert left.shots == 1i32 && left.td.ammo_credit == credit && left.td.ammo_repairs == 0u8
+            ev.meta_id = marrow.WorldRead.player_slot_get(1u32, 0u16).aux_val.to_u32()
+        }
+        let launcher = read_tool_meta(live[0u64].cat, bow, ev.meta_id)
+        assert launcher.damage == 2i32 && launcher.xp == 2u32
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut host: marrow.SimState| {
+            assert host.entity_combat.projectiles.len() == 2u64
+            assert host.entity_combat.projectiles[0u64].spec.pickup_mode == marrow.PROJ_PICKUP_ALLOWED
+            assert host.entity_combat.projectiles[1u64].spec.pickup_mode == marrow.PROJ_PICKUP_DISALLOWED
+        })
+    }
+}
+
+test "Ranged bundle failed Duritos shots refund only the actual charge and keep the random state" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    provide { marrow.SimHost(sim) } {
+        let state = TcLiveState.new_boxed()
+        let live = std.Box.view_of_mut<TcLiveState>(mut state)
+        live[0u64].cfg.ammo_wear = .Reborn
+        let ev = armed_use(sim, live[0u64].cat, "longbow")
+        let bow = TcStack.new(ev.item_hash, ev.meta_id, 1u16, 1i32)
+        let .Some(ti) = live[0u64].cat.tool_by_hash.lookup(ev.item_hash) else { assert false; return }
+        let .Some(ai) = live[0u64].cat.tool_by_hash.lookup(tc_hash("arrow")) else { assert false; return }
+        let td = ToolData.default_for(live[0u64].cat, ai)
+        assert tool_add_mod(mut td, live[0u64].cat.m_duritos, 1u8)
+        let stock = TcStack.new(tc_hash("arrow_bundle"), bind_bundle(live[0u64].cat, ai, td, 3i32), 1u16, 1i32)
+        assert marrow.WorldWrite.set_player_slot(1u32, 2u16, stack_to_sh(stock))
+        let .Ready { ammo } = first_ammo(live[0u64].cat, 1u32, 0u16, false) else { assert false; return }
+        let data = read_tool_meta(live[0u64].cat, ti, bow.meta_id)
+        let stats = compute_tool_stats(live[0u64].cat, ti, data)
+        let .Some((spec, _)) = launch_spec(live[0u64].cat, 1u32, ti, bow, data, stats, ammo, 1.0f32, false) else { assert false; return }
+        data.damage = 1i32
+        let used = intern_tool_meta(live[0u64].cat, ti, data)
+        let original = live[0u64].world.rng
+        spec.inaccuracy = std.f32.NAN
+        assert !commit_shot(mut live[0u64], 1u32, 0u16, bow, used, ammo, spec, false, 3u64)
+        assert marrow.WorldRead.player_slot_get(1u32, 2u16).aux_val == stock.meta_id.to_u64()
+        assert marrow.sim_dropped_items_ex(sim).is_empty() && live[0u64].world.rng == original
+        // Seed two doubles the cost. Refuse the fourth write, the carrier refund.
+        marrow.sim_set_faults(sim, marrow.SimFaultConfig.fail_after(marrow.SIM_FAULT_SET_PLAYER_SLOT, 3u16, 1u16))
+        assert !commit_shot(mut live[0u64], 1u32, 0u16, bow, used, ammo, spec, false, 2u64)
+        let after = sh_to_stack(live[0u64].cat, marrow.WorldRead.player_slot_get(1u32, 2u16))
+        let .Some(left) = load_bundle(live[0u64].cat, after) else { assert false; return }
+        assert left.shots == 1i32 && live[0u64].world.rng == original
+        let drops = marrow.sim_dropped_items_ex(sim)
+        assert drops.len() == 1u64 && drops[0u64].stack.amount == 2i64
+        assert drops[0u64].stack.key.bits == tc_hash("arrow") && drops[0u64].stack.aux_val == spec.meta_id.to_u64()
+    }
+}
+
+test "Ranged bundle skips dry stock, rejects invalid carriers and respects specialty ammunition" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    let tipped = full_hash("minecraft:tipped_arrow")
+    let plain = full_hash("minecraft:arrow")
+    marrow.sim_add_tag(sim, full_hash("minecraft:arrows"), resource.key_from_bits(tipped))
+    marrow.sim_add_tag(sim, full_hash("minecraft:arrows"), resource.key_from_bits(plain))
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        on_init()
+        defer reset_live_state()
+        let cat = TcCatalog.build()
+        let ev = armed_use(sim, cat, "shortbow")
+        let supply = launch_supply(cat, "arrow", 2i32)
+        let empty = launch_supply(cat, "arrow", 0i32)
+        let loose = TcStack.new(plain, 0u32, 64u16, 4i32)
+        assert marrow.WorldWrite.set_player_slot(1u32, 1u16, stack_to_sh(loose))
+        assert marrow.WorldWrite.set_player_slot(1u32, HK_OFFHAND_SLOT, stack_to_sh(supply.with_count(2i32)))
+        assert first_ammo(cat, 1u32, 0u16, false) is .Refuse
+        let bad = TcStack.new(supply.item_hash, ev.meta_id, 1u16, 1i32)
+        assert marrow.WorldWrite.set_player_slot(1u32, HK_OFFHAND_SLOT, stack_to_sh(bad))
+        assert release_bow(sim, ev, 12u32)
+        assert marrow.WorldRead.player_slot_get(1u32, 1u16).amount == 4i64
+        assert marrow.WorldWrite.set_player_slot(1u32, HK_OFFHAND_SLOT, stack_to_sh(empty))
+        assert release_bow(sim, ev, 12u32)
+        assert marrow.WorldRead.player_slot_get(1u32, 1u16).amount == 3i64
+        assert marrow.WorldRead.player_slot_get(1u32, HK_OFFHAND_SLOT).aux_val == empty.meta_id.to_u64()
+        assert marrow.WorldWrite.set_player_slot(1u32, 1u16, stack_to_sh(supply))
+        assert marrow.WorldWrite.set_player_slot(1u32, HK_OFFHAND_SLOT, stack_to_sh(TcStack.new(tipped, 0u32, 64u16, 1i32)))
+        ev.meta_id = marrow.WorldRead.player_slot_get(1u32, 0u16).aux_val.to_u32()
+        assert !press_bow(sim, ev)
+        assert !release_bow(sim, ev, 12u32)
+        let rocket = TcStack.new(full_hash("minecraft:firework_rocket"), 0u32, 64u16, 2i32)
+        assert marrow.WorldWrite.set_player_slot(1u32, HK_OFFHAND_SLOT, stack_to_sh(rocket))
+        assert first_ammo(cat, 1u32, 0u16, true) is .Native
+        assert marrow.WorldRead.player_slot_get(1u32, 1u16).aux_val == supply.meta_id.to_u64()
+        let cross = armed_use(sim, cat, "crossbow")
+        cross.meta_id = marrow.WorldWrite.component_intern_snbt(cross.meta_id, marrow.SNBT_ITEM_COMPONENTS,
+            "{\"minecraft:charged_projectiles\":[{id:\"minecraft:firework_rocket\",count:1}]}")
+        // SimHost stores SNBT separately from the binary component mirror.
+        // The launch check only queries presence, never the rocket payload.
+        marrow.sim_set_component_bytes(sim, cross.meta_id, full_hash("minecraft:charged_projectiles"), [1u8])
+        assert cross.meta_id != META_INVALID && native_crossbow_loaded(cross.meta_id)
+        assert marrow.WorldWrite.set_player_slot(1u32, 0u16, stack_to_sh(TcStack.new(cross.item_hash, cross.meta_id, 1u16, 1i32)))
+        assert marrow.WorldWrite.set_player_slot(1u32, HK_OFFHAND_SLOT, stack_to_sh(supply))
+        assert !press_bow(sim, cross)
+    }
+}
+
+test "Ranged bundle checks the pending supply before releasing and charges nothing in creative" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        on_init()
+        defer reset_live_state()
+        let cat = TcCatalog.build()
+        let ev = armed_use(sim, cat, "shortbow")
+        let old = launch_supply(cat, "arrow", 2i32)
+        let latest = launch_supply(cat, "arrow", 1i32)
+        assert marrow.WorldWrite.set_player_slot(1u32, 4u16, stack_to_sh(old))
+        let draw = ev
+        hold_weapon(sim, mut draw, 12u32)
+        let .Some(lease) = hk_claim() else { assert false; return }
+        let live = std.Box.view_of_mut<TcLiveState>(mut lease.value)
+        assert try_write_slot(mut live[0u64], 1u32, 4u16, latest)
+        marrow.state_release<std.Box<TcLiveState>>(move lease)
+        // The authoritative write is newer than the replicated inventory.
+        assert marrow.WorldWrite.set_player_slot(1u32, 4u16, stack_to_sh(old))
+        assert release_bow(sim, draw, 0u32)
+        assert marrow.WorldRead.player_slot_get(1u32, 4u16).aux_val == old.meta_id.to_u64()
+        assert marrow.WorldWrite.set_player_slot(1u32, 4u16, stack_to_sh(latest))
+        let creative = marrow.player_vitals_empty()
+        creative.health = 20.0f32
+        creative.game_mode = marrow.GAME_MODE_CREATIVE
+        marrow.sim_set_player_vitals(sim, 1u32, .Some(creative))
+        assert press_bow(sim, ev)
+        assert release_bow(sim, ev, 12u32)
+        assert marrow.WorldRead.player_slot_get(1u32, 4u16).aux_val == latest.meta_id.to_u64()
+        assert marrow.WorldRead.player_slot_get(1u32, 0u16).aux_val == ev.meta_id.to_u64()
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut state: marrow.SimState| {
+            assert state.entity_combat.projectiles.len() == 1u64
+            let shot = state.entity_combat.projectiles[0u64].spec
+            assert shot.pickup_mode == marrow.PROJ_PICKUP_CREATIVE_ONLY && shot.item_hash == tc_hash("arrow")
+        })
+    }
+}
+
+test "Ranged server release pays once and fires the actual limb, head and fletching combination" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    marrow.sim_add_tag(sim, full_hash("minecraft:arrows"), resource.key_from_bits(tc_hash("arrow")))
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        on_init()
+        defer reset_live_state()
+        let cat = TcCatalog.build()
+        let ev = armed_use(sim, cat, "shortbow")
+        let .Some(ti) = cat.tool_by_hash.lookup(ev.item_hash) else { assert false; return }
+        let .Some(ai_idx) = cat.tool_by_hash.lookup(tc_hash("arrow")) else { assert false; return }
+        let .Some(iron) = cat.material_index("iron") else { assert false; return }
+        let .Some(leaves) = cat.material_index("leaves") else { assert false; return }
+        let arrow = ToolData.default_for(cat, ai_idx)
+        let feathered = compute_tool_stats(cat, ai_idx, arrow)
+        assert feathered.acc_x100 == 100i32 && feathered.atk_x100 == 125i32
+        arrow.mats[2u64] = leaves
+        let mid = intern_tool_meta(cat, ai_idx, arrow)
+        let stack = TcStack.new(tc_hash("arrow"), mid, 64u16, 4i32)
+        assert marrow.WorldWrite.set_player_slot(1u32, HK_OFFHAND_SLOT, stack_to_sh(stack))
+        let td = ToolData.default_for(cat, ti)
+        let neutral = compute_tool_stats(cat, ti, td)
+        assert bow_ticks("shortbow", neutral.draw_x100) == 12u32
+        td.mats[0u64] = iron
+        td.mats[1u64] = iron
+        let slower = compute_tool_stats(cat, ti, td)
+        assert bow_ticks("shortbow", slower.draw_x100) == 15u32 && slower.vel_x100 == 110i32
+        assert slower.limb_damage_x100 == 700i32
+        assert tool_add_mod(mut td, cat.m_quick_charge, 1u8)
+        ev.meta_id = intern_tool_meta(cat, ti, td)
+        let held = TcStack.new(ev.item_hash, ev.meta_id, 1u16, 1i32)
+        assert marrow.WorldWrite.set_player_slot(1u32, 0u16, stack_to_sh(held))
+        let use_state = marrow.player_use_state_empty()
+        use_state.is_using = true
+        use_state.item_hash = ev.item_hash
+        let .Some(lease) = hk_claim() else { assert false; return }
+        let live = std.Box.view_of_mut<TcLiveState>(mut lease.value)
+        live[0u64].local_pid = 1u32
+        assert draw_duration(mut live[0u64], use_state) == 12.0f32
+        marrow.state_release<std.Box<TcLiveState>>(move lease)
+        assert release_bow(sim, ev, 1u32)
+        assert marrow.WorldRead.player_slot_get(1u32, HK_OFFHAND_SLOT).amount == 4i64
+        assert release_bow(sim, ev, 12u32)
+        on_item_action()
+        let left = marrow.WorldRead.player_slot_get(1u32, HK_OFFHAND_SLOT)
+        assert left.amount == 3i64 && left.aux_val == mid.to_u64()
+        let next = marrow.WorldRead.player_slot_get(1u32, 0u16)
+        let worn = read_tool_meta(cat, ti, next.aux_val.to_u32())
+        assert worn.damage == 1i32 && worn.xp == 1u32
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut st: marrow.SimState| {
+            assert st.entity_combat.projectiles.len() == 1u64
+            let shot = st.entity_combat.projectiles[0u64].spec
+            assert shot.owner_eid == marrow.player_entity(1u32).bits
+            assert shot.weapon_hash == ev.item_hash && shot.weapon_meta_id == ev.meta_id
+            assert shot.meta_id == mid && shot.item_hash == stack.item_hash
+            assert shot.pickup_mode == marrow.PROJ_PICKUP_ALLOWED && shot.flags == marrow.PROJ_SPAWN_CRIT
+            assert shot.vel.z > 2.96f64 && shot.vel.z < 2.98f64
+            assert shot.inaccuracy > 2.48f32 && shot.inaccuracy < 2.49f32
+            assert shot.base_damage > 4.58f32 && shot.base_damage < 4.60f32
+        })
+    }
+}
+
+test "Ranged crossbow stores tension, waits for a complete draw and consumes the selected bolt on firing" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    marrow.sim_add_tag(sim, tc_hash("crossbow_ammo"), resource.key_from_bits(tc_hash("bolt")))
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        on_init()
+        defer reset_live_state()
+        let cat = TcCatalog.build()
+        let ev = armed_use(sim, cat, "crossbow")
+        let .Some(ti) = cat.tool_by_hash.lookup(ev.item_hash) else { assert false; return }
+        let .Some(bi) = cat.tool_by_hash.lookup(tc_hash("bolt")) else { assert false; return }
+        let bolt = ToolData.default_for(cat, bi)
+        let ammo = TcStack.new(tc_hash("bolt"), intern_tool_meta(cat, bi, bolt), 64u16, 2i32)
+        assert marrow.WorldWrite.set_player_slot(1u32, 8u16, stack_to_sh(ammo))
+        let stats = compute_tool_stats(cat, ti, ToolData.default_for(cat, ti))
+        let ticks = bow_ticks("crossbow", stats.draw_x100)
+        assert release_bow(sim, ev, ticks - 1u32)
+        assert marrow.WorldRead.player_slot_get(1u32, 0u16).aux_val == ev.meta_id.to_u64()
+        assert release_bow(sim, ev, ticks)
+        let loaded = marrow.WorldRead.player_slot_get(1u32, 0u16).aux_val.to_u32()
+        assert crossbow_drawn(loaded) && marrow.WorldRead.player_slot_get(1u32, 8u16).amount == 2i64
+        assert marrow.WorldWrite.set_player_slot(1u32, 8u16, marrow.stack_handle_empty())
+        ev.flags = 0u32
+        ev.meta_id = loaded
+        marrow.sim_set_event_context(sim, ev)
+        on_item_action()
+        assert marrow.WorldRead.player_slot_get(1u32, 0u16).aux_val == loaded.to_u64()
+        assert marrow.WorldWrite.set_player_slot(1u32, 9u16, stack_to_sh(ammo))
+        on_item_action()
+        let fired = marrow.WorldRead.player_slot_get(1u32, 0u16).aux_val.to_u32()
+        assert !crossbow_drawn(fired) && read_tool_meta(cat, ti, fired).damage == 1i32
+        assert marrow.WorldRead.player_slot_get(1u32, 9u16).amount == 1i64
+        on_item_action()
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut st: marrow.SimState| {
+            assert st.entity_combat.projectiles.len() == 1u64
+            let shot = st.entity_combat.projectiles[0u64].spec
+            assert shot.meta_id == ammo.meta_id && shot.weapon_meta_id == loaded
+            assert shot.entity_type_hash == tc_hash("bolt") && shot.armor_pierce_pct == 0.2f32
+            assert (shot.flags & marrow.PROJ_SPAWN_CRIT) != 0u8
+        })
+    }
+}
+
+test "Ranged drawn crossbow survives a failed shot and can be relaxed before a native rocket shot" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    marrow.sim_add_tag(sim, tc_hash("crossbow_ammo"), resource.key_from_bits(tc_hash("bolt")))
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        on_init()
+        defer reset_live_state()
+        let cat = TcCatalog.build()
+        let ev = armed_use(sim, cat, "crossbow")
+        let .Some(ti) = cat.tool_by_hash.lookup(ev.item_hash) else { assert false; return }
+        let stats = compute_tool_stats(cat, ti, ToolData.default_for(cat, ti))
+        let ticks = bow_ticks("crossbow", stats.draw_x100)
+        let bolts = TcStack.new(tc_hash("bolt"), 0u32, 64u16, 3i32)
+        assert marrow.WorldWrite.set_player_slot(1u32, 8u16, stack_to_sh(bolts))
+        assert release_bow(sim, ev, ticks)
+        let loaded = marrow.WorldRead.player_slot_get(1u32, 0u16).aux_val.to_u32()
+        assert crossbow_drawn(loaded)
+        let bow = TcStack.new(ev.item_hash, loaded, 1u16, 1i32)
+        let .Ready { ammo } = first_ammo(cat, 1u32, 0u16, true) else { assert false; return }
+        let .Some((shot, _)) = launch_spec(cat, 1u32, ti, bow, ToolData.default_for(cat, ti), stats, ammo, 1.0f32, false) else { assert false; return }
+        shot.inaccuracy = std.f32.NAN
+        let relaxed = set_drawn(loaded, false)
+        assert relaxed != META_INVALID && relaxed != 0u32
+        let .Some(lease) = hk_claim() else { assert false; return }
+        let live = std.Box.view_of_mut<TcLiveState>(mut lease.value)
+        assert !commit_shot(mut live[0u64], 1u32, 0u16, bow, relaxed, ammo, shot, false, 71u64)
+        marrow.state_release<std.Box<TcLiveState>>(move lease)
+        assert marrow.WorldRead.player_slot_get(1u32, 0u16).aux_val == loaded.to_u64()
+        assert marrow.WorldRead.player_slot_get(1u32, 8u16).amount == 3i64
+
+        let ctx = marrow.tooltip_context_empty()
+        ctx.item_hash = ev.item_hash
+        ctx.meta_id = loaded
+        ctx.count = 1u32
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut st: marrow.SimState| {
+            marrow.sim_set_tooltip_context(mut st, .Some(ctx))
+        })
+        on_item_tooltip()
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut st: marrow.SimState| {
+            assert st.tooltip.lines[0u64].text == "item.bconstruct.crossbow.drawn"
+            assert (st.tooltip.lines[0u64].flags & marrow.TOOLTIP_STYLE_TRANSLATABLE) != 0u8
+        })
+        let rockets = TcStack.new(full_hash("minecraft:firework_rocket"), 0u32, 64u16, 2i32)
+        assert marrow.WorldWrite.set_player_slot(1u32, HK_OFFHAND_SLOT, stack_to_sh(rockets))
+        ev.flags = HK_SNEAK
+        ev.meta_id = loaded
+        marrow.sim_set_event_context(sim, ev)
+        marrow.sim_set_event_cancelled(sim, false)
+        on_item_action()
+        assert marrow.sim_event_cancelled(sim)
+        let released = marrow.WorldRead.player_slot_get(1u32, 0u16).aux_val.to_u32()
+        assert released == relaxed && !crossbow_drawn(released)
+        let td = read_tool_meta(cat, ti, released)
+        assert !td.unreadable && td.xp == 0u32 && td.damage == 0i32
+
+        ev.flags = 0u32
+        ev.meta_id = released
+        marrow.sim_set_event_context(sim, ev)
+        marrow.sim_set_event_cancelled(sim, false)
+        on_item_action()
+        assert !marrow.sim_event_cancelled(sim)
+        ev.flags = marrow.EV_FLAG_ITEM_USE_TICK
+        assert !release_bow(sim, ev, ticks)
+        assert marrow.WorldRead.player_slot_get(1u32, HK_OFFHAND_SLOT).amount == 2i64
+        assert marrow.WorldRead.player_slot_get(1u32, 8u16).amount == 3i64
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut st: marrow.SimState| {
+            assert st.entity_combat.projectiles.is_empty()
+        })
+    }
+}
+
+test "Ranged reticle refreshes the same bow on slot changes and invalidates at catalog reload" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    provide { marrow.SimHost(sim) } {
+        let state = TcLiveState.new_boxed()
+        let live = std.Box.view_of_mut<TcLiveState>(mut state)
+        live[0u64].local_pid = 1u32
+        let ev = armed_use(sim, live[0u64].cat, "shortbow")
+        let use_state = marrow.player_use_state_empty()
+        use_state.is_using = true
+        use_state.item_hash = ev.item_hash
+        assert draw_duration(mut live[0u64], use_state) == 12.0f32
+        let .Some(ti) = live[0u64].cat.tool_by_hash.lookup(ev.item_hash) else { assert false; return }
+        let .Some(iron) = live[0u64].cat.material_index("iron") else { assert false; return }
+        let td = ToolData.default_for(live[0u64].cat, ti)
+        td.mats[0u64] = iron
+        td.mats[1u64] = iron
+        let mid = intern_tool_meta(live[0u64].cat, ti, td)
+        let heavier = TcStack.new(ev.item_hash, mid, 1u16, 1i32)
+        assert marrow.WorldWrite.set_player_slot(1u32, 0u16, stack_to_sh(heavier))
+        assert draw_duration(mut live[0u64], use_state) == 12.0f32
+        live[0u64].client_tick += 1u64
+        assert draw_duration(mut live[0u64], use_state) == 15.0f32
+        live[0u64].client_tick += 1u64
+        assert draw_duration(mut live[0u64], use_state) == 15.0f32
+        let .Some(cached) = live[0u64].draw_timing else { assert false; return }
+        assert cached.meta == mid && cached.tick == live[0u64].client_tick
+        live[0u64].cat.tools[ti.to_u64()].base_draw = 140i32
+        live[0u64].catalog_revision += 1u64
+        assert draw_duration(mut live[0u64], use_state) == 10.0f32
+        use_state.hand = 1u8
+        assert draw_duration(mut live[0u64], use_state) == 12.0f32
+        assert live[0u64].draw_timing is .None
+        use_state.item_hash = tc_hash("throwing_knife")
+        assert draw_duration(mut live[0u64], use_state) == 15.0f32
+        use_state.item_hash = tc_hash("war_pick")
+        assert draw_duration(mut live[0u64], use_state) == 25.0f32
+        use_state.item_hash = tc_hash("pickaxe")
+        assert draw_duration(mut live[0u64], use_state) == 0.0f32
+    }
+}
+
+test "Ranged rejected ammunition and failed projectile creation leave both stacks available" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    let special = full_hash("minecraft:tipped_arrow")
+    marrow.sim_add_tag(sim, full_hash("minecraft:arrows"), resource.key_from_bits(special))
+    marrow.sim_add_tag(sim, full_hash("minecraft:arrows"), resource.key_from_bits(full_hash("minecraft:arrow")))
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        on_init()
+        defer reset_live_state()
+        let state = TcLiveState.new_boxed()
+        let st = std.Box.view_of_mut<TcLiveState>(mut state)
+        let ev = armed_use(sim, st[0u64].cat, "longbow")
+        let bow = TcStack.new(ev.item_hash, ev.meta_id, 1u16, 1i32)
+        let plain = TcStack.new(full_hash("minecraft:arrow"), 0u32, 64u16, 7i32)
+        assert marrow.WorldWrite.set_player_slot(1u32, 1u16, stack_to_sh(plain))
+        assert marrow.WorldWrite.set_player_slot(1u32, HK_OFFHAND_SLOT, stack_to_sh(TcStack.new(special, 0u32, 64u16, 1i32)))
+        assert !release_bow(sim, ev, 24u32)
+        assert marrow.WorldRead.player_slot_get(1u32, 1u16).amount == 7i64
+        assert marrow.WorldWrite.set_player_slot(1u32, HK_OFFHAND_SLOT, marrow.stack_handle_empty())
+        let .Ready { ammo } = first_ammo(st[0u64].cat, 1u32, 0u16, false) else { assert false; return }
+        let .Some(ti) = st[0u64].cat.tool_by_hash.lookup(ev.item_hash) else { assert false; return }
+        let td = read_tool_meta(st[0u64].cat, ti, ev.meta_id)
+        let stats = compute_tool_stats(st[0u64].cat, ti, td)
+        let .Some((shot, _)) = launch_spec(st[0u64].cat, 1u32, ti, bow, td, stats, ammo, 1.0f32, false) else { assert false; return }
+        assert shot.item_hash == plain.item_hash && shot.entity_type_hash == tc_hash("arrow")
+        // Let SimHost reject the spawn after the two inventory reservations.
+        shot.inaccuracy = std.f32.NAN
+        td.damage = 1i32
+        let paid = intern_tool_meta(st[0u64].cat, ti, td)
+        assert !commit_shot(mut st[0u64], 1u32, 0u16, bow, paid, ammo, shot, false, 71u64)
+        assert marrow.WorldRead.player_slot_get(1u32, 0u16).aux_val == ev.meta_id.to_u64()
+        assert marrow.WorldRead.player_slot_get(1u32, 1u16).amount == 7i64
+        assert st[0u64].world.pending_drops.is_empty()
+        assert !commit_shot(mut st[0u64], 1u32, 0u16, bow, META_INVALID, ammo, shot, false, 71u64)
+        assert marrow.WorldRead.player_slot_get(1u32, 1u16).amount == 7i64
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut host: marrow.SimState| {
+            assert host.entity_combat.projectiles.is_empty()
+        })
+    }
+}
+
+test "Ranged shaft bonuses and fletching yield apply to arrows and to the shaft inside a bolt" {
+    let cat = TcCatalog.build()
+    let .Some(arrow) = cat.tool_by_hash.lookup(tc_hash("arrow")) else { assert false; return }
+    let .Some(bolt) = cat.tool_by_hash.lookup(tc_hash("bolt")) else { assert false; return }
+    let .Some(bone) = cat.material_index("bone") else { assert false; return }
+    let .Some(leaves) = cat.material_index("leaves") else { assert false; return }
+    let a = ToolData.default_for(cat, arrow)
+    let b = ToolData.default_for(cat, bolt)
+    assert ammo_batch(cat, arrow.to_u64(), a) == 4i32
+    a.mats[1u64] = bone
+    a.mats[2u64] = leaves
+    b.mats[2u64] = bone
+    b.mats[1u64] = leaves
+    b.mat_count = 3u8
+    assert ammo_batch(cat, arrow.to_u64(), a) == 10i32
+    assert ammo_batch(cat, bolt.to_u64(), b) == 10i32
+    assert compute_tool_stats(cat, bolt, b).acc_x100 == 50i32
+    let slots = [TcStack.empty(); 6]
+    let mats = [IDX_NONE_U16; 6]
+    let i = 0u64
+    while i < 3u64 {
+        let part = cat.tools[arrow.to_u64()].parts[i]
+        slots[i + 1u64] = TcStack.new(cat.parts[part.to_u64()].item_hash, 0u32, 64u16, 1i32)
+        mats[i + 1u64] = a.mats[i]
+        i += 1u64
+    }
+    let built = eval_tinker_station(cat, TcConfig.defaults(), false, slots, ToolData.default_for(cat, arrow), mats, [IDX_NONE_U16; 6], "")
+    assert built.ok && built.tool_idx == arrow && built.out_count == 10i32
+}
+
+test "Ranged pack settings change the material, station yield and launch curve together" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    marrow.sim_push_data_resource(sim, marrow.DATA_DOMAIN_SERVER, "field:bloodyconstruct/materials/wood.json",
+        "{\"id\":\"bconstruct:wood\",\"limb_damage\":225,\"shaft_bonus\":2,\"shaft_yield\":200}")
+    marrow.sim_push_data_resource(sim, marrow.DATA_DOMAIN_SERVER, "field:bloodyconstruct/materials/feather.json",
+        "{\"id\":\"bconstruct:feather\",\"fletching_accuracy\":60,\"fletching_yield\":150}")
+    marrow.sim_push_data_resource(sim, marrow.DATA_DOMAIN_SERVER, "field:bloodyconstruct/equipment/shortbow.json",
+        "{\"id\":\"bconstruct:shortbow\",\"draw_speed\":150,\"velocity\":120,\"accuracy\":95}")
+    provide { marrow.SimHost(sim) } {
+        let .Ok(cat) = load_material_catalog() else { assert false; return }
+        let .Some(a) = cat.tool_by_hash.lookup(tc_hash("arrow")) else { assert false; return }
+        let .Some(b) = cat.tool_by_hash.lookup(tc_hash("shortbow")) else { assert false; return }
+        let arrow = ToolData.default_for(cat, a)
+        let bow = ToolData.default_for(cat, b)
+        let stats = compute_tool_stats(cat, b, bow)
+        assert bow_ticks("shortbow", stats.draw_x100) == 8u32
+        assert stats.acc_x100 == 95i32 && stats.vel_x100 == 120i32 && stats.limb_damage_x100 == 225i32
+        assert ammo_batch(cat, a.to_u64(), arrow) == 14i32
+        assert compute_tool_stats(cat, a, arrow).acc_x100 == 60i32
+        assert shot_power(0u32, 8u32) == 0.0f32 && shot_power(8u32, 8u32) == 1.0f32
+        let half = shot_power(4u32, 8u32)
+        assert half > 0.208f32 && half < 0.209f32
+    }
+}
+
+test "Ranged creative draw leaves the launcher and ammunition intact and forbids survival pickup" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    let arrow = full_hash("minecraft:arrow")
+    marrow.sim_add_tag(sim, full_hash("minecraft:arrows"), resource.key_from_bits(arrow))
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        on_init()
+        defer reset_live_state()
+        let cat = TcCatalog.build()
+        let ev = armed_use(sim, cat, "shortbow")
+        let vit = marrow.player_vitals_empty()
+        vit.health = 20.0f32
+        vit.game_mode = marrow.GAME_MODE_CREATIVE
+        marrow.sim_set_player_vitals(sim, 1u32, .Some(vit))
+        assert marrow.WorldWrite.set_player_slot(1u32, 3u16, stack_to_sh(TcStack.new(arrow, 0u32, 64u16, 8i32)))
+        assert release_bow(sim, ev, 6u32)
+        assert marrow.WorldRead.player_slot_get(1u32, 0u16).aux_val == ev.meta_id.to_u64()
+        assert marrow.WorldRead.player_slot_get(1u32, 3u16).amount == 8i64
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut st: marrow.SimState| {
+            assert st.entity_combat.projectiles.len() == 1u64
+            let shot = st.entity_combat.projectiles[0u64].spec
+            assert shot.pickup_mode == marrow.PROJ_PICKUP_CREATIVE_ONLY && (shot.flags & marrow.PROJ_SPAWN_CRIT) == 0u8
+            assert shot.vel.z > 0.56f64 && shot.vel.z < 0.57f64
+            assert shot.inaccuracy == 1.0f32 && shot.base_damage == 2.0f32
+        })
+    }
+}

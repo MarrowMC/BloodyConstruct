@@ -1,0 +1,155 @@
+namespace bloodyconstruct
+
+test "Echo alloys open a batch plan from the live recipe index and keep the pin after reload" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    provide { marrow.SimHost(sim) } {
+        let cat = TcCatalog.build()
+        let cfg = TcConfig.defaults()
+        let screen = TcScreen.closed()
+        screen.kind = .Book
+        screen.book_tab = 6u8
+        let desk = GuideDesk.new()
+        desk.owner = "profile/37"
+        service_guide(mut desk)
+        let inv = [TcStack.empty(); 36]
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut st: marrow.SimState| {
+            st.input_values.insert("tc.echo.query", "amethyst bronze 820 alloy")
+        })
+        marrow.sim_click(sim, "tc.echo.mix")
+        g_render_book(mut screen, mut desk, cat, cfg, inv, 640.0f32, 360.0f32)
+        assert screen.book_tab == 8u8
+        marrow.sim_click(sim, "tc.echo.batch.more")
+        g_render_book(mut screen, mut desk, cat, cfg, inv, 640.0f32, 360.0f32)
+        marrow.sim_click(sim, "tc.echo.pin")
+        g_render_book(mut screen, mut desk, cat, cfg, inv, 640.0f32, 360.0f32)
+        service_guide(mut desk)
+        let again = GuideDesk.new()
+        again.owner = desk.owner.clone()
+        service_guide(mut again)
+        assert again.books[0u64].entries().len() == 1u64
+        let plan = again.books[0u64].entries()[0u64]
+        assert plan.anchor.kind == "bloodyconstruct:alloy" && plan.row_count() == 2u64
+        let slots: [TcStack; 0] = []
+        assert guide_station(again, cat, cfg, inv, slots, true).is_empty()
+        let stock = check_guide(cat, cfg, plan, inv, slots)
+        assert stock.required[0u64] == 180i32 && stock.required[1u64] == 200i32
+        assert !stock.changed && stock.target != .Missing && stock.ready == 0u64
+        screen.book_tab = 5u8
+        marrow.sim_click(sim, "tc.echo.edit")
+        g_render_book(mut screen, mut again, cat, cfg, inv, 640.0f32, 360.0f32)
+        assert screen.book_tab == 8u8
+        marrow.sim_click(sim, "tc.echo.pin")
+        g_render_book(mut screen, mut again, cat, cfg, inv, 640.0f32, 360.0f32)
+        assert again.queued.is_empty()
+    }
+}
+
+priv fn guide_tank(cat: TcCatalog, liquid: u64, amount: i64) -> TcStack needs { marrow.WorldWrite } {
+    let mid = intern_fluid_item_meta(cat, FluidStack.new(liquid, amount), CAP_FUEL_TANK, false)
+    TcStack.new(tc_hash("seared_fuel_tank"), mid, 1u16, 1i32)
+}
+
+test "Echo alloys publish every formula once and retain catalysts across repeated reactions" {
+    let cat = TcCatalog.build()
+    let i = 0u64
+    while i < cat.alloys.len() {
+        let .Some(offer) = quote_guide_mix(cat, MixOrder { index: i, batches: GUIDE_BATCH_LIMIT }) else { assert false; return }
+        assert offer.plan.recipe_status(offer.offers) == echo.RecipeStatus.Available
+        assert guide_mix_index(cat, offer.plan.anchor) == .Some(i)
+        assert !offer.plan.note.is_empty()
+        i += 1u64
+    }
+    assert quote_guide_mix(cat, MixOrder { index: 0u64, batches: 0u32 }).is_none()
+    assert quote_guide_mix(cat, MixOrder { index: 0u64, batches: GUIDE_BATCH_LIMIT + 1u32 }).is_none()
+    assert quote_guide_mix(cat, MixOrder { index: cat.alloys.len(), batches: 1u32 }).is_none()
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    provide { marrow.SimHost(sim) } {
+        let .Some(r) = visible_alloy(cat, "obsidian") else { assert false; return }
+        let .Some(index) = guide_mix_index(cat, guide_mix_anchor(r)) else { assert false; return }
+        let .Some(offer) = quote_guide_mix(cat, MixOrder { index, batches: 10u32 }) else { assert false; return }
+        let inv = [TcStack.empty(); 36]
+        inv[0u64] = TcStack.new(full_hash("minecraft:lava_bucket"), 0u32, 1u16, 1i32)
+        inv[1u64] = guide_tank(cat, full_hash("minecraft:water"), 249i64)
+        let short = check_guide_mix(cat, offer.plan, inv)
+        let live = mix_requirements(offer.plan, r, offer.order)
+        count_mix_stock(mut live, cat, r, inv)
+        assert live == short
+        assert short.ready == 1u64 && short.total == 2u64
+        let water = if r.inputs[0u64].fluid_hash == full_hash("minecraft:water") { 0u64 } else { 1u64 }
+        assert short.required[water] == 250i32 && short.held[water] == 249i32
+        inv[2u64] = guide_tank(cat, full_hash("minecraft:water"), 1i64)
+        let ready = check_guide_mix(cat, offer.plan, inv)
+        assert ready.ready == 2u64 && ready.held[water] == 250i32 && ready.required[1u64 - water] == 1000i32
+        assert offer.plan.ready_count() == 0u64 && inv[0u64].count == 1i32
+        inv[2u64].meta_id = META_INVALID
+        assert check_guide_mix(cat, offer.plan, inv).ready == 1u64
+    }
+}
+
+test "Echo alloys pool containers by real liquid and count only whole tagged doses" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let a = full_hash("arc:copper")
+    let b = full_hash("works:copper")
+    marrow.sim_set_registry_ids(sim, full_hash("minecraft:fluid"), ["arc:copper", "works:copper"])
+    marrow.sim_add_named_tag(sim, marrow.TAG_KIND_FLUID, "c:molten_copper", [a, b])
+    let .Some(base) = marrow.vanilla_fluid_info(full_hash("minecraft:lava")) else { assert false; return }
+    for liquid in [a, b] { marrow.sim_set_fluid_info(sim, liquid, base) }
+    provide { marrow.SimHost(sim) } {
+        let .Ok(cat) = load_material_catalog() else { assert false; return }
+        let .Some(r) = visible_alloy(cat, "rose_gold") else { assert false; return }
+        let .Some(index) = guide_mix_index(cat, guide_mix_anchor(r)) else { assert false; return }
+        let .Some(offer) = quote_guide_mix(cat, MixOrder { index, batches: 2u32 }) else { assert false; return }
+        let inv = [TcStack.empty(); 36]
+        inv[0u64] = guide_tank(cat, a, 40i64)
+        inv[1u64] = guide_tank(cat, b, 50i64)
+        inv[2u64] = guide_tank(cat, tc_hash("molten_gold"), 180i64)
+        let short = check_guide_mix(cat, offer.plan, inv)
+        assert short.ready == 1u64 && short.held[0u64] == 50i32
+        inv[3u64] = guide_tank(cat, a, 50i64)
+        assert check_guide_mix(cat, offer.plan, inv).held[0u64] == 140i32
+        inv[4u64] = guide_tank(cat, b, 40i64)
+        assert check_guide_mix(cat, offer.plan, inv).ready == 2u64
+        cat.alloys[index].tagged = false
+        let exact = check_guide_mix(cat, offer.plan, inv)
+        assert exact.changed && exact.held[0u64] == 0i32 && exact.ready == 1u64
+    }
+}
+
+test "Echo alloys keep an authored pin through revised prices and preserve the saved recipe on removal" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    marrow.sim_push_data_resource(sim, marrow.DATA_DOMAIN_SERVER, "arc:bloodyconstruct/metallurgy/blend.json",
+        "{\"type\":\"alloy\",\"id\":\"arc:blend\",\"temperature\":800,\"output\":\"bconstruct:molten_netherite\",\"amount\":90,\"inputs\":{\"bconstruct:molten_iron\":60,\"bconstruct:molten_copper\":30}}")
+    provide { marrow.SimHost(sim) } {
+        let .Ok(cat) = load_material_catalog() else { assert false; return }
+        let .Some(idx) = cat.metallurgy.authored.lookup(full_hash("arc:blend")) else { assert false; return }
+        let index = idx.to_u64()
+        let order = MixOrder { index, batches: 3u32 }
+        let .Some(first) = quote_guide_mix(cat, order) else { assert false; return }
+        let inv = [TcStack.empty(); 36]
+        cat.alloys[index].temp_c += 1i32
+        assert check_guide_mix(cat, first.plan, inv).changed
+        cat.alloys[index].temp_c -= 1i32
+        cat.alloys[index].inputs[0u64].amount += 4i64
+        let repriced = check_guide_mix(cat, first.plan, inv)
+        assert repriced.changed && repriced.target == GuideTarget.Alloy { order }
+        let .Some(second) = quote_guide_mix(cat, order) else { assert false; return }
+        assert first.plan.anchor == second.plan.anchor
+        assert first.plan.recipe_status(second.offers) == echo.RecipeStatus.Changed
+        cat.alloys[index].inputs[0u64].fluid_hash = tc_hash("molten_gold")
+        assert check_guide_mix(cat, second.plan, inv).changed
+        let vanilla = TcCatalog.build()
+        assert check_guide_mix(vanilla, first.plan, inv).target == .Missing
+        assert first.plan.recipe_status(first.offers) == echo.RecipeStatus.Available
+        let corrupt = first.plan.clone()
+        if corrupt.recipe is .Some(saved) {
+            let edited = saved.clone()
+            edited.key.id = "bloodyconstruct:batch/999999999999/1/2/3/4/false"
+            corrupt.recipe = .Some(move edited)
+        }
+        assert check_guide_mix(cat, corrupt, inv).target == .Missing
+    }
+}

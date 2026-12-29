@@ -1,0 +1,262 @@
+namespace bloodyconstruct
+
+priv fn arm_ballista(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, cat: TcCatalog)
+    -> (marrow.EventContext, TcStack) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let ev = arm_volley(sim, cat, "longbow", 1u8)
+    let .Some(ti) = cat.tool_by_hash.lookup(ev.item_hash) else { assert false; return (ev, TcStack.empty()) }
+    let .Some(si) = cat.tool_by_hash.lookup(tc_hash("sword")) else { assert false; return (ev, TcStack.empty()) }
+    let bow = read_tool_meta(cat, ti, ev.meta_id)
+    let .Some(leather) = cat.material_index("leather") else { assert false; return (ev, TcStack.empty()) }
+    bow.mats[3u64] = leather
+    assert tool_add_mod(mut bow, find_mod_or_none(cat.mod_by_hash, "ballista"), 1u8)
+    ev.meta_id = intern_tool_meta(cat, ti, bow)
+    let td = ToolData.default_for(cat, si)
+    td.custom_name = "Needle"
+    td.mark = MakerMark.flat(17u64)
+    assert tool_add_mod(mut td, cat.m_returning, 2u8)
+    assert tool_add_mod(mut td, cat.m_fiery, 1u8)
+    let sword = TcStack.new(tc_hash("sword"), intern_tool_meta(cat, si, td), 1u16, 1i32)
+    assert marrow.WorldWrite.set_player_slot(1u32, 0u16, stack_to_sh(TcStack.new(ev.item_hash, ev.meta_id, 1u16, 1i32)))
+    assert marrow.WorldWrite.set_player_slot(1u32, HK_OFFHAND_SLOT, stack_to_sh(sword))
+    (ev, sword)
+}
+
+priv fn load_ballista_quiver(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, cat: TcCatalog, trick: bool)
+    -> (marrow.EventContext, TcStack) needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Data, marrow.Net } {
+    let (ev, sword) = arm_ballista(sim, cat)
+    let .Some(ti) = cat.tool_by_hash.lookup(ev.item_hash) else { assert false; return (ev, sword) }
+    let td = read_tool_meta(cat, ti, ev.meta_id)
+    let quiver = if trick { "trick_quiver" } else { "bulk_quiver" }
+    assert tool_add_mod(mut td, find_mod_or_none(cat.mod_by_hash, quiver), 1u8)
+    if !trick { assert tool_add_mod(mut td, find_mod_or_none(cat.mod_by_hash, "barebow"), 1u8) }
+    ev.meta_id = intern_tool_meta(cat, ti, td)
+    empty_gear_inventory(sim, ev.meta_id)
+    empty_gear_inventory(sim, sword.meta_id)
+    bag_fixture(sim, sword.item_hash, sword.meta_id, 1u32, 0u32)
+    let click = gear_click(ev.item_hash, ev.meta_id, sword.item_hash, 1u32)
+    click.other_meta_id = sword.meta_id
+    let .Some(filled) = bag_action(sim, click) else { assert false; return (ev, sword) }
+    assert filled.other_count == 0u32
+    ev.meta_id = filled.self_meta_id
+    assert marrow.WorldWrite.set_player_slot(1u32, 0u16, stack_to_sh(TcStack.new(ev.item_hash, ev.meta_id, 1u16, 1i32)))
+    assert marrow.WorldWrite.set_player_slot(1u32, HK_OFFHAND_SLOT, marrow.stack_handle_empty())
+    (ev, sword)
+}
+
+test "Ballista quiver fires one named weapon after reloading and leaves the opposite hand untouched" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        on_init()
+        defer reset_live_state()
+        let cat = TcCatalog.build()
+        let (ev, sword) = load_ballista_quiver(sim, cat, true)
+        let spare = TcStack.new(sword.item_hash, 0u32, 1u16, 1i32)
+        assert marrow.WorldWrite.set_player_slot(1u32, HK_OFFHAND_SLOT, stack_to_sh(spare))
+        reset_live_state()
+        on_init()
+        assert press_bow(sim, ev)
+        marrow.sim_set_faults(sim, marrow.SimFaultConfig.fail_next(marrow.SIM_FAULT_SET_PLAYER_SLOT, 1u16))
+        assert release_bow(sim, ev, 40u32)
+        assert marrow.WorldRead.player_slot_get(1u32, 0u16).aux_val == ev.meta_id.to_u64()
+        assert press_bow(sim, ev)
+        assert release_bow(sim, ev, 40u32)
+        assert marrow.WorldRead.player_slot_get(1u32, HK_OFFHAND_SLOT) == stack_to_sh(spare)
+        let mid = marrow.WorldRead.player_slot_get(1u32, 0u16).aux_val.to_u32()
+        let rows = [marrow.container_slot_empty(); 25]
+        assert marrow.WorldRead.item_container_slots(mid, 0u32, mut rows) == 0u32
+        let .Some(ti) = cat.tool_by_hash.lookup(ev.item_hash) else { assert false; return }
+        assert read_tool_meta(cat, ti, mid).xp == 1u32
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut host: marrow.SimState| {
+            assert host.entity_combat.projectiles.len() == 1u64
+            let shot = host.entity_combat.projectiles[0u64].spec
+            assert shot.item_hash == sword.item_hash && shot.meta_id == sword.meta_id
+            assert shot.entity_type_hash == tc_hash("thrown_tool") && shot.loyalty_level == 2u8
+        })
+    }
+}
+
+test "Ballista quiver rejects stale selection and restores the paid bulk cell on a failed spawn" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        on_init()
+        defer reset_live_state()
+        let state = TcLiveState.new_boxed()
+        let st = std.Box.view_of_mut<TcLiveState>(mut state)
+        st[0u64].save_blocked = false
+        let (ev, sword) = load_ballista_quiver(sim, st[0u64].cat, false)
+        let bow = TcStack.new(ev.item_hash, ev.meta_id, 1u16, 1i32)
+        let .Some(ti) = st[0u64].cat.tool_by_hash.lookup(ev.item_hash) else { assert false; return }
+        let td = read_tool_meta(st[0u64].cat, ti, bow.meta_id)
+        let .Ready { ammo } = bow_ammo(st[0u64].cat, 1u32, 0u16, ti, td) else { assert false; return }
+        assert ammo.quiver && ammo.slot.to_u64() == BULK_START && ammo.stack == sword
+        let active = next_weapon_use(.None, ev, 0u64)
+        active.elapsed = 40u32
+        active.action = .Ballista { quiver: false, slot: ammo.slot, stack: sword }
+        bow_action(mut st[0u64], ev, ti, .Some(active))
+        active.action = .Ballista { quiver: true, slot: ammo.slot, stack: TcStack.new(sword.item_hash, 0u32, 1u16, 1i32) }
+        bow_action(mut st[0u64], ev, ti, .Some(active))
+        assert marrow.WorldRead.player_slot_get(1u32, 0u16) == stack_to_sh(bow)
+        let stats = draw_stats(st[0u64].cat, ti, td, 1u32)
+        let .Some((shot, _)) = launch_spec(st[0u64].cat, 1u32, ti, bow, td, stats, ammo, 1.0f32, false) else { assert false; return }
+        shot.inaccuracy = std.f32.NAN
+        let layout = gear_storage(st[0u64].cat, ti, td)
+        let paid = debit_quiver(bow.meta_id, bow.meta_id, ammo, layout)
+        assert paid != META_INVALID && paid != 0u32 && paid != bow.meta_id
+        assert !commit_shot(mut st[0u64], 1u32, 0u16, bow, paid, ammo, shot, false, 12u64)
+        assert marrow.WorldRead.player_slot_get(1u32, 0u16) == stack_to_sh(bow)
+        assert st[0u64].world.pending_drops.is_empty() && marrow.sim_dropped_items_ex(sim).is_empty()
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut host: marrow.SimState| {
+            assert host.entity_combat.projectiles.is_empty()
+        })
+    }
+}
+
+test "Ballista quiver leaves tools withdrawable after disable or removal and rejects nested inventories" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        on_init()
+        defer reset_live_state()
+        let cat = TcCatalog.build()
+        let (ev, sword) = load_ballista_quiver(sim, cat, true)
+        let .Some(ti) = cat.tool_by_hash.lookup(ev.item_hash) else { assert false; return }
+        let ability = find_mod_or_none(cat.mod_by_hash, "ballista")
+        let click = gear_click(ev.item_hash, ev.meta_id, sword.item_hash, 1u32)
+        click.other_meta_id = sword.meta_id
+        let td = read_tool_meta(cat, ti, ev.meta_id)
+        assert td.mods[1u64].mod_idx == ability
+        for removed in [false, true] {
+            let edited = ToolData.clone_of(td)
+            if removed { assert detach_modifier(cat, ti, mut edited, ability, true) }
+            else { edited.disabled_mask = 2u32 }
+            let mid = intern_tool_meta(cat, ti, edited)
+            let updated = read_tool_meta(cat, ti, mid)
+            assert !ballista_active(cat, ti, updated)
+            assert bow_ammo(cat, 1u32, 0u16, ti, updated) is .Native
+            click.self_meta_id = mid
+            assert bag_action(sim, click).is_none()
+            let .Some(taken) = bag_action(sim, gear_click(ev.item_hash, mid, 0u64, 0u32)) else { assert false; return }
+            assert taken.other_item_hash == sword.item_hash && taken.other_count == 1u32 && taken.other_meta_id == sword.meta_id
+        }
+        let info = marrow.item_container_info_empty()
+        info.flags = marrow.CONTAINER_INFO_HAS_CONTAINER
+        info.slot_count = 1u32
+        info.non_empty_count = 1u32
+        let row = marrow.container_slot_empty()
+        row.item_hash = full_hash("minecraft:diamond")
+        row.count = 1u32
+        marrow.sim_set_item_container(sim, sword.meta_id, info, [row], "")
+        click.self_meta_id = ev.meta_id
+        assert bag_action(sim, click).is_none()
+        assert bow_ammo(cat, 1u32, 0u16, ti, td) is .Refuse
+    }
+}
+
+test "Bow actions Ballista launches just the held weapon and keeps the complete recovery stack" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        on_init()
+        defer reset_live_state()
+        let cat = TcCatalog.build()
+        let (ev, sword) = arm_ballista(sim, cat)
+        let .Some(ti) = cat.tool_by_hash.lookup(ev.item_hash) else { assert false; return }
+        let .Some(si) = cat.tool_by_hash.lookup(sword.item_hash) else { assert false; return }
+        let bow = read_tool_meta(cat, ti, ev.meta_id)
+        let stats = compute_tool_stats(cat, ti, bow)
+        let payload = compute_tool_stats(cat, si, read_tool_meta(cat, si, sword.meta_id))
+        assert marrow.WorldWrite.set_player_slot(1u32, 1u16, stack_to_sh(sword))
+        assert press_bow(sim, ev)
+        assert release_bow(sim, ev, 40u32)
+        assert marrow.WorldRead.player_slot_get(1u32, HK_OFFHAND_SLOT).amount == 0i64
+        assert marrow.WorldRead.player_slot_get(1u32, 1u16) == stack_to_sh(sword)
+        let after = marrow.WorldRead.player_slot_get(1u32, 0u16).aux_val.to_u32()
+        let spent = read_tool_meta(cat, ti, after)
+        assert stats.wear.tanned && spent.damage == 1i32 && spent.xp == 1u32
+        let shot = std.sync.Shared.with_mutex<marrow.SimState, marrow.ProjectileSpawnSpec>(sim,
+            |mut host: marrow.SimState| -> marrow.ProjectileSpawnSpec {
+                assert host.entity_combat.projectiles.len() == 1u64
+                host.entity_combat.projectiles[0u64].spec
+            })
+        assert shot.entity_type_hash == tc_hash("thrown_tool") && shot.pickup_mode == marrow.PROJ_PICKUP_ALLOWED
+        assert shot.item_hash == sword.item_hash && shot.meta_id == sword.meta_id
+        assert shot.weapon_hash == ev.item_hash && shot.weapon_meta_id == ev.meta_id
+        assert shot.fire_secs == 100u16 && shot.loyalty_level == 2u8
+        assert shot.base_damage == (payload.atk_x100 + 100i32).to_f32() * 0.01f32
+        let speed = 3.0f64 * stats.vel_x100.to_f64() / 100.0f64 * payload.draw_x100.to_f64() / 100.0f64
+            * payload.vel_x100.to_f64() / 100.0f64 * payload.aspd_x100.to_f64() / 150.0f64
+        let actual = std.f64.sqrt(shot.vel.x * shot.vel.x + shot.vel.y * shot.vel.y + shot.vel.z * shot.vel.z)
+        assert actual > speed - 0.0001f64 && actual < speed + 0.0001f64
+    }
+}
+
+test "Bow actions Ballista refuses a changed tool or a late swap and rolls back a failed debit" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        on_init()
+        defer reset_live_state()
+        let cat = TcCatalog.build()
+        let (ev, sword) = arm_ballista(sim, cat)
+        let arrows = launch_supply(cat, "arrow", 4i32)
+        assert marrow.WorldWrite.set_player_slot(1u32, 2u16, stack_to_sh(arrows))
+        assert press_bow(sim, ev)
+        let swapped = TcStack.new(sword.item_hash, 0u32, 1u16, 1i32)
+        assert marrow.WorldWrite.set_player_slot(1u32, HK_OFFHAND_SLOT, stack_to_sh(swapped))
+        assert release_bow(sim, ev, 40u32)
+        assert marrow.WorldRead.player_slot_get(1u32, HK_OFFHAND_SLOT) == stack_to_sh(swapped)
+        assert marrow.WorldWrite.set_player_slot(1u32, HK_OFFHAND_SLOT, marrow.stack_handle_empty())
+        assert press_bow(sim, ev)
+        assert marrow.WorldWrite.set_player_slot(1u32, HK_OFFHAND_SLOT, stack_to_sh(sword))
+        assert release_bow(sim, ev, 40u32)
+        assert press_bow(sim, ev)
+        marrow.sim_set_faults(sim, marrow.SimFaultConfig.fail_after(marrow.SIM_FAULT_SET_PLAYER_SLOT, 1u16, 1u16))
+        assert release_bow(sim, ev, 40u32)
+        assert marrow.WorldRead.player_slot_get(1u32, HK_OFFHAND_SLOT) == stack_to_sh(sword)
+        assert marrow.WorldRead.player_slot_get(1u32, 2u16) == stack_to_sh(arrows)
+        assert marrow.WorldRead.player_slot_get(1u32, 0u16).aux_val == ev.meta_id.to_u64()
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut host: marrow.SimState| {
+            assert host.entity_combat.projectiles.is_empty()
+        })
+    }
+}
+
+test "Bow actions Ballista uses the opposite hand in creative without multiplying a physical weapon" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        on_init()
+        defer reset_live_state()
+        let cat = TcCatalog.build()
+        let (ev, sword) = arm_ballista(sim, cat)
+        let .Some(v) = marrow.WorldRead.player_vitals(1u32) else { assert false; return }
+        v.game_mode = marrow.GAME_MODE_CREATIVE
+        marrow.sim_set_player_vitals(sim, 1u32, .Some(v))
+        let bow = marrow.WorldRead.player_slot_get(1u32, 0u16)
+        ev.hand = 1u8
+        assert marrow.WorldWrite.set_player_slot(1u32, 0u16, stack_to_sh(sword))
+        assert marrow.WorldWrite.set_player_slot(1u32, HK_OFFHAND_SLOT, bow)
+        assert press_bow(sim, ev)
+        assert release_bow(sim, ev, 40u32)
+        assert marrow.WorldRead.player_slot_get(1u32, 0u16) == stack_to_sh(sword)
+        assert marrow.WorldRead.player_slot_get(1u32, HK_OFFHAND_SLOT) == bow
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut host: marrow.SimState| {
+            assert host.entity_combat.projectiles.len() == 1u64
+            assert host.entity_combat.projectiles[0u64].spec.pickup_mode == marrow.PROJ_PICKUP_CREATIVE_ONLY
+        })
+    }
+}

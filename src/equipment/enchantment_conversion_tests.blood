@@ -1,0 +1,306 @@
+namespace bloodyconstruct
+
+priv fn enchanted_source(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, item: str, levels: [(str, i32)]) -> TcStack
+    needs { marrow.WorldWrite } {
+    let rows = Vec.new<component.EnchantmentEntry>()
+    for pair in levels {
+        rows.push(component.EnchantmentEntry { id: .Named(pair.0.clone()), level: pair.1 })
+    }
+    let book = item == "minecraft:enchanted_book"
+    let key = if book { component.KEY_STORED_ENCHANTMENTS } else { component.KEY_ENCHANTMENTS }
+    let payload = component.encode_enchantments_payload(rows.view_of())
+    let patch = component.ComponentPatch.new()
+    patch.set_key(key, payload.view_of())
+    patch.set_key(component.KEY_CUSTOM_NAME, "Keepsake")
+    if !book { patch.set_key(component.KEY_DAMAGE, component.encode_i32_payload(37i32).view_of()) }
+    let mid = marrow.WorldWrite.component_merge(0u32, component.encode_patch(patch).view_of())
+    assert mid != META_INVALID && mid != 0u32
+    for pair in levels {
+        marrow.sim_set_enchantment_check(sim, full_hash(item), mid, full_hash(pair.0),
+            marrow.EnchantCheck { can_enchant: !book, compatible: true, current_level: pair.1.to_u8(), max_level: 5u8 })
+    }
+    TcStack.new(full_hash(item), mid, 1u16, 1i32)
+}
+
+priv fn open_conversion(mut st: TcLiveState, source: TcStack, a: TcStack, b: TcStack) -> u64
+    needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite } {
+    let at = BlockCoord.new(0i32, 8i32, 64i32, 5i32)
+    let idx = st.world.put(TcNode.new(at, tc_hash("modifier_worktable"), .ModifierWorktable, 3u8, 0i64, false, false))
+    assert admit_component(mut st.world, source.meta_id)
+    st.world.nodes[idx].items[0u64] = source
+    st.world.nodes[idx].items[1u64] = a
+    st.world.nodes[idx].items[2u64] = b
+    open_node_screen(mut st, 1u32, at)
+    idx
+}
+
+priv fn conversion_click(st: TcLiveState) -> TcC2s {
+    .WorktableAct { session_id: st.screen.session_id, quote: st.screen.quote.id, mode: WT_CONVERT, mod_slot: 0u8 }
+}
+
+test "Enchantment conversion is opt in and consumes exact rank costs only on the confirmed preview" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    provide { marrow.SimHost(sim) } {
+        let state = TcLiveState.new_boxed()
+        let v = std.Box.view_of_mut<TcLiveState>(mut state)
+        let book = enchanted_source(sim, "minecraft:enchanted_book", [("minecraft:efficiency", 3i32)])
+        let n = open_conversion(mut v[0u64], book, worktable_input("minecraft:lapis_lazuli", 8i32),
+            worktable_input("bconstruct:sky_slime_crystal", 4i32))
+        assert !v[0u64].cfg.enchantment_converting && v[0u64].screen.conversions.is_empty()
+        let disabled = conversion_click(v[0u64])
+        handle_c2s(mut v[0u64], 1u32, disabled)
+        assert v[0u64].world.nodes[n].items[0u64] == book
+        marrow.Save.cfg_set("bloodyconstruct.enchantment_converting", "true")
+        v[0u64].cfg = load_tc_config()
+        refresh_screen_preview(mut v[0u64])
+        assert v[0u64].screen.conversions.len() == 1u64
+        assert v[0u64].screen.conversions[0u64].spend == [0u8; 2]
+        let short = conversion_click(v[0u64])
+        handle_c2s(mut v[0u64], 1u32, short)
+        assert v[0u64].world.nodes[n].items[1u64].count == 8i32
+        v[0u64].world.nodes[n].items[1u64].count = 10i32
+        handle_c2s(mut v[0u64], 1u32, short)
+        assert v[0u64].world.nodes[n].items[0u64] == book
+        let row = v[0u64].screen.conversions[0u64]
+        assert row.modifier == v[0u64].cat.m_haste && row.level == 3u8 && row.spend == [9u8, 3u8]
+        let valid = conversion_click(v[0u64])
+        handle_c2s(mut v[0u64], 1u32, valid)
+        handle_c2s(mut v[0u64], 1u32, valid)
+        assert v[0u64].world.nodes[n].items[0u64].is_empty() && v[0u64].screen.conversions.is_empty()
+        assert v[0u64].world.nodes[n].items[1u64].count == 1i32 && v[0u64].world.nodes[n].items[2u64].count == 1i32
+        let crystal = sh_to_stack(v[0u64].cat, marrow.WorldRead.player_slot_get(1u32, 0u16))
+        assert crystal.item_hash == tc_hash("modifier_crystal") && crystal.count == 3i32
+        let mi = read_crystal_meta(v[0u64].cat, crystal.meta_id)
+        assert mi == v[0u64].cat.m_haste
+        let .Some(ti) = v[0u64].cat.tool_by_hash.lookup(tc_hash("pickaxe")) else { assert false; return }
+        let td = ToolData.default_for(v[0u64].cat, ti)
+        let slots = [TcStack.empty(); 6]
+        slots[0u64] = TcStack.new(tc_hash("pickaxe"), intern_tool_meta(v[0u64].cat, ti, td), 1u16, 1i32)
+        slots[1u64] = crystal
+        let ids = [IDX_NONE_U16; 6]
+        ids[1u64] = mi
+        let paid = eval_tinker_station(v[0u64].cat, v[0u64].cfg, false, slots, td, [IDX_NONE_U16; 6], ids, "")
+        assert paid.ok && paid.tool_data.used_upg == 1i16 && paid.consume[1u64] == 1i32
+        assert tool_add_mod(mut td, mi, 1u8)
+        td.mods[0u64].progress = 1u16
+        td.mods[0u64].needed = 45u16
+        assert !eval_tinker_station(v[0u64].cat, v[0u64].cfg, false, slots, td, [IDX_NONE_U16; 6], ids, "").ok
+    }
+}
+
+test "Enchantment conversion keeps mixed books, consumes one aliased level and returns bottles" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    provide { marrow.SimHost(sim) } {
+        let state = TcLiveState.new_boxed()
+        let v = std.Box.view_of_mut<TcLiveState>(mut state)
+        v[0u64].cfg.enchantment_converting = true
+        let source = enchanted_source(sim, "minecraft:enchanted_book",
+            [("minecraft:looting", 2i32), ("minecraft:fortune", 3i32), ("minecraft:mending", 1i32)])
+        let n = open_conversion(mut v[0u64], source, worktable_input("bconstruct:ender_slime_crystal", 2i32),
+            worktable_input("minecraft:dragon_breath", 6i32))
+        assert v[0u64].screen.conversions.len() == 1u64
+        let choice = v[0u64].screen.conversions[0u64]
+        assert choice.keep && choice.level == 1u8 && choice.modifier == v[0u64].cat.m_luck
+        let request = conversion_click(v[0u64])
+        handle_c2s(mut v[0u64], 1u32, request)
+        assert v[0u64].world.nodes[n].items[0u64].is_empty()
+        assert v[0u64].world.nodes[n].items[1u64].count == 1i32 && v[0u64].world.nodes[n].items[2u64].count == 1i32
+        let crystal = marrow.WorldRead.player_slot_get(1u32, 0u16)
+        assert crystal.amount == 1i64 && read_crystal_meta(v[0u64].cat, crystal.aux_val.to_u32()) == v[0u64].cat.m_luck
+        let kept = sh_to_stack(v[0u64].cat, marrow.WorldRead.player_slot_get(1u32, 1u16))
+        assert kept.item_hash == source.item_hash && kept.meta_id != source.meta_id
+        let .Some((patch, entries)) = read_enchantments(kept) else { assert false; return }
+        assert entries.len() == 3u64 && patch.has_key(component.KEY_CUSTOM_NAME)
+        let .Some((_, original)) = read_enchantments(source) else { assert false; return }
+        let i = 0u64
+        while i < entries.len() {
+            assert entries[i].id == original[i].id
+            assert entries[i].level == original[i].level - (if i == choice.index.to_u64() { 1i32 } else { 0i32 })
+            i += 1u64
+        }
+        let bottles = marrow.WorldRead.player_slot_get(1u32, 2u16)
+        assert bottles.key.bits == full_hash("minecraft:glass_bottle") && bottles.amount == 5i64
+    }
+}
+
+test "Enchantment conversion recovers a named plain book and all rewards when the inventory is full" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    provide { marrow.SimHost(sim) } {
+        let state = TcLiveState.new_boxed()
+        let v = std.Box.view_of_mut<TcLiveState>(mut state)
+        v[0u64].cfg.enchantment_converting = true
+        let stone = stack_to_sh(worktable_input("minecraft:stone", 64i32))
+        let i = 0u16
+        while i < 36u16 {
+            assert marrow.WorldWrite.set_player_slot(1u32, i, stone)
+            i += 1u16
+        }
+        let source = enchanted_source(sim, "minecraft:enchanted_book", [("minecraft:silk_touch", 1i32)])
+        let n = open_conversion(mut v[0u64], source, worktable_input("minecraft:dragon_breath", 5i32),
+            worktable_input("bconstruct:ender_slime_crystal", 1i32))
+        assert v[0u64].screen.conversions.len() == 1u64
+        let request = conversion_click(v[0u64])
+        marrow.sim_set_faults(sim, marrow.SimFaultConfig.fail_next(marrow.SIM_FAULT_DROP_ITEM, 3u16))
+        handle_c2s(mut v[0u64], 1u32, request)
+        assert v[0u64].world.nodes[n].items[0u64].is_empty() && v[0u64].world.pending_drops.len() == 3u64
+        let book = v[0u64].world.pending_drops[1u64].stack
+        assert book.item_hash == full_hash("minecraft:book") && book.meta_id != 0u32
+        let .Some(data) = export_component(book.meta_id, 0u64, 0u64) else { assert false; return }
+        let .Some(patch) = component.decode_patch(data.view_of()) else { assert false; return }
+        assert patch.has_key(component.KEY_CUSTOM_NAME) && !patch.has_key(component.KEY_STORED_ENCHANTMENTS)
+        assert v[0u64].world.pending_drops[2u64].stack.count == 5i32
+        handle_c2s(mut v[0u64], 1u32, request)
+        flush_pending_drops(mut v[0u64])
+        assert marrow.sim_dropped_items_ex(sim).len() == 3u64 && v[0u64].world.pending_drops.is_empty()
+    }
+}
+
+test "Enchantment conversion rechecks server rights and retains sword damage" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    provide { marrow.SimHost(sim) } {
+        let state = TcLiveState.new_boxed()
+        let v = std.Box.view_of_mut<TcLiveState>(mut state)
+        v[0u64].cfg.enchantment_converting = true
+        let source = enchanted_source(sim, "minecraft:iron_sword", [("minecraft:sharpness", 2i32)])
+        let n = open_conversion(mut v[0u64], source, worktable_input("bconstruct:ender_slime_crystal", 1i32),
+            worktable_input("minecraft:dragon_breath", 5i32))
+        let id = full_hash("minecraft:sharpness")
+        assert v[0u64].screen.conversions.len() == 1u64
+        let request = conversion_click(v[0u64])
+        marrow.sim_set_enchantment_check(sim, source.item_hash, source.meta_id, id,
+            marrow.EnchantCheck { can_enchant: false, compatible: true, current_level: 2u8, max_level: 5u8 })
+        handle_c2s(mut v[0u64], 1u32, request)
+        assert v[0u64].world.nodes[n].items[0u64] == source && v[0u64].world.nodes[n].items[2u64].count == 5i32
+        for check in [
+            marrow.EnchantCheck { can_enchant: true, compatible: true, current_level: 1u8, max_level: 5u8 },
+            marrow.EnchantCheck { can_enchant: true, compatible: true, current_level: 2u8, max_level: 1u8 },
+        ] {
+            marrow.sim_set_enchantment_check(sim, source.item_hash, source.meta_id, id, check)
+            refresh_screen_preview(mut v[0u64])
+            assert v[0u64].screen.conversions.is_empty()
+        }
+        marrow.sim_set_enchantment_check(sim, source.item_hash, source.meta_id, id,
+            marrow.EnchantCheck { can_enchant: true, compatible: true, current_level: 2u8, max_level: 5u8 })
+        refresh_screen_preview(mut v[0u64])
+        let valid = conversion_click(v[0u64])
+        handle_c2s(mut v[0u64], 1u32, valid)
+        let kept = sh_to_stack(v[0u64].cat, marrow.WorldRead.player_slot_get(1u32, 1u16))
+        assert kept.item_hash == source.item_hash
+        let .Some((patch, entries)) = read_enchantments(kept) else { assert false; return }
+        assert entries.len() == 1u64 && entries[0u64].level == 1i32 && patch.has_key(component.KEY_CUSTOM_NAME)
+        let .Some(damage) = patch.get_payload(component.KEY_DAMAGE) else { assert false; return }
+        assert component.decode_i32_payload(damage) == .Some(37i32)
+    }
+}
+
+test "Enchantment conversion filters loaded or modular stacks and unavailable recipes" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    provide { marrow.SimHost(sim) } {
+        let cat = base_catalog()
+        let book = enchanted_source(sim, "minecraft:enchanted_book", [("minecraft:efficiency", 3i32)])
+        let .Some((_, entries)) = read_enchantments(book) else { assert false; return }
+        let items = [book, worktable_input("bconstruct:sky_slime_crystal", 3i32), worktable_input("minecraft:lapis_lazuli", 9i32)]
+        assert conversion_options(cat, book, entries.view_of(), items).len() == 1u64
+        let fake = enchanted_source(sim, "bconstruct:pickaxe", [("minecraft:efficiency", 3i32)])
+        items[0u64] = fake
+        assert conversion_options(cat, fake, entries.view_of(), items).is_empty()
+        items[0u64] = book
+        assert read_enchantments(book.with_count(2i32)).is_none()
+        for id in [KEY_TC_TOOL, "minecraft:bundle_contents", "minecraft:charged_projectiles", component.KEY_ENCHANTMENTS] {
+            let patch = component.ComponentPatch.new()
+            patch.set_key(id, [0u8; 4])
+            let mid = marrow.WorldWrite.component_merge(book.meta_id, component.encode_patch(patch).view_of())
+            assert read_enchantments(TcStack.new(book.item_hash, mid, 1u16, 1i32)).is_none()
+        }
+        cat.inc_mod_recipes.clear()
+        assert conversion_options(cat, book, entries.view_of(), items).is_empty()
+        assert enchantment_modifier(cat, "minecraft:mending").is_none()
+        assert enchantment_modifier(cat, "field:efficiency").is_none()
+    }
+}
+
+test "Enchantment conversion resolves optional aliases, live catalyst tags and the Soulbound slotless recipe" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    marrow.sim_add_named_tag(sim, marrow.TAG_KIND_ITEM, "c:gems/lapis", [full_hash("field:indigo")])
+    marrow.sim_add_named_tag(sim, marrow.TAG_KIND_ITEM, "c:ingots/gold", [])
+    provide { marrow.SimHost(sim) } {
+        let .Ok(cat) = load_material_catalog() else { assert false; return }
+        let book = enchanted_source(sim, "minecraft:enchanted_book", [("ensorcellation:soulbound", 1i32)])
+        let .Some((_, entries)) = read_enchantments(book) else { assert false; return }
+        let items = [book, TcStack.empty(), worktable_input("minecraft:amethyst_shard", 1i32)]
+        let choices = conversion_options(cat, book, entries.view_of(), items)
+        assert choices.len() == 1u64 && choices[0u64].slot == SLOT_NONE && choices[0u64].spend == [0u8, 1u8]
+        items[1u64] = worktable_input("bconstruct:sky_slime_crystal", 1i32)
+        items[2u64] = worktable_input("minecraft:lapis_lazuli", 3i32)
+        assert conversion_price(cat, items, SLOT_UPGRADE, 1u8, false) == [0u8; 2]
+        items[2u64] = worktable_input("field:indigo", 3i32)
+        assert conversion_options(cat, book, entries.view_of(), items)[0u64].spend == [1u8, 3u8]
+        items[1u64] = worktable_input("minecraft:diamond", 2i32)
+        items[2u64] = worktable_input("bconstruct:ichor_slime_crystal", 2i32)
+        for name in ["minecraft:loyalty", "minecraft:fortune", "parry:rebound", "cyclic:launch"] {
+            let .Some(mi) = enchantment_modifier(cat, name) else { assert false; return }
+            assert conversion_slot(cat, mi, true) == .Some(SLOT_ABILITY)
+        }
+        assert conversion_price(cat, items, SLOT_ABILITY, 2u8, false) == [2u8, 2u8]
+        assert conversion_price(cat, items, SLOT_ABILITY, 3u8, false) == [0u8; 2]
+        items[1u64] = worktable_input("minecraft:gold_ingot", 1i32)
+        items[2u64] = worktable_input("bconstruct:earth_slime_crystal", 1i32)
+        assert conversion_price(cat, items, SLOT_DEFENSE, 1u8, false) == [0u8; 2]
+        assert enchantment_modifier(cat, "minecraft:sweeping_edge") == enchantment_modifier(cat, "minecraft:sweeping")
+        assert enchantment_modifier(cat, "minecraft:impaling") != enchantment_modifier(cat, "minecraft:piercing")
+    }
+}
+
+test "Enchantment conversion remote UI accepts only complete server quotes and sends a row" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    let frame = Vec.new<u8>()
+    provide { marrow.SimHost(sim) } {
+        let state = TcLiveState.new_boxed()
+        let v = std.Box.view_of_mut<TcLiveState>(mut state)
+        v[0u64].cfg.enchantment_converting = true
+        let source = enchanted_source(sim, "minecraft:enchanted_book", [("minecraft:fire_protection", 2i32)])
+        let n = open_conversion(mut v[0u64], source, worktable_input("minecraft:gold_ingot", 2i32),
+            worktable_input("bconstruct:earth_slime_crystal", 2i32))
+        frame = workshop_frame(v[0u64], n, 7u32)
+        assert frame.len() > 87u64 && (frame[16u64] & 16u8) != 0u8
+    }
+    let remote = marrow.sim_new()
+    defer marrow.sim_close(move remote)
+    provide { marrow.SimHost(remote) } {
+        let client = TcLiveState.new_boxed()
+        let c = std.Box.view_of_mut<TcLiveState>(mut client)
+        c[0u64].link.ticket = 7u32
+        let offset = 87u64 + wire.get_u16_le(frame.view_of(), 83u64).to_u64() + 4u64 * wire.get_u16_le(frame.view_of(), 85u64).to_u64()
+        frame[offset] = 25u8
+        assert !apply_workshop_frame(mut c[0u64], frame.view_of()) && c[0u64].screen.kind == .None
+        frame[offset] = 1u8
+        assert apply_workshop_frame(mut c[0u64], frame.view_of()) && c[0u64].screen.conversions.len() == 1u64
+        let offer = c[0u64].screen.conversions[0u64]
+        assert !c[0u64].cfg.enchantment_converting && offer.slot == SLOT_DEFENSE && offer.spend == [2u8, 2u8]
+        marrow.sim_click(remote, "tc.wt.convert")
+        let out: Option<TcC2s> = .None
+        let tip = Vec.new<(str, u32)>()
+        draw_conversion(c[0u64].screen, 0.0f32, 0.0f32, mut out, mut tip)
+        let .Some(click) = out else { assert false; return }
+        let packet = encode_c2s(click)
+        let .Some(.WorktableAct { session_id, quote, mode, mod_slot }) = decode_c2s(packet.view_of()) else { assert false; return }
+        assert session_id == c[0u64].screen.session_id && quote == c[0u64].screen.quote.id && mode == WT_CONVERT && mod_slot == 0u8
+        packet[5u64] = WT_BIND
+        let .Some(.WorktableAct { mode: bound, .. }) = decode_c2s(packet.view_of()) else { assert false; return }
+        assert bound == WT_BIND && bound != WT_CONVERT
+        packet[5u64] = WT_BIND + 1u8
+        assert decode_c2s(packet.view_of()).is_none()
+    }
+}

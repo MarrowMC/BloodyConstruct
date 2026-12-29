@@ -1,0 +1,159 @@
+namespace bloodyconstruct
+
+priv fn slime_plant_flags(path: str, flags: u32, rooted: bool) -> u32 {
+    let supported = content.MBLX_PLACE_CHECK | content.MBLX_NEIGHBOR_EVENT
+    if rooted {
+        let growth = if path == "blood_slime_sapling" || path == "ichor_slime_sapling" {
+            flags & (~content.MBLX_RANDOM_TICKS)
+        } else { flags }
+        return growth | supported
+    }
+    if path.ends_with("_slime_dirt") || path.ends_with("_enderbark_roots") {
+        return flags | content.MBLX_SUSTAIN_PLANT_WHEN_FULL
+    }
+    if path.ends_with("_slime_leaves") {
+        let leaf = flags | content.MBLX_NO_MOB_SPAWN
+        return if path == "ender_slime_leaves" { leaf | content.MBLX_BONEMEALABLE } else { leaf }
+    }
+    if path.ends_with("_slime_vine") { return flags | content.MBLX_RANDOM_TICKS | supported }
+    flags
+}
+
+priv fn slime_plant_extras(path: str, rooted: bool, mut ex: content.BlockExtras) {
+    if path.ends_with("_slime_vine") {
+        ex.fire_ignite = 15u16
+        ex.fire_burn = 100u16
+        ex.push_reaction = content.PUSH_POPPED
+        return
+    }
+    if path.ends_with("_slime_grass") {
+        ex.push_reaction = content.PUSH_PULL
+        return
+    }
+    if !rooted && !path.ends_with("_slime_leaves") { return }
+    let nether = path.starts_with("blood_") || path.starts_with("ichor_")
+    if rooted || !nether { ex.push_reaction = content.PUSH_POPPED }
+    if path.ends_with("_slime_sapling") { return }
+    if rooted { ex.offset_type = if nether { content.OFFSET_XZ } else { content.OFFSET_XYZ } }
+    if !nether {
+        ex.fire_ignite = 30u16
+        ex.fire_burn = 60u16
+    }
+}
+
+// Keep the saved age range and default. Only a freshly placed, nonhanging
+// propagule from a player's hand starts at the mature age.
+priv fn plant_enderbark(pid: u32, p: BlockCoord, state: u32) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let .Some(planted) = marrow.WorldRead.block_state_id("bconstruct:ender_slime_sapling[age=4,hanging=false]") else { return }
+    let _ = grow_slime_block(pid, p, state, planted)
+}
+
+priv fn hanging_age(name: str) -> Option<u8> {
+    if !name.contains("hanging=true") { return .None }
+    if name.contains("age=0") { return .Some(0u8) }
+    if name.contains("age=1") { return .Some(1u8) }
+    if name.contains("age=2") { return .Some(2u8) }
+    if name.contains("age=3") { return .Some(3u8) }
+    if name.contains("age=4") { return .Some(4u8) }
+    .None
+}
+
+priv fn hanging_state(age: u8) -> Option<u32> needs { marrow.WorldRead } {
+    marrow.WorldRead.block_state_id("bconstruct:ender_slime_sapling[age=${age},hanging=true]")
+}
+
+priv fn set_hanging_age(pid: u32, p: BlockCoord, before: u32, age: u8) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let .Some(after) = hanging_state(age) else { return }
+    let _ = grow_slime_block(pid, p, before, after)
+}
+
+priv fn hanging_enderbark(cat: TcCatalog, ev: marrow.BlockHookEvent, pid: u32, p: BlockCoord, age: u8)
+    needs { marrow.WorldRead, marrow.WorldWrite } {
+    let support = marrow.WorldRead.get_block(p.dim, p.x, p.y + 1i32, p.z)
+    if support == marrow.BLOCK_UNLOADED { reject_plant(ev); return }
+    if !slime_surface(cat, SLIMY_LEAVES, support) {
+        reject_plant(ev)
+        if ev.kind != marrow.BEV_NEIGHBOR_CHANGED && ev.kind != marrow.BEV_RANDOM_TICK { return }
+        drop_unsupported_block(p, ev.state)
+        return
+    }
+    if age == 4u8 { reject_plant(ev); return }
+    if ev.kind == marrow.BEV_BONEMEAL_APPLY || ev.kind == marrow.BEV_RANDOM_TICK {
+        set_hanging_age(pid, p, ev.state, age + 1u8)
+    }
+}
+
+priv fn supports_slime_plant(cat: TcCatalog, state: u32, plant: SlimeCover) -> bool needs { marrow.WorldRead } {
+    let .Some(surface) = surface_of(cat, state) else { return false }
+    if plant is .Sapling { plant: family } {
+        if family == 2u8 || family == 3u8 { return (surface.roles & SLIMY_SOIL) != 0u8 }
+    } else if plant is .Herb {
+        // Pack soils used by bonemeal must also sustain the grass it creates.
+        if (surface.roles & (SLIMY_GRASS | SLIMY_NYLIUM)) != 0u8 { return true }
+    }
+    match surface.cover {
+        .Bare { soil } => soil != 0u8,
+        .Grown { .. } => true,
+        _ => false,
+    }
+}
+
+priv fn slime_plant_event(mut st: TcLiveState, ev: marrow.BlockHookEvent, p: BlockCoord) -> bool
+    needs { marrow.WorldRead, marrow.WorldWrite, marrow.Data } {
+    let .Some(surface) = st.cat.slime_surfaces.lookup(ev.block_hash) else { return false }
+    match surface.cover {
+        .Grown { soil, plant } => return slime_cover_event(mut st, ev, p, soil, plant),
+        .Other => return false,
+        .Bare { .. } => return false,
+        _ => {},
+    }
+    let placing = ev.kind == marrow.BEV_PLACE_CHECK
+    let .Some(pid) = growth_event_actor(ev, p) else { return true }
+    if surface.cover is .Vine {
+        vine_event(st.cat, ev, pid, p, mut st.world.rng)
+        return true
+    }
+    if surface.cover is .Canopy { family } {
+        if ev.kind == marrow.BEV_RANDOM_TICK {
+            decay_canopy(st.cat, p, family, ev.state)
+            return true
+        }
+        if family != 2u8 { reject_plant(ev); return true }
+        let below = p.step(0u8)
+        if !slime_growth_allowed(pid, below) || marrow.WorldRead.get_block(p.dim, p.x, p.y - 1i32, p.z) != 0u32 {
+            reject_plant(ev)
+        } else if ev.kind == marrow.BEV_BONEMEAL_APPLY {
+            set_hanging_age(pid, below, 0u32, 0u8)
+        }
+        return true
+    }
+    if ev.block_hash == tc_hash("ender_slime_sapling") && !placing {
+        let name = state_name_of(ev.state)
+        if hanging_age(name) is .Some(age) {
+            hanging_enderbark(st.cat, ev, pid, p, age)
+            return true
+        }
+        if !name.contains("hanging=false") { reject_plant(ev); return true }
+    }
+    let below = marrow.WorldRead.get_block(p.dim, p.x, p.y - 1i32, p.z)
+    if below == marrow.BLOCK_UNLOADED { reject_plant(ev); return true }
+    if !supports_slime_plant(st.cat, below, surface.cover) {
+        reject_plant(ev)
+        if ev.kind == marrow.BEV_NEIGHBOR_CHANGED { drop_unsupported_block(p, ev.state) }
+        return true
+    }
+    let .Sapling { plant } = surface.cover else { return true }
+    if placing || ev.kind == marrow.BEV_BONEMEAL_CHECK || ev.kind == marrow.BEV_NEIGHBOR_CHANGED { return true }
+    let fungus = plant == 2u8 || plant == 3u8
+    if ev.kind == marrow.BEV_RANDOM_TICK {
+        if fungus { return true }
+        if plant != 4u8 {
+            let (light, sky) = marrow.WorldRead.light_at(p.dim, p.x, p.y + 1i32, p.z)
+            if std.num.max(light, sky) < 9u8 { return true }
+        }
+        if rng_next(mut st.world.rng) % 7u64 != 0u64 { return true }
+    } else if rng_fraction(mut st.world.rng) >= (if fungus { 0.4f32 } else { 0.45f32 }) { return true }
+    wg_ensure(mut st.wg)
+    let _ = grow_tree_at(st.wg, p, plant, ev.state, pid, mut st.world.rng)
+    true
+}

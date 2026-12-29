@@ -1,0 +1,97 @@
+namespace bloodyconstruct
+
+// Native placement uses the clicked face and an offset local to the cell
+// being filled. It has no stack-component argument and cannot authorize
+// a second cell for the other half of a bed, door or double plant.
+priv fn single_cell(name: str) -> bool {
+    !name.is_empty() && !name.contains("half=lower") && !name.contains("half=upper")
+        && !name.contains("part=foot") && !name.contains("part=head")
+}
+
+priv fn spill_placement(st: TcLiveState, pid: u32, ev: marrow.ProjectileEvent, p: BlockCoord, item: u64)
+    -> Option<u32> needs { marrow.WorldRead } {
+    if st.world.find(p).is_some() || marrow.WorldRead.get_block(p.dim, p.x, p.y, p.z) != 0u32 { return .None }
+    let state = marrow.WorldRead.block_placement_state(pid, p.dim, p.x, p.y, p.z, ev.face,
+        std.num.clamp(ev.pos.x - p.x.to_f64(), 0.0f64, 1.0f64).to_f32(),
+        std.num.clamp(ev.pos.y - p.y.to_f64(), 0.0f64, 1.0f64).to_f32(),
+        std.num.clamp(ev.pos.z - p.z.to_f64(), 0.0f64, 1.0f64).to_f32(), item)?
+    if state == 0u32 || state == marrow.BLOCK_UNLOADED || !single_cell(state_name_of(state)) { return .None }
+    .Some(state)
+}
+
+priv fn place_spill_block(mut st: TcLiveState, pid: u32, ev: marrow.ProjectileEvent, p: BlockCoord, item: u64)
+    -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    let .Some(state) = spill_placement(st, pid, ev, p, item) else { return false }
+    if !marrow.WorldWrite.place_block_as(pid, p.dim, p.x, p.y, p.z, state, item) { return false }
+    invalidate_vessels(mut st.world, p)
+    true
+}
+
+priv fn place_ichor(mut st: TcLiveState, pid: u32, ev: marrow.ProjectileEvent, p: BlockCoord, creative: bool)
+    -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    let selected = marrow.WorldRead.player_selected_slot(pid.to_u64())
+    if selected > 8u32 { return false }
+    // The first BlockItem wins, even if it cannot be placed. Never let
+    // an unsuccessful offhand attempt consume a different main-hand item.
+    for slot in [HK_OFFHAND_SLOT, selected.to_u16()] {
+        let raw = marrow.WorldRead.player_slot_get(pid, slot)
+        let stock = sh_to_stack(st.cat, raw)
+        if !current_hand(st, pid, slot, stock) { return false }
+        if stock.is_empty() || marrow.WorldRead.item_to_block(stock.item_hash).is_none() { continue }
+        if raw.aux_val != 0u64 || raw.amount > 99i64 || classify_node_block(raw.key.bits).is_some() { return false }
+        let .Some(state) = spill_placement(st, pid, ev, p, stock.item_hash) else { return false }
+        if marrow.WorldRead.player_slot_get(pid, slot) != raw { return false }
+        return place_stock(mut st, pid, slot, stock, creative, p, state)
+    }
+    false
+}
+
+// Only remove dry, single-cell blocks with no stored state. Both
+// permissions and a live state comparison precede this shared check.
+priv fn spill_break_target(st: TcLiveState, pid: u32, p: BlockCoord, state: u32)
+    -> Option<(u64, marrow.BlockFacts)> needs { marrow.WorldRead } {
+    if state == 0u32 || st.world.find(p).is_some() { return .None }
+    let (hash, f) = dry_block(state)?
+    if mining_storage(p, pid) { return .None }
+    .Some((hash, f))
+}
+
+// State-only eligibility can be reused across a batch. Ports, storage
+// and player permissions still depend on each individual position.
+priv fn dry_block(state: u32) -> Option<(u64, marrow.BlockFacts)> needs { marrow.WorldRead } {
+    let facts = [marrow.block_facts_empty()]
+    if marrow.WorldRead.block_facts([state], mut facts) != 1u32 { return .None }
+    let f = facts[0u64]
+    let blocked = marrow.BLOCK_ENTITY | marrow.BLOCK_AIR | marrow.BLOCK_FLUID_ANY
+        | marrow.BLOCK_FLUID_WATER | marrow.BLOCK_FLUID_LAVA
+    if (f.flags & (blocked | marrow.BLOCK_KNOWN)) != marrow.BLOCK_KNOWN
+        || !std.f32.is_finite(f.hardness) || f.hardness < 0.0f32 { return .None }
+    let name = state_name_of(state)
+    if !single_cell(name) { return .None }
+    let hash = full_hash(state_block_id(name))
+    if classify_node_block(hash).is_some() { return .None }
+    .Some((hash, f))
+}
+
+// The SDK exposes collision boxes, replaceability and crop status but no
+// blocksMotion predicate. Restrict water to non-colliding vegetation.
+priv fn wash_block(mut st: TcLiveState, pid: u32, p: BlockCoord, state: u32)
+    -> bool needs { marrow.WorldRead, marrow.WorldWrite, marrow.Data } {
+    let .Some((hash, f)) = spill_break_target(st, pid, p, state) else { return false }
+    if f.box_count != 0u32 || (f.flags & marrow.BLOCK_NEEDS_TOOL) != 0u32
+        || (f.flags & (marrow.BLOCK_REPLACEABLE | marrow.BLOCK_CROP)) == 0u32
+        || mining_membership(hash, "bconstruct:unreplacable_by_liquid") != .Some(false) { return false }
+    break_without_tool(mut st, pid, p, state, true)
+}
+
+priv fn break_without_tool(mut st: TcLiveState, pid: u32, p: BlockCoord, state: u32, xp: bool)
+    -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    let edit = FieldEdit { pos: p, before: state, after: 0u32 }
+    if !set_field(edit, false) { return false }
+    let flags = marrow.DROP_LOOT_CHECK_MAY_INTERACT | marrow.DROP_LOOT_SPAWN_AFTER_BREAK
+    if xp { flags |= marrow.DROP_LOOT_DROP_XP }
+    if !marrow.WorldWrite.drop_block_loot(p.dim, p.x, p.y, p.z, state, pid, marrow.TOOL_SLOT_NONE, 0u64, 0u32, flags)
+        && set_field(edit, true) { return false }
+    invalidate_vessels(mut st.world, p)
+    true
+}

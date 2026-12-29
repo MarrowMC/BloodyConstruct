@@ -1,0 +1,145 @@
+namespace bloodyconstruct
+
+@derive(Copy, Eq)
+pub enum GhastDrops {
+    Bonus
+    Vanilla
+    Gold
+}
+
+// The death hook authenticates weapon effects before Marrow starts the roll.
+// Loot callbacks know who attacked, but cannot identify the projectile used.
+@derive(Copy)
+pub struct DeathRoll {
+    pub dim: i32
+    pub target: u64
+    pub kind: u64
+    pub owner: u64
+    pub kills: KillTraits
+}
+
+// The native operation matches by item. Leave a mixed roll intact if any
+// input carries custom components that would be lost by replacing it.
+priv fn replace_plain_drops(mut drops: [marrow.LootStack], original: u64, replacement: u64)
+    needs { marrow.WorldWrite } {
+    let found = false
+    for drop in drops {
+        if drop.item_hash != original { continue }
+        if drop.meta_id != 0u32 { return }
+        found = true
+    }
+    if !found || !marrow.loot_replace(original, replacement, 0u32) { return }
+    // Subsequent modifiers must see the same stacks as the queued edit.
+    let i = 0u64
+    while i < drops.len() {
+        if drops[i].item_hash == original { drops[i].item_hash = replacement }
+        i += 1u64
+    }
+}
+
+@derive(Copy, Eq)
+priv enum DeathEdit {
+    Weapon
+    Replace { original: u64, replacement: u64 }
+    WitherBone
+    PlayerHead
+}
+
+priv fn edit_death_drops(mut st: TcLiveState, info: marrow.LootContextInfo, kills: KillTraits, baby: bool, edit: DeathEdit)
+    needs { marrow.WorldRead, marrow.WorldWrite } {
+    if info.stack_count.to_u64() >= marrow.LOOT_MAX_STACKS { return }
+    let drops = [marrow.loot_stack_empty(); 256]
+    let n = info.stack_count.to_u64()
+    if n > 0u64 && marrow.WorldWrite.loot_stacks(mut drops[0u64..n]).to_u64() != n { return }
+    if n > 0u64 && kills.melting is .Some(source) {
+        melt_death_drops(mut st, source, info, mut drops[0u64..n])
+    }
+    if edit is .Replace { original, replacement } { replace_plain_drops(mut drops[0u64..n], original, replacement) }
+    let rng = st.world.rng
+    if kills.severing > 0.0f32 || edit == .PlayerHead {
+        roll_severing(st.cat.severing, info, kills.severing, baby, edit == .PlayerHead, drops[0u64..n], mut rng)
+    }
+    if n > 0u64 && kills.autosmelt > 0u8 {
+        autosmelt_drops(st.cat.bindings.ore_loot, info.dim, kills.autosmelt, mut drops[0u64..n], mut rng)
+    }
+    st.world.rng = rng
+    if edit == .WitherBone {
+        for drop in drops[0u64..n] {
+            if drop.item_hash == tc_hash("necrotic_bone") && drop.count > 0u32 { return }
+        }
+        let _ = marrow.loot_add_table(tc_hash("gameplay/wither_bone"))
+    }
+}
+
+// Tasty checks the loot context tool. The adapter publishes its ID, and
+// supplies the attacker's main hand when the entity table has no tool.
+priv fn tasty_bacon(cat: TcCatalog, info: marrow.LootContextInfo, attacker: ai.EntityId)
+    needs { marrow.WorldRead, marrow.WorldWrite, marrow.Data } {
+    if attacker.bits == 0u64 || info.tool_hash == 0u64 || (info.flags & marrow.LOOT_FLAG_HAS_TOOL) == 0u32 { return }
+    let .Some(ti) = cat.tool_by_hash.lookup(info.tool_hash) else { return }
+    // Avoid decoding tools on ordinary kills. The native entity predicate
+    // checks the final typed tag again when the reward actually rolls.
+    if !marrow.Data.tag_has(tc_hash("bacon_producer"), resource.key_from_bits(info.entity_type_hash)) { return }
+    let held = if marrow.entity_player_id(attacker) is .Some(pid) {
+        let .Some(stack) = selected_stack(cat, pid) else { return }
+        stack
+    } else {
+        let raw = marrow.WorldRead.entity_item(attacker, marrow.ENTITY_HAND_MAIN)
+        if raw.aux_val >= META_INVALID.to_u64() || raw.amount > 99i64 { return }
+        sh_to_stack(cat, raw)
+    }
+    if held.item_hash != info.tool_hash || held.count < 1i32 || held.count > held.max_stack.to_i32() { return }
+    let td = read_tool_meta(cat, ti, held.meta_id)
+    if td.broken || td.unreadable || tool_has_missing_ids(td) || tool_mod_level(cat, ti, td, cat.m_tasty) == 0u8 { return }
+    let _ = marrow.loot_add_table(tc_hash("gameplay/tasty_bacon"))
+}
+
+priv fn apply_death_loot(mut st: TcLiveState, info: marrow.LootContextInfo)
+    needs { marrow.WorldRead, marrow.WorldWrite, marrow.Data } {
+    let pending = st.death_roll
+    st.death_roll = .None
+    if info.entity_type_hash == 0u64 || (info.flags & marrow.LOOT_FLAG_HAS_ENTITY) == 0u32 { return }
+    let player = info.entity_type_hash == full_hash("minecraft:player")
+    if player && pending.is_none() { return }
+    let .Some(actors) = marrow.WorldWrite.loot_actors() else { return }
+    let .Some(target) = marrow.WorldRead.entity_details(actors.this_entity) else { return }
+    if (target.flags & marrow.ED_FLAG_LIVING) == 0u32 || !std.f32.is_finite(target.health) || target.health > 0.0f32 { return }
+
+    let kills = empty_kill_traits()
+    let edit: DeathEdit = .Weapon
+    if pending is .Some(roll) {
+        if info.dim == roll.dim && info.entity_type_hash == roll.kind && actors.this_entity.bits == roll.target {
+            if (info.flags & marrow.LOOT_FLAG_KILLER_IS_PLAYER) != 0u32 && actors.attacker_entity.bits == roll.owner {
+                kills = roll.kills
+            }
+            if player && st.cfg.drop_player_heads && info.table_hash == full_hash("minecraft:entities/player") {
+                edit = .PlayerHead
+            }
+        }
+    }
+    let ghast = info.entity_type_hash == full_hash("minecraft:ghast") && info.table_hash == full_hash("minecraft:entities/ghast")
+    if ghast && st.cfg.ghast_drops == .Gold && can_edit_loot(info) {
+        edit = .Replace { original: full_hash("minecraft:ghast_tear"), replacement: full_hash("minecraft:gold_ingot") }
+    } else if st.cfg.wither_bone_drop && info.entity_type_hash == full_hash("minecraft:wither_skeleton")
+        && info.table_hash == full_hash("minecraft:entities/wither_skeleton") {
+        if st.cfg.replace_wither_bones {
+            if can_edit_loot(info) {
+                edit = .Replace { original: full_hash("minecraft:bone"), replacement: tc_hash("necrotic_bone") }
+            }
+        } else if (info.flags & marrow.LOOT_FLAG_KILLER_IS_PLAYER) != 0u32 { edit = .WitherBone }
+    }
+    if edit != .Weapon || kills != empty_kill_traits() {
+        edit_death_drops(mut st, info, kills, (target.flags & marrow.ED_FLAG_BABY) != 0u32, edit)
+    }
+    if player { return }
+    // Append independent rewards last so full-roll replacements cannot
+    // consume drops supplied by another reward table.
+    if ghast && st.cfg.ghast_drops == .Bonus && info.stack_count.to_u64() < marrow.LOOT_MAX_STACKS {
+        let _ = marrow.loot_add(full_hash("minecraft:ghast_tear"), 1u32, 0u32)
+    }
+    tasty_bacon(st.cat, info, actors.attacker_entity)
+    let _ = marrow.loot_add_table(tc_hash("gameplay/heart_canisters"))
+    if info.entity_type_hash == tc_hash("king_slime") && info.table_hash == tc_hash("entities/king_slime") {
+        add_king_slime_loot(st.cat, actors.this_entity)
+    }
+}

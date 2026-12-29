@@ -1,0 +1,179 @@
+namespace bloodyconstruct
+
+priv fn loose_magnet_target(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, x: f64, flags: u32) -> ai.EntityId {
+    let pos = marrow.Vec3d { x, y: 64.0, z: 5.0 }
+    let item = marrow.sim_add_entity(sim, "minecraft:item", 0i32, pos, 0.125f32, 0.25f32, 5.0f32)
+    let detail = marrow.entity_details_empty()
+    detail.type_hash = full_hash("minecraft:item")
+    detail.pos = pos
+    detail.flags = flags
+    marrow.sim_set_entity_details(sim, item, .Some(detail))
+    item
+}
+
+priv fn drop_motion(id: ai.EntityId) -> marrow.Vec3d needs { marrow.WorldRead } {
+    let .Some(entity) = marrow.WorldRead.entity_get(id) else {
+        assert false
+        return marrow.Vec3d { x: 0.0, y: 0.0, z: 0.0 }
+    }
+    entity.vel
+}
+
+test "Magnetic armor combines compass ranks without moving delayed drops or other entities" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    let far = loose_magnet_target(sim, 12.0f64, 0u32)
+    let close = loose_magnet_target(sim, 8.75f64, 0u32)
+    let delayed = loose_magnet_target(sim, 10.0f64, marrow.ED_FLAG_PICKUP_DELAY)
+    let owned = loose_magnet_target(sim, 10.0f64, marrow.ED_FLAG_HAS_OWNER)
+    let floating = loose_magnet_target(sim, 6.0f64, marrow.ED_FLAG_NO_GRAVITY)
+    let cow = marrow.sim_add_entity(sim, "minecraft:cow", 0i32, marrow.Vec3d { x: 9.5, y: 64.0, z: 5.0 }, 0.5f32, 1.5f32, 20.0f32)
+    provide { marrow.SimHost(sim) } {
+        let box = TcLiveState.new_boxed()
+        let v = std.Box.view_of_mut<TcLiveState>(mut box)
+        track_player(mut v[0u64], 1u32)
+        tick_player_traits(mut v[0u64], 4u64)
+        assert !v[0u64].has_magnets
+        let .Some(helm) = v[0u64].cat.tool_by_hash.lookup(tc_hash("plate_helmet")) else { assert false; return }
+        let .Some(legs) = v[0u64].cat.tool_by_hash.lookup(tc_hash("plate_leggings")) else { assert false; return }
+        let first = pay_armor_rank(v[0u64].cat, helm, ToolData.default_for(v[0u64].cat, helm), "minecraft:compass", 1i32)
+        assert first.ok && first.tool_data.used_upg == 1i16
+        assert !pay_armor_rank(v[0u64].cat, helm, first.tool_data, "minecraft:compass", 1i32).ok
+        armor_trait_slot(v[0u64].cat, helm, first.tool_data, 39u16)
+        tick_player_traits(mut v[0u64], 8u64)
+        assert v[0u64].has_magnets
+        tick_worn_magnets(v[0u64])
+        assert drop_motion(far).x == 0.0f64
+        assert drop_motion(floating).x.to_f32() == 0.05f32 && drop_motion(floating).y == 0.0f64
+        let second = pay_armor_rank(v[0u64].cat, legs, ToolData.default_for(v[0u64].cat, legs), "minecraft:compass", 1i32)
+        assert second.ok
+        armor_trait_slot(v[0u64].cat, legs, second.tool_data, 37u16)
+        assert marrow.WorldWrite.entity_set_velocity(far, 0.0f32, 0.0f32, 0.5f32)
+        tick_player_traits(mut v[0u64], 12u64)
+        tick_worn_magnets(v[0u64])
+        let moved = drop_motion(far)
+        assert moved.x.to_f32() == -0.1f32 && moved.y.to_f32() == 0.04f32 && moved.z == 0.5f64
+        assert drop_motion(delayed).x == 0.0f64 && drop_motion(owned).x == 0.0f64
+        assert drop_motion(close).x == 0.0f64 && drop_motion(cow).x == 0.0f64
+        let broken = first.tool_data
+        broken.broken = true
+        armor_trait_slot(v[0u64].cat, helm, broken, 39u16)
+        let disabled = second.tool_data
+        disabled.disabled_mask = 1u32
+        armor_trait_slot(v[0u64].cat, legs, disabled, 37u16)
+        tick_player_traits(mut v[0u64], 16u64)
+        assert !v[0u64].has_magnets
+    }
+}
+
+test "Magnetic status ticks respect the source dimension, amplifier cap and pickup radius" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    let near = loose_magnet_target(sim, 11.0f64, 0u32)
+    let edge = loose_magnet_target(sim, 15.0f64, 0u32)
+    let outside = loose_magnet_target(sim, 16.0f64, 0u32)
+    provide { marrow.SimHost(sim) } {
+        let ev = marrow.event_context_empty()
+        ev.block_hash = marrow.player_entity(1u32).bits
+        ev.item_hash = tc_hash("repulsive")
+        marrow.sim_set_event_context(sim, ev)
+        on_effect_tick()
+        ev.item_hash = tc_hash("magnetic")
+        ev.dim = 1i32
+        marrow.sim_set_event_context(sim, ev)
+        on_effect_tick()
+        assert drop_motion(near).x == 0.0f64
+        ev.dim = 0i32
+        marrow.sim_set_event_context(sim, ev)
+        on_effect_tick()
+        assert drop_motion(near).x.to_f32() == -0.05f32 && drop_motion(edge).x == 0.0f64
+        ev.flags = 255u32
+        marrow.sim_set_event_context(sim, ev)
+        on_effect_tick()
+        assert drop_motion(edge).x.to_f32() == -0.25f32 && drop_motion(outside).x == 0.0f64
+    }
+}
+
+test "Magnetic tool use grants a short native effect after harvest or a confirmed full hit" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    let cow = marrow.sim_add_entity(sim, "minecraft:cow", 0i32, marrow.Vec3d { x: 9.5, y: 64.0, z: 5.0 }, 0.5f32, 1.5f32, 20.0f32)
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        on_init()
+        defer reset_live_state()
+        let cat = TcCatalog.build()
+        let .Some(ti) = cat.tool_by_hash.lookup(tc_hash("pickaxe")) else { assert false; return }
+        let cfg = TcConfig.defaults()
+        let paid = offer_payment(cat, cfg, ToolData.default_for(cat, ti), "minecraft:compass", 1i32)
+        assert paid.ok && tool_mod_level(cat, ti, paid.tool_data, cat.m_magnetic) == 1u8
+        armor_trait_slot(cat, ti, paid.tool_data, 0u16)
+        let hit = armor_hit()
+        hit.victim = cow
+        hit.attacker = marrow.player_entity(1u32)
+        hit.direct_entity = hit.attacker
+        hit.damage_type_hash = full_hash("minecraft:player_attack")
+        hit.weapon_hash = tc_hash("pickaxe")
+        hit.flags = marrow.COMBAT_FLAG_DIRECT
+        on_living_damaged(hit)
+        hit.flags = marrow.COMBAT_FLAG_DIRECT | marrow.COMBAT_FLAG_FULL_STRENGTH
+        hit.damage = 0.0f32
+        on_living_damaged(hit)
+        let status = tc_hash("magnetic")
+        assert marrow.sim_player_effect_get(sim, 1u64, status).is_none()
+        hit.damage = 2.0f32
+        on_living_damaged(hit)
+        let .Some(first) = marrow.sim_player_effect_get(sim, 1u64, status) else { assert false; return }
+        assert first.duration_ticks == 40i32 && first.amplifier == 0u8
+        let more = offer_payment(cat, cfg, paid.tool_data, "minecraft:compass", 1i32)
+        assert more.ok
+        armor_trait_slot(cat, ti, more.tool_data, 0u16)
+        mine_event(sim, 600u32, marrow.EV_FLAG_COMMITTED | marrow.EV_FLAG_CAN_HARVEST)
+        on_block_break()
+        let .Some(second) = marrow.sim_player_effect_get(sim, 1u64, status) else { assert false; return }
+        assert second.duration_ticks == 40i32 && second.amplifier == 1u8
+    }
+}
+
+test "Metal status Repulsive pushes nearby living targets while Bleeding ticks once regardless of rank" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    let pos = marrow.Vec3d { x: 11.0, y: 64.0, z: 5.0 }
+    let cow = marrow.sim_add_entity(sim, "minecraft:cow", 0i32, pos, 0.5f32, 1.5f32, 20.0f32)
+    marrow.sim_set_entity_flags(sim, cow, marrow.ENTITY_FLAG_LIVING)
+    let details = marrow.entity_details_empty()
+    details.type_hash = full_hash("minecraft:cow")
+    details.pos = pos
+    marrow.sim_set_entity_details(sim, cow, .Some(details))
+    let drop = loose_magnet_target(sim, 10.0f64, 0u32)
+    provide { marrow.SimHost(sim) } {
+        let ev = marrow.event_context_empty()
+        ev.block_hash = marrow.player_entity(1u32).bits
+        ev.item_hash = tc_hash("repulsive")
+        ev.flags = 1u32
+        assert marrow.WorldWrite.entity_set_velocity(cow, 0.0f32, 0.0f32, -0.5f32)
+        marrow.sim_set_event_context(sim, ev)
+        on_effect_tick()
+        let body = drop_motion(cow)
+        assert body.x.to_f32() == 0.2f32 && body.y.to_f32() == 0.04f32 && body.z == -0.5f64
+        assert drop_motion(drop).x == 0.0f64
+        ev.block_hash = cow.bits
+        ev.item_hash = tc_hash("bleeding")
+        ev.flags = 3u32
+        marrow.sim_set_event_context(sim, ev)
+        on_effect_tick()
+        ev.dim = 1i32
+        marrow.sim_set_event_context(sim, ev)
+        on_effect_tick()
+        assert !milk_curable(tc_hash("bleeding"))
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut host: marrow.SimState| {
+            assert host.automation.damage_ex_calls.len() == 1u64
+            let hit = host.automation.damage_ex_calls[0u64]
+            assert hit.target == cow && hit.damage_type == tc_hash("bleeding") && hit.amount == 1.0f32
+        })
+    }
+}

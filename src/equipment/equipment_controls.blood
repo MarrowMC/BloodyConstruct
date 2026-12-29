@@ -1,0 +1,252 @@
+namespace bloodyconstruct
+
+priv const DUAL_INPUT: u32 = 2048u32
+
+// The mask records departures from the tool's normal buttons. A stable
+// modifier bit follows a material through replacement and a row through
+// sorting. A slot number would transfer a choice to an unrelated ability.
+priv const USE_BUCKET: u16 = 1u16
+priv const USE_SPLASH: u16 = 2u16
+priv const USE_GLOW: u16 = 4u16
+priv const USE_FIRE: u16 = 8u16
+priv const USE_STRIP: u16 = 16u16
+priv const USE_TILL: u16 = 32u16
+priv const USE_PATH: u16 = 64u16
+priv const USE_SHEARS: u16 = 128u16
+priv const USE_SILKY: u16 = 256u16
+priv const USE_HARVEST: u16 = 512u16
+priv const USE_SLIMEBALL: u16 = 1024u16
+priv const USE_SLIVER: u16 = 2048u16
+priv const DUAL_ACTIONS: u16 = 4095u16
+
+@budget(max_heap_allocs: 0)
+priv fn control_bit(id: str) -> u16 {
+    match id {
+        "bucketing" => USE_BUCKET, "splashing" => USE_SPLASH, "glowing" => USE_GLOW,
+        "firestarter" => USE_FIRE, "stripping" => USE_STRIP, "tilling" => USE_TILL,
+        "pathing" => USE_PATH, "shears" => USE_SHEARS, "silky_shears" => USE_SILKY,
+        "harvest" => USE_HARVEST, "slimeball" => USE_SLIMEBALL, "sliver" => USE_SLIVER,
+        _ => 0u16,
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn attack_bindings(cat: TcCatalog, ti: u16, td: ToolData) -> u16 {
+    let t = ti.to_u64()
+    if t >= cat.tools.len() || (cat.tools[t].flags & DUAL_INPUT) == 0u32 { return 0u16 }
+    if cat.tools[t].behavior == "fishing_rod" { return DUAL_ACTIONS ^ td.buttons }
+    td.buttons
+}
+
+@derive(Copy, Eq)
+priv struct BoundActions {
+    rows: [ModEntry; 12]
+    count: u8
+    attack: u16
+}
+
+@budget(max_heap_allocs: 0)
+priv fn control_rows(cat: TcCatalog, ti: u16, td: ToolData) -> BoundActions {
+    let bindings = BoundActions { rows: [empty_mod_entry(); 12], count: 0u8, attack: 0u16 }
+    if ti.to_u64() >= cat.tools.len() || (cat.tools[ti.to_u64()].flags & DUAL_INPUT) == 0u32 { return bindings }
+    let preferred = attack_bindings(cat, ti, td)
+    let seen = 0u16
+    let cursor = trait_cursor()
+    while true {
+        let .Some(entry) = next_trait(cat, ti, td, mut cursor) else { break }
+        if entry.level == 0u8 || entry.mod_idx.to_u64() >= cat.modifiers.len() { continue }
+        let bit = control_bit(cat.modifiers[entry.mod_idx.to_u64()].id)
+        if bit == 0u16 { continue }
+        if (seen & bit) == 0u16 {
+            seen |= bit
+            bindings.attack |= preferred & bit
+            bindings.rows[bindings.count.to_u64()] = entry
+            bindings.count += 1u8
+        } else {
+            let j = 0u64
+            while j < bindings.count.to_u64() {
+                if bindings.rows[j].mod_idx == entry.mod_idx {
+                    bindings.rows[j].level = std.num.min(255u16, entry.level.to_u16() + bindings.rows[j].level.to_u16()).to_u8()
+                    break
+                }
+                j += 1u64
+            }
+        }
+    }
+    bindings
+}
+
+@budget(max_heap_allocs: 0)
+priv fn lever_slot(items: [TcStack]) -> u64 {
+    if items.len() != 3u64 { return 0u64 }
+    for i in [1u64, 2u64] {
+        if !items[i].is_empty() && items[i].item_hash == full_hash("minecraft:lever")
+            && items[3u64 - i].item_hash == 0u64 { return i }
+    }
+    0u64
+}
+
+priv fn change_button(mut st: TcLiveState, ni: u64, pid: u32, ti: u16, mut tool: TcStack, mut td: ToolData, row: u8)
+    -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    let lever = lever_slot(st.world.nodes[ni].items.view_of())
+    if lever == 0u64 || tool.count != 1i32 { return false }
+    let options = control_rows(st.cat, ti, td)
+    if row >= options.count { return false }
+    let mi = options.rows[row.to_u64()].mod_idx
+    td.buttons = td.buttons ^ control_bit(st.cat.modifiers[mi.to_u64()].id)
+    tool.meta_id = intern_tool_meta(st.cat, ti, td)
+    if tool.meta_id == 0u32 || tool.meta_id == META_INVALID { return false }
+    let spend = [0u8; 2]
+    spend[lever - 1u64] = 1u8
+    let empty = [TcStack.empty(); 1]
+    settle_worktable(mut st, ni, pid, tool, spend, empty[0u64..0u64])
+}
+
+// Target selection is shared by local input and server delivery. The
+// packet contains no coordinates, entity IDs, or requested effects.
+priv enum HeldAction {
+    Living { target: ai.EntityId }
+    Surface { hit: marrow.BlockHit }
+    Source
+    Launch
+}
+
+priv fn attack_target(st: TcLiveState, pid: u32, ti: u16, td: ToolData, buttons: u16, sneak: bool)
+    -> Option<HeldAction> needs { marrow.WorldRead } {
+    if (buttons & (USE_SHEARS | USE_SILKY | USE_SPLASH)) != 0u16 {
+        let splash = false
+        let aid = false
+        if (buttons & USE_SPLASH) != 0u16 && tank_ability(st.cat, ti, td, "splashing") is .Some((fluid, _)) {
+            splash = fluid.amount > 0i64 && contact_unit(st.cat, fluid.fluid_hash) > 0i64
+            aid = splash && spill_aid(st.cat, fluid.fluid_hash)
+        }
+        if aimed_living(pid, marrow.WorldRead.player_dim(pid), aid) is .Some(target) {
+            if splash || (ready_to_shear(target) && shearing_action(st.cat, ti, td, true).is_some()) {
+                return .Some(.Living { target })
+            }
+        }
+    }
+    if (buttons & USE_BUCKET) != 0u16 && tank_ability(st.cat, ti, td, "bucketing") is .Some((fluid, _)) {
+        if sneak && fluid.amount >= MB_BUCKET && aimed_block(pid, false) is .Some(hit) {
+            if hit.face <= 5u8 { return .Some(.Surface { hit }) }
+        }
+        if !sneak && tool_tank_capacity(st.cat, ti, td) - fluid.amount >= MB_BUCKET && aimed_block(pid, true) is .Some(hit) {
+            let name = state_name_of(hit.block_id)
+            let block = full_hash(state_block_id(name))
+            if st.cat.fluid_by_block.contains(block) || block == full_hash("minecraft:water")
+                || block == full_hash("minecraft:lava") || name.contains("waterlogged=true") {
+                return .Some(.Source)
+            }
+        }
+    }
+    if (buttons & (USE_TILL | USE_PATH | USE_STRIP | USE_HARVEST | USE_GLOW | USE_FIRE)) != 0u16
+        && aimed_block(pid, false) is .Some(hit) && hit.face <= 5u8 {
+        let p = BlockCoord.new(hit.dim, hit.x, hit.y, hit.z)
+        let name = state_name_of(hit.block_id)
+        if field_action(st.cat, ti, td, state_block_id(name), buttons) is .Some(action)
+            && (!sneak || action == .Harvest) && (hit.face != 0u8 || (action != .Till && action != .Path))
+            && can_work_field(st, p, pid, ti, action, hit.face, sneak) { return .Some(.Surface { hit }) }
+        if (buttons & (USE_GLOW | USE_FIRE)) != 0u16 && lighting_edit(st, pid, p, hit.face, (buttons & USE_FIRE) != 0u16).is_some() {
+            return .Some(.Surface { hit })
+        }
+    }
+    if (buttons & (if sneak { USE_SLIVER } else { USE_SLIMEBALL })) != 0u16 && slime_launcher(st.cat.tools[ti.to_u64()]) {
+        return .Some(.Launch)
+    }
+    .None
+}
+
+// Component handles are local to each host. Compare the persisted record
+// and the action family to reject a delayed press after switching tools.
+priv fn press_key(cat: TcCatalog, held: TcStack, action: HeldAction) -> Option<u64> needs { marrow.WorldRead } {
+    let tag = match action {
+        .Living { .. } => 1u64, .Surface { .. } => 2u64, .Source => 3u64, .Launch => 4u64,
+    }
+    let seed = held.item_hash ^ tag
+    if held.meta_id == 0u32 { return .Some(seed) }
+    let buf = tool_record_buffer()
+    let n = marrow.WorldRead.component_read(held.meta_id, cat.k_tool, mut buf)
+    if n <= 0i64 { return .None }
+    if n.to_u64() <= buf.len() { return .Some(std.hash.xxh64(buf[0u64..n.to_u64()], seed)) }
+    let bytes = extended_tool_record(held.meta_id, cat.k_tool, n)?
+    .Some(std.hash.xxh64(bytes.view_of(), seed))
+}
+
+priv struct HeldPress {
+    ti: u16
+    td: ToolData
+    key: u64
+    slot: u8
+    buttons: u16
+    action: HeldAction
+    vitals: marrow.PlayerVitals
+}
+
+priv fn held_press(st: TcLiveState, pid: u32, held: TcStack) -> Option<HeldPress> needs { marrow.WorldRead } {
+    if held.count != 1i32 { return .None }
+    let ti = st.cat.tool_by_hash.lookup(held.item_hash)?
+    if (st.cat.tools[ti.to_u64()].flags & DUAL_INPUT) == 0u32 { return .None }
+    let td = read_tool_meta(st.cat, ti, held.meta_id)
+    if td.broken || td.unreadable || tool_has_missing_ids(td) || attack_bindings(st.cat, ti, td) == 0u16 { return .None }
+    let buttons = control_rows(st.cat, ti, td).attack
+    if buttons == 0u16 || defer_use(st, pid, marrow.HAND_MAIN, ti, td) { return .None }
+    let v = sling_ready(pid, held.item_hash)?
+    let slot = marrow.WorldRead.player_selected_slot(pid.to_u64())
+    if slot > 8u32 || (v.flags & marrow.PLAYER_FLAG_USING_ITEM) != 0u32
+        || (v.game_mode != marrow.GAME_MODE_SURVIVAL && v.game_mode != marrow.GAME_MODE_CREATIVE) { return .None }
+    let action = attack_target(st, pid, ti, td, buttons, (v.flags & marrow.PLAYER_FLAG_SNEAKING) != 0u32)?
+    let key = press_key(st.cat, held, action)?
+    .Some(HeldPress { ti, td: move td, key, slot: slot.to_u8(), buttons, action: move action, vitals: v })
+}
+
+priv fn run_held_action(mut st: TcLiveState, pid: u32, slot: u8, tool: u64)
+    needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Data } {
+    if st.save_blocked || slot > 8u8 || slot.to_u32() != marrow.WorldRead.player_selected_slot(pid.to_u64())
+        || (st.screen.kind == .Node && st.screen.player_id == pid) || visitor_index(st, pid).is_some() { return }
+    let .Some(held) = selected_stack(st.cat, pid) else { return }
+    let sel = slot.to_u16()
+    if !current_hand(st, pid, sel, held) { return }
+    let .Some(press) = held_press(st, pid, held) else { return }
+    if press.slot != slot || press.key != tool { return }
+    let ti = press.ti
+    let buttons = press.buttons
+    let v = press.vitals
+    let ev = marrow.event_context_empty()
+    ev.player_id = pid
+    ev.hand = marrow.HAND_MAIN
+    ev.item_hash = held.item_hash
+    ev.meta_id = held.meta_id
+    ev.dim = marrow.WorldRead.player_dim(pid)
+    if held.meta_id != 0u32 { ev.flags |= marrow.EV_FLAG_ITEM_META }
+    if v.game_mode == marrow.GAME_MODE_CREATIVE { ev.flags |= HK_CREATIVE }
+    if (v.flags & marrow.PLAYER_FLAG_SNEAKING) != 0u32 { ev.flags |= HK_SNEAK }
+    match press.action {
+        .Living { target } => {
+            let .Some(e) = marrow.WorldRead.entity_get(target) else { return }
+            let flags = marrow.ENTITY_INTERACT_FLAG_TARGET_LIVING
+            if (e.flags & marrow.ENTITY_FLAG_PLAYER) != 0u32 { flags |= marrow.ENTITY_INTERACT_FLAG_TARGET_PLAYER }
+            if (e.flags & marrow.ENTITY_FLAG_TAMED) != 0u32 { flags |= marrow.ENTITY_INTERACT_FLAG_TARGET_TAMED }
+            let interact = marrow.EntityInteractEvent {
+                kind: marrow.ENTITY_INTERACT_EV_INTERACT_ON, hand: ev.hand, flags, dim: ev.dim, player_id: pid,
+                target_id: target, target_type_hash: e.type_hash, item_hash: held.item_hash, item_meta_id: held.meta_id,
+                item_count: held.count, hit_pos: e.pos,
+            }
+            if !shear_interaction(mut st, interact, true) { let _ = splash_interaction(mut st, interact, true) }
+        },
+        .Source => { let _ = draw_source(mut st, ev, sel, held, ti, press.td) },
+        .Surface { hit } => {
+            let p = BlockCoord.new(hit.dim, hit.x, hit.y, hit.z)
+            if !block_hand_access(st, ev, sel, held, p) { return }
+            ev.x = hit.x
+            ev.y = hit.y
+            ev.z = hit.z
+            ev.face = hit.face
+            let .Some((_, _, name)) = block_target(ev, p) else { return }
+            if (buttons & USE_BUCKET) != 0u16 && pour_tool_tank(mut st, ev, p, sel, held, ti, press.td) { return }
+            if !try_cultivate(mut st, ev, p, sel, held, ti, press.td, name, buttons) {
+                let _ = try_light_block(mut st, ev, p, sel, held, ti, press.td, buttons)
+            }
+        },
+        .Launch => { let _ = staff_projectile(mut st, pid, ti, sel, held, mut press.td, v, buttons) },
+    }
+}

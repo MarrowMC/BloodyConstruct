@@ -1,0 +1,99 @@
+namespace bloodyconstruct
+
+// Prefer the corresponding station slot, then the first unused matching
+// part. Repeated parts keep their own material and grade in either layout.
+priv fn assemble_parts(cat: TcCatalog, ti: u64, slots: [TcStack; 6], max_in: u64,
+    materials: [u16; 6], choice: StationChoice) -> Option<ToolData> {
+    let count = cat.tools[ti].part_count
+    let used = [false; 6]
+    let td = ToolData.from_mats([IDX_NONE_U16; 5], count)
+    let p = 0u64
+    while p < count.to_u64() {
+        let pi = cat.tools[ti].parts[p]
+        let item = cat.parts[pi.to_u64()].item_hash
+        let cell = p + 1u64
+        if used[cell] || slots[cell].item_hash != item {
+            cell = 1u64
+            while cell <= max_in && (used[cell] || slots[cell].item_hash != item) { cell += 1u64 }
+            if cell > max_in { return .None }
+        }
+        if !accepts_installation(cat, ti, materials[cell], pi) || choice.quality[cell] > 2u8 { return .None }
+        if choice.variant[cell] != 0u16 && part_key(cat, materials[cell], choice.variant[cell]) == 0u64 { return .None }
+        used[cell] = true
+        fit_equipment_material(mut td, p, materials[cell], choice.quality[cell], choice.variant[cell])
+        p += 1u64
+    }
+    .Some(move td)
+}
+
+// The index narrows the candidate list. Every successful quote consumes
+// exactly one of each occupied part, including each copy of a repeated part.
+priv fn quote_assembly(cat: TcCatalog, is_anvil: bool, slots: [TcStack; 6],
+    materials: [u16; 6], rename: str, choice: StationChoice) -> StationEval {
+    let max_in = if is_anvil { 5u64 } else { 3u64 }
+    let consume = [0i32; 6]
+    let key = 0u64
+    let count = 0u64
+    let last = 0u64
+    let i = 1u64
+    while i <= max_in {
+        if !slots[i].is_empty() {
+            consume[i] = 1i32
+            count += 1u64
+            key += assembly_term(slots[i].item_hash)
+            last = i
+        }
+        i += 1u64
+    }
+    if count == 0u64 { return se_fail("") }
+    if count == 1u64 && slots[last].item_hash == full_hash("minecraft:tipped_arrow") {
+        return quote_tipped_arrow(cat, last, choice.potion[last], rename)
+    }
+    let ti = (cat.assembly.first.lookup(key) ?? IDX_NONE_U16).to_u64()
+    while ti < cat.tools.len() {
+        if !cat.is_tool_disabled(ti.to_u16()) && cat.tools[ti].part_count.to_u64() == count
+            && assemble_parts(cat, ti, slots, max_in, materials, choice) is .Some(td) {
+            if (cat.tools[ti].flags & 1u32) != 0u32 && !is_anvil {
+                return se_fail("Requires a Tinkers' Anvil")
+            }
+            if !rename.trim().is_empty() { td.custom_name = rename.trim().clone() }
+            let out_count = if (cat.tools[ti].flags & 64u32) != 0u32 { ammo_batch(cat, ti, td) } else { 1i32 }
+            return StationEval {
+                ok: true, tool_idx: ti.to_u16(), tool_data: td, out_count, output: .Tool,
+                consume, swap_return_part: IDX_NONE_U16, swap_return_mat: IDX_NONE_U16, swap_return_quality: 0u8,
+                message: "Build ${cat.tools[ti].name}",
+            }
+        }
+        ti = cat.assembly.next[ti].to_u64()
+    }
+    se_fail("Place matching tool parts")
+}
+
+// A grid has no trusted player or connected workshop. Any stencil or
+// practice condition requires the station even when the pack opts in.
+priv fn craft_assembly(cat: TcCatalog, ci: marrow.CraftInput) needs { marrow.WorldRead, marrow.WorldWrite } {
+    if !cat.assembly.grid || ci.slots.len() < 2u64 { return }
+    let slots = [TcStack.empty(); 6]
+    let materials = [IDX_NONE_U16; 6]
+    let choice = StationChoice.automatic()
+    let n = 0u64
+    for sh in ci.slots.view_of() {
+        if sh.key.bits == 0u64 && sh.amount == 0i64 { continue }
+        if n >= 5u64 { return }
+        let .Some(pi) = cat.part_by_hash.lookup(sh.key.bits) else { return }
+        let .Some(part) = craft_loose_part(cat, sh, pi) else { return }
+        n += 1u64
+        slots[n] = sh_to_stack(cat, sh).with_count(1i32)
+        materials[n] = part.material
+        choice.quality[n] = part.quality
+        choice.variant[n] = part.variant
+    }
+    if n < 2u64 { return }
+    let quote = quote_assembly(cat, true, slots, materials, "", choice)
+    if !quote.ok { return }
+    let tool = cat.tools[quote.tool_idx.to_u64()]
+    if !tool.grid_assembly || tool.access != DesignAccess.open() { return }
+    if !finish_composite_parts(cat, slots, mut quote) { return }
+    let out = station_product(cat, quote, 0u32)
+    if !out.is_empty() { let _ = marrow.WorldWrite.set_craft_output(stack_to_sh(out), []) }
+}

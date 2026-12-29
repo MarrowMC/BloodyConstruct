@@ -1,0 +1,399 @@
+namespace bloodyconstruct
+
+// One native level represents one unit of coating, worth 0.625 protection
+// points. A half-funded rank gets half its benefit and costs one unit.
+@budget(max_heap_allocs: 0)
+priv fn overshield_units(coating: i32, rank: u8) -> u8 {
+    std.num.clamp(coating, 0i32, std.num.min(255i32, rank.to_i32() * 2i32)).to_u8()
+}
+
+priv fn armor_enchantments(mut ench: str, cat: TcCatalog, ti: u16, td: ToolData, slot: u8) {
+    let indices = [
+        cat.m_fire_protection, cat.m_blast_protection, cat.m_magic_protection, cat.m_nightmare_protection,
+        cat.m_melee_protection, cat.m_shulking, cat.m_dragonborn, cat.m_turtle_shell, cat.m_airborn,
+        cat.m_consecrated, cat.m_tempered_protection, cat.m_stalwart, cat.m_overshield, cat.m_rugged,
+        cat.m_protection, cat.m_projectile_protection, cat.m_solid,
+    ]
+    let ranks = [0u8; 17]
+    modifier_ranks(cat, ti, td, indices, mut ranks)
+    // Solid and Protection grant identical 1.25-point protection. Emit a
+    // single native entry, including when the equipped piece has both.
+    let solid = indices.len() - 1u64
+    let i = 0u64
+    while i < solid {
+        let idx = indices[i]
+        let level = if idx == cat.m_overshield { overshield_units(td.overslime, ranks[i]) }
+            else if idx == cat.m_protection { std.num.min(255u16, ranks[i].to_u16() + ranks[solid].to_u16()).to_u8() }
+            else { ranks[i] }
+        // The native damage context sees the wearer, not the triggering
+        // stack. Keep hand definitions separate so holding a helmet is inert.
+        if level > 0u8 && !(slot == 0u8 && idx == cat.m_turtle_shell) {
+            if !ench.is_empty() { ench.push(",") }
+            let id = cat.modifiers[idx.to_u64()].id
+            if slot == 0u8 {
+                ench.push("\"bconstruct:held/")
+                ench.push(id)
+                ench.push("\":")
+            } else if idx == cat.m_turtle_shell && slot <= 2u8 {
+                ench.push("\"bconstruct:turtle_shell_upper\":")
+            } else {
+                ench.push("\"bconstruct:")
+                ench.push(id)
+                ench.push("\":")
+            }
+            push_u64_to(mut ench, level.to_u64())
+        }
+        i += 1u64
+    }
+}
+
+// SimHost publishes named tags. The runtime uses the registry-qualified
+// MTAG key for custom registries such as minecraft:damage_type.
+@budget(max_heap_allocs: 0)
+priv fn damage_tag_key(tag: u64) -> u64 {
+    let key = [0u8; 16]
+    wire.put_u64_le(mut key, 0u64, full_hash("minecraft:damage_type"))
+    wire.put_u64_le(mut key, 8u64, tag)
+    std.hash.xxh64(key, 0x4D54_4147u64)
+}
+
+priv fn damage_in_tag(source: u64, tag: str) -> bool needs { marrow.Data } {
+    if source == 0u64 { return false }
+    let id = full_hash(tag)
+    let key = resource.key_from_bits(source)
+    marrow.Data.tag_has(damage_tag_key(id), key) || marrow.Data.tag_has(id, key)
+}
+
+priv fn is_fire_damage(flags: u32, source: u64) -> bool needs { marrow.Data } {
+    (flags & marrow.COMBAT_FLAG_IS_FIRE) != 0u32 || damage_in_tag(source, "minecraft:is_fire")
+}
+
+priv fn protection_bypassed(flags: u32, source: u64) -> bool needs { marrow.Data } {
+    if (flags & marrow.COMBAT_FLAG_BYPASSES_INVULN) != 0u32 { return true }
+    if source == 0u64 { return false }
+    source == full_hash("minecraft:sonic_boom") || source == full_hash("minecraft:starve")
+        || damage_in_tag(source, "minecraft:bypasses_enchantments")
+        || damage_in_tag(source, "minecraft:bypasses_effects")
+}
+
+// Only confirmed damage can spend coating. Ordinary wear sees the balance
+// left by Overshield, and both changes share the same guarded slot write.
+priv fn spend_overshield(cat: TcCatalog, ti: u16, mut td: ToolData, hit: marrow.LivingDamagedEvent) -> bool needs { marrow.Data } {
+    if td.overslime <= 0i32 || hit.damage <= 0.0f32 || hit.post_mitigation <= 0.0f32 { return false }
+    let units = overshield_units(td.overslime, tool_mod_level(cat, ti, td, cat.m_overshield))
+    if units == 0u8 || protection_bypassed(hit.flags, hit.damage_type_hash) { return false }
+    td.overslime -= units.to_i32()
+    true
+}
+
+// The protection tag also includes flight collisions. A fitted Long Fall
+// takes over from Feather Fall, but an inactive or incomplete one cannot.
+priv fn boot_enchantments(mut ench: str, cat: TcCatalog, ti: u16, td: ToolData) {
+    let feather = feather_ranks(cat, ti, td)
+    if feather > 0u8 && (feather < LONG_FALL_RANKS || tool_mod_level(cat, ti, td, cat.m_long_fall) == 0u8) {
+        if !ench.is_empty() { ench.push(",") }
+        ench.push("\"bconstruct:feather_fall\":")
+        push_u64_to(mut ench, feather.to_u64())
+    }
+    let frost = tool_mod_level(cat, ti, td, cat.m_frost_walker)
+    let level = if frost > 0u8 {
+        std.num.min(14u16, frost.to_u16() + tool_mod_level(cat, ti, td, cat.m_expanded).to_u16())
+    } else { std.num.min(2u8, tool_mod_level(cat, ti, td, cat.m_frosty_soles)).to_u16() }
+    if level > 0u16 {
+        if !ench.is_empty() { ench.push(",") }
+        ench.push("\"bconstruct:frost_walker\":")
+        push_u64_to(mut ench, level.to_u64())
+    }
+}
+
+priv fn long_fall_applies(cat: TcCatalog, ti: u16, td: ToolData, falling: bool, source: u64) -> bool needs { marrow.Data } {
+    if tool_mod_level(cat, ti, td, cat.m_long_fall) == 0u8 || feather_ranks(cat, ti, td) < LONG_FALL_RANKS { return false }
+    // With no damage type the host's fall flag is the only evidence.
+    if source == 0u64 { return falling }
+    damage_in_tag(source, "bconstruct:protection/fall")
+}
+
+// Copper uses the wearer's precise height. The neutral band extends up
+// from sea level. Below Y -64 and above Y 160 the effect stops scaling.
+@budget(max_heap_allocs: 0)
+priv fn depth_protection(y: f64, ranks: u16) -> f32 {
+    if !std.f64.is_finite(y) { return 0.0f32 }
+    let height = y.to_f32()
+    let offset = if height < 64.0f32 { 64.0f32 - height } else { std.num.min(0.0f32, 96.0f32 - height) }
+    std.num.clamp(offset / 64.0f32, -1.0f32, 2.0f32) * 1.25f32 * ranks.to_f32()
+}
+
+@derive(Copy)
+priv struct StrikeArmor {
+    pierce: u16
+    bypass: u8
+}
+
+priv fn armor_bypass_line(percent: u8) -> str {
+    "${percent}% of direct damage bypasses armor."
+}
+
+// Marrow accepts the amount before armor. Apply our modifiers to the
+// damage that would pass through ordinary armor, then solve for the
+// input that will give that result when the host runs its armor rule.
+@budget(max_heap_allocs: 0)
+priv fn armor_damage_input(raw: f32, defense: u32, toughness: f64, points: f32, warded: u16, reduction: u8, pierce: u8,
+    ceiling: f32, bonus: f64 = 0.0f64, bypass: u8 = 0u8) -> f32 {
+    if raw <= 0.0f32 || !std.f32.is_finite(raw) || !std.f32.is_finite(points) { return raw }
+    let armor = std.num.min(30u32, defense).to_f64()
+    let tough = if std.f64.is_finite(toughness) { std.num.clamp(toughness, 0.0f64, 20.0f64) } else { 0.0f64 }
+    let divisor = 2.0f64 + 0.25f64 * tough
+    let effective = std.num.max(0.0f64, armor - pierce.to_f64())
+    // Only the ordinary share affects armor strength. Recombine before
+    // Protection, Warded and the damage cap so each applies exactly once.
+    let direct = raw.to_f64() * bypass.to_f64() / 100.0f64
+    let normal = raw.to_f64() - direct
+    let strength = std.num.clamp(effective - normal / divisor, effective * 0.2f64, 20.0f64)
+    if bonus != 0.0f64 { strength = std.num.clamp(strength + bonus, 0.0f64, 20.0f64) }
+    let after = direct + normal * (1.0f64 - strength / 25.0f64)
+    let target = after * (1.0f64 - std.num.clamp(points.to_f64(), -20.0f64, 20.0f64) / 25.0f64)
+    if reduction != 0u8 { target = std.num.max(0.0f64, target - reduction.to_f64()) }
+    if warded != 0u16 && target > 1.0f64 { target = std.num.max(1.0f64, target - warded.to_f64()) }
+    if ceiling > 0.0f32 { target = std.num.min(target, ceiling.to_f64()) }
+    if target == after && effective == armor && bonus == 0.0f64 && bypass == 0u8 { return raw }
+    if armor > 0.0f64 {
+        // In the linear armor band x² + b*x = c. The reciprocal form
+        // keeps small hits accurate. The two outer bands have fixed rates.
+        let b = (25.0f64 - armor) * divisor
+        let c = 25.0f64 * divisor * target
+        let root = std.f64.sqrt(b * b + 4.0f64 * c)
+        let x = if b > 0.0f64 { 2.0f64 * c / (root + b) } else { (root - b) * 0.5f64 }
+        target = std.num.clamp(x, target / (1.0f64 - armor / 125.0f64), target * 5.0f64)
+    }
+    let result = target.to_f32()
+    if std.f32.is_finite(result) { result } else { raw }
+}
+
+priv fn pierced_damage(target: ai.EntityId, damage: f32, pierce: u8, bypass: u8) -> f32 needs { marrow.WorldRead } {
+    if pierce == 0u8 && bypass == 0u8 { return damage }
+    let defense = marrow.WorldRead.entity_attr_value(target, full_hash("minecraft:armor")) ?? 0.0f64
+    if !std.f64.is_finite(defense) || defense < 1.0f64 { return damage }
+    let toughness = marrow.WorldRead.entity_attr_value(target, full_hash("minecraft:armor_toughness")) ?? 0.0f64
+    armor_damage_input(damage, std.num.min(30.0f64, defense).to_u32(), toughness, 0.0f32, 0u16, 0u8, pierce, 0.0f32, 0.0f64, bypass)
+}
+
+// Only a CombatDamage callback may set the host's split. The offhand
+// submits a fresh damage request and must prepare the whole amount itself.
+priv fn native_armor_split(bypass: u8) -> bool needs { marrow.WorldWrite } {
+    bypass == 0u8 || marrow.WorldWrite.set_armor_pierce_out(bypass.to_f32() / 100.0f32)
+}
+
+// All matching pieces deduct a fraction of the same hit before ordinary
+// armor. Reflected damage skips this pass. Shielding shares its 80% cap.
+priv fn armory_resisted_damage(incoming: f32, source: u64, flags: u32, ranks: [u16; 4], shielding: u8, voltaic: u8)
+    -> f32 needs { marrow.Data } {
+    if (shielding == 0u8 && voltaic == 0u8 && ranks == [0u16; 4]) || source == full_hash("minecraft:thorns") { return incoming }
+    let percent = 2u16 * ranks[0u64]
+    if ranks[1u64] > 0u16 && is_fire_damage(flags, source) {
+        percent += 4u16 * ranks[1u64]
+    }
+    if ranks[2u64] > 0u16 && ((flags & marrow.COMBAT_FLAG_IS_EXPLOSION) != 0u32 || damage_in_tag(source, "minecraft:is_explosion")) {
+        percent += 4u16 * ranks[2u64]
+    }
+    if ranks[3u64] > 0u16 && ((flags & marrow.COMBAT_FLAG_PROJECTILE) != 0u32 || damage_in_tag(source, "minecraft:is_projectile")) {
+        percent += 4u16 * ranks[3u64]
+    }
+    if shielding > 0u8 && (source == full_hash("minecraft:wither") || damage_in_tag(source, "bconstruct:protection/magic")) {
+        percent += 10u16 * shielding.to_u16()
+    }
+    if voltaic > 0u8 && source == full_hash("minecraft:lightning_bolt") { percent += 25u16 * voltaic.to_u16() }
+    incoming * ((100u16 - std.num.min(percent, 80u16)).to_f32() / 100.0f32)
+}
+
+// Use the live health, height and creature registry for conditions the
+// native equipment predicates cannot express.
+priv fn defended_damage(mut st: TcLiveState, ci: marrow.CombatEventInfo, raw: f32, strike: StrikeArmor)
+    -> f32 needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Data } {
+    st.armor_impact = .None
+    if raw <= 0.0f32 || !std.f32.is_finite(raw) || ci.target_id == 0u64 { return raw }
+    let target = ai.EntityId { bits: ci.target_id }
+    let details = marrow.WorldRead.combat_damage_extra()
+    let source = if details is .Some(extra) { extra.damage_type_hash } else { ci.weapon_hash }
+    if source == tc_hash("armor_spines") { return raw }
+    let armor = (ci.flags & marrow.COMBAT_FLAG_BYPASSES_ARMOR) == 0u32
+    let (damage, pierce) = exposed_damage(target, source, raw, armor, strike.pierce)
+    if (ci.flags & marrow.COMBAT_FLAG_BYPASSES_INVULN) != 0u32 { return damage }
+    let bypass = if armor { strike.bypass } else { 0u8 }
+    let .Some(pid) = marrow.entity_player_id(target) else {
+        if pierce == 0u8 && native_armor_split(bypass) { return damage }
+        return pierced_damage(target, damage, pierce, bypass)
+    }
+    let .Some(v) = marrow.WorldRead.player_vitals(pid) else { return damage }
+    if !std.f32.is_finite(v.health) || v.health <= 0.0f32 || v.game_mode == marrow.GAME_MODE_CREATIVE
+        || v.game_mode == marrow.GAME_MODE_SPECTATOR || (v.flags & marrow.PLAYER_FLAG_DEAD) != 0u32 { return damage }
+    let full = full_health(v.health, v.max_health)
+    let incoming = if source == full_hash("minecraft:freeze") || damage_in_tag(source, "minecraft:is_freezing") {
+        frost_absorb(mut st, pid, ci, damage)
+    } else { damage }
+    if incoming <= 0.0f32 { return 0.0f32 }
+    let falling = (ci.flags & marrow.COMBAT_FLAG_IS_FALL) != 0u32
+    let bouncy = false
+    let long_fall = false
+    let round: Option<(u16, u16, TcStack, WeaponUse)> = .None
+    let dodge = dodge_chance(ci, false, 1u8) > 0.0f32
+    let recurrent = false
+    let warded = 0u16
+    let vital = 0u16
+    let scorch = 0u16
+    let depth = 0u16
+    let temperate = 0u16
+    let flamestance = 0u16
+    let invariant = 0u16
+    let heart = 0u16
+    let loyal = 0u16
+    let uncovered = 0u16
+    let light = 0u16
+    let barrier = 0u16
+    let shielding = 0u8
+    let voltaic = 0u8
+    let ratings = plain_effectiveness()
+    let plates = [(0u64, META_INVALID); 4]
+    let resistance = [0u16; 4]
+    let indices = [st.cat.m_warded, st.cat.m_vital_protection, st.cat.m_scorch_protection, st.cat.m_enderdodging,
+        st.cat.m_depth_protection, st.cat.m_temperate, st.cat.m_flamestance, st.cat.m_invariant, st.cat.m_recurrent_protection,
+        find_mod_or_none(st.cat.mod_by_hash, "dragonheart"), st.cat.m_loyal, st.cat.m_featherweight,
+        find_mod_or_none(st.cat.mod_by_hash, "flame_barrier"), st.cat.m_shielding,
+        find_mod_or_none(st.cat.mod_by_hash, "perfect_dodge"), st.cat.m_resistances[0u64],
+        st.cat.m_resistances[1u64], st.cat.m_resistances[2u64], st.cat.m_resistances[3u64], st.cat.m_voltaic,
+        st.cat.m_mundane, st.cat.m_petravidity, st.cat.m_prideful, st.cat.m_infernal, st.cat.m_aridiculous]
+    let selected = marrow.WorldRead.player_selected_slot(pid.to_u64())
+    let main = if selected < 9u32 { selected.to_u16() } else { IDX_NONE_U16 }
+    for slot in [36u16, 37u16, 38u16, 39u16, main, HK_OFFHAND_SLOT] {
+        if slot == IDX_NONE_U16 { continue }
+        let held = slot == main || slot == HK_OFFHAND_SLOT
+        let gear = sh_to_stack(st.cat, marrow.WorldRead.player_slot_get(pid, slot))
+        // Loyal counts uncovered armor slots. Empty hands are irrelevant.
+        if gear.is_empty() {
+            if !held { uncovered += 1u16 }
+            continue
+        }
+        if gear.count != 1i32 || !current_hand(st, pid, slot, gear) { continue }
+        if falling && slot == 36u16 && gear.item_hash == tc_hash("earthslime_boots") {
+            // Crouching stops the rebound while retaining a safe landing.
+            bouncy = true
+            long_fall = true
+            continue
+        }
+        let .Some(ti) = st.cat.tool_by_hash.lookup(gear.item_hash) else { continue }
+        if held && !held_armor(st.cat.tools[ti.to_u64()]) { continue }
+        let td = read_tool_meta(st.cat, ti, gear.meta_id)
+        if held {
+            if td.broken || td.unreadable || tool_has_missing_ids(td) { continue }
+            if st.cat.tools[ti.to_u64()].behavior == "round_shield" && guarding_hand(st, pid, slot, v.flags, gear) is .Some(raised) {
+                round = .Some((ti, slot, gear, raised))
+            }
+        } else if !active_armor_piece(st.cat, ti, td, slot) { continue }
+        if slot == 36u16 {
+            if source == full_hash("minecraft:hot_floor") && tool_mod_level(st.cat, ti, td, st.cat.m_frosty_soles) > 0u8 {
+                let cost = modifier_wear(st.cat, st.cat.m_frosty_soles, 3i32)
+                if pay_equipment_wear(mut st, pid, slot, ti, mut gear, mut td, cost) {
+                    marrow.Core.cancel_event()
+                    return 0.0f32
+                }
+            }
+            bouncy = falling && tool_mod_level(st.cat, ti, td, st.cat.m_bouncy) > 0u8
+            long_fall = long_fall_applies(st.cat, ti, td, falling, source)
+        }
+        let ranks = [0u8; 25]
+        modifier_ranks(st.cat, ti, td, indices, mut ranks)
+        // Perfect Dodge cancels the projectile without teleporting, so
+        // a successful roll does not spend Enderdodging wear or cooldown.
+        if slot == 38u16 && ranks[14u64] > 0u8 && (ci.flags & marrow.COMBAT_FLAG_PROJECTILE) != 0u32
+            && rng_next(mut st.world.rng) % 10u64 < ranks[14u64].to_u64() {
+            marrow.Core.cancel_event()
+            return 0.0f32
+        }
+        if dodge && ranks[3u64] > 0u8 && (!held || (st.cat.tools[ti.to_u64()].flags & 4u32) != 0u32) {
+            let guard: Option<WeaponUse> = if held { guarding_hand(st, pid, slot, v.flags, gear) } else { .None }
+            if dodge_hit(mut st, ci, incoming, pid, slot, gear, ti, mut td, ranks[3u64], guard) { return 0.0f32 }
+        }
+        warded += ranks[0u64].to_u16()
+        vital += ranks[1u64].to_u16()
+        scorch += ranks[2u64].to_u16()
+        depth += ranks[4u64].to_u16()
+        temperate += ranks[5u64].to_u16()
+        if ranks[6u64] > 0u8 { flamestance += 1u16 }
+        invariant += ranks[7u64].to_u16()
+        if ranks[8u64] != 0u8 { recurrent = true }
+        heart += ranks[9u64].to_u16()
+        loyal += ranks[10u64].to_u16()
+        light += ranks[11u64].to_u16()
+        barrier += ranks[12u64].to_u16()
+        if !held {
+            if ranks[13u64] > 0u8 { shielding += 1u8 }
+            if armor && (ranks[20u64] | ranks[21u64] | ranks[22u64] | ranks[23u64] | ranks[24u64]) != 0u8 {
+                rate_piece(st, pid, ti, td, slot, details, ci.attacker_id, ranks[20u64..25u64], mut ratings)
+            }
+            if ranks[19u64] > 0u8 { voltaic += 1u8 }
+            if ranks[19u64] > 0u8 || (armor && (ranks[21u64] | ranks[22u64]) != 0u8) {
+                plates[(slot - 36u16).to_u64()] = (gear.item_hash, gear.meta_id)
+            }
+            let i = 0u64
+            while i < resistance.len() {
+                resistance[i] += ranks[15u64 + i].to_u16()
+                i += 1u64
+            }
+        }
+    }
+    // Boots and a status grant one bounce together. Suppressing it halves
+    // the hit unless Long Fall independently cancels that damage type.
+    if falling && !bouncy { bouncy = live_effect_rank(pid, tc_hash("bouncy"), 1u8) > 0u8 }
+    let bounce = bouncy && (v.flags & marrow.PLAYER_FLAG_SNEAKING) == 0u32
+    if bounce || long_fall {
+        marrow.Core.cancel_event()
+        if bounce {
+            let _ = slime_impulse(pid, 0.0f32, 0.65f32, 0.0f32)
+            let p = marrow.WorldRead.player_pos(pid)
+            play_snd(BlockCoord.new(marrow.WorldRead.player_dim(pid), p.x.to_i32(), p.y.to_i32(), p.z.to_i32()), "bconstruct:slimy_bounce", 0.8f32, 1.0f32)
+        }
+        return 0.0f32
+    }
+    if bouncy { incoming *= 0.5f32 }
+    // An avoided hit never pays shield wear or triggers a counter.
+    if round is .Some((ti, slot, gear, raised)) && details is .Some(extra) {
+        incoming = block_round(mut st, pid, ti, slot, gear, raised, incoming, ci, source, extra.direct_entity)
+    }
+    if (voltaic > 0u8 || ratings.stone == .Some(true) || ratings.prideful != 0u8) && incoming > 0.0f32 && details is .Some(extra) {
+        st.armor_impact = .Some(ArmorImpact {
+            target: ci.target_id, attacker: ci.attacker_id, direct: extra.direct_entity.bits,
+            dim: marrow.WorldRead.player_dim(pid), cause: source, damage: incoming, plates,
+            stone: ratings.stone == .Some(true), prideful: ratings.prideful,
+        })
+    }
+    incoming = armory_resisted_damage(incoming, source, ci.flags, resistance, shielding, voltaic)
+    let points = std.num.clamp((11.0f32 - v.health) / 10.0f32, 0.0f32, 1.0f32) * 2.5f32 * vital.to_f32()
+    points += 2.5f32 * uncovered.to_f32() * loyal.to_f32() - 0.625f32 * light.to_f32()
+    if barrier > 0u16 && !is_fire_damage(ci.flags, source) {
+        points += 1.875f32 * barrier.to_f32() * fire_exposure(pid)
+    }
+    if depth != 0u16 { points += depth_protection(marrow.WorldRead.player_pos(pid).y, depth) }
+    if (temperate > 0u16 || flamestance > 0u16 || invariant > 0u16) && holder_climate(pid) is .Some(delta) {
+        points += std.num.max(0.0f32, -delta) * temperate.to_f32() + delta * flamestance.to_f32()
+            + invariant_span(delta) * invariant.to_f32()
+    }
+    if scorch > 0u16 && ci.attacker_id != 0u64 {
+        if marrow.WorldRead.entity_get(ai.EntityId { bits: ci.attacker_id }) is .Some(attacker)
+            && (attacker.flags & marrow.ENTITY_FLAG_LIVING) != 0u32 && st.cat.fire_immune_types.contains(attacker.type_hash) {
+            points += 1.25f32 * scorch.to_f32()
+        }
+    }
+    if points != 0.0f32 && protection_bypassed(ci.flags, source) { points = 0.0f32 }
+    if !full { warded = 0u16 }
+    let reduction = if recurrent { recurrent_reduction(st, pid) } else { 0u8 }
+    let ceiling = if heart > 0u16 && std.f32.is_finite(v.max_health) && v.max_health >= 2.0f32 {
+        std.num.max(1.0f32, v.max_health - 2.0f32 * heart.to_f32())
+    } else { 0.0f32 }
+    let bonus = additional_armor(ratings, incoming)
+    if points == 0.0f32 && warded == 0u16 && reduction == 0u8 && pierce == 0u8 && bonus == 0.0f64
+        && (ceiling == 0.0f32 || incoming <= ceiling) && native_armor_split(bypass) { return incoming }
+    let defense = if armor { v.armor } else { 0u32 }
+    let toughness = if defense == 0u32 { 0.0f64 } else {
+        marrow.WorldRead.entity_attr_value(ai.EntityId { bits: ci.target_id }, full_hash("minecraft:armor_toughness")) ?? 0.0f64
+    }
+    armor_damage_input(incoming, defense, toughness, points, warded, reduction, pierce, ceiling, bonus, bypass)
+}

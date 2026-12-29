@@ -1,0 +1,171 @@
+namespace bloodyconstruct
+
+test "Armor recasting quotes plate, Traveler, shield and skull prices on their own surfaces" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    provide { marrow.SimHost(sim) } {
+        let cat = TcCatalog.build()
+        let iron = tc_hash("molten_iron")
+        let diamond = tc_hash("molten_diamond")
+        let slime = tc_hash("earth_slime")
+        let at = BlockCoord.new(0i32, 2i32, 64i32, 3i32)
+        for row in [
+            ("plate_helmet", 270i64, 0i64), ("plate_chestplate", 540i64, 0i64),
+            ("plate_leggings", 450i64, 0i64), ("plate_boots", 180i64, 0i64),
+            ("travelers_helmet", 180i64, 300i64), ("travelers_chestplate", 180i64, 600i64),
+            ("travelers_leggings", 180i64, 400i64), ("travelers_boots", 180i64, 200i64),
+            ("travelers_shield", 0i64, 200i64), ("plate_shield", 0i64, 0i64),
+            ("slime_helmet", 0i64, 0i64), ("slime_boots", 0i64, 0i64),
+        ] {
+            let (id, metal, lining) = row
+            let hash = tc_hash(id)
+            let .Some(ti) = cat.tool_by_hash.lookup(hash) else { assert false; return }
+            let td = ToolData.default_for(cat, ti)
+            let input = TcStack.new(hash, intern_tool_meta(cat, ti, td), 1u16, 1i32)
+            let w = TcWorld.new()
+            let table = w.put(TcNode.new(at, tc_hash("seared_table"), .CastingTable, 2u8, 0i64, false, false))
+            w.nodes[table].items[0u64] = input
+            prepare_cast_input(mut w.nodes[table], cat)
+            assert world_fluid_fill(mut w, cat, at, iron, 2000i64, true) == metal
+            assert world_fluid_fill(mut w, cat, at, diamond, 2000i64, true) == lining
+            assert world_fluid_fill(mut w, cat, at, slime, 2000i64, true) == lining * 5i64 / 2i64
+            assert w.nodes[table].cast == CastJob.empty() && w.nodes[table].tank.total_mb() == 0i64
+            let other = at.step(3u8)
+            let basin = w.put(TcNode.new(other, tc_hash("scorched_basin"), .CastingBasin, 2u8, 0i64, true, false))
+            w.nodes[basin].items[0u64] = input
+            prepare_cast_input(mut w.nodes[basin], cat)
+            let price = if id == "slime_helmet" { 1250i64 } else { 0i64 }
+            assert world_fluid_fill(mut w, cat, other, slime, 2000i64, true) == price
+            assert world_fluid_fill(mut w, cat, other, iron, 2000i64, true) == 0i64
+            assert world_fluid_fill(mut w, cat, other, tc_hash("sky_slime"), 2000i64, true) == 0i64
+        }
+    }
+}
+
+test "Armor recasting saves a paid pour, retries stale input and retains ownership, XP and modifiers" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    provide { marrow.SimHost(sim) } {
+        let cat = TcCatalog.build()
+        let cfg = TcConfig.defaults()
+        let hash = tc_hash("plate_helmet")
+        let .Some(ti) = cat.tool_by_hash.lookup(hash) else { assert false; return }
+        let .Some(iron) = cat.material_index("iron") else { assert false; return }
+        let td = ToolData.default_for(cat, ti)
+        td.source_meta = marked_container(hash, 1i32).meta_id
+        td.custom_name = "Quarry"
+        td.mark = MakerMark.flat(319u64)
+        td.level = 4u16
+        td.xp = 93u32
+        td.damage = 23i32
+        td.qualities[1u64] = 2u8
+        assert tool_add_mod(mut td, cat.m_fire_protection, 1u8)
+        let input = TcStack.new(hash, intern_tool_meta(cat, ti, td), 1u16, 1i32)
+        let w = TcWorld.new()
+        let at = BlockCoord.new(0i32, 2i32, 64i32, 3i32)
+        let table = w.put(TcNode.new(at, tc_hash("seared_table"), .CastingTable, 2u8, 0i64, false, false))
+        assert admit_component(mut w, input.meta_id)
+        w.nodes[table].items[0u64] = input
+        prepare_cast_input(mut w.nodes[table], cat)
+        let liquid = tc_hash("molten_iron")
+        assert fill_from_source(mut w, cat, at, liquid, 200i64, false, 2u8) == 200i64
+        assert fill_from_source(mut w, cat, at, liquid, 100i64, false, 1u8) == 70i64
+        assert w.nodes[table].cast.kind == RECAST_DIRECT && w.nodes[table].cast.quality == 1u8
+        assert w.nodes[table].cast.cool_total == part_heating_time(800i32, 270i64)
+        w.nodes[table].cast.cool_ticks = w.nodes[table].cast.cool_total - 1i32
+        let metas = Vec.new<(u32, Vec<u8>)>()
+        let .Some(raw) = export_component(input.meta_id, 0u64, 0u64) else { assert false; return }
+        metas.push((input.meta_id, move raw))
+        let save = encode_world_save(w, metas)
+        let .Some(saved) = decode_world_save(save.view_of()) else { assert false; return }
+        assert restore_inventory(cat, mut saved)
+        let kept = saved.world.nodes[table].items[0u64]
+        assert saved.world.nodes[table].cast == w.nodes[table].cast
+        assert world_fluid_drain(mut saved.world, at, liquid, 270i64, false).is_empty()
+        let ev = tick_smeltery_world(mut saved.world, cat, cfg, 1u64)
+        assert ev.has_pending_meta
+        saved.world.nodes[table].items[0u64] = TcStack.empty()
+        complete_casts(mut saved.world, cat, mut ev)
+        assert saved.world.nodes[table].items[1u64].is_empty() && saved.world.nodes[table].tank.amount_of(liquid) == 270i64
+        saved.world.nodes[table].items[0u64] = kept
+        marrow.sim_clear_interned_components(sim)
+        let ready = tick_smeltery_world(mut saved.world, cat, cfg, 2u64)
+        complete_casts(mut saved.world, cat, mut ready)
+        let output = saved.world.nodes[table].items[1u64]
+        assert output.item_hash == hash && output.count == 1i32 && has_container_mark(output.meta_id)
+        assert saved.world.nodes[table].items[0u64].is_empty() && saved.world.nodes[table].tank.total_mb() == 0i64
+        let result = read_tool_meta(cat, ti, output.meta_id)
+        assert result.mats[0u64] == iron && result.mats[1u64] == td.mats[1u64]
+        assert result.qualities[0u64] == 1u8 && result.qualities[1u64] == 2u8
+        assert result.level == td.level && result.xp == td.xp && result.mark == td.mark && result.custom_name == td.custom_name
+        assert tool_applied_level(result, cat.m_fire_protection) == 1u8 && result.damage == 0i32
+    }
+}
+
+test "Armor recasting cancels without spending and composites never buy a repair" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    provide { marrow.SimHost(sim) } {
+        let cat = TcCatalog.build()
+        let hash = tc_hash("travelers_leggings")
+        let .Some(ti) = cat.tool_by_hash.lookup(hash) else { assert false; return }
+        let .Some(jeweled) = cat.material_index("jeweled_hide") else { assert false; return }
+        let td = ToolData.default_for(cat, ti)
+        td.qualities[0u64] = 2u8
+        td.damage = 43i32
+        let input = TcStack.new(hash, intern_tool_meta(cat, ti, td), 1u16, 1i32)
+        let w = TcWorld.new()
+        let at = BlockCoord.new(0i32, 2i32, 64i32, 3i32)
+        let table = w.put(TcNode.new(at, tc_hash("seared_table"), .CastingTable, 2u8, 0i64, false, false))
+        w.nodes[table].items[0u64] = input
+        prepare_cast_input(mut w.nodes[table], cat)
+        let diamond = tc_hash("molten_diamond")
+        assert world_fluid_fill(mut w, cat, at, diamond, 399i64, false) == 399i64
+        assert w.nodes[table].cast.kind == RECAST_LAST
+        assert world_fluid_fill(mut w, cat, at, tc_hash("molten_iron"), 200i64, false) == 0i64
+        assert world_fluid_drain(mut w, at, diamond, 400i64, false) == FluidStack.new(diamond, 399i64)
+        assert w.nodes[table].cast == CastJob.empty() && w.nodes[table].items[0u64] == input
+        assert world_fluid_fill(mut w, cat, at, diamond, 400i64, false) == 400i64
+        w.nodes[table].cast.cool_ticks = w.nodes[table].cast.cool_total - 1i32
+        let ev = tick_smeltery_world(mut w, cat, TcConfig.defaults(), 1u64)
+        complete_casts(mut w, cat, mut ev)
+        let out = w.nodes[table].items[1u64]
+        assert out.item_hash == hash && out.count == 1i32
+        let changed = read_tool_meta(cat, ti, out.meta_id)
+        assert changed.mats[1u64] == jeweled && changed.mats[0u64] == td.mats[0u64] && changed.qualities[0u64] == 2u8
+        assert changed.damage == td.damage
+        w.nodes[table].items[1u64] = TcStack.empty()
+        w.nodes[table].items[0u64] = out
+        prepare_cast_input(mut w.nodes[table], cat)
+        assert world_fluid_fill(mut w, cat, at, diamond, 400i64, true) == 0i64
+        assert world_fluid_fill(mut w, cat, at, tc_hash("venom"), 400i64, true) == 200i64
+    }
+}
+
+test "Armor recasting refuses incompatible slots, absent components and repeated materials before payment" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    provide { marrow.SimHost(sim) } {
+        let cat = TcCatalog.build()
+        let hash = tc_hash("plate_chestplate")
+        let .Some(ti) = cat.tool_by_hash.lookup(hash) else { assert false; return }
+        let td = ToolData.default_for(cat, ti)
+        let valid = TcStack.new(hash, intern_tool_meta(cat, ti, td), 1u16, 1i32)
+        td.used_soul = 1i16
+        let blocked = TcStack.new(hash, intern_tool_meta(cat, ti, td), 1u16, 1i32)
+        let w = TcWorld.new()
+        let at = BlockCoord.new(0i32, 2i32, 64i32, 3i32)
+        let table = w.put(TcNode.new(at, tc_hash("seared_table"), .CastingTable, 2u8, 0i64, false, false))
+        let iron = tc_hash("molten_iron")
+        for stack in [blocked, TcStack.new(hash, 0u32, 1u16, 1i32), marked_container(hash, 1i32), valid.with_count(2i32)] {
+            w.nodes[table].items[0u64] = stack
+            prepare_cast_input(mut w.nodes[table], cat)
+            assert world_fluid_fill(mut w, cat, at, iron, 1000i64, false) == 0i64
+            assert w.nodes[table].cast == CastJob.empty() && w.nodes[table].tank.total_mb() == 0i64
+        }
+        w.nodes[table].items[0u64] = valid
+        prepare_cast_input(mut w.nodes[table], cat)
+        assert world_fluid_fill(mut w, cat, at, tc_hash("molten_cobalt"), 1000i64, false) == 0i64
+        assert world_fluid_fill(mut w, cat, at, iron, 1000i64, true) == 540i64
+    }
+}

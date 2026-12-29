@@ -1,0 +1,237 @@
+namespace bloodyconstruct
+@derive(Copy, Eq)
+priv struct PendingInv {
+    pub pid: u32
+    pub slot: u8
+    pub stack: TcStack
+    pub expire: u64
+}
+
+priv fn sh_to_stack(cat: TcCatalog, sh: marrow.StackHandle) -> TcStack {
+    if marrow.stack_handle_is_empty(sh) || sh.amount <= 0i64 { return TcStack.empty() }
+    let mr: u32 = (sh.aux_val & 0xFFFF_FFFFu64).to_u32()
+    let mid: u32 = if mr == META_INVALID { 0u32 } else { mr }
+    let cnt: i32 = std.num.clamp(sh.amount, 0i64, 99i64).to_i32()
+    TcStack.new(sh.key.bits, mid, cat.max_stack_of(sh.key.bits), cnt)
+}
+
+priv fn stack_to_sh(s: TcStack) -> marrow.StackHandle {
+    if s.is_empty() { return marrow.stack_handle_empty() }
+    marrow.StackHandle {
+        key: resource.key_from_bits(s.item_hash),
+        amount: s.count.to_i64(),
+        aux_val: s.meta_id.to_u64(),
+    }
+}
+
+priv fn try_drop_at(pos: BlockCoord, s: TcStack) -> bool needs { marrow.WorldWrite } {
+    if s.is_empty() { return true }
+    if s.meta_id == META_INVALID { return false }
+    let p: marrow.Vec3d = marrow.Vec3d { x: pos.x.to_f64() + 0.5f64, y: pos.y.to_f64() + 0.6f64, z: pos.z.to_f64() + 0.5f64 }
+    let v: marrow.Vec3d = marrow.Vec3d { x: 0.0f64, y: 0.12f64, z: 0.0f64 }
+    marrow.WorldWrite.drop_item_ex(pos.dim, p, v, stack_to_sh(s), 10i32)
+}
+
+priv fn queue_pending_drop(mut w: TcWorld, pos: BlockCoord, s: TcStack) {
+    if s.is_empty() || s.meta_id == META_INVALID { return }
+    if w.pending_drops.len() < TC_SAVE_MAX_DROPS.to_u64() {
+        w.pending_drops.push(PendingDrop { pos, stack: s })
+        w.revision += 1u64
+    }
+}
+
+priv fn drop_or_queue(mut st: TcLiveState, pos: BlockCoord, s: TcStack) needs { marrow.WorldWrite } {
+    if s.is_empty() { return }
+    if !try_drop_at(pos, s) {
+        queue_pending_drop(mut st.world, pos, s)
+    }
+}
+
+priv fn drop_at_player_q(mut st: TcLiveState, pid: u32, s: TcStack) needs { marrow.WorldRead, marrow.WorldWrite } {
+    if s.is_empty() || s.meta_id == META_INVALID { return }
+    let dim: i32 = if pid != 0u32 { marrow.WorldRead.player_dim(pid) } else { 0i32 }
+    let p: marrow.Vec3d = if pid != 0u32 { marrow.WorldRead.player_pos(pid) } else { marrow.Vec3d { x: 0.0f64, y: 64.0f64, z: 0.0f64 } }
+    let v: marrow.Vec3d = marrow.Vec3d { x: 0.0f64, y: 0.1f64, z: 0.0f64 }
+    if !marrow.WorldWrite.drop_item_ex(dim, marrow.Vec3d { x: p.x, y: p.y + 0.8f64, z: p.z }, v, stack_to_sh(s), 10i32) {
+        queue_pending_drop(mut st.world, BlockCoord.new(dim, p.x.to_i32(), p.y.to_i32(), p.z.to_i32()), s)
+    }
+}
+
+priv fn flush_pending_drops(mut st: TcLiveState) needs { marrow.WorldRead, marrow.WorldWrite } {
+    if st.world.pending_drops.is_empty() { return }
+    // A blocked chunk must not starve drops waiting in another chunk.
+    let i = (st.server_tick * 16u64) % st.world.pending_drops.len()
+    let tried: u32 = 0u32
+    while i < st.world.pending_drops.len() && tried < 16u32 {
+        tried += 1u32
+        let pd: PendingDrop = st.world.pending_drops[i]
+        let .Some(item) = live_stack(st.world.components, pd.stack) else { i += 1u64; continue }
+        if try_drop_at(pd.pos, item) {
+            let last: u64 = st.world.pending_drops.len() - 1u64
+            if i != last { st.world.pending_drops[i] = st.world.pending_drops[last] }
+            let _ = try { st.world.pending_drops.pop()? } catch { NotFound { .. } => pd }
+            st.world.revision += 1u64
+        } else {
+            i += 1u64
+        }
+    }
+}
+
+priv fn read_player_inv(st: TcLiveState, pid: u32) -> [TcStack; 36] needs { marrow.WorldRead } {
+    let inv: [TcStack; 36] = [TcStack.empty(); 36]
+    if pid == 0u32 && st.link.ticket == 0u32 { return inv }
+    let i: u64 = 0u64
+    while i < 36u64 {
+        let live: TcStack = sh_to_stack(st.cat, marrow.WorldRead.player_slot_get(pid, i.to_u16()))
+        inv[i] = live
+        i += 1u64
+    }
+    // Each slot has at most one pending write. Overlay the player's writes in one pass.
+    i = 0u64
+    while i < st.pending_inv.len() {
+        let row = st.pending_inv[i]
+        if row.pid == pid && row.slot < 36u8 && st.server_tick <= row.expire {
+            inv[row.slot.to_u64()] = row.stack
+        }
+        i += 1u64
+    }
+    inv
+}
+
+priv fn try_write_slot(mut st: TcLiveState, pid: u32, slot: u16, s: TcStack) -> bool needs { marrow.WorldWrite } {
+    if pid == 0u32 { return false }
+    if !s.is_empty() && s.meta_id == META_INVALID { return false }
+    if !marrow.WorldWrite.set_player_slot(pid, slot, stack_to_sh(s)) { return false }
+    // Equipment storage also exchanges items with the hands.
+    if slot <= HK_OFFHAND_SLOT {
+        let exp: u64 = st.server_tick + 4u64
+        let i: u64 = 0u64
+        while i < st.pending_inv.len() {
+            if st.pending_inv[i].pid == pid && st.pending_inv[i].slot == slot.to_u8() {
+                st.pending_inv[i] = PendingInv { pid, slot: slot.to_u8(), stack: s, expire: exp }
+                return true
+            }
+            i += 1u64
+        }
+        if st.pending_inv.len() < 128u64 {
+            st.pending_inv.push(PendingInv { pid, slot: slot.to_u8(), stack: s, expire: exp })
+        }
+    }
+    true
+}
+
+// Do not carry a stale write guard onto a replacement player entity.
+priv fn prune_slot_writes(mut st: TcLiveState, leaving: u32) {
+    let i = 0u64
+    while i < st.pending_inv.len() {
+        if st.pending_inv[i].pid == leaving || st.server_tick > st.pending_inv[i].expire {
+            let .Ok(_) = try st.pending_inv.swap_remove(i) else { return }
+        } else { i += 1u64 }
+    }
+}
+
+// A second callback for the same action may arrive before the accepted
+// slot write reaches Marrow's inventory mirror.
+priv fn pending_slot(st: TcLiveState, pid: u32, slot: u16) -> Option<TcStack> {
+    let i = 0u64
+    while i < st.pending_inv.len() {
+        let row = st.pending_inv[i]
+        if row.pid == pid && row.slot.to_u16() == slot && st.server_tick <= row.expire {
+            return .Some(row.stack)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+// Block a second use of the old stack while Marrow applies an accepted write.
+priv fn current_hand(st: TcLiveState, pid: u32, slot: u16, held: TcStack) -> bool {
+    if pending_slot(st, pid, slot) is .Some(s) { return s == held }
+    true
+}
+
+priv fn block_hand_access(st: TcLiveState, ev: marrow.EventContext, slot: u16, held: TcStack, p: BlockCoord) -> bool needs { marrow.WorldRead } {
+    let hand = if ev.hand == marrow.HAND_OFF { slot == HK_OFFHAND_SLOT } else { ev.hand == 0u8 && slot <= 8u16 }
+    if st.save_blocked || !hand || !mining_loaded(p) || !in_reach(ev.player_id, p) { return false }
+    if ev.item_hash != 0u64 && ev.item_hash != held.item_hash { return false }
+    let .Some(v) = marrow.WorldRead.player_vitals(ev.player_id) else { return false }
+    if (v.flags & marrow.PLAYER_FLAG_DEAD) != 0u32 || (v.game_mode != marrow.GAME_MODE_SURVIVAL && v.game_mode != marrow.GAME_MODE_CREATIVE) { return false }
+    if !marrow.WorldRead.player_may_interact(ev.player_id, p.dim, p.x, p.y, p.z) { return false }
+    current_hand(st, ev.player_id, slot, held)
+}
+
+// A loose shot changes the count. A carrier changes its components. In
+// either case, leave room to return the payment if its slot cannot roll back.
+priv fn reserve_stack_change(mut st: TcLiveState, pid: u32, slot: u16, held: TcStack, after: TcStack, creative: bool) -> bool needs { marrow.WorldWrite } {
+    if held.is_empty() || !current_hand(st, pid, slot, held) { return false }
+    if creative { return true }
+    if after == held || st.world.pending_drops.len() >= TC_SAVE_MAX_DROPS.to_u64() { return false }
+    try_write_slot(mut st, pid, slot, after)
+}
+
+priv fn refund_stack_change(mut st: TcLiveState, pid: u32, slot: u16, held: TcStack, paid: TcStack, creative: bool) needs { marrow.WorldRead, marrow.WorldWrite } {
+    if !creative && !try_write_slot(mut st, pid, slot, held) {
+        drop_at_player_q(mut st, pid, paid)
+    }
+}
+
+priv fn reserve_items(mut st: TcLiveState, pid: u32, slot: u16, held: TcStack, count: i32, creative: bool) -> bool needs { marrow.WorldWrite } {
+    if count <= 0i32 || count > held.count { return false }
+    reserve_stack_change(mut st, pid, slot, held, held.with_count(held.count - count), creative)
+}
+
+priv fn refund_items(mut st: TcLiveState, pid: u32, slot: u16, held: TcStack, count: i32, creative: bool) needs { marrow.WorldRead, marrow.WorldWrite } {
+    refund_stack_change(mut st, pid, slot, held, held.with_count(count), creative)
+}
+
+priv fn apply_block_item(mut st: TcLiveState, ev: marrow.EventContext, slot: u16, held: TcStack,
+    p: BlockCoord, before: u32, after: u32) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    if after == 0u32 || after == before || after == marrow.BLOCK_UNLOADED || st.world.find(p).is_some()
+        || !block_hand_access(st, ev, slot, held, p) { return false }
+    let required = marrow.BLOCK_CHECK_LOADED | marrow.BLOCK_CHECK_IN_BOUNDS | marrow.BLOCK_CHECK_CAN_SURVIVE
+    if (marrow.WorldRead.block_can_survive(p.dim, p.x, p.y, p.z, after) & required) != required { return false }
+    let creative = (ev.flags & HK_CREATIVE) != 0u32
+    if !reserve_items(mut st, ev.player_id, slot, held, 1i32, creative) { return false }
+    if !set_field(FieldEdit { pos: p, before, after }, false) {
+        refund_items(mut st, ev.player_id, slot, held, 1i32, creative)
+        return false
+    }
+    true
+}
+
+// Commands operate on an existing stack. A failed component write must not
+// replace that stack with an uninstantiated showcase item or change its count.
+priv fn commit_tool_edit(mut st: TcLiveState, pid: u32, slot: u16, held: TcStack, mid: u32) -> bool needs { marrow.WorldWrite } {
+    if mid == 0u32 || mid == META_INVALID { return false }
+    try_write_slot(mut st, pid, slot, TcStack.new(held.item_hash, mid, held.max_stack, held.count))
+}
+
+// Return the number of items left after confirmed player slot writes.
+priv fn give_to_inventory(mut st: TcLiveState, pid: u32, s: TcStack) -> i32 needs { marrow.WorldRead, marrow.WorldWrite } {
+    if pid == 0u32 { return s.count }
+    let orig: [TcStack; 36] = read_player_inv(st, pid)
+    let inv: [TcStack; 36] = orig
+    let dirty: u64 = 0u64
+    let rem: TcStack = inv_insert(mut inv, s, mut dirty)
+    let failed_cnt: i32 = 0i32
+    let i: u64 = 0u64
+    while i < 36u64 {
+        if (dirty & (1u64 << i)) != 0u64 {
+            if !try_write_slot(mut st, pid, i.to_u16(), inv[i]) {
+                let before_c: i32 = if orig[i].is_empty() { 0i32 } else { orig[i].count }
+                let delta: i32 = inv[i].count - before_c
+                if delta > 0i32 { failed_cnt += delta }
+            }
+        }
+        i += 1u64
+    }
+    (if rem.is_empty() { 0i32 } else { rem.count }) + failed_cnt
+}
+
+priv fn give_or_drop(mut st: TcLiveState, pid: u32, s: TcStack) needs { marrow.WorldRead, marrow.WorldWrite } {
+    if s.is_empty() || s.meta_id == META_INVALID { return }
+    let left = give_to_inventory(mut st, pid, s)
+    if left > 0i32 {
+        drop_at_player_q(mut st, pid, s.with_count(left))
+    }
+}

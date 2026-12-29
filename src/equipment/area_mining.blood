@@ -1,0 +1,673 @@
+namespace bloodyconstruct
+
+/// The normal budget is 32 extra blocks. A rank V half sphere has four
+/// layers of 29, 25, 21 and 1 blocks, including the primary.
+priv const AREA_LIMIT: u64 = 32u64
+priv const VOLUME_LIMIT: u64 = 75u64
+priv const TREE_AREA: u8 = 3u8
+priv const CIRCLE_FACE: u8 = 4u8
+priv const CIRCLE_VOLUME: u8 = 5u8
+
+// Half-width of each row, from the center out. A negative width omits that
+// row. A circular layer keeps offsets with 4 * (x² + y² + depth²) <= diameter².
+@budget(max_heap_allocs: 0)
+priv fn mining_face(kind: u8, expanded: u8, depth: i32) -> [i32; 4] {
+    if kind == CIRCLE_VOLUME || (kind == CIRCLE_FACE && expanded <= 5u8) {
+        let diameter = 1i32 + std.num.min(5u8, expanded).to_i32()
+        let square = diameter * diameter / 4i32 - depth * depth
+        let rows = [-1i32; 4]
+        let row = 0i32
+        let width = diameter / 2i32
+        while row * row <= square {
+            while width * width + row * row > square { width -= 1i32 }
+            rows[row.to_u64()] = width
+            row += 1i32
+        }
+        return rows
+    }
+    let step = expanded.to_u16() + (if kind == 1u8 || kind == 2u8 { 1u16 } else { 0u16 })
+    match step {
+        0u16 => [0i32, -1i32, -1i32, -1i32],
+        1u16 => [1i32, 1i32, -1i32, -1i32],
+        2u16 => [2i32, 2i32, -1i32, -1i32],
+        3u16 => [2i32, 2i32, 2i32, -1i32],
+        4u16 => [3i32, 2i32, 2i32, -1i32],
+        5u16 => [3i32, 2i32, 2i32, 0i32],
+        _ => [3i32, 3i32, 2i32, 0i32],
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn vein_limit(expanded: u8) -> u64 {
+    std.num.min(AREA_LIMIT, 8u64 + 4u64 * expanded.to_u64())
+}
+
+@budget(max_heap_allocs: 0)
+priv fn mining_face_count(rows: [i32; 4]) -> i32 {
+    let count = 1i32 + 2i32 * rows[0u64]
+    let i = 1u64
+    while i < rows.len() && rows[i] >= 0i32 {
+        count += 2i32 * (1i32 + 2i32 * rows[i])
+        i += 1u64
+    }
+    count
+}
+
+priv fn mining_extent_line(kind: u8, expanded: u8) -> str {
+    let rows = mining_face(kind, expanded, 0i32)
+    let count = mining_face_count(rows)
+    if kind == CIRCLE_VOLUME {
+        let depth = 1i32
+        while depth <= rows[0u64] {
+            count += mining_face_count(mining_face(kind, expanded, depth))
+            depth += 1i32
+        }
+        return "Harvest up to ${count} blocks across ${depth} layers"
+    }
+    if kind == TREE_AREA { return "Non-log face up to ${count} matching blocks" }
+    if kind == 2u8 { return "Face up to ${count} blocks, veins up to ${vein_limit(expanded) + 1u64}" }
+    "Face up to ${count} blocks"
+}
+
+@derive(Copy)
+priv struct MiningCut {
+    pos: BlockCoord
+    state: u32
+    hardness: f32
+    parent: u8
+    gap: u8
+    overhang: bool
+    needs_tool: bool
+}
+
+@derive(Copy)
+priv struct MiningStrike {
+    player: u32
+    slot: u32
+    kind: u8
+    expanded: u8
+    tree_limit: u8
+    limit: u64
+    creative: bool
+    server: bool
+}
+
+priv struct MiningArea {
+    strike: MiningStrike
+    cuts: [MiningCut; 76]
+    face: u8
+    count: u64
+    hardest: f32
+}
+
+priv fn mining_strike(cat: TcCatalog, ti: u16, td: ToolData, pid: u32, slot: u32, server: bool) -> Option<MiningStrike> needs { marrow.WorldRead } {
+    plan_mining_strike(cat, ti, td, pid, slot, server, .None)
+}
+
+priv fn plan_mining_strike(cat: TcCatalog, ti: u16, td: ToolData, pid: u32, slot: u32, server: bool, known: Option<ToolStats>)
+    -> Option<MiningStrike> needs { marrow.WorldRead } {
+    if slot > 8u32 || (server && pid == 0u32) || td.broken || td.unreadable || tool_has_missing_ids(td) { return .None }
+    let tool = cat.tools[ti.to_u64()]
+    if tool.eff_mask == 0u8 { return .None }
+    let expanded = tool_mod_level(cat, ti, td, cat.m_expanded)
+    if expanded == 0u8 && (tool.aoe_kind == 0u8 || tool.aoe_kind == CIRCLE_FACE || tool.aoe_kind == CIRCLE_VOLUME) { return .None }
+    let .Some(player) = marrow.WorldRead.player_vitals(pid) else { return .None }
+    let creative = player.game_mode == marrow.GAME_MODE_CREATIVE
+    if (!creative && player.game_mode != marrow.GAME_MODE_SURVIVAL) || (player.flags & marrow.PLAYER_FLAG_SNEAKING) != 0u32 { return .None }
+    let limit = if tool.aoe_kind == CIRCLE_VOLUME { VOLUME_LIMIT }
+        else if tool.aoe_kind == TREE_AREA { std.num.max(AREA_LIMIT, tool.tree_limit.to_u64()) }
+        else { AREA_LIMIT }
+    if !creative {
+        let stats = known ?? compute_tool_stats(cat, ti, td)
+        if !stats.unbreakable && !stats.wear.tanned {
+            // Reserve one point for the primary. Reinforced can save wear, never borrow it.
+            let shield = td.overslime - wield_payment(cat, ti, td, true)
+            let left = stats.max_dur.to_i64() - td.damage.to_i64() + shield.to_i64()
+                + available_shields(td.shields, stats.shield_capacity).to_i64() - 1i64
+            if left <= 0i64 { return .None }
+            limit = std.num.min(limit, left.to_u64())
+        }
+    }
+    .Some(MiningStrike { player: pid, slot, kind: tool.aoe_kind, expanded, tree_limit: tool.tree_limit, limit, creative, server })
+}
+
+priv fn mining_aim(pid: u32, dim: i32) -> Option<marrow.BlockHit> needs { marrow.WorldRead } {
+    let .Some((eye, yaw, pitch)) = marrow.WorldRead.player_pose(pid) else { return .None }
+    let yr = yaw.to_f64() * 0.0174532925f64
+    let pr = pitch.to_f64() * 0.0174532925f64
+    let cp = std.f64.cos(pr)
+    let offset = marrow.WorldRead.player_eye_height(pid) ?? 1.62f32
+    let origin = marrow.Vec3d { x: eye.x, y: eye.y + offset.to_f64(), z: eye.z }
+    let dir = marrow.Vec3d { x: -std.f64.sin(yr) * cp, y: -std.f64.sin(pr), z: std.f64.cos(yr) * cp }
+    marrow.WorldRead.raycast(dim, origin, dir, 6.0f32)
+}
+
+priv fn mining_loaded(p: BlockCoord) -> bool needs { marrow.WorldRead } {
+    marrow.WorldRead.is_loaded(p.dim, p.x >> 4i32, p.z >> 4i32)
+}
+
+// Modded storage can expose only one side, including a locked or empty port.
+// Ask from the adjacent cell so every query targets the candidate itself.
+priv fn mining_storage(p: BlockCoord, pid: u32) -> bool needs { marrow.WorldRead } {
+    let empty: [u8; 0] = []
+    if marrow.WorldRead.container_info(p.dim, p.x, p.y, p.z, pid, mut empty).is_some() { return true }
+    if marrow.WorldRead.block_entity_info(p.dim, p.x, p.y, p.z, mut empty).is_some() { return true }
+    if marrow.WorldRead.port_info(p.dim, p.x, p.y, p.z, mesh.FACE_NONE).is_some() { return true }
+    let face = 0u8
+    while face < 6u8 {
+        let neighbor = p.step(face)
+        let domain = 0u64
+        while domain < marrow.PORT_DOMAIN_COUNT {
+            if marrow.WorldRead.port_query_neighbor(p.dim, neighbor.x, neighbor.y, neighbor.z, dir_opposite(face), domain).present { return true }
+            domain += 1u64
+        }
+        face += 1u8
+    }
+    false
+}
+
+// A readily harvestable block can still be slow with the wrong tool.
+// Keep both facts from the same hand check for the area and speed paths.
+@derive(Copy)
+priv struct MiningTarget {
+    hardness: f32
+    effective: bool
+    needs_tool: bool
+}
+
+@budget(max_heap_allocs: 0)
+priv fn primary_target(seed: MiningCut) -> MiningTarget {
+    MiningTarget { hardness: seed.hardness, effective: true, needs_tool: seed.needs_tool }
+}
+
+priv fn mining_target(pid: u32, slot: u32, state: u32, facts: marrow.BlockFacts) -> Option<MiningTarget> needs { marrow.WorldRead } {
+    let check = marrow.WorldRead.block_tool_check(pid, slot, state)
+    let required = marrow.TOOL_CHECK_KNOWN | marrow.TOOL_CHECK_CAN_HARVEST
+    if (check & required) != required { return .None }
+    let needs_tool = (check & marrow.TOOL_CHECK_NEEDS_TOOL) != 0u32 || (facts.flags & marrow.BLOCK_NEEDS_TOOL) != 0u32
+    let effective = (check & marrow.TOOL_CHECK_ITEM_CORRECT) != 0u32 || (!needs_tool && (check & marrow.TOOL_CHECK_FAST_TOOL) != 0u32)
+    .Some(MiningTarget { hardness: facts.hardness, effective, needs_tool })
+}
+
+priv fn mining_candidate(w: TcWorld, strike: MiningStrike, p: BlockCoord, state: u32, base: f32, parent: u64) -> Option<MiningCut> needs { marrow.WorldRead } {
+    if state == 0u32 || state == marrow.BLOCK_UNLOADED || w.find(p).is_some() { return .None }
+    let facts = [marrow.block_facts_empty()]
+    if marrow.WorldRead.block_facts([state], mut facts) != 1u32 { return .None }
+    let f = facts[0u64]
+    let blocked = marrow.BLOCK_AIR | marrow.BLOCK_ENTITY | marrow.BLOCK_FLUID_ANY | marrow.BLOCK_FLUID_WATER | marrow.BLOCK_FLUID_LAVA
+    if (f.flags & (blocked | marrow.BLOCK_KNOWN)) != marrow.BLOCK_KNOWN { return .None }
+    if !std.f32.is_finite(f.hardness) || f.hardness < 0.0f32 || (base >= 0.0f32 && f.hardness > base * 10.0f32) { return .None }
+    let target = mining_target(strike.player, strike.slot, state, f)?
+    if !target.effective { return .None }
+    let hash = state_block_hash(state)
+    if hash == 0u64 || classify_node_block(hash).is_some() { return .None }
+    if strike.server {
+        if !marrow.WorldRead.player_may_interact(strike.player, p.dim, p.x, p.y, p.z) || mining_storage(p, strike.player) { return .None }
+    }
+    .Some(MiningCut { pos: p, state, hardness: f.hardness, parent: parent.to_u8(), gap: 0u8, overhang: false, needs_tool: target.needs_tool })
+}
+
+priv fn mining_tag(hash: u64, family: str) -> bool needs { marrow.Data } {
+    mining_membership(hash, family) ?? false
+}
+
+// A missing or truncated tag listing cannot prove a broad axe is clear of logs.
+priv fn mining_membership(hash: u64, family: str) -> Option<bool> needs { marrow.Data } {
+    let names = [0u8; 4096]
+    let n = marrow.Data.entry_tags(marrow.TAG_KIND_BLOCK, hash, mut names)
+    if n < 0i64 || n > names.len().to_i64() { return .None }
+    if n == 0i64 { return .Some(false) }
+    let text = try { std.text.from_utf8_slice(names[0u64..n.to_u64()])? } catch { std.Malformed { .. } => return .None }
+    let tags = text.lines()
+    for tag in tags {
+        if tag == family { return .Some(true) }
+        if family == "c:ores" && (tag.starts_with("c:ores/") || (tag.starts_with("minecraft:") && tag.ends_with("_ores"))) {
+            return .Some(true)
+        }
+    }
+    .Some(false)
+}
+
+priv fn tree_crown(top: BlockCoord) -> bool needs { marrow.WorldRead, marrow.Data } {
+    let cells = [0u32; 27]
+    if marrow.WorldRead.get_blocks(top.dim, top.x - 1i32, top.y - 1i32, top.z - 1i32, 3u32, 3u32, 3u32, mut cells) != 27u32 {
+        return false
+    }
+    let leaves = 0u8
+    let i = 0u64
+    while i < cells.len() {
+        if i == 13u64 { i += 1u64; continue }
+        let state = cells[i]
+        i += 1u64
+        if state == 0u32 || state == marrow.BLOCK_UNLOADED { continue }
+        let name = state_name_of(state)
+        if name.is_empty() || name.contains("persistent=true") { continue }
+        if mining_tag(full_hash(state_block_id(name)), "minecraft:leaves") {
+            leaves += 1u8
+            if leaves == 5u8 { return true }
+        }
+    }
+    false
+}
+
+// Each log supplies a two-layer neighborhood in one world read. Visit
+// the stem first, then side faces, then rising limbs with air beneath.
+priv fn select_tree(mut area: MiningArea, w: TcWorld, wood: u64) -> bool needs { marrow.WorldRead, marrow.Data } {
+    let extra = area.strike.tree_limit.to_u64()
+    if extra == 0u64 { return false }
+    // A low pack or wear limit still needs enough reach to prove the crown.
+    let survey = std.num.clamp(extra, AREA_LIMIT, VOLUME_LIMIT)
+    let seed = area.cuts[0u64]
+    let top = seed.pos
+    let seen = Set.new<BlockCoord>()
+    let _ = seen.insert(seed.pos)
+    let cells = [0u32; 18]
+    let parent = 0u64
+    while parent < area.count && area.count <= survey {
+        let at = area.cuts[parent].pos
+        if marrow.WorldRead.get_blocks(at.dim, at.x - 1i32, at.y, at.z - 1i32, 3u32, 2u32, 3u32, mut cells) != 18u32
+            || cells[4u64] != area.cuts[parent].state { return false }
+        // X varies fastest, then Z and Y. Indices 4 and 13 are the two centers.
+        for i in [13u64, 1u64, 7u64, 3u64, 5u64, 10u64, 16u64, 12u64, 14u64, 9u64, 11u64, 15u64, 17u64] {
+            if area.count > survey { break }
+            let state = cells[i]
+            if state == 0u32 || state == marrow.BLOCK_UNLOADED { continue }
+            let rising = i >= 9u64 && i != 13u64
+            if rising && cells[i - 9u64] != 0u32 { continue }
+            let p = at.offset((i % 3u64).to_i32() - 1i32, (i / 9u64).to_i32(), ((i / 3u64) % 3u64).to_i32() - 1i32)
+            if !seen.insert(p) || (state != seed.state && state_block_hash(state) != wood) { continue }
+            let dx = p.x - seed.pos.x
+            let dz = p.z - seed.pos.z
+            if std.num.max(dx, -dx) + std.num.max(dz, -dz) > 10i32 || !mining_loaded(p) { continue }
+            let .Some(candidate) = mining_candidate(w, area.strike, p, state, seed.hardness, parent) else { continue }
+            area.cuts[area.count] = candidate
+            area.cuts[area.count].overhang = rising
+            area.count += 1u64
+            if p.y > top.y { top = p }
+        }
+        parent += 1u64
+    }
+    if top.y <= seed.pos.y || !tree_crown(top) { return false }
+    area.count = std.num.min(area.count, 1u64 + std.num.min(extra, area.strike.limit))
+    true
+}
+
+// A column can continue past air or an accepted cut. A refused block closes
+// the column, even when the material behind it would be easy to harvest.
+priv fn extend_mining_area(mut area: MiningArea, w: TcWorld, p: BlockCoord, parent: u64, connected: bool, same_block: u64) -> bool needs { marrow.WorldRead } {
+    if area.count >= area.cuts.len() || !mining_loaded(p) { return false }
+    let state = marrow.WorldRead.get_block(p.dim, p.x, p.y, p.z)
+    if state == 0u32 { return true }
+    if state == marrow.BLOCK_UNLOADED { return false }
+    if connected {
+        let i = 0u64
+        while i < area.count {
+            if area.cuts[i].pos == p { return false }
+            i += 1u64
+        }
+    }
+    // Veins require the exact ore grade. Axes accept different orientations
+    // of one block type, so a plank face cannot include a neighboring log.
+    if state != area.cuts[0u64].state && (connected || same_block != 0u64)
+        && (same_block == 0u64 || state_block_hash(state) != same_block) { return false }
+    if mining_candidate(w, area.strike, p, state, area.cuts[0u64].hardness, parent) is .Some(cut) {
+        area.cuts[area.count] = cut
+        area.count += 1u64
+        return true
+    }
+    false
+}
+
+@derive(Copy)
+priv struct MiningColumn {
+    parent: u8
+    gap: u8
+    blocked: bool
+}
+
+priv fn extend_mining_column(mut column: MiningColumn, mut area: MiningArea, w: TcWorld, p: BlockCoord) needs { marrow.WorldRead } {
+    if column.blocked { return }
+    let before = area.count
+    if !extend_mining_area(mut area, w, p, column.parent.to_u64(), false, 0u64) {
+        column.blocked = true
+    } else if before == area.count {
+        column.gap += 1u8
+    } else {
+        area.cuts[before].gap = column.gap
+        column.parent = before.to_u8()
+        column.gap = 0u8
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn face_offset(center: BlockCoord, face: u8, a: i32, b: i32) -> BlockCoord {
+    if face <= 1u8 { center.offset(a, 0i32, b) }
+    else if face <= 3u8 { center.offset(a, b, 0i32) }
+    else { center.offset(0i32, b, a) }
+}
+
+// Visit the front layer first. Each of its 7 by 7 possible offsets owns
+// its own path inward, so a failed cut affects only the blocks behind it.
+priv fn select_mining_faces(mut area: MiningArea, w: TcWorld, axe: u64) needs { marrow.WorldRead } {
+    let face = area.face
+    if face > 5u8 { return }
+    let strike = area.strike
+    let rows = mining_face(strike.kind, strike.expanded, 0i32)
+    let radius = rows[0u64]
+    if radius == 0i32 { return }
+    let volume = strike.kind == CIRCLE_VOLUME
+    // On the floor or ceiling the wide axis lies across the player's view.
+    let rotate = false
+    let circular = volume || (strike.kind == CIRCLE_FACE && strike.expanded <= 5u8)
+    if face <= 1u8 && !circular && rows[radius.to_u64()] != radius {
+        let .Some((_, yaw, _)) = marrow.WorldRead.player_pose(strike.player) else { return }
+        if !std.f32.is_finite(yaw) { return }
+        rotate = (yaw_quarter(yaw) & 1i32) != 0i32
+    }
+    let columns = [MiningColumn { parent: 0u8, gap: 0u8, blocked: false }; 49]
+    let center = area.cuts[0u64].pos
+    let depth = 0i32
+    let last = if volume { radius } else { 0i32 }
+    while depth <= last && area.count <= strike.limit {
+        if depth > 0i32 {
+            center = center.step(dir_opposite(face))
+            rows = mining_face(strike.kind, strike.expanded, depth)
+        }
+        let ring = if depth == 0i32 { 1i32 } else { 0i32 }
+        while ring <= rows[0u64] && area.count <= strike.limit {
+            let a = -ring
+            while a <= ring && area.count <= strike.limit {
+                let b = -ring
+                while b <= ring && area.count <= strike.limit {
+                    let width = rows[(if b < 0i32 { -b } else { b }).to_u64()]
+                    if a >= -width && a <= width && (a == -ring || a == ring || b == -ring || b == ring) {
+                        let p = if rotate { center.offset(b, 0i32, a) } else { face_offset(center, face, a, b) }
+                        if volume {
+                            let index = ((a + 3i32) * 7i32 + b + 3i32).to_u64()
+                            extend_mining_column(mut columns[index], mut area, w, p)
+                        } else {
+                            let _ = extend_mining_area(mut area, w, p, 0u64, false, axe)
+                        }
+                    }
+                    b += 1i32
+                }
+                a += 1i32
+            }
+            ring += 1i32
+        }
+        depth += 1i32
+    }
+}
+
+priv fn select_mining_area(w: TcWorld, strike: MiningStrike, pos: BlockCoord, state: u32, face: u8) -> Option<MiningArea> needs { marrow.WorldRead, marrow.Data } {
+    if state == 0u32 || state == marrow.BLOCK_UNLOADED || !mining_loaded(pos) { return .None }
+    if marrow.WorldRead.get_block(pos.dim, pos.x, pos.y, pos.z) != state { return .None }
+    let .Some(seed) = mining_candidate(w, strike, pos, state, -1.0f32, 0u64) else { return .None }
+    let area = MiningArea { strike, cuts: [seed; 76], face, count: 1u64, hardest: seed.hardness }
+    let axe = if strike.kind == TREE_AREA { state_block_hash(state) } else { 0u64 }
+    let tree = if axe != 0u64 { mining_membership(axe, "minecraft:logs")? } else { false }
+    let vein = strike.kind == 2u8 && mining_tag(state_block_hash(state), "c:ores")
+    if tree {
+        if !select_tree(mut area, w, axe) { return .None }
+    } else if vein {
+        let limit = std.num.min(strike.limit, vein_limit(strike.expanded))
+        let parent = 0u64
+        while parent < area.count && area.count <= limit {
+            let at = area.cuts[parent].pos
+            let dir = 0u8
+            while dir < 6u8 && area.count <= limit {
+                let _ = extend_mining_area(mut area, w, at.step(dir), parent, true, 0u64)
+                dir += 1u8
+            }
+            parent += 1u64
+        }
+    } else {
+        if strike.kind == TREE_AREA { area.strike.limit = std.num.min(strike.limit, AREA_LIMIT) }
+        select_mining_faces(mut area, w, axe)
+    }
+    if area.count <= 1u64 { return .None }
+    let i = 1u64
+    while i < area.count {
+        area.hardest = std.num.max(area.hardest, area.cuts[i].hardness)
+        i += 1u64
+    }
+    .Some(move area)
+}
+
+priv fn mining_preview(st: TcLiveState, strike: MiningStrike, dim: i32, hit: marrow.BlockHit) -> Option<MiningArea> needs { marrow.WorldRead, marrow.Data } {
+    select_mining_area(st.world, strike, BlockCoord.new(dim, hit.x, hit.y, hit.z), hit.block_id, hit.face)
+}
+
+@derive(Copy, Eq)
+priv struct MiningRate {
+    pos: BlockCoord
+    mult: f32
+}
+
+priv fn block_melt(cat: TcCatalog, state: u32) -> Option<MeltingRecipe> needs { marrow.WorldRead } {
+    let item = marrow.WorldRead.block_to_item(state)
+    if item == 0u64 { return .None }
+    let recipe = cat.find_melting(item)?
+    if recipe.amount <= 0i64 || recipe.fluid_hash == 0u64 { return .None }
+    .Some(recipe)
+}
+
+// Sneaking and the final point of durability still allow a single hit.
+// An accepted area already validated its seed.
+priv fn single_mining_target(pid: u32, slot: u32, pos: BlockCoord, state: u32) -> Option<MiningTarget> needs { marrow.WorldRead } {
+    let facts = [marrow.block_facts_empty()]
+    if marrow.WorldRead.block_facts([state], mut facts) != 1u32 { return .None }
+    let f = facts[0u64]
+    if (f.flags & (marrow.BLOCK_KNOWN | marrow.BLOCK_AIR)) != marrow.BLOCK_KNOWN
+        || !std.f32.is_finite(f.hardness) || f.hardness < 0.0f32
+        || !marrow.WorldRead.player_may_interact(pid, pos.dim, pos.x, pos.y, pos.z) { return .None }
+    mining_target(pid, slot, state, f)
+}
+
+@derive(Copy)
+priv struct Miner {
+    pid: u32
+    slot: u32
+    dim: i32
+    pos: marrow.Vec3d
+    underwater: bool
+    affinity: bool
+}
+
+priv fn hydraulic_bonus(miner: Miner) -> f32 needs { marrow.WorldRead } {
+    if miner.underwater {
+        if miner.affinity { return 8.0f32 }
+        let enchants = [marrow.item_enchantment_empty(); 64]
+        let count = marrow.WorldRead.player_item_enchantments(miner.pid, 39u16, mut enchants)
+        for e in enchants[0u64..count.to_u64()] {
+            if e.hash == full_hash("minecraft:aqua_affinity") && e.level > 0u32 { return 8.0f32 }
+        }
+        // Vanilla still applies its underwater factor of one fifth.
+        return 40.0f32
+    }
+    let p = miner.pos
+    if !marrow.entity_nav_pos_valid(p) { return 0.0f32 }
+    let .Some(weather) = marrow.WorldRead.biome_climate_at(miner.dim,
+        floor_f64_i32(p.x), floor_f64_i32(p.y), floor_f64_i32(p.z)) else { return 0.0f32 }
+    if (weather.flags & marrow.CLIMATE_FLAG_IS_RAINING_AT) != 0u8 { 4.0f32 } else { 0.0f32 }
+}
+
+priv fn mining_rate(st: TcLiveState, ti: u16, td: ToolData, ts: ToolStats, miner: Miner)
+    -> Option<MiningRate> needs { marrow.WorldRead, marrow.Data } {
+    if st.cat.tools[ti.to_u64()].eff_mask == 0u8 && ts.crumbling_x100 == 0i32 { return .None }
+    let dim = miner.dim
+    let strike = plan_mining_strike(st.cat, ti, td, miner.pid, miner.slot, true, .Some(ts))
+    let c = ts.climate
+    let conditional = ts.crumbling_x100 > 0i32 || ts.searing_x100 > 0i32 || c.mining > 0.0f32 || c.hydraulic > 0.0f32
+        || c.lightspeed > 0.0f32 || c.blasting > 0.0f32 || c.dwarven_mining > 0.0f32 || ts.momentum > 0u8 || c.aridiculous
+    if strike.is_none() && !conditional { return .None }
+    let hit = mining_aim(miner.pid, dim)?
+    let pos = BlockCoord.new(dim, hit.x, hit.y, hit.z)
+    let mult = 1.0f32
+    let target: Option<MiningTarget> = .None
+    if strike is .Some(plan) && mining_preview(st, plan, dim, hit) is .Some(area) {
+        let seed = area.cuts[0u64]
+        target = .Some(primary_target(seed))
+        if seed.hardness > 0.05f32 { mult = std.num.clamp(seed.hardness / area.hardest, 0.05f32, 1.0f32) }
+    } else if conditional {
+        target = single_mining_target(miner.pid, miner.slot, pos, hit.block_id)
+    }
+    if conditional && target is .Some(block) {
+        let added = if block.needs_tool { 0.0f32 } else { ts.crumbling_x100.to_f32() }
+        if !block.effective {
+            // The tool component falls back to speed one. Only Crumbling
+            // allows the wrong tool and it never qualifies an area strike.
+            if added == 0.0f32 { return .None }
+            return .Some(MiningRate { pos, mult: 1.0f32 + added / 100.0f32 })
+        }
+        if ts.searing_x100 > 0i32 && block_melt(st.cat, hit.block_id).is_some() { added += ts.searing_x100.to_f32() }
+        if c.mining > 0.0f32 && climate_offset(pos) is .Some(delta) {
+            added += std.num.max(0.0f32, -delta) * c.mining
+        }
+        if c.hydraulic > 0.0f32 { added += hydraulic_bonus(miner) * c.hydraulic }
+        if c.blasting > 0.0f32 { added += blasting_bonus(st.cat, hit.block_id) * c.blasting }
+        if c.lightspeed > 0.0f32 {
+            let p = pos.step(hit.face)
+            let (light, _) = marrow.WorldRead.light_at(dim, p.x, p.y, p.z)
+            added += std.f64.pow(3.0f64, (light.to_f64() - 5.0f64) / 5.0f64).to_f32() * c.lightspeed
+        }
+        let base = ts.mspd_x100.to_f32()
+        let speed = 1.0f32 + added / base
+        if c.aridiculous { speed += aridity(st.cat, pos, false) / 10.0f32 }
+        if c.dwarven_mining > 0.0f32 { speed = dwarven_speed(dim, pos.y.to_f32(), speed, c.dwarven_mining / base) }
+        if ts.momentum > 0u8 { speed *= momentum_factor(ts.momentum, momentum_rank(st, miner.pid, false)) }
+        mult *= speed
+    }
+    if mult == 1.0f32 { return .None }
+    .Some(MiningRate { pos, mult })
+}
+
+priv fn mining_gap_clear(cut: MiningCut, face: u8) -> bool needs { marrow.WorldRead } {
+    let p = cut.pos
+    let gap = cut.gap
+    while gap > 0u8 {
+        p = p.step(face)
+        if !mining_loaded(p) || marrow.WorldRead.get_block(p.dim, p.x, p.y, p.z) != 0u32 { return false }
+        gap -= 1u8
+    }
+    true
+}
+
+priv struct HarvestedArea {
+    count: i32
+    done: [bool; 76]
+}
+
+/// Commit only the server's own selection. Synchronous removal must succeed
+/// before submitting explicit-state loot. A failed link stops its descendants.
+priv fn harvest_area(mut w: TcWorld, area: MiningArea) -> HarvestedArea needs { marrow.WorldRead, marrow.WorldWrite, marrow.Core } {
+    let strike = area.strike
+    let out = HarvestedArea { count: 0i32, done: [false; 76] }
+    if !strike.server { return out }
+    out.done[0u64] = true
+    let i = 1u64
+    while i < area.count {
+        let index = i
+        let cut = area.cuts[i]
+        i += 1u64
+        let p = cut.pos
+        if !out.done[cut.parent.to_u64()] || !mining_loaded(p) || marrow.WorldRead.get_block(p.dim, p.x, p.y, p.z) != cut.state { continue }
+        if cut.overhang && marrow.WorldRead.get_block(p.dim, p.x, p.y - 1i32, p.z) != 0u32 { continue }
+        if cut.gap != 0u8 && !mining_gap_clear(cut, area.face) { continue }
+        if mining_candidate(w, strike, p, cut.state, area.cuts[0u64].hardness, cut.parent.to_u64()).is_none() { continue }
+        let updates = marrow.SET_BLOCK_UPDATE_CLIENTS | marrow.SET_BLOCK_UPDATE_NEIGHBORS
+        if !marrow.WorldWrite.set_block_flags(p.dim, p.x, p.y, p.z, 0u32, updates) { continue }
+        if !strike.creative {
+            let flags = marrow.DROP_LOOT_CHECK_MAY_INTERACT | marrow.DROP_LOOT_SPAWN_AFTER_BREAK | marrow.DROP_LOOT_DROP_XP
+            if !marrow.WorldWrite.drop_block_loot(p.dim, p.x, p.y, p.z, cut.state, strike.player, strike.slot.to_u16(), 0u64, 0u32, flags) {
+                if !marrow.WorldWrite.set_block_flags(p.dim, p.x, p.y, p.z, cut.state, updates) {
+                    marrow.Core.log(marrow.LogLevel.Error, "Area harvest could not restore ${p.dim} at ${p.x},${p.y},${p.z}")
+                }
+                break
+            }
+        }
+        invalidate_vessels(mut w, p)
+        out.done[index] = true
+        out.count += 1i32
+    }
+    out
+}
+
+@derive(Copy)
+priv struct MiningCharge {
+    wear: i32
+    points: u32
+}
+
+priv fn harvest_modifiers(mut st: TcLiveState, ev: marrow.EventContext, pos: BlockCoord, sel: u32, ti: u16, td: ToolData)
+    -> MiningCharge needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Data } {
+    let creative = (ev.flags & HK_CREATIVE) != 0u32
+    let per_block = st.cfg.progression.effective_harvest_xp
+    let charge = MiningCharge { wear: 1i32, points: if per_block { 0u32 } else { 1u32 } }
+    if !creative && !marrow.event_can_harvest(ev) { return charge }
+    let exchanging = find_mod_or_none(st.cat.mod_by_hash, "exchanging")
+    let exchange = false
+    let momentum = false
+    let slimey = 0u8
+    let tool = st.cat.tools[ti.to_u64()].item_hash
+    let harvest = !creative && st.cat.tools[ti.to_u64()].eff_mask != 0u8
+    let training = per_block && harvest && td.level < st.cfg.progression.max_level
+        && (ev.flags & marrow.EV_FLAG_COMMITTED) == 0u32 && (ev.item_hash == 0u64 || ev.item_hash == tool)
+        && ((ev.flags & marrow.EV_FLAG_ITEM_META) == 0u32 || ev.meta_id == td.source_meta)
+    let cursor = trait_cursor()
+    while true {
+        let .Some(entry) = next_trait(st.cat, ti, td, mut cursor) else { break }
+        if entry.level == 0u8 { continue }
+        if entry.mod_idx == exchanging { exchange = true }
+        if entry.mod_idx == st.cat.m_momentum && harvest { momentum = true }
+        slimey |= slimey_color(st.cat, entry.mod_idx)
+    }
+    if !harvest || st.cfg.slimey_chance == 0i32 || (ev.item_hash != 0u64 && ev.item_hash != tool) { slimey = 0u8 }
+    let known: Option<ToolStats> = if momentum { .Some(compute_tool_stats(st.cat, ti, td)) } else { .None }
+    let strike_opt: Option<MiningStrike> = if (ev.flags & HK_SNEAK) == 0u32 { plan_mining_strike(st.cat, ti, td, ev.player_id, sel, true, known) }
+        else { .None }
+    let check_primary = momentum || slimey != 0u8 || training
+    if !check_primary && !exchange && strike_opt.is_none() { return charge }
+    // The break payload carries a mod definition index, zero for vanilla.
+    // Resolve a global state from the loaded world and verify the event identity.
+    if !mining_loaded(pos) { return charge }
+    let state = marrow.WorldRead.get_block(pos.dim, pos.x, pos.y, pos.z)
+    if ev.block_hash != 0u64 {
+        if state_block_hash(state) != ev.block_hash { return charge }
+    } else if ev.block_state_id != state { return charge }
+    if state == 0u32 || state == marrow.BLOCK_UNLOADED { return charge }
+    let face = ev.face
+    // The block break event can carry a zero face. Prefer a ray on the same block.
+    if (exchange || strike_opt.is_some()) && mining_aim(ev.player_id, ev.dim) is .Some(hit) {
+        if hit.x == pos.x && hit.y == pos.y && hit.z == pos.z && hit.face <= 5u8 { face = hit.face }
+    }
+    let selected: Option<MiningArea> = if strike_opt is .Some(strike) && strike.creative == creative {
+        select_mining_area(st.world, strike, pos, state, face)
+    } else { .None }
+    let primary: Option<MiningTarget> = if selected is .Some(area) { .Some(primary_target(area.cuts[0u64])) }
+        else if check_primary { single_mining_target(ev.player_id, sel, pos, state) } else { .None }
+    if primary is .Some(target) && target.effective {
+        if training { charge.points = 1u32 }
+        if slimey != 0u8 { await_slimey(mut st, ev, pos, slimey) }
+        if known is .Some(stats) {
+            let duration = 5000.0f32 * target.hardness / stats.mspd_x100.to_f32()
+            gain_momentum(mut st, ev.player_id, false, std.num.clamp(duration, 100.0f32, 2147483520.0f32).to_i32())
+        }
+    }
+    let queued = exchange && begin_exchange(mut st, ev, pos, sel.to_u16(), tool, face, creative)
+    let .Some(area) = selected else { return charge }
+    st.in_aoe = true
+    let result = harvest_area(mut st.world, area)
+    st.in_aoe = false
+    if queued {
+        let batch = st.exchanges.len() - 1u64
+        let i = 1u64
+        while i < area.count {
+            if result.done[i] { st.exchanges[batch].targets.push(area.cuts[i].pos) }
+            i += 1u64
+        }
+    }
+    charge.wear += result.count
+    if training { charge.points += result.count.to_u32() }
+    charge
+}

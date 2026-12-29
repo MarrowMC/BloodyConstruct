@@ -28,23 +28,23 @@ Every excluded file was replaced with an original, procedurally synthesized Ogg 
 
 | Excluded upstream file | Upstream `_credits.txt` status | Clean-room replacement | Synthesis description |
 |---|---|---|---|
-| `assets/tconstruct/sounds/bonk.ogg` | Unlisted under CC-BY-3.0/CC0 blanket | `assets/tconstruct/sounds/bonk.ogg` | Dual-harmonic hollow resonant pitch-drop strike (280 Hz to 145 Hz) with short metallic click |
-| `assets/tconstruct/sounds/charged.ogg` | Listed (FreqMan, Freesound 24726, CC-BY-3.0/CC0) | `assets/tconstruct/sounds/charged.ogg` | Rising FM sine/triangle electric hum sweep (180 Hz to 880 Hz) with gentle shimmer |
-| `assets/tconstruct/sounds/crossbow_reload.ogg` | Unlisted under CC-BY-3.0/CC0 blanket | `assets/tconstruct/sounds/crossbow_reload.ogg` | Three-step mechanical ratchet click burst (bandpass noise + damped woody transient) |
-| `assets/tconstruct/sounds/discharge.ogg` | Listed (JoelAudio, Freesound 136542, CC-BY-3.0/CC0) | `assets/tconstruct/sounds/discharge.ogg` | Falling FM zap sweep (1400 Hz to 140 Hz) mixed with crisp highpass crackle noise |
-| `assets/tconstruct/sounds/little_saw.ogg` | Unlisted under CC-BY-3.0/CC0 blanket | `assets/tconstruct/sounds/little_saw.ogg` | Two-stroke rhythmic hand-saw scrape (amplitude-modulated bandpass noise + tooth buzz) |
-| `assets/tconstruct/sounds/slime_sling.ogg` | Listed (DrMinky, Freesound 167073, CC-BY-3.0/CC0) | `assets/tconstruct/sounds/slime_sling.ogg` | Elastic wet bounce (up-down-up resonant pitch sweep 170-520-260 Hz + filtered bubble pop) |
-| `assets/tconstruct/sounds/stone_hit1.ogg` | Listed (ryanconway 240801 / p3n10 171294, CC-BY-3.0/CC0) | `assets/tconstruct/sounds/stone_hit1.ogg` | Crisp stone/pick transient (bandpass noise 1900 Hz + damped 920/1480 Hz ring) |
-| `assets/tconstruct/sounds/stone_hit2.ogg` | Listed (ryanconway 240801 / p3n10 171294, CC-BY-3.0/CC0) | `assets/tconstruct/sounds/stone_hit2.ogg` | Crisp stone/pick transient variant 2 (bandpass noise 2200 Hz + damped 1040/1670 Hz ring) |
-| `assets/tconstruct/sounds/stone_hit3.ogg` | Listed (ryanconway 240801 / p3n10 171294, CC-BY-3.0/CC0) | `assets/tconstruct/sounds/stone_hit3.ogg` | Crisp stone/pick transient variant 3 (bandpass noise 1650 Hz + damped 830/1340 Hz ring) |
-| `assets/tconstruct/sounds/toy_squeak.ogg` | Unlisted under CC-BY-3.0/CC0 blanket | `assets/tconstruct/sounds/toy_squeak.ogg` | Short playful dual-chirp sine/harmonic squeak (1150 Hz to 1950 Hz to 1400 Hz) |
-| `assets/tconstruct/sounds/wood_hit1.ogg` | Listed (altfuture, Freesound 174633, CC-BY-3.0/CC0) | `assets/tconstruct/sounds/wood_hit1.ogg` | Damped hollow wood knock (210/470 Hz modes + short low-mid noise transient) |
-| `assets/tconstruct/sounds/wood_hit2.ogg` | Listed (altfuture, Freesound 174633, CC-BY-3.0/CC0) | `assets/tconstruct/sounds/wood_hit2.ogg` | Damped hollow wood knock variant 2 (235/520 Hz modes + short transient) |
-| `assets/tconstruct/sounds/wood_hit3.ogg` | Listed (altfuture, Freesound 174633, CC-BY-3.0/CC0) | `assets/tconstruct/sounds/wood_hit3.ogg` | Damped hollow wood knock variant 3 (190/430 Hz modes + short transient) |
-| `assets/tconstruct/sounds/wood_hit4.ogg` | Listed (altfuture, Freesound 174633, CC-BY-3.0/CC0) | `assets/tconstruct/sounds/wood_hit4.ogg` | Damped hollow wood knock variant 4 (255/565 Hz modes + short transient) |
-| `assets/tconstruct/sounds/wood_hit5.ogg` | Listed (altfuture, Freesound 174633, CC-BY-3.0/CC0) | `assets/tconstruct/sounds/wood_hit5.ogg` | Damped hollow wood knock variant 5 (220/495 Hz modes + short transient) |
+| `assets/tconstruct/sounds/bonk.ogg` | Unlisted under CC-BY-3.0/CC0 blanket | `assets/bconstruct/sounds/bonk.ogg` | Dual-harmonic hollow resonant pitch-drop strike (280 Hz to 145 Hz) with short metallic click |
+| `assets/tconstruct/sounds/charged.ogg` | Listed (FreqMan, Freesound 24726, CC-BY-3.0/CC0) | `assets/bconstruct/sounds/charged.ogg` | Rising FM sine/triangle electric hum sweep (180 Hz to 880 Hz) with gentle shimmer |
+| `assets/tconstruct/sounds/crossbow_reload.ogg` | Unlisted under CC-BY-3.0/CC0 blanket | `assets/bconstruct/sounds/crossbow_reload.ogg` | Three-step mechanical ratchet click burst (bandpass noise + damped woody transient) |
+| `assets/tconstruct/sounds/discharge.ogg` | Listed (JoelAudio, Freesound 136542, CC-BY-3.0/CC0) | `assets/bconstruct/sounds/discharge.ogg` | Falling FM zap sweep (1400 Hz to 140 Hz) mixed with crisp highpass crackle noise |
+| `assets/tconstruct/sounds/little_saw.ogg` | Unlisted under CC-BY-3.0/CC0 blanket | `assets/bconstruct/sounds/little_saw.ogg` | Two-stroke rhythmic hand-saw scrape (amplitude-modulated bandpass noise + tooth buzz) |
+| `assets/tconstruct/sounds/slime_sling.ogg` | Listed (DrMinky, Freesound 167073, CC-BY-3.0/CC0) | `assets/bconstruct/sounds/slime_sling.ogg` | Elastic wet bounce (up-down-up resonant pitch sweep 170-520-260 Hz + filtered bubble pop) |
+| `assets/tconstruct/sounds/stone_hit1.ogg` | Listed (ryanconway 240801 / p3n10 171294, CC-BY-3.0/CC0) | `assets/bconstruct/sounds/stone_hit1.ogg` | Crisp stone/pick transient (bandpass noise 1900 Hz + damped 920/1480 Hz ring) |
+| `assets/tconstruct/sounds/stone_hit2.ogg` | Listed (ryanconway 240801 / p3n10 171294, CC-BY-3.0/CC0) | `assets/bconstruct/sounds/stone_hit2.ogg` | Crisp stone/pick transient variant 2 (bandpass noise 2200 Hz + damped 1040/1670 Hz ring) |
+| `assets/tconstruct/sounds/stone_hit3.ogg` | Listed (ryanconway 240801 / p3n10 171294, CC-BY-3.0/CC0) | `assets/bconstruct/sounds/stone_hit3.ogg` | Crisp stone/pick transient variant 3 (bandpass noise 1650 Hz + damped 830/1340 Hz ring) |
+| `assets/tconstruct/sounds/toy_squeak.ogg` | Unlisted under CC-BY-3.0/CC0 blanket | `assets/bconstruct/sounds/toy_squeak.ogg` | Short playful dual-chirp sine/harmonic squeak (1150 Hz to 1950 Hz to 1400 Hz) |
+| `assets/tconstruct/sounds/wood_hit1.ogg` | Listed (altfuture, Freesound 174633, CC-BY-3.0/CC0) | `assets/bconstruct/sounds/wood_hit1.ogg` | Damped hollow wood knock (210/470 Hz modes + short low-mid noise transient) |
+| `assets/tconstruct/sounds/wood_hit2.ogg` | Listed (altfuture, Freesound 174633, CC-BY-3.0/CC0) | `assets/bconstruct/sounds/wood_hit2.ogg` | Damped hollow wood knock variant 2 (235/520 Hz modes + short transient) |
+| `assets/tconstruct/sounds/wood_hit3.ogg` | Listed (altfuture, Freesound 174633, CC-BY-3.0/CC0) | `assets/bconstruct/sounds/wood_hit3.ogg` | Damped hollow wood knock variant 3 (190/430 Hz modes + short transient) |
+| `assets/tconstruct/sounds/wood_hit4.ogg` | Listed (altfuture, Freesound 174633, CC-BY-3.0/CC0) | `assets/bconstruct/sounds/wood_hit4.ogg` | Damped hollow wood knock variant 4 (255/565 Hz modes + short transient) |
+| `assets/tconstruct/sounds/wood_hit5.ogg` | Listed (altfuture, Freesound 174633, CC-BY-3.0/CC0) | `assets/bconstruct/sounds/wood_hit5.ogg` | Damped hollow wood knock variant 5 (220/495 Hz modes + short transient) |
 
-All other sound events in `assets/tconstruct/sounds.json` reference vanilla Minecraft sound names at runtime without bundling any Mojang audio files.
+All other sound events in `assets/bconstruct/sounds.json` reference vanilla Minecraft sound names at runtime without bundling any Mojang audio files.
 
 ## Other Excluded / Quarantined Upstream Files
 
@@ -57,5 +57,5 @@ All other sound events in `assets/tconstruct/sounds.json` reference vanilla Mine
   - `src/main/java/slimeknights/tconstruct/library/utils/Util.java` (references `squeek502/TiC-Tooltips` `KeyHelper.java`)
 - **Excluded GUI container sheets:** Upstream container background PNGs (`alloyer.png`, `blank.png`, `blank_extra_row.png`, `duct.png`, `generic.png`, `heater.png`, `heating_structure.png`, `melter.png`, `jei/*.png`, etc.) were excluded to avoid bundling any vanilla-derived container sheet pixels; all in-game screens are drawn natively using Marrow's pixel-art 9-slice bevels and recessed wells.
 - **Excluded third-party compat data and debug assets:** `assets/trimmed/`, `assets/tconstruct/debug/`, and `data/{ceramics,create,forge,headlight,parry,twilightforest}/`.
-- **Clean-room bucket fill overlays:** `assets/tconstruct/textures/item/bucket_fill/*.png` are clipped strictly from upstream MIT `tconstruct` fluid `still.png` textures using an original geometric bucket-interior mask and layered at runtime over vanilla `minecraft:item/bucket` (no Mojang or Forge bucket pixels are bundled).
+- **Clean-room bucket fill overlays:** `assets/bconstruct/textures/item/bucket_fill/*.png` are clipped strictly from upstream MIT `tconstruct` fluid `still.png` textures using an original geometric bucket-interior mask and layered at runtime over vanilla `minecraft:item/bucket` (no Mojang or Forge bucket pixels are bundled).
 - **Upstream `sounds/_credits.txt`:** Excluded because no upstream `.ogg` files are included.

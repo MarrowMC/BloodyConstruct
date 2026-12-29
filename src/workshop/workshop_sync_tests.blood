@@ -1,0 +1,215 @@
+namespace bloodyconstruct
+
+test "Remote workshop rebuilds the paid preview from canonical components and leaves server saves separate" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let a = BlockCoord.new(0i32, 0i32, 64i32, 0i32)
+    let _ = marrow.sim_add_player(sim, 7u32, 0i32, marrow.Vec3d { x: 0.5, y: 64.0, z: 0.5 })
+    let frame = Vec.new<u8>()
+    provide { marrow.SimHost(sim) } {
+        let server = TcLiveState.new_boxed()
+        let v = std.Box.view_of_mut<TcLiveState>(mut server)
+        let b = v[0u64].world.put(TcNode.new(a, tc_hash("part_builder"), .PartBuilder, 2u8, 0i64, false, false))
+        let .Some(shape) = builder_shape(v[0u64].cat, tc_hash("pick_head")) else { assert false; return }
+        v[0u64].world.nodes[b].sel_idx = shape
+        v[0u64].world.nodes[b].items[0u64] = TcStack.new(tc_hash("pattern"), 0u32, 64u16, 1i32)
+        v[0u64].world.nodes[b].items[1u64] = TcStack.new(full_hash("minecraft:oak_planks"), 0u32, 64u16, 2i32)
+        let chest = v[0u64].world.put(TcNode.new(a.step(5u8), tc_hash("tinkers_chest"), .TinkersChest, 2u8, 0i64, false, false))
+        v[0u64].world.nodes[chest].items[0u64] = TcStack.new(full_hash("minecraft:diamond"), 0u32, 64u16, 12i32)
+        open_node_screen(mut v[0u64], 7u32, a)
+        assert v[0u64].screen.station_preview.meta_id != 0u32
+        frame = workshop_frame(v[0u64], b, 3u32)
+        assert !frame.is_empty()
+    }
+    let remote = marrow.sim_new()
+    defer marrow.sim_close(move remote)
+    provide { marrow.SimHost(remote) } {
+        let client = TcLiveState.new_boxed()
+        let c = std.Box.view_of_mut<TcLiveState>(mut client)
+        c[0u64].link.ticket = 3u32
+        assert !apply_workshop_frame(mut c[0u64], frame.view_of()[0u64..(frame.len() - 1u64)])
+        assert c[0u64].screen.kind == .None
+        assert apply_workshop_frame(mut c[0u64], frame.view_of())
+        assert c[0u64].world.nodes.is_empty()
+        assert c[0u64].screen.quote.id != 0u16 && c[0u64].screen.player_id == 7u32
+        let made = c[0u64].screen.station_preview
+        assert made.item_hash == tc_hash("pick_head") && made.meta_id != 0u32
+        let probe: [u8; 0] = []
+        assert marrow.WorldRead.component_read(made.meta_id, 0u64, mut probe) > 12i64
+        assert c[0u64].link.view.nodes.len() == 2u64 && c[0u64].link.view.nodes[1u64].items[0u64].is_empty()
+    }
+}
+
+priv fn last_workshop_packet(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>) -> Vec<u8> {
+    std.sync.Shared.with_mutex<marrow.SimState, Vec<u8>>(sim, |mut host: marrow.SimState| -> Vec<u8> {
+        let .Ok(pkt) = try host.sent.pop() else { return Vec.new<u8>() }
+        pkt.payload
+    })
+}
+
+test "Remote workshop routes the guest through both Net hooks and refunds a closed cursor once" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let a = BlockCoord.new(0i32, 0i32, 64i32, 0i32)
+    let channel = full_hash("bloodyconstruct:main")
+    let _ = marrow.sim_add_player(sim, 1u32, 0i32, marrow.Vec3d { x: 0.5, y: 64.0, z: 0.5 })
+    let _ = marrow.sim_add_player(sim, 2u32, 0i32, marrow.Vec3d { x: 0.5, y: 64.0, z: 0.5 })
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        defer reset_live_state()
+        let client = TcLiveState.new_boxed()
+        let c = std.Box.view_of_mut<TcLiveState>(mut client)
+        marrow.sim_set_gui_screen(sim, true, TC_SCREEN_NODE.to_u32())
+        assert service_remote_workshop(mut c[0u64])
+        let request = last_workshop_packet(sim)
+        assert request.len() == 13u64
+        let .Some(lease) = hk_claim() else { assert false; return }
+        let v = std.Box.view_of_mut<TcLiveState>(mut lease.value)
+        v[0u64].has_server = true
+        let _ = v[0u64].world.put(TcNode.new(a, tc_hash("crafting_station"), .CraftingStation, 2u8, 0i64, false, false))
+        let ci = v[0u64].world.put(TcNode.new(a.step(5u8), tc_hash("part_chest"), .PartChest, 2u8, 0i64, false, false))
+        v[0u64].world.nodes[ci].items[0u64] = TcStack.new(tc_hash("pick_head"), 0u32, 64u16, 2i32)
+        open_node_screen(mut v[0u64], 1u32, a)
+        open_node_screen(mut v[0u64], 2u32, a)
+        let gem = TcStack.new(full_hash("minecraft:diamond"), 0u32, 64u16, 1i32)
+        let local = v[0u64].screen.session_id
+        v[0u64].visitors[0u64].carried = gem
+        marrow.state_release<std.Box<TcLiveState>>(move lease)
+        marrow.sim_push_packet(sim, channel, 2u32, request.view_of())
+        on_net_c2s()
+        let response = last_workshop_packet(sim)
+        assert response.len() > 87u64
+        // Switch the host's state store to the client while leaving the server intact.
+        let .Some(swap) = hk_claim() else { assert false; return }
+        let server = std.mem.replace(mut swap.value, move client)
+        marrow.state_release<std.Box<TcLiveState>>(move swap)
+        marrow.sim_set_gui_screen(sim, true, TC_SCREEN_NODE.to_u32())
+        marrow.sim_push_packet(sim, channel, 0u32, response.view_of())
+        on_net_s2c()
+        let .Some(read) = hk_claim() else { assert false; return }
+        let r = std.Box.view_of_mut<TcLiveState>(mut read.value)
+        assert r[0u64].screen.player_id == 2u32 && r[0u64].screen.session_id != local
+        assert r[0u64].screen.carried == gem && r[0u64].screen.has_side_chest
+        assert r[0u64].link.view.nodes[1u64].items[0u64].count == 2i32
+        assert r[0u64].world.nodes.is_empty()
+        r[0u64].client_tick += 5u64
+        assert service_remote_workshop(mut r[0u64])
+        let repeat = last_workshop_packet(sim)
+        marrow.sim_set_gui_screen(sim, false, 0u32)
+        assert !service_remote_workshop(mut r[0u64])
+        let close = last_workshop_packet(sim)
+        assert !apply_workshop_frame(mut r[0u64], response.view_of())
+        assert r[0u64].screen.kind == .None && r[0u64].link.view.nodes.is_empty()
+        read.value = move server
+        marrow.state_release<std.Box<TcLiveState>>(move read)
+        marrow.sim_push_packet(sim, channel, 2u32, repeat.view_of())
+        marrow.sim_push_packet(sim, channel, 2u32, close.view_of())
+        marrow.sim_push_packet(sim, channel, 2u32, close.view_of())
+        on_net_c2s()
+        assert last_workshop_packet(sim).is_empty()
+        let refund = marrow.WorldRead.player_slot_get(2u32, 0u16)
+        assert refund.amount == 1i64 && refund.key.bits == gem.item_hash
+        let .Some(done) = hk_claim() else { assert false; return }
+        let d = std.Box.view_of<TcLiveState>(done.value)
+        assert d[0u64].visitors.is_empty() && d[0u64].screen.session_id == local
+        marrow.state_release<std.Box<TcLiveState>>(move done)
+    }
+}
+
+test "Remote workshop paces a large component table once and discards a late copy" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let at = BlockCoord.new(0i32, 0i32, 64i32, 0i32)
+    let _ = marrow.sim_add_player(sim, 1u32, 0i32, marrow.Vec3d { x: 0.5, y: 64.0, z: 0.5 })
+    provide { marrow.SimHost(sim) } {
+        let server = TcLiveState.new_boxed()
+        let v = std.Box.view_of_mut<TcLiveState>(mut server)
+        let ni = v[0u64].world.put(TcNode.new(at, tc_hash("tinkers_chest"), .TinkersChest, 2u8, 0i64, false, false))
+        let i = 0u64
+        while i < 5u64 {
+            let patch = component.ComponentPatch.new()
+            let data = Vec.filled<u8>(28000u64, i.to_u8())
+            component.ComponentPatch.set_key(mut patch, "other:inventory", data.view_of())
+            let mid = marrow.WorldWrite.component_merge(0u32, component.encode_patch(patch).view_of())
+            assert mid != 0u32 && mid != META_INVALID
+            v[0u64].world.nodes[ni].items[i] = TcStack.new(full_hash("other:satchel"), mid, 1u16, 1i32)
+            i += 1u64
+        }
+        open_node_screen(mut v[0u64], 1u32, at)
+        marrow.sim_bulk_set_peer_channel(sim, 1u32, VIEW_CHANNEL, true)
+        let client = TcLiveState.new_boxed()
+        let c = std.Box.view_of_mut<TcLiveState>(mut client)
+        marrow.sim_set_gui_screen(sim, true, TC_SCREEN_NODE.to_u32())
+        assert service_remote_workshop(mut c[0u64])
+        let ticket = c[0u64].link.ticket
+        let wire_frame = workshop_frame(v[0u64], ni, ticket)
+        assert wire_frame.len() > wire.PACKET_MAX_PAYLOAD_BYTES
+        publish_workshop(mut v[0u64], ni, ticket, 0u64)
+        publish_workshop(mut v[0u64], ni, ticket, 0u64)
+        assert marrow.sim_bulk_queued_tx_count(sim) == 1u64
+        assert marrow.sim_bulk_push_rx(sim, 0u32, VIEW_CHANNEL, wire_frame.view_of()) != 0u64
+        assert service_remote_workshop(mut c[0u64])
+        assert c[0u64].link.ticket != ticket && c[0u64].link.view.nodes.len() == 1u64
+        assert c[0u64].link.view.nodes[0u64].items[4u64].meta_id != 0u32
+        assert !apply_workshop_frame(mut c[0u64], wire_frame.view_of())
+    }
+}
+
+test "Remote workshop shows a live smeltery with its fuel and progress and no unrelated inventory" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let at = BlockCoord.new(0i32, 0i32, 64i32, 0i32)
+    let _ = marrow.sim_add_player(sim, 1u32, 0i32, marrow.Vec3d { x: 0.5, y: 64.0, z: 0.5 })
+    provide { marrow.SimHost(sim) } {
+        let server = TcLiveState.new_boxed()
+        let v = std.Box.view_of_mut<TcLiveState>(mut server)
+        let node = TcNode.new(at, tc_hash("smeltery_controller"), .Smeltery, 2u8, 18000i64, false, false)
+        let _ = resize_melting_slots(mut node, 4u32)
+        node.in_structure = true
+        node.shape.volume = 4u32
+        node.shape.quality = 2u8
+        node.shape.dirty = false
+        node.fuel_tanks.push(at.step(3u8))
+        node.items[2u64] = TcStack.new(full_hash("minecraft:iron_ingot"), 0u32, 64u16, 1i32)
+        node.melt_prog[2u64] = 18i32
+        node.melt_need[2u64] = 72i32
+        let ni = v[0u64].world.put(move node)
+        let _ = v[0u64].world.put(TcNode.new(at.step(3u8), tc_hash("seared_fuel_tank"), .Tank, 2u8, 4000i64, false, true))
+        let _ = v[0u64].world.put(TcNode.new(at.step(2u8), tc_hash("tinkers_chest"), .TinkersChest, 2u8, 0i64, false, false))
+        open_node_screen(mut v[0u64], 1u32, at)
+        let frame = workshop_frame(v[0u64], ni, 4u32)
+        let client = TcLiveState.new_boxed()
+        let c = std.Box.view_of_mut<TcLiveState>(mut client)
+        c[0u64].link.ticket = 4u32
+        assert apply_workshop_frame(mut c[0u64], frame.view_of())
+        assert c[0u64].link.view.nodes.len() == 2u64
+        assert c[0u64].link.view.nodes[0u64].shape.volume == 4u32 && c[0u64].link.view.nodes[0u64].shape.quality == 2u8
+        assert c[0u64].link.view.nodes[0u64].melt_prog[2u64] == 18i32 && c[0u64].link.view.nodes[0u64].melt_need[2u64] == 72i32
+        assert c[0u64].link.view.nodes[1u64].tank.capacity == 4000i64
+    }
+}
+
+test "Remote workshop opens a named Tool Forge and preserves its chosen metal" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let at = BlockCoord.new(0i32, 0i32, 64i32, 0i32)
+    let _ = marrow.sim_add_player(sim, 7u32, 0i32, marrow.Vec3d { x: 0.5, y: 64.0, z: 0.5 })
+    provide { marrow.SimHost(sim) } {
+        let server = TcLiveState.new_boxed()
+        let v = std.Box.view_of_mut<TcLiveState>(mut server)
+        let station = TcNode.new(at, tc_hash("tinkers_anvil"), .TinkersAnvil, 2u8, 0i64, false, false)
+        station.retex_id = "minecraft:netherite_block"
+        station.tool_forge = true
+        let i = v[0u64].world.put(move station)
+        open_node_screen(mut v[0u64], 7u32, at)
+        let frame = workshop_frame(v[0u64], i, 3u32)
+        assert !frame.is_empty()
+        let client = TcLiveState.new_boxed()
+        let c = std.Box.view_of_mut<TcLiveState>(mut client)
+        c[0u64].link.ticket = 3u32
+        assert apply_workshop_frame(mut c[0u64], frame.view_of())
+        let .Some(j) = c[0u64].link.view.find(at) else { assert false; return }
+        assert c[0u64].link.view.nodes[j].tool_forge
+        assert c[0u64].link.view.nodes[j].retex_id == "minecraft:netherite_block"
+    }
+}

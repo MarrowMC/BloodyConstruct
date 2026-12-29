@@ -1,0 +1,156 @@
+namespace bloodyconstruct
+
+// Compute the common liquid elevations before clipping a shape to a watched
+// chunk. A narrow wing must fill to the same elevation as the central tank.
+@derive(Copy)
+priv struct FluidBoundary {
+    fluid: u64
+    top: f64
+}
+
+priv struct ChamberImage {
+    base: BlockCoord
+    shape: VesselShape
+    surfaces: Vec<FluidBoundary>
+}
+
+@budget(max_heap_allocs: 0)
+priv fn chamber_surfaces(n: TcNode, mut surfaces: [FluidBoundary]) -> u64 {
+    let amount = 0i64
+    let i = 0u64
+    while i < n.tank.count.to_u64() && i < surfaces.len() && amount < n.tank.capacity {
+        let fluid = n.tank.layers[i]
+        amount += std.num.min(fluid.amount, n.tank.capacity - amount)
+        surfaces[i] = FluidBoundary { fluid: fluid.fluid_hash, top: n.shape.height_at(amount, n.tank.capacity) }
+        i += 1u64
+    }
+    i
+}
+
+@budget(max_heap_allocs: 0)
+priv fn intersects_band(occupied: u64, bottom: f64, top: f64) -> bool {
+    let y = std.f64.floor(bottom).to_u64()
+    while y < 64u64 && y.to_f64() < top {
+        if (occupied & (1u64 << y)) != 0u64 { return true }
+        y += 1u64
+    }
+    false
+}
+
+// The largest page is 26 header bytes, seven origin/count bytes, 64 runs
+// of one depth and fourteen row masks, then 32 fluid hashes and elevations.
+@budget(max_heap_allocs: 0)
+priv fn write_chamber_image(n: TcNode, column: BlockCoord, mut out: [u8]) -> u64 {
+    if out.len() < MACHINE_VIEW_MAX || !n.in_structure || n.shape.dirty || n.shape.levels.is_empty() || n.shape.levels.len() > 64u64
+        || n.tank.count == 0u8 || n.tank.capacity <= 0i64 { return MACHINE_VIEW_HEAD }
+    let x = std.num.max(n.mb_min.x, column.x * 16i32)
+    let z = std.num.max(n.mb_min.z, column.z * 16i32)
+    let dx = x - n.mb_min.x
+    let dz = z - n.mb_min.z
+    if dx >= 14i32 || dz >= 14i32 || (x >> 4i32) != column.x || (z >> 4i32) != column.z { return MACHINE_VIEW_HEAD }
+    let width = std.num.min(14i32 - dx, 16i32 - (x & 15i32))
+    let depth = std.num.min(14i32 - dz, 16i32 - (z & 15i32))
+    let mask = (1u16 << width.to_u16()) - 1u16
+    out[26u64] = ((x & 15i32) | ((z & 15i32) << 4i32)).to_u8()
+    wire.put_i32_le(mut out, 27u64, n.mb_min.y)
+    out[31u64] = n.shape.levels.len().to_u8()
+    let at = 33u64
+    let occupied = 0u64
+    let y = 0u64
+    while y < n.shape.levels.len() {
+        let level = n.shape.levels[y]
+        let end = y + level.depth.to_u64()
+        if end <= y || end > n.shape.levels.len() { return MACHINE_VIEW_HEAD }
+        out[at] = level.depth.to_u8()
+        at += 1u64
+        let filled = false
+        let row = 0u64
+        while row < 14u64 {
+            let bits = if row < depth.to_u64() { (level.rows[dz.to_u64() + row] >> dx.to_u16()) & mask } else { 0u16 }
+            wire.put_u16_le(mut out, at, bits)
+            if bits != 0u16 { filled = true }
+            row += 1u64
+            at += 2u64
+        }
+        if filled {
+            while y < end { occupied |= 1u64 << y; y += 1u64 }
+        }
+        y = end
+    }
+    if occupied == 0u64 { return MACHINE_VIEW_HEAD }
+    let surfaces = [FluidBoundary { fluid: 0u64, top: 0.0f64 }; 32]
+    let count = chamber_surfaces(n, mut surfaces)
+    out[32u64] = count.to_u8()
+    let bottom = 0.0f64
+    let any = false
+    let i = 0u64
+    while i < count {
+        let plane = surfaces[i]
+        let visible = intersects_band(occupied, bottom, plane.top)
+        if visible { any = true }
+        wire.put_u64_le(mut out, at, if visible { plane.fluid } else { 0u64 })
+        wire.put_f64_le(mut out, at + 8u64, plane.top)
+        bottom = plane.top
+        at += 16u64
+        i += 1u64
+    }
+    if any { at } else { MACHINE_VIEW_HEAD }
+}
+
+priv fn read_chamber_image(column: BlockCoord, raw: [u8]) -> Option<ChamberImage> {
+    if raw.len() < 78u64 { return .None }
+    let x = (raw[26u64] & 15u8).to_i32()
+    let z = (raw[26u64] >> 4u8).to_i32()
+    let base = BlockCoord.new(column.dim, column.x * 16i32 + x, wire.get_i32_le(raw, 27u64), column.z * 16i32 + z)
+    let levels = raw[31u64].to_u64()
+    let count = raw[32u64].to_u64()
+    if levels == 0u64 || levels > 64u64 || count == 0u64 || count > 32u64 { return .None }
+    let width = std.num.min(14i32, 16i32 - x).to_u16()
+    let depth = std.num.min(14i32, 16i32 - z).to_u64()
+    let shape = VesselShape.empty(false)
+    let at = 33u64
+    let occupied = 0u64
+    while shape.levels.len() < levels {
+        if at + 29u64 > raw.len() { return .None }
+        let end = shape.levels.len() + raw[at].to_u64()
+        if raw[at] == 0u8 || end > levels { return .None }
+        at += 1u64
+        let rows = [0u16; 14]
+        let area = 0u16
+        let row = 0u64
+        while row < 14u64 {
+            let bits = wire.get_u16_le(raw, at)
+            if (bits >> width) != 0u16 || (row >= depth && bits != 0u16) { return .None }
+            rows[row] = bits
+            while bits != 0u16 { bits &= bits - 1u16; area += 1u16 }
+            row += 1u64
+            at += 2u64
+        }
+        let level = VesselLevel { rows, area, depth: 1u16, rect_start: 0u32, rect_end: 0u32 }
+        while shape.levels.len() < end {
+            if area > 0u16 { occupied |= 1u64 << shape.levels.len() }
+            shape.volume += area.to_u32()
+            shape.levels.push(level)
+        }
+    }
+    if at + 16u64 * count != raw.len() { return .None }
+    let surfaces = Vec.new<FluidBoundary>()
+    let bottom = 0.0f64
+    let any = false
+    while at < raw.len() {
+        let fluid = wire.get_u64_le(raw, at)
+        let top = wire.get_f64_le(raw, at + 8u64)
+        if !(top > bottom && top <= levels.to_f64()) || (fluid != 0u64) != intersects_band(occupied, bottom, top) { return .None }
+        if fluid != 0u64 { any = true }
+        surfaces.push(FluidBoundary { fluid, top })
+        bottom = top
+        at += 16u64
+    }
+    if !any { return .None }
+    let band = 0u64
+    while band < levels {
+        pack_band(mut shape, band)
+        band += shape.levels[band].depth.to_u64()
+    }
+    .Some(ChamberImage { base, shape: move shape, surfaces: move surfaces })
+}

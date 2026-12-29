@@ -1,0 +1,189 @@
+namespace bloodyconstruct
+
+priv const TRICK_SLOT: str = "bconstruct:trick_quiver_selected"
+
+// A toggle or lost rank keeps the choice. Removing the last Trick
+// Quiver or Sliver rank clears it in the pending equipment edit.
+priv fn detach_quiver(cat: TcCatalog, mi: u16, mut td: ToolData) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    if td.source_meta == 0u32 || (mi != cat.m_sliver && cat.modifiers[mi.to_u64()].id != "trick_quiver")
+        || tool_applied_level(td, mi) != 0u8 { return true }
+    let one = [0u8; 1]
+    if marrow.WorldRead.component_read(td.source_meta, component.component_key_hash(TRICK_SLOT), mut one) == -1i64 { return true }
+    let mid = selection_meta(td.source_meta, TRICK_SLOT, .None)
+    if mid == 0u32 || mid == META_INVALID || mid == td.source_meta { return false }
+    td.source_meta = mid
+    true
+}
+
+// Old bows and staffs stored their selection as the first occupied row.
+// Once the player chooses an address, an empty slot yields to normal
+// ammunition until that address is filled again or the player cycles.
+priv fn trick_row(meta: u32, rows: [marrow.ContainerSlot], main: u64) -> Option<u64> needs { marrow.WorldRead } {
+    if rows.len() == 0u64 || rows[0u64].slot.to_u64() >= main { return .Some(rows.len()) }
+    let choice = gear_selection(meta, TRICK_SLOT, rows[0u64].slot.to_u8())?
+    if choice.to_u64() >= main { return .Some(rows.len()) }
+    let i = row_at_or_after(rows, choice.to_u16())
+    if i < rows.len() && rows[i].slot == choice.to_u16() { .Some(i) } else { .Some(rows.len()) }
+}
+
+// The host can fire specialty ammunition from the player's inventory.
+// A quiver supplies the original pickup stack to the workshop projectile.
+@budget(max_heap_allocs: 0)
+priv fn arrow_entity(cat: TcCatalog, item: u64, cross: bool, stored: bool) -> u64 {
+    if item == full_hash("minecraft:arrow") || stored && (item == full_hash("minecraft:tipped_arrow")
+        || item == full_hash("minecraft:spectral_arrow")) { return tc_hash("arrow") }
+    if item == tc_hash("glass_arrow") { return item }
+    let .Some(ti) = cat.tool_by_hash.lookup(item) else { return 0u64 }
+    let family = cat.tools[ti.to_u64()].behavior
+    if family == "arrow" { tc_hash("arrow") } else if cross && family == "bolt" { tc_hash("bolt") } else { 0u64 }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn rocket_ammo(cross: bool, item: u64) -> bool {
+    cross && item == full_hash("minecraft:firework_rocket")
+}
+
+priv fn ballista_active(cat: TcCatalog, ti: u16, td: ToolData) -> bool {
+    cat.tools[ti.to_u64()].behavior == "longbow"
+        && tool_mod_level(cat, ti, td, find_mod_or_none(cat.mod_by_hash, "ballista")) != 0u8
+}
+
+// The ordinary gear exchange has already checked the item's nesting rules.
+// An inactive Ballista must still permit extraction of previously stored tools.
+priv fn ballista_deposit(cat: TcCatalog, c: marrow.ItemStackClickContext) -> bool needs { marrow.WorldRead } {
+    if c.other_count != 1u32 || !empty_item_storage(c.other_meta_id) { return false }
+    let .Some(ti) = cat.tool_by_hash.lookup(c.self_item_hash) else { return false }
+    let .Some(tool) = ballista_tool(cat, c.other_item_hash) else { return false }
+    let td = read_tool_meta(cat, ti, c.self_meta_id)
+    if td.broken || td.unreadable || tool_has_missing_ids(td) || !ballista_active(cat, ti, td) { return false }
+    let stack = TcStack.new(c.other_item_hash, c.other_meta_id, 1u16, 1i32)
+    ballista_round(cat, tool, 0u16, true, stack) is .Ready { .. }
+}
+
+priv fn bow_ammo(cat: TcCatalog, pid: u32, hand: u16, ti: u16, td: ToolData) -> AmmoChoice needs { marrow.WorldRead, marrow.WorldWrite, marrow.Data } {
+    let cross = crossbow_family(cat.tools[ti.to_u64()].behavior)
+    if cross {
+        let size = bolt_charge_size(td.source_meta)
+        if size != -1i64 {
+            let .Some(ammo) = loaded_bolt(cat, td.source_meta, size) else { return .Refuse }
+            return .Ready { ammo: move ammo }
+        }
+    }
+    let bare = tool_mod_level(cat, ti, td, find_mod_or_none(cat.mod_by_hash, "barebow")) > 0u8
+    let ballista = ballista_active(cat, ti, td)
+    let layout = gear_storage(cat, ti, td)
+    let rows = [marrow.container_slot_empty(); 25]
+    let n = 0u64
+    if layout.main + layout.reserve > 0u64 {
+        let .Some(count) = storage_read(td.source_meta, layout, mut rows) else { return .Refuse }
+        n = count
+    }
+    // Reserve stock never displaces a native specialty projectile.
+    let i = n
+    if n > 0u64 && rows[0u64].slot.to_u64() < layout.main
+        && tool_mod_level(cat, ti, td, find_mod_or_none(cat.mod_by_hash, "trick_quiver")) != 0u8 {
+        let .Some(index) = trick_row(td.source_meta, rows[0u64..n], layout.main) else { return .Refuse }
+        i = index
+    }
+    let trick = i < n && (ballista || ballista_tool(cat, rows[i].item_hash).is_none())
+    let dry = bare
+    if !trick && !bare {
+        if ballista && held_ballista(cat, pid, hand) is .Some(choice) { return move choice }
+        let choice = first_ammo(cat, pid, hand, cross)
+        let .Empty { exhausted } = choice else { return move choice }
+        dry = exhausted
+    }
+    if !trick {
+        i = 0u64
+        while i < n && (rows[i].slot.to_u64() < BULK_START
+            || (!ballista && ballista_tool(cat, rows[i].item_hash).is_some())) { i += 1u64 }
+        if i < n && tool_mod_level(cat, ti, td, find_mod_or_none(cat.mod_by_hash, "bulk_quiver")) == 0u8 { i = n }
+    }
+    if i == n {
+        if tool_mod_level(cat, ti, td, cat.m_crystalshot) != 0u8 { return crystal_ammo(cat, ti, td) }
+        return if dry { .Refuse } else { .Native }
+    }
+    let row = rows[i]
+    let limit = cat.max_stack_of(row.item_hash)
+    if row.count > limit.to_u32() || trick && row.count > 32u32 { return .Refuse }
+    let stack = TcStack.new(row.item_hash, row.meta_id, limit, row.count.to_i32())
+    if rocket_ammo(cross, row.item_hash) {
+        if !storage_accepts(cat.tools[ti.to_u64()].item_hash, row.item_hash, row.meta_id, row.count) { return .Refuse }
+        return .Rocket { ammo: RangedAmmo {
+            slot: row.slot, quiver: true, stack, entity: row.item_hash, tool: IDX_NONE_U16, supply: .None,
+        } }
+    }
+    let entity = arrow_entity(cat, row.item_hash, cross, true)
+    if entity == 0u64 {
+        if !ballista || !storage_accepts(cat.tools[ti.to_u64()].item_hash, row.item_hash, row.meta_id, row.count)
+            || !empty_item_storage(row.meta_id) { return .Refuse }
+        let .Some(tool) = ballista_tool(cat, row.item_hash) else { return .Refuse }
+        return ballista_round(cat, tool, row.slot, true, stack)
+    }
+    .Ready { ammo: RangedAmmo {
+        slot: row.slot, quiver: true, stack, entity,
+        tool: cat.tool_by_hash.lookup(row.item_hash) ?? IDX_NONE_U16, supply: .None,
+    } }
+}
+
+// Reuse the accepted bow edit for both wear and ammunition. No second
+// player slot can fail between the debit and the bow update.
+priv fn debit_quiver(before: u32, after: u32, ammo: RangedAmmo, layout: StorageLayout) -> u32 needs { marrow.WorldRead, marrow.WorldWrite } {
+    if after == 0u32 || after == META_INVALID { return META_INVALID }
+    let rows = [marrow.container_slot_empty(); 25]
+    let oven = [marrow.container_slot_empty(); 8]
+    let .Some(n) = storage_open(before, layout, mut rows, mut oven) else { return META_INVALID }
+    let i = 0u64
+    while i < n && rows[i].slot != ammo.slot { i += 1u64 }
+    if i == n || rows[i].item_hash != ammo.stack.item_hash || rows[i].meta_id != ammo.stack.meta_id
+        || rows[i].count.to_i32() != ammo.stack.count { return META_INVALID }
+    spend_stored(after, mut rows, n, i, oven)
+}
+
+// Keep the rocket and the remaining quiver on the same stack. The game's
+// CrossbowItem owns discharge, explosion colors and the shooter identity.
+priv fn charge_rocket(bow: TcStack, ammo: RangedAmmo, layout: StorageLayout, creative: bool)
+    -> u32 needs { marrow.WorldRead, marrow.WorldWrite } {
+    let .Some(parts) = ammunition_components(ammo.stack, marrow.SNBT_MAX_BYTES - 96u64) else { return META_INVALID }
+    let base = if creative { bow.meta_id } else { debit_quiver(bow.meta_id, bow.meta_id, ammo, layout) }
+    if base == 0u32 || base == META_INVALID { return META_INVALID }
+    let patch = "{\"minecraft:charged_projectiles\":[{id:\"minecraft:firework_rocket\",count:1,components:${parts}}]}"
+    let mid = marrow.WorldWrite.component_intern_snbt(base, marrow.SNBT_ITEM_COMPONENTS, patch)
+    if mid == base { META_INVALID } else { mid }
+}
+
+// The key targets the first eligible held launcher, including the offhand.
+priv fn cycle_quiver(mut st: TcLiveState, pid: u32) needs { marrow.WorldRead, marrow.WorldWrite } {
+    if st.screen.kind == .Node && st.screen.player_id == pid || visitor_index(st, pid).is_some() { return }
+    let .Some(v) = marrow.WorldRead.player_vitals(pid) else { return }
+    if v.health <= 0.0f32 || v.game_mode == marrow.GAME_MODE_SPECTATOR
+        || (v.flags & (marrow.PLAYER_FLAG_DEAD | marrow.PLAYER_FLAG_USING_ITEM)) != 0u32 { return }
+    let selected = marrow.WorldRead.player_selected_slot(pid.to_u64())
+    if selected > 8u32 { return }
+    for slot in [selected.to_u16(), HK_OFFHAND_SLOT] {
+        let held = sh_to_stack(st.cat, marrow.WorldRead.player_slot_get(pid, slot))
+        if held.count != 1i32 || held.meta_id == 0u32 || held.meta_id == META_INVALID { continue }
+        let .Some(ti) = st.cat.tool_by_hash.lookup(held.item_hash) else { continue }
+        let staff = slime_launcher(st.cat.tools[ti.to_u64()])
+        if !staff && !bow_family(st.cat.tools[ti.to_u64()].behavior) { continue }
+        if !current_hand(st, pid, slot, held) { return }
+        let td = read_tool_meta(st.cat, ti, held.meta_id)
+        let layout = gear_storage(st.cat, ti, td)
+        let mi = if staff { st.cat.m_sliver } else { find_mod_or_none(st.cat.mod_by_hash, "trick_quiver") }
+        if layout.main == 0u64 || td.broken || tool_mod_level(st.cat, ti, td, mi) == 0u8 { continue }
+        rotate_quiver(mut st, pid, slot, held, layout, staff)
+        return
+    }
+}
+
+priv fn rotate_quiver(mut st: TcLiveState, pid: u32, slot: u16, held: TcStack, layout: StorageLayout,
+    staff: bool) needs { marrow.WorldRead, marrow.WorldWrite } {
+    if layout.main == 0u64 { return }
+    let rows = [marrow.container_slot_empty(); 25]
+    let .Some(n) = storage_read(held.meta_id, layout, mut rows) else { return }
+    let count = row_at_or_after(rows[0u64..n], layout.main.to_u16())
+    if count == 0u64 { return }
+    let .Some(current) = gear_selection(held.meta_id, TRICK_SLOT, rows[0u64].slot.to_u8()) else { return }
+    let next = if current == SELECTION_OFF { 0u64 } else { row_at_or_after(rows[0u64..count], current.to_u16() + 1u16) }
+    select_gear_row(mut st, pid, slot, held, TRICK_SLOT, rows[0u64..count], next, if staff { "Sliver" } else { "Trick Quiver" })
+}

@@ -1,0 +1,293 @@
+namespace bloodyconstruct
+
+/// Fixed casts are indexed by both inputs. Materials and part composites
+/// resolve after these recipes because their outputs depend on the mold.
+@derive(Copy, Eq, Hash)
+pub struct CastKey {
+    pub mold: u64
+    pub fluid: u64
+}
+
+// Fixed buckets transfer their components. A smithing template instead
+// keeps the original in the mold slot and copies the entire stack.
+priv const COPY_CAST: u8 = 5u8
+
+// Each template recovers exactly the diamond paid to duplicate it. The
+// Netherite Upgrade and the brick are direct ingredients in these recipes,
+// independent of the two optional item groups.
+priv const ARTIFACT_GROUPS: [(str, str, SolidForm); 2] = [
+    ("minecraft:trim_templates", "minecraft:netherite_upgrade_smithing_template", .Template),
+    ("minecraft:decorated_pot_sherds", "minecraft:brick", .MeltOnly),
+]
+
+priv fn default_artifacts(mut cat: TcCatalog, recipe: MeltingRecipe, form: SolidForm) {
+    let row = recipe
+    if form == .Template {
+        for name in TRIM_PATTERNS {
+            row.item_hash = full_hash("minecraft:${name}_armor_trim_smithing_template")
+            if cat.bindings.excluded.contains(row.item_hash) || cat.melting_by_item.contains(row.item_hash) { continue }
+            index_melting(mut cat, row)
+            solid_cast(mut cat, row, form)
+        }
+    } else {
+        for name in ["angler", "archer", "arms_up", "blade", "brewer", "burn", "danger",
+                "explorer", "flow", "friend", "guster", "heart", "heartbreak", "howl", "miner",
+                "mourner", "plenty", "prize", "scrape", "sheaf", "shelter", "skull", "snort"] {
+            row.item_hash = full_hash("minecraft:${name}_pottery_sherd")
+            if !cat.bindings.excluded.contains(row.item_hash) && !cat.melting_by_item.contains(row.item_hash) {
+                index_melting(mut cat, row)
+            }
+        }
+    }
+}
+
+priv fn bind_artifact_groups(mut cat: TcCatalog, items: Map<u64, str>, mut claims: MeltClaims) -> Option<str> needs { marrow.Data } {
+    for (tag, key, form) in ARTIFACT_GROUPS {
+        let .Some(price) = cat.find_melting(full_hash(key)) else { continue }
+        let group = fixed_melt_group(price)
+        group.form = form
+        match claim_melt_group(mut claims, items, tag, group) {
+            .Err(reason) => return .Some(reason.clone()),
+            .Ok(false) => default_artifacts(mut cat, price, form),
+            .Ok(true) => {},
+        }
+    }
+    .None
+}
+
+priv fn textured_controller(item: u64) -> bool {
+    item == tc_hash("smeltery_controller") || item == tc_hash("foundry_controller")
+}
+
+priv fn controller_mold(mold: u64, result: u64) -> bool {
+    textured_controller(result) && mold != tc_hash("seared_heater") && mold != tc_hash("seared_melter")
+}
+
+// Tag expansion runs once while loading the catalog. Fixed molds take
+// precedence over replacements contributed by an overlapping pack tag.
+priv fn index_casts(mut index: Map<CastKey, CastJob>, mut servings: Map<u64, CastKey>, chunks: Vec<str>, basin: bool,
+    seared: Option<Vec<u64>>, scorched: Option<Vec<u64>>) {
+    let smeltery = CastJob.empty()
+    let foundry = CastJob.empty()
+    for_each_pipe_row(chunks) { fields =>
+        if fields.len() >= 8u64 {
+            let mold = if fields[0u64].is_empty() { 0u64 } else { full_hash(fields[0u64]) }
+            let job = CastJob.empty()
+            job.kind = 1u8
+            job.consume_cast = parse_u32_or(fields[1u64], 0u32) != 0u32
+            job.fluid_hash = full_hash(fields[2u64])
+            job.target_mb = parse_i32_or(fields[3u64], if basin { 810i32 } else { 90i32 }).to_i64()
+            job.result_hash = full_hash(fields[4u64])
+            job.result_count = parse_i32_or(fields[5u64], 1i32)
+            job.cool_total = parse_i32_or(fields[6u64], if basin { 80i32 } else { 40i32 })
+            job.switch_slots = parse_u32_or(fields[7u64], 0u32) != 0u32
+            // Fixed rows may carry the same `bconstruct:`-prefixed material keys that
+            // `material_index` strips, so prefixed keys normalize to their short hash.
+            if fields.len() > 8u64 && !fields[8u64].is_empty() {
+                let f8 = fields[8u64]
+                job.base_key = if f8.starts_with("bconstruct:") { full_hash(f8[11u64..f8.len()]) } else { std.hash.xxh64(f8, 0u64) }
+            }
+            if fields.len() > 9u64 && !fields[9u64].is_empty() {
+                job.kind = 2u8
+                let f9 = fields[9u64]
+                job.result_key = if f9.starts_with("bconstruct:") { full_hash(f9[11u64..f9.len()]) } else { std.hash.xxh64(f9, 0u64) }
+            }
+            let skip = false
+            if basin && controller_mold(mold, job.result_hash) {
+                if seared.is_some() && job.result_hash == tc_hash("smeltery_controller") { smeltery = job; skip = true }
+                else if scorched.is_some() && job.result_hash == tc_hash("foundry_controller") { foundry = job; skip = true }
+            }
+            if !skip {
+                let key = CastKey { mold, fluid: job.fluid_hash }
+                if !index.contains(key) {
+                    index.insert(key, job)
+                    if !basin && job.target_mb == TIP_BOTTLE && job.consume_cast && job.result_count == 1i32
+                        && (mold == full_hash("minecraft:glass_bottle") || mold == full_hash("minecraft:bowl")) {
+                        servings.insert(job.result_hash, key)
+                    }
+                }
+            }
+        }
+    }
+    if seared is .Some(keys) { insert_casts(mut index, smeltery, keys.view_of()) }
+    if scorched is .Some(keys) { insert_casts(mut index, foundry, keys.view_of()) }
+}
+
+priv fn paid_cast(fluid: u64, amount: i64, ticks: i32, result: u64) -> CastJob {
+    let job = CastJob.empty()
+    job.kind = 1u8
+    job.fluid_hash = fluid
+    job.target_mb = amount
+    job.cool_total = ticks
+    job.result_hash = result
+    job.result_count = 1i32
+    job.consume_cast = true
+    job
+}
+
+priv fn insert_casts(mut index: Map<CastKey, CastJob>, job: CastJob, members: [u64]) {
+    if job.kind == 0u8 { return }
+    for mold in members {
+        let key = CastKey { mold, fluid: job.fluid_hash }
+        if mold != 0u64 && !index.contains(key) { index.insert(key, job) }
+    }
+}
+
+priv fn load_fixed_casts(mut cat: TcCatalog, seared: Option<Vec<u64>>, scorched: Option<Vec<u64>>) {
+    let chunks = Vec.new<str>()
+    raw_cast_table_chunks(mut chunks)
+    index_casts(mut cat.cast_table, mut cat.servings, chunks, false, .None, .None)
+    if cat.find_melting(full_hash("minecraft:netherite_upgrade_smithing_template")) is .Some(template) {
+        solid_cast(mut cat, template, .Template)
+    }
+    chunks.clear()
+    raw_cast_basin_chunks(mut chunks)
+    index_casts(mut cat.cast_basin, mut cat.servings, chunks, true, seared, scorched)
+}
+
+priv fn cast_tag(id: str) -> Result<Option<Vec<u64>>, str> needs { marrow.Data } {
+    let members = [0u64; 512]
+    let n = match item_tag_override(id, mut members) {
+        .Err(reason) => return .Err(reason.clone()),
+        .Ok(.None) => return .Ok(.None),
+        .Ok(.Some(count)) => count,
+    }
+    let result = Vec.with_capacity<u64>(n)
+    for key in members[0u64..n] { result.push(key) }
+    .Ok(.Some(move result))
+}
+
+priv fn bind_casts(mut cat: TcCatalog) -> Option<str> needs { marrow.Data } {
+    let seared = match cast_tag("smeltery_bricks") { .Ok(keys) => keys, .Err(err) => return .Some(err) }
+    let scorched = match cast_tag("foundry_bricks") { .Ok(keys) => keys, .Err(err) => return .Some(err) }
+    load_fixed_casts(mut cat, seared, scorched)
+    .None
+}
+
+priv fn mud_mold(mut cat: TcCatalog, item: u64) {
+    let key = CastKey { mold: item, fluid: full_hash("minecraft:water") }
+    if item == 0u64 || cat.cast_basin.contains(key) { return }
+    let job = paid_cast(key.fluid, 250i64, 47i32, full_hash("minecraft:mud"))
+    cat.cast_basin.insert(key, job)
+}
+
+// Modern Minecraft corrected the spelling. Read the legacy tag only if the
+// current one is absent. A block can have an item with a different ID.
+priv fn bind_mud_casts(mut cat: TcCatalog, items: Map<u64, str>) -> Option<str> needs { marrow.Data, marrow.WorldRead } {
+    let members = [0u64; 512]
+    let defaults = [full_hash("minecraft:dirt"), full_hash("minecraft:coarse_dirt"), full_hash("minecraft:rooted_dirt")]
+    for path in ["minecraft:convertible_to_mud", "minecraft:convertable_to_mud"] {
+        let tag = full_hash(path)
+        let n = marrow.Data.tag_entries(marrow.TAG_KIND_BLOCK, tag, mut members)
+        if n < 0i64 || n > members.len().to_i64() { return .Some("invalid or oversized block tag ${path}") }
+        if n == 0i64 {
+            let buffer = [0u8; 1]
+            if marrow.Data.tag_name(marrow.TAG_KIND_BLOCK, tag, mut buffer) < 0i64 { continue }
+            return .None
+        }
+        let custom = Set.new<u64>()
+        for hash in members[0u64..n.to_u64()] {
+            if hash == defaults[0u64] || hash == defaults[1u64] || hash == defaults[2u64] {
+                mud_mold(mut cat, hash)
+            } else { let _ = custom.insert(hash) }
+        }
+        if !custom.is_empty() {
+            let blocks = match registry_names("minecraft:block") { .Ok(ids) => ids, .Err(reason) => return .Some(reason) }
+            for id in blocks {
+                if !custom.contains(full_hash(id)) { continue }
+                let .Some(state) = marrow.WorldRead.block_state_id(id) else { continue }
+                let item = marrow.WorldRead.block_to_item(state)
+                if items.contains(item) { mud_mold(mut cat, item) }
+            }
+        }
+        return .None
+    }
+    for item in defaults { mud_mold(mut cat, item) }
+    .None
+}
+
+// A fixed result can require one material on a part. Other materials on
+// that same part still participate in composite pours.
+@budget(max_heap_allocs: 0)
+priv fn fixed_mold(cat: TcCatalog, recipe: CastJob, input: TcStack, material: u16) -> bool {
+    if recipe.kind == 2u8 {
+        let .Some(mi) = cat.mat_by_hash.lookup(recipe.result_key) else { return false }
+        let .Some(part) = cat.part_by_hash.lookup(recipe.result_hash) else { return false }
+        if cat.bindings.disabled.contains(mi) || !cat.accepts_part(mi, part) { return false }
+    }
+    if recipe.base_key == 0u64 { return true }
+    if input.meta_id == 0u32 || material_id_key(cat, material) != recipe.base_key { return false }
+    let .Some(pi) = cat.part_by_hash.lookup(input.item_hash) else { return false }
+    cat.accepts_part(material, pi)
+}
+
+// A first payment reserves the selected stock. A later restriction on
+// the starting finish applies to new orders. The existing order still
+// requires the exact stock, product, fluid, shape and dose.
+@budget(max_heap_allocs: 0)
+priv fn paid_pour(n: TcNode, cat: TcCatalog) -> CastJob {
+    installed_pour(cat, n.kind == .CastingBasin, n.is_scorched, n.items[0u64],
+        n.pending_cast_base_mat, n.cast.fluid_hash, n.cast_contents, true)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn same_cast_shape(a: CastJob, b: CastJob) -> bool {
+    a.result_hash == b.result_hash && a.result_count == b.result_count && a.base_key == b.base_key
+        && a.target_mb == b.target_mb && a.consume_cast == b.consume_cast && a.switch_slots == b.switch_slots
+}
+
+// The first keyed saves recorded only parent materials on a paid job.
+// Recover an omitted finish from the locked input and the installed offer.
+// A specific key, a different material or a changed operation stays intact.
+@budget(max_heap_allocs: 0)
+priv fn qualify_paid_cast(mut n: TcNode, cat: TcCatalog) {
+    let job = n.cast
+    if n.items.is_empty() { return }
+    // Old fixed pours saved a plain item even when the result was a part.
+    let plain = job.kind == 1u8 && job.result_key == 0u64 && cat.part_by_hash.contains(job.result_hash)
+    if !plain && job.kind != 3u8 && job.kind != 4u8 && !recasting(job.kind) { return }
+    let current = paid_pour(n, cat)
+    if plain && current.kind == 2u8 && same_cast_shape(current, job) {
+        n.cast.kind = current.kind
+        n.cast.result_key = current.result_key
+        return
+    }
+    if current.kind != job.kind || current.result_hash != job.result_hash { return }
+    if current.base_key != job.base_key && job.base_key != 0u64
+        && material_id_key(cat, resolve_part_material(cat, current.base_key, 0u8).material) == job.base_key {
+        n.cast.base_key = current.base_key
+    }
+    if current.result_key != job.result_key && job.result_key != 0u64
+        && material_id_key(cat, resolve_part_material(cat, current.result_key, 0u8).material) == job.result_key {
+        n.cast.result_key = current.result_key
+    }
+}
+
+// Reloads can change the preferred provider. Complete only the result
+// originally quoted for this mold and dose. Keep the paid cooling progress.
+@budget(max_heap_allocs: 0)
+priv fn fixed_cast_matches(n: TcNode, cat: TcCatalog) -> bool {
+    let job = n.cast
+    let input = n.items[0u64]
+    let current = paid_pour(n, cat)
+    // A copied template keeps the original stack, including its components.
+    // Validate the active provider before accepting a top-up or a final tick.
+    if job.kind == COPY_CAST && !job.consume_cast {
+        job.cool_ticks = 0i32
+        return n.kind == .CastingTable && input.item_hash == job.result_hash && current == job
+    }
+    return current.kind == job.kind && current.result_key == job.result_key && same_cast_shape(current, job)
+}
+
+// A pack can include a non-block ingredient. Only block items supply a
+// casing texture. A failed lookup of the block's ID or patch is retryable.
+priv fn controller_finish(n: TcNode, cat: TcCatalog) -> Option<u32> needs { marrow.WorldRead, marrow.WorldWrite } {
+    let mold = n.items[0u64]
+    if n.kind != .CastingBasin || mold.count != 1i32 || mold.meta_id == META_INVALID { return .None }
+    if !fixed_cast_matches(n, cat) { return .None }
+    let .Some(sid) = marrow.WorldRead.item_to_block(mold.item_hash) else { return .Some(0u32) }
+    let material = state_block_id(state_name_of(sid))
+    if material.len() > 120u64 || !content.is_strict_resource_id(material) { return .None }
+    let mid = table_item_meta(n.cast.result_hash, material, false)
+    if mid == 0u32 || mid == META_INVALID { .None } else { .Some(mid) }
+}

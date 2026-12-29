@@ -1,0 +1,138 @@
+namespace bloodyconstruct
+
+test "Portable crafting uses the paid grid on the sender's leggings and falls back to Workbench" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        defer reset_live_state()
+        on_init()
+        on_world_load()
+        let cat = TcCatalog.build()
+        let .Some(legs) = cat.tool_by_hash.lookup(tc_hash("travelers_leggings")) else { assert false; return }
+        let .Some(head) = cat.tool_by_hash.lookup(tc_hash("travelers_helmet")) else { assert false; return }
+        let plain = ToolData.default_for(cat, legs)
+        let helm = ToolData.default_for(cat, head)
+        let rules = TcConfig.defaults().progression
+        let small = find_mod_or_none(cat.mod_by_hash, "workbench")
+        let large = find_mod_or_none(cat.mod_by_hash, "crafting_table")
+        assert !fit_leggings_upgrade(cat, head, helm, "minecraft:crafting_table").ok
+        assert !fit_leggings_upgrade(cat, head, helm, "bconstruct:crafting_station").ok
+        assert crystal_cost(cat, rules, head, helm, small).is_none()
+        assert crystal_cost(cat, rules, head, helm, large).is_none()
+        let bench = fit_leggings_upgrade(cat, legs, plain, "minecraft:crafting_table")
+        assert bench.ok && bench.tool_data.used_abl == 0i16 && bench.tool_data.used_upg == 0i16
+        assert !fit_leggings_upgrade(cat, legs, bench.tool_data, "minecraft:crafting_table").ok
+        let table = fit_leggings_upgrade(cat, legs, bench.tool_data, "bconstruct:crafting_station")
+        assert table.ok && table.tool_data.used_abl == 1i16
+        let td = table.tool_data
+        assert crystal_cost(cat, rules, legs, td, large).is_none()
+        armor_trait_slot(cat, legs, td, 37u16)
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut state: marrow.SimState| {
+            marrow.sim_tap_keybind(mut state, tc_hash("portable_crafting"))
+        })
+        on_client_tick()
+        let request = last_workshop_packet(sim)
+        assert request.len() == 2u64 && request[0u64] == 8u8 && request[1u64] == 5u8
+        let .Some(.KeyAction { kind }) = decode_c2s(request.view_of()) else { assert false; return }
+        assert kind == PORTABLE_CRAFT_ACTION
+        let channel = full_hash("bloodyconstruct:main")
+        // No inventory menu is published yet. The server must ignore the request.
+        marrow.sim_push_packet(sim, channel, 1u32, request.view_of())
+        on_net_c2s()
+        assert marrow.sim_opened_vanilla_menus(sim).is_empty()
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut state: marrow.SimState| {
+            travel_inventory(mut state, false)
+        })
+        marrow.sim_push_packet(sim, channel, 2u32, request.view_of())
+        marrow.sim_push_packet(sim, channel, 1u32, request.view_of())
+        on_net_c2s()
+        let menus = marrow.sim_opened_vanilla_menus(sim)
+        assert menus.len() == 1u64 && menus[0u64] == (1u32, marrow.VANILLA_MENU_CRAFTING)
+        assert last_workshop_packet(sim).is_empty()
+        td.disabled_mask = 2u32
+        armor_trait_slot(cat, legs, td, 37u16)
+        marrow.sim_push_packet(sim, channel, 1u32, request.view_of())
+        on_net_c2s()
+        let response = last_workshop_packet(sim)
+        assert response.len() == 1u64 && response[0u64] == S2C_OPEN_WORKBENCH
+        marrow.sim_push_packet(sim, channel, 0u32, response.view_of())
+        on_net_s2c()
+        on_client_tick()
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut state: marrow.SimState| {
+            assert state.screen_meta.opened_vanilla_screens.len() == 1u64
+            assert state.screen_meta.opened_vanilla_screens[0u64] == marrow.VANILLA_SCREEN_INVENTORY
+        })
+        td.disabled_mask = 3u32
+        armor_trait_slot(cat, legs, td, 37u16)
+        marrow.sim_push_packet(sim, channel, 1u32, request.view_of())
+        on_net_c2s()
+        td.disabled_mask = 0u32
+        td.broken = true
+        armor_trait_slot(cat, legs, td, 37u16)
+        marrow.sim_push_packet(sim, channel, 1u32, request.view_of())
+        on_net_c2s()
+        assert last_workshop_packet(sim).is_empty() && marrow.sim_opened_vanilla_menus(sim).len() == 1u64
+    }
+}
+
+test "Portable crafting takes one pocket stack while sneaking and keeps the strap and rejected transfers intact" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mining_fixture(sim)
+    provide { marrow.SimHost(sim) } {
+        let state = TcLiveState.new_boxed()
+        let st = std.Box.view_of_mut<TcLiveState>(mut state)
+        st[0u64].save_blocked = false
+        let legs = tc_hash("travelers_leggings")
+        let .Some(ti) = st[0u64].cat.tool_by_hash.lookup(legs) else { assert false; return }
+        let bench = fit_leggings_upgrade(st[0u64].cat, ti, ToolData.default_for(st[0u64].cat, ti), "minecraft:crafting_table")
+        assert bench.ok
+        let td = bench.tool_data
+        assert tool_add_mod(mut td, find_mod_or_none(st[0u64].cat.mod_by_hash, "pockets"), 1u8)
+        assert tool_add_mod(mut td, find_mod_or_none(st[0u64].cat.mod_by_hash, "shield_strap"), 1u8)
+        let base = intern_tool_meta(st[0u64].cat, ti, td)
+        let rows = [marrow.container_slot_empty(); 41]
+        rows[0u64].item_hash = full_hash("minecraft:stone")
+        rows[0u64].count = 13u32
+        rows[1u64].slot = 6u16
+        rows[1u64].item_hash = full_hash("minecraft:iron_ingot")
+        rows[1u64].count = 5u32
+        rows[2u64].slot = STRAP_START.to_u16()
+        rows[2u64].item_hash = full_hash("minecraft:shield")
+        rows[2u64].count = 1u32
+        let hand = stack_to_sh(TcStack.new(rows[1u64].item_hash, 0u32, 64u16, 5i32))
+        bag_fixture(sim, rows[0u64].item_hash, 0u32, 64u32, 0u32)
+        bag_fixture(sim, rows[1u64].item_hash, 0u32, 64u32, 0u32)
+        let stored = marrow.WorldWrite.component_set_container(base, rows[0u64..3u64])
+        let worn = stack_to_sh(TcStack.new(legs, stored, 1u16, 1i32))
+        assert marrow.WorldWrite.set_player_slot(1u32, 37u16, worn)
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut host: marrow.SimState| {
+            travel_inventory(mut host, false)
+        })
+        open_portable_crafting(mut st[0u64], 1u32)
+        assert marrow.WorldRead.player_slot_get(1u32, 37u16) == worn
+        let .Some(vit) = marrow.WorldRead.player_vitals(1u32) else { assert false; return }
+        vit.flags |= marrow.PLAYER_FLAG_SNEAKING
+        marrow.sim_set_player_vitals(sim, 1u32, .Some(vit))
+        for fail in [0u16, 1u16] {
+            marrow.sim_set_faults(sim, marrow.SimFaultConfig.fail_after(marrow.SIM_FAULT_SET_PLAYER_SLOT, fail, 1u16))
+            open_portable_crafting(mut st[0u64], 1u32)
+            assert marrow.WorldRead.player_slot_get(1u32, 37u16) == worn
+            assert marrow.stack_handle_is_empty(marrow.WorldRead.player_slot_get(1u32, 0u16))
+            assert marrow.sim_dropped_items_ex(sim).is_empty()
+        }
+        open_portable_crafting(mut st[0u64], 1u32)
+        assert marrow.WorldRead.player_slot_get(1u32, 0u16) == hand
+        let after = marrow.WorldRead.player_slot_get(1u32, 37u16)
+        let mid = after.aux_val.to_u32()
+        let layout = gear_storage(st[0u64].cat, ti, read_tool_meta(st[0u64].cat, ti, mid))
+        assert storage_read(mid, layout, mut rows) == .Some(2u64)
+        assert rows[0u64].count == 13u32 && rows[0u64].item_hash == full_hash("minecraft:stone")
+        assert rows[1u64].slot.to_u64() == STRAP_START && rows[1u64].item_hash == full_hash("minecraft:shield")
+        open_portable_crafting(mut st[0u64], 1u32)
+        assert marrow.WorldRead.player_slot_get(1u32, 0u16) == hand
+        assert marrow.WorldRead.player_slot_get(1u32, 37u16) == after
+    }
+}
