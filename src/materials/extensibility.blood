@@ -1,0 +1,350 @@
+namespace bloodyconstruct
+
+priv const PARTS_ROOT: str = "bloodyconstruct/parts"
+
+/// Snapshot of loaded Marrow mods, registries, and lazy block IDs used to evaluate
+/// capability-based `requires` predicates with zero hardcoded external mod IDs.
+priv struct ActivationEnv {
+    pub mods: Set<str>
+    pub blocks_loaded: bool
+    pub blocks: Set<u64>
+}
+
+priv fn collect_activation_env() -> ActivationEnv needs { marrow.Core } {
+    let mods = Set.new<str>()
+    let count = marrow.Core.mod_count()
+    let buf = [0u8; 256]
+    let slot = 0u32
+    while slot < count {
+        let n = marrow.Core.mod_id(slot, mut buf)
+        if n > 0i64 && n <= buf.len().to_i64() {
+            let parsed: Option<str> = try { .Some(std.text.from_utf8_slice(buf[0u64..n.to_u64()])?) }
+                catch { std.Malformed { .. } => .None }
+            if parsed is .Some(id) && !id.is_empty() {
+                let _ = mods.insert(id)
+            }
+        }
+        slot += 1u32
+    }
+    ActivationEnv { mods, blocks_loaded: false, blocks: Set.new<u64>() }
+}
+
+priv fn env_has_mod(env: ActivationEnv, mod_id: str) -> bool needs { marrow.Core } {
+    if env.mods.contains(mod_id) { return true }
+    let probe: [u8; 0] = []
+    marrow.Core.mod_name_for_namespace(mod_id, mut probe) > 0i64
+}
+
+priv fn env_ensure_blocks(mut env: ActivationEnv) -> Option<str> needs { marrow.Data } {
+    if env.blocks_loaded { return .None }
+    let names = match registry_names("minecraft:block") {
+        .Ok(list) => move list,
+        .Err(err) => return .Some(err),
+    }
+    for name in names {
+        let h = full_hash(name)
+        if h != 0u64 { let _ = env.blocks.insert(h) }
+    }
+    env.blocks_loaded = true
+    .None
+}
+
+priv fn env_tag_nonempty(cat: TcCatalog, items: Map<u64, str>, tag_id: str) -> Result<bool, str> needs { marrow.Data } {
+    if !tag_id.starts_with("#") { return .Err("requires tag ${tag_id} must start with #") }
+    let clean: str = tag_id[1u64..tag_id.len()]
+    if !content.is_strict_resource_id(clean) { return .Err("invalid tag ${tag_id}") }
+    let h = full_hash(clean)
+    let empty: [u64; 0] = []
+    for kind in [marrow.TAG_KIND_ITEM, marrow.TAG_KIND_BLOCK, marrow.TAG_KIND_FLUID] {
+        let n = marrow.Data.tag_entries(kind, h, mut empty)
+        if n > 0i64 {
+            if kind == marrow.TAG_KIND_ITEM {
+                let members = [0u64; 512]
+                let cnt = marrow.Data.tag_entries(kind, h, mut members)
+                if cnt > 0i64 {
+                    let lim = std.num.min(cnt.to_u64(), members.len())
+                    for mh in members[0u64..lim] {
+                        if items.contains(mh) || cat.item_max_stack.contains(mh) { return .Ok(true) }
+                    }
+                }
+            } else {
+                return .Ok(true)
+            }
+        }
+    }
+    .Ok(false)
+}
+
+priv fn eval_requires_list(
+    cat: TcCatalog, items: Map<u64, str>, fluids: Map<u64, str>, mut env: ActivationEnv, key: str, node: std.json.DocNode, require_all: bool,
+) -> Result<bool, str> needs { marrow.Core, marrow.Data } {
+    if !node.is_array() || node.len() == 0u64 || node.len() > 64u64 {
+        return .Err("requires.${key} must be an array of 1..64 strings")
+    }
+    let iter = node.elems()
+    let matched_any = false
+    let matched_all = true
+    loop {
+        let .Some(elem) = iter.next(node) else { break }
+        let .Some(raw) = elem.as_str() else { return .Err("requires.${key} entries must be strings") }
+        let ok = false
+        if key == "mods" || key == "any_mod" {
+            if raw.is_empty() || raw.len() > 64u64 { return .Err("invalid mod id ${raw}") }
+            ok = env_has_mod(env, raw)
+        } else if key == "items" || key == "any_item" {
+            if !content.is_strict_resource_id(raw) { return .Err("invalid item id ${raw}") }
+            let h = full_hash(raw)
+            ok = items.contains(h) || cat.item_max_stack.contains(h)
+        } else if key == "blocks" || key == "any_block" {
+            if !content.is_strict_resource_id(raw) { return .Err("invalid block id ${raw}") }
+            if env_ensure_blocks(mut env) is .Some(err) { return .Err(err) }
+            let h = full_hash(raw)
+            ok = env.blocks.contains(h) || cat.item_max_stack.contains(h)
+        } else if key == "fluids" || key == "any_fluid" {
+            if !content.is_strict_resource_id(raw) { return .Err("invalid fluid id ${raw}") }
+            let h = full_hash(raw)
+            ok = fluids.contains(h) || cat.fluid_by_hash.contains(h)
+        } else if key == "tags" || key == "any_tag" {
+            match env_tag_nonempty(cat, items, raw) {
+                .Ok(v) => { ok = v },
+                .Err(e) => return .Err(e),
+            }
+        } else {
+            return .Err("unknown requires predicate ${key}")
+        }
+        if ok { matched_any = true } else { matched_all = false }
+    }
+    .Ok(if require_all { matched_all } else { matched_any })
+}
+
+/// Evaluates optional `"requires"` and `"enabled"` fields on a data-pack entry.
+/// - `"enabled": true` forces active (overrides `"requires"`).
+/// - `"enabled": false` forces dormant (overrides `"requires"`).
+/// - `"enabled": "auto"` or omitted activates iff all specified `"requires"` clauses match.
+/// Returns `Ok(.Some(active))` when either `"requires"` or `"enabled"` was present, or
+/// `Ok(.None)` when neither field was authored (leaving prior state unchanged on patches).
+priv fn eval_activation_gate(
+    cat: TcCatalog, items: Map<u64, str>, fluids: Map<u64, str>, mut env: ActivationEnv, root: std.json.DocNode,
+) -> Result<Option<bool>, str> needs { marrow.Core, marrow.Data } {
+    let has_req = false
+    let req_ok = true
+    if root.get("requires") is .Some(req) {
+        if !req.is_object() { return .Err("requires must be an object") }
+        has_req = true
+        let seen = Set.new<str>()
+        let iter = req.fields()
+        loop {
+            let .Some(entry) = iter.next(req) else { break }
+            let k = entry.key_str()
+            if !seen.insert(k.clone()) { return .Err("duplicate requires.${k}") }
+            let all_mode = match k {
+                "mods" | "items" | "blocks" | "fluids" | "tags" => true,
+                "any_mod" | "any_item" | "any_block" | "any_fluid" | "any_tag" => false,
+                _ => return .Err("unknown requires predicate ${k}"),
+            }
+            match eval_requires_list(cat, items, fluids, mut env, k, entry.value, all_mode) {
+                .Ok(pass) => { if !pass { req_ok = false } },
+                .Err(e) => return .Err(e),
+            }
+        }
+    }
+    if root.get("enabled") is .Some(en) {
+        if en.as_bool() is .Some(flag) {
+            return .Ok(.Some(flag))
+        }
+        if en.as_str() is .Some(mode) {
+            if mode == "auto" { return .Ok(.Some(req_ok)) }
+            return .Err("enabled must be boolean or \"auto\"")
+        }
+        return .Err("enabled must be boolean or \"auto\"")
+    }
+    if has_req { return .Ok(.Some(req_ok)) }
+    .Ok(.None)
+}
+
+/// Returns true when tool `ti` is dormant (hidden from benches, Codex, search, and loot,
+/// while existing saved items stay readable and repairable).
+@budget(max_heap_allocs: 0)
+pub fn TcCatalog.is_tool_disabled(cat: TcCatalog, ti: u16) -> bool {
+    cat.bindings.disabled_tools.contains(ti)
+}
+
+/// Returns true when part `pi` is dormant (hidden from Part Builder and casting,
+/// while existing saved parts remain readable).
+@budget(max_heap_allocs: 0)
+pub fn TcCatalog.is_part_disabled(cat: TcCatalog, pi: u16) -> bool {
+    cat.bindings.disabled_parts.contains(pi)
+}
+
+priv fn set_tool_disabled(mut cat: TcCatalog, ti: u16, disabled: bool) {
+    if disabled {
+        let _ = cat.bindings.disabled_tools.insert(ti)
+    } else {
+        let _ = cat.bindings.disabled_tools.remove(ti)
+    }
+}
+
+priv fn set_part_disabled(mut cat: TcCatalog, pi: u16, disabled: bool) {
+    if disabled {
+        let _ = cat.bindings.disabled_parts.insert(pi)
+    } else {
+        let _ = cat.bindings.disabled_parts.remove(pi)
+    }
+}
+
+priv fn register_pack_part_cast(mut cat: TcCatalog, items: Map<u64, str>, part_hash: u64, cost: i32,
+    cast_id: str, consume: bool, sand_kind: u8) -> Option<str> {
+    if !content.is_strict_resource_id(cast_id) { return .Some("invalid cast item id ${cast_id}") }
+    let ch = full_hash(cast_id)
+    if !items.contains(ch) && !cat.item_max_stack.contains(ch) {
+        return .Some("unknown cast item ${cast_id}")
+    }
+    cat.item_id_by_hash.insert(ch, cast_id.clone())
+    if !cat.item_max_stack.contains(ch) { cat.item_max_stack.insert(ch, 64u16) }
+    let _ = cat.cast_items.insert(ch)
+    cat.mat_cast.push(MatCastRecipe {
+        is_basin: false, cast_hash: ch, consume_cast: consume, item_cost: cost, result_hash: part_hash,
+    })
+    if sand_kind == 1u8 || sand_kind == 2u8 {
+        let inputs = if sand_kind == 1u8 {
+            [("minecraft:sand", 4i32), ("bconstruct:blank_sand_cast", 1i32)]
+        } else {
+            [("minecraft:red_sand", 4i32), ("bconstruct:blank_red_sand_cast", 1i32)]
+        }
+        for (in_id, amt) in inputs {
+            let ih = full_hash(in_id)
+            if cat.builder_groups.lookup(ih) is .Some(g) {
+                cat.builder_items[g].push(.Fixed { recipe: ItemPartRecipe {
+                    material: IDX_NONE_U16, shape: IDX_NONE_U16, cost: 1i32, result_hash: ch, result_count: amt,
+                } })
+            }
+        }
+    }
+    .None
+}
+
+/// Applies one `bloodyconstruct/parts/*.json` rule: registers a brand-new forged part
+/// (with role, cost, Part Builder recipe, palette-swapping sprite, optional stencil and casts)
+/// or patches an existing part's cost, name, or `requires`/`enabled` gate.
+priv fn apply_part_rule(
+    mut cat: TcCatalog, items: Map<u64, str>, fluids: Map<u64, str>, mut env: ActivationEnv, mut writers: Map<str, str>, r: MaterialRule,
+) -> Option<str> needs { marrow.Core, marrow.Data } {
+    let root = r.doc.root()
+    let id = rule_string(root, "id")
+    if !content.is_strict_resource_id(id) { return .Some("invalid part id") }
+    let optional = false
+    if root.get("optional") is .Some(node) {
+        let .Some(flag) = node.as_bool() else { return .Some("expected boolean optional") }
+        optional = flag
+    }
+    let h = full_hash(id)
+    let fresh = !cat.part_by_hash.contains(h)
+    if fresh {
+        if !items.contains(h) || cat.item_max_stack.contains(h) || h == 0u64 {
+            if optional {
+                cat.bindings.warnings.push("${r.source} skipped because part item ${id} is absent")
+                return .None
+            }
+            return .Some("expected a registered provider part item ${id}")
+        }
+        let name = rule_string(root, "name")
+        if name.is_empty() || !content.is_safe_mcnt_text(name, 96u64) { return .Some("invalid part name") }
+        let role_name = rule_string(root, "role")
+        let bit = role_bit(role_name)
+        if bit == 0u32 || role_name == "repair" { return .Some("invalid part role ${role_name}") }
+        let cost = if root.get("cost") is .Some(c) { c.as_u64() ?? 0u64 } else { 0u64 }
+        if cost == 0u64 || cost > 64u64 { return .Some("part cost must be in 1..64") }
+        if cat.parts.len() >= IDX_NONE_U16.to_u64() { return .Some("part capacity exceeded") }
+
+        let idx = cat.parts.len().to_u16()
+        cat.parts.push(PartSpec { id: id.clone(), item_hash: h, stat_bit: bit, cost: cost.to_i32(), name: name.clone() })
+        cat.part_by_hash.insert(h, idx)
+        cat.item_id_by_hash.insert(h, id.clone())
+        cat.item_name_by_hash.insert(h, name.clone())
+        cat.item_max_stack.insert(h, 64u16)
+
+        let allow_uncraft = false
+        if root.get("allow_uncraftable") is .Some(au) {
+            let .Some(f) = au.as_bool() else { return .Some("expected boolean allow_uncraftable") }
+            allow_uncraft = f
+        }
+        let pb_idx = cat.part_builder.len()
+        cat.part_builder.push(PartBuildRecipe {
+            cost: cost.to_i32(), result_hash: h, result_count: 1i32, part_idx: idx,
+            allow_uncraftable: allow_uncraft, cast_hash: 0u64,
+        })
+        add_builder_recipe(mut cat, tc_hash("pattern"), .Cut { index: pb_idx })
+        cat.comp_cast.push(CompCastRecipe { is_basin: false, part_hash: h, item_cost: cost.to_i32() })
+    }
+
+    let .Some(pi) = cat.part_by_hash.lookup(h) else { return .Some("missing part ${id}") }
+    let sprite_id = ""
+    let paletted = false
+    let seen = Set.new<str>()
+    let iter = root.fields()
+    loop {
+        let .Some(entry) = iter.next(root) else { break }
+        let field = entry.key_str()
+        if !seen.insert(field.clone()) { return .Some("duplicate field ${field}") }
+        if field == "id" || field == "priority" || field == "layer" || field == "optional"
+            || field == "role" || field == "allow_uncraftable" { continue }
+        if record_rule(mut cat, mut writers, r, id, field) is .Some(err) { return .Some(err) }
+        if field == "requires" || field == "enabled" { continue }
+        if field == "name" {
+            let name = entry.value.as_str() ?? ""
+            if name.is_empty() || !content.is_safe_mcnt_text(name, 96u64) { return .Some("invalid part name") }
+            cat.parts[pi.to_u64()].name = name.clone()
+            cat.item_name_by_hash.insert(h, name)
+        } else if field == "cost" {
+            let n = entry.value.as_u64() ?? 0u64
+            if n == 0u64 || n > 64u64 { return .Some("part cost must be in 1..64") }
+            set_part_cost(mut cat, pi, n.to_i32())
+        } else if field == "sprite" {
+            let sp = entry.value.as_str() ?? ""
+            if !content.is_strict_resource_id(sp) { return .Some("invalid part sprite ${sp}") }
+            sprite_id = sp.clone()
+            if cat.part_models.lookup(pi) is .Some(pmi) {
+                cat.part_model_list[pmi.to_u64()].base_sprite = sp.clone()
+            } else {
+                let pmi = cat.part_model_list.len().to_u16()
+                cat.part_model_list.push(PartModelSpec { base_sprite: sp.clone(), offset_x: 0.0f32, offset_y: 0.0f32 })
+                let _ = cat.part_models.insert(pi, pmi)
+            }
+        } else if field == "paletted" {
+            let .Some(flag) = entry.value.as_bool() else { return .Some("expected boolean paletted") }
+            paletted = flag
+        } else if field == "stencil" {
+            let path = entry.value.as_str() ?? ""
+            if path.is_empty() || path.len() > 256u64 { return .Some("invalid stencil path") }
+            cat.bindings.part_stencils.insert(h, std.hash.xxh64(path, 0u64))
+        } else if field == "cast" || field == "sand_cast" || field == "red_sand_cast" {
+            let cid = entry.value.as_str() ?? ""
+            let consume = field != "cast"
+            let skind: u8 = if field == "sand_cast" { 1u8 } else if field == "red_sand_cast" { 2u8 } else { 0u8 }
+            if register_pack_part_cast(mut cat, items, h, cat.parts[pi.to_u64()].cost, cid, consume, skind) is .Some(err) {
+                if optional {
+                    cat.bindings.warnings.push("${r.source} skipped optional ${field}: ${err}")
+                } else {
+                    return .Some(err)
+                }
+            }
+        } else {
+            return .Some("unknown part field ${field}")
+        }
+    }
+    if paletted {
+        let base_sp = if !sprite_id.is_empty() { sprite_id }
+            else if cat.part_models.lookup(pi) is .Some(pmi) { cat.part_model_list[pmi.to_u64()].base_sprite.clone() }
+            else { "" }
+        if !base_sp.is_empty() {
+            let _ = cat.pal_sprite_bases.insert(full_hash(base_sp))
+        }
+    }
+
+    match eval_activation_gate(cat, items, fluids, mut env, root) {
+        .Ok(.Some(active)) => set_part_disabled(mut cat, pi, !active),
+        .Ok(.None) => {},
+        .Err(err) => return .Some(err.clone()),
+    }
+    .None
+}
