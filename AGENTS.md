@@ -22,14 +22,14 @@ Domain architecture and invariants live in [internal/ARCHITECTURE.md](internal/A
 
 ## Hard Repo Contracts
 
-- **Single namespace**: every `.blood` file under `src/` declares `namespace tinkersconstruct`; never create child `package.blood` or `marrow.blood` manifests under `src/`.
+- **Single namespace**: every `.blood` file under `src/` declares `namespace bloodyconstruct`; never create child `package.blood` or `marrow.blood` manifests under `src/`.
 - **Zero em dashes (`U+2014`) in `.blood` files**: strict-wiring rejects them.
 - **16x16 palette-swapping pipeline (pure Blood CLI)**: run `bash internal/work/bc-tools.sh palette --validate-only` after any texture/atlas edit (also wired into `check.sh`, ~26ms). Never ship procedural HD upscales or duplicate vanilla Iron/Copper/Gold ingots.
 - **E2E hardcoded GUI click coordinates (`640x360`, `gx=232, gy=92`)** in `tests/e2e/01_smeltery_tools_persistence_720p.json` (also pinned in `src/ui/gui_overhaul_tests.blood`):
   - Hotbar: `y=253`, Smeltery melt slots 0/1: `(249,120)` / `(269,120)`, Smeltery tank: `(348,134)`.
   - Tinker Station Repair slot 0 (tool): `(277,151)`, slot 1 (modifier): `(255,137)`, connected tab 2: `(305,80)`.
   - Guidebook Alloys tab: `(374,86)`.
-- **Console commands in `mc-driver` scenarios**: console sender has `pid == 0`, so player commands MUST use `/execute as @p run tconstruct give <tool|part> <mat[,mat,...]>` and `/execute as @p run tconstruct modifiers add <id> <lvl>`.
+- **Console commands in `mc-driver` scenarios**: console sender has `pid == 0`, so player commands MUST use `/execute as @p run bconstruct give <tool|part> <mat[,mat,...]>` and `/execute as @p run bconstruct modifiers add <id> <lvl>`.
 
 ## Marrow `Ui` Engine Gotchas
 

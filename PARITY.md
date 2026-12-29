@@ -2,7 +2,7 @@
 
 - **Upstream:** `SlimeKnights/TinkersConstruct` tag `v3.12.1.231` (MC `1.20.1`, commit `a5a0324954f71b7620f766fadea0a0adf2984ae0`, MIT)
 - **Target:** Standalone Marrow (`sdk: "^0.3.9"`, Blood `0.0.23`; `v0.0.2` parity snapshot `marrow 0.3.10` / `snap-ea87bda8`, `SDK_SCHEMA_HASH = 0xAB1CF759741AB108`) on unmodified vanilla Minecraft `26.4.1`
-- **Mod ID / Repo / Namespace:** `tinkersconstruct` / `MarrowMC/tinkersconstruct` / `tconstruct`
+- **Mod ID / Repo / Namespace:** `bloodyconstruct` / `MarrowMC/bloodyconstruct` / `bconstruct`
 - **Overall status:** `SHIPPED` (`v0.0.2` pre-release; `37/37` subsystem rows `done`, `0` `blocked`, `0` `todo`)
 
 ## Upstream Counts vs Ported
@@ -23,10 +23,10 @@
 | Tinkers' custom recipes | 2,694 raw | 2,099 compiled | Standalone-resolved (melting 524, mat_melt 33, alloy 21, fuel 3, entity_melt 35, cast_table 244, cast_basin 198, mat_cast 64, comp_cast 27, tool_cast 21, fill 14, molding 66, mat_item 300, mat_fluid 50, part_builder 24, item_part 104, mod 136, inc_mod 47, overslime 16, salvage 133, severing 39) |
 | Block loot tables | 344 | 357 | Migrated to exact `26.4.1` `condition`/`modifier`/`match_block` schema |
 | Display advancements | 41 | 41 | Migrated to `26.4.1`, zero orphan parents |
-| Damage types | 32 | 32 | `data/tconstruct/damage_type/*.json` |
-| Tags (item/block/fluid) | 476+ | 1,271 fused | `tconstruct:*`, `minecraft:*`, and `320` `c:*` tags (remapped from `forge:*`, `include_c_tags: true`) |
+| Damage types | 32 | 32 | `data/bconstruct/damage_type/*.json` |
+| Tags (item/block/fluid) | 476+ | 1,271 fused | `bconstruct:*`, `minecraft:*`, and `320` `c:*` tags (remapped from `forge:*`, `include_c_tags: true`) |
 | Mob effects | 25 | 25 | 14 `TinkerEffects` + `carry` + 10 `TinkerModifiers` (incl. `EFF_FLAG_PREVENT_TELEPORT` on `enderference`) |
-| Potions (`BuiltInRegistries.POTION`) | 11 | 11 | Registered via `MPOT` (`tconstruct.{experienced,ricochet,levitation,enderference}` variants) + 57 `minecraft:brewing` recipes |
+| Potions (`BuiltInRegistries.POTION`) | 11 | 11 | Registered via `MPOT` (`bconstruct.{experienced,ricochet,levitation,enderference}` variants) + 57 `minecraft:brewing` recipes |
 | Entities | 17 (variant-split to 23) | 23 | 3 `ENT_BASE_SLIME` + 4 thrown gadgets + 6 ranged/fluid projectiles + 4 `ENT_BASE_ARMOR_STAND` + 6 `ENT_BASE_ITEM_FRAME` |
 | Particles | 7 | 7 | `sky_slime`, `ender_slime`, `terracube`, `fluid`, `hammer_attack`, `axe_attack`, `bonk` |
 | Sound events / `.ogg` | 30 / 15 | 30 / 15 | All 15 upstream `.ogg` excluded; 15 original clean-room `CC0`/`MIT` `.ogg` (`0/15` SHA-256 matches) |
@@ -50,12 +50,12 @@
 | `SML-04` | `foundry_controller` multiblock, byproducts, no alloying | `done` | Corners required, `720*(dx+2)*(dy+1)*(dz+2)` mB, 9/9 + 3/9 byproduct |
 | `SML-05` | `scorched_alloyer` | `done` | 4320 mB, draws from up to 4 adjacent tanks, fueled from below |
 | `SML-06` | `seared_*`/`scorched_*` drain, duct, chute, tanks, gauges, lanterns, casting_tank, proxy_tank | `done` | Fluid-preserving break drops, 16 `marrow:fluid_tank` 3D fluid-level item models, filtered duct, `PortBus` item/fluid, comparators |
-| `SML-07` | `seared_faucet`/`scorched_faucet` + `seared_channel`/`scorched_channel` | `done` | 10 mB/tick, animated 3D pouring stream, redstone pulse, scoped `tconstruct:channel/{north,south,east,west}` splitter, cross-mod `PortBus` |
+| `SML-07` | `seared_faucet`/`scorched_faucet` + `seared_channel`/`scorched_channel` | `done` | 10 mB/tick, animated 3D pouring stream, redstone pulse, scoped `bconstruct:channel/{north,south,east,west}` splitter, cross-mod `PortBus` |
 | `SML-08` | `seared_table`/`scorched_table` & `seared_basin`/`scorched_basin` + 87 casts + `copper_can` | `done` | 3D cast/item/cooling fluid, sand molding, material/composite/tool casting, bucket/can fill |
-| `SML-09` | Entity melting (per-entity type lookup) & `fluid_cannon` projectile firing | `done` | Per-entity `EntityDetails.type_hash` lookup across 35 entity-melting recipes (`smeltery_heat` damage); `fluid_cannon` fires `tconstruct:fluid_spit` |
+| `SML-09` | Entity melting (per-entity type lookup) & `fluid_cannon` projectile firing | `done` | Per-entity `EntityDetails.type_hash` lookup across 35 entity-melting recipes (`smeltery_heat` damage); `fluid_cannon` fires `bconstruct:fluid_spit` |
 | `FLD-01` | 72 fluids (`TBL_FLUID` + `MFLX`) + 71 buckets + fog + contact burn/effects | `done` | Textured MIT `bucket_fill/*.png` over `minecraft:item/bucket`, dispenser & RMB placement |
 | `FLD-02` | Upward-flowing `InvertedFluid` (`ichor`, `molten_cinderslime`) | `done` | `density = -1600` with `MFLX_INVERTED_FLOW` and inverted flowing textures; rises to and spreads along ceilings |
-| `FLD-03` | `tconstruct:potion` fluid & 11 `BuiltInRegistries.POTION` entries | `done` | 11 `MPOT` potions (normal, splash, lingering, tipped arrows; localized across 20 locales) + 57 `26.4.1` `minecraft:brewing` recipes |
+| `FLD-03` | `bconstruct:potion` fluid & 11 `BuiltInRegistries.POTION` entries | `done` | 11 `MPOT` potions (normal, splash, lingering, tipped arrows; localized across 20 locales) + 57 `26.4.1` `minecraft:brewing` recipes |
 | `TOL-01` | Modular tool stats, `MCP1`, `26.4.1` `DataComponents`, broken-at-0-durability, `MITD` v2 dual bars, tooltips | `done` | `damage_per_block: 0`, stacked primary durability + secondary overslime bar (`BAR_FLAG_SECONDARY_ROW`), reinforced, unbreakable, contrast-lifted tooltips |
 | `TOL-02` | Dynamic layered tool/part/tank `ItemModel` (modifiers, emissive, 32x32 large, fluid tank item) | `done` | `marrow:layered_item` (`marrow:item_layers` + `marrow:item_layers_large`) backed by `data_models.blood` with full modifier overlays, broken state, and emissive luminosity; 16 `marrow:fluid_tank` items |
 | `TOL-03` | Multi-layer 3D worn modular armor (`plate` plating x maille, `travelers`, `slime`, `wings`, `slimeskull`) | `done` | `marrow:armor_layers` with independent per-material plating, maille, dye, emissive, and elytra wing layers (incl. `plate_maille_wings_*`, `travelers_cuirass_wings_*`, `slime_wings_*`) |
@@ -65,15 +65,15 @@
 | `TOL-07` | Combat/trait/attribute modifiers (`dagger` i-frames, sweep, `enderference`, `TinkerAttributes`, effect immunities) | `done` | `MITX_FLAG_CAN_SWEEP`, `entity_set_invulnerable_time`, `EFF_FLAG_PREVENT_TELEPORT`, `.LivingDamaged`, `.EffectApply` (all 7 immunities incl. `mithridatism`), `TRAIT_STAT_*` (`USE_ITEM_SPEED_MULT`, `BOUNCY`, `JUMP_COUNT`, `PROTECTION_CAP`, `CRITICAL_DAMAGE_MULT`, `KNOCKBACK_MULT`, `GOOD/BAD_EFFECT_DURATION_MULT`), dupe-free `autosmelt` |
 | `TOL-08` | Component-bearing `CreativeModeTab` variants (parts x mats, showcase tools, `creative_slot`, `copper_can`, filled tanks) | `done` | Tick-sliced `Ui.creative_tab_set_stacks` (stays within the 256 KiB `MCD1` delta ring; `MAX_CREATIVE_TAB_STACKS = 2048`) |
 | `WLD-01` | `cobalt_ore`, 13 metal sets, 4 slimewood sets + signs, slime geodes, slime islands, sapling growth | `done` | Deterministic `on_chunk_gen` + `grow_slime_tree` |
-| `WLD-02` | `sky_slime`, `ender_slime`, `terracube` + 3 spawn eggs | `done` | `ENT_BASE_SLIME` (`MENX`) with dynamic size/splitting, custom particles, `MSEG` spawn eggs, additive `data/tconstruct/marrow_worldgen/biome_modifiers.json` `add_spawns` (`sky_slime` 100/2..4 in `#minecraft:is_overworld`, `ender_slime` 10/2..4 in `#minecraft:is_end`, `terracube` 10/2..4 in `#minecraft:is_overworld` excluding `mushroom_fields` and `deep_dark`), `MSPN` predicates (`SPAWN_PRED_ANY_LIGHT_MONSTER` / `SPAWN_PRED_MONSTER`), and `.EntitySpawn` `SlimePlacementPredicate` (`#tconstruct:slime_spawn/{sky,ender}`) |
+| `WLD-02` | `sky_slime`, `ender_slime`, `terracube` + 3 spawn eggs | `done` | `ENT_BASE_SLIME` (`MENX`) with dynamic size/splitting, custom particles, `MSEG` spawn eggs, additive `data/bconstruct/marrow_worldgen/biome_modifiers.json` `add_spawns` (`sky_slime` 100/2..4 in `#minecraft:is_overworld`, `ender_slime` 10/2..4 in `#minecraft:is_end`, `terracube` 10/2..4 in `#minecraft:is_overworld` excluding `mushroom_fields` and `deep_dark`), `MSPN` predicates (`SPAWN_PRED_ANY_LIGHT_MONSTER` / `SPAWN_PRED_MONSTER`), and `.EntitySpawn` `SlimePlacementPredicate` (`#bconstruct:slime_spawn/{sky,ender}`) |
 | `WLD-03` | 9 mob heads + 9 wall heads (`TinkerHeadType`) | `done` | `BLOCK_BASE_SKULL` (`MSKL`) with 16-rotation floor heads, wall heads, and `minecraft:special` `minecraft:head` item models |
 | `WLD-04` | `clear_glass`, 16 stained, `soul_glass`, `seared_glass`, `scorched_glass`, `clear_tinted_glass` | `done` | 47 `marrow:connected` CTM descriptors (25 glass blocks + 22 panes), 240 pre-tinted stained CTM PNGs, `MBLX_SKIP_SAME_NEIGHBOR`, and `MBX2_LIGHT_DAMPEN_FULL` on `clear_tinted_glass` |
 | `WLD-05` | `sky_slime` / `ichor_slime` / `ender_slime` piston stickiness + slime foliage tint + `FlowerPotBlock` | `done` | `MBX2` `STICKY_ALL` (`sky_slime`), `STICKY_NOT_SELF` (`ichor_slime`), `STICKY_SELF_ONLY` (`ender_slime`); 70 pre-tinted slime foliage PNGs; 10 `BLOCK_BASE_FLOWER_POT` blocks with live vanilla pot insertion |
-| `GDG-01` | 6 slime cakes, foods, `punji`, `glow`, `gold_bars`, `obsidian_pane`, 11 platforms, 4 slime staffs, 4 thrown gadgets | `done` | `.ProjectileEvent` wired for `glow_ball` (places `tconstruct:glow`), `efln_ball` (`WorldWrite.explode`), `flint_shuriken`, `quartz_shuriken` |
+| `GDG-01` | 6 slime cakes, foods, `punji`, `glow`, `gold_bars`, `obsidian_pane`, 11 platforms, 4 slime staffs, 4 thrown gadgets | `done` | `.ProjectileEvent` wired for `glow_ball` (places `bconstruct:glow`), `efln_ball` (`WorldWrite.explode`), `flint_shuriken`, `quartz_shuriken` |
 | `GDG-02` | `piggy_backpack` (self-passenger sync), 6 `*_item_frame`, 4 `*_armor_stand` | `done` | `entity_mount` with self-passenger sync; 4 `ENT_BASE_ARMOR_STAND` and 6 `ENT_BASE_ITEM_FRAME` (`MENX` flags + `26.4.1` `block_pos` placement NBT) |
 | `BOK-01` | 6 guidebooks (native 2-page reader) + vanilla lectern support | `done` | `MITX_FLAG_LECTERN_BOOK` placement and right-click reading on vanilla `minecraft:lectern`; 225 pages + live Mats/Alloys/Mods tabs |
 | `AUD-01` | 30 sound events, 15 clean-room synthesized `.ogg` replacements | `done` | Zero upstream `CC-BY-3.0` `.ogg` files copied; verified via silent OpenAL Soft `wave` capture |
-| `CMD-01` | `/tconstruct` (`/tic`) Brigadier command, 2 keybinds, `OPEN_CONFIG` screen | `done` | Strict `perm_level` checks; `/tconstruct give` also supports filled tanks/gauges |
+| `CMD-01` | `/bconstruct` (`/tic`) Brigadier command, 2 keybinds, `OPEN_CONFIG` screen | `done` | Strict `perm_level` checks; `/bconstruct give` also supports filled tanks/gauges |
 | `NET-01` | `TCS1` save/load + `MCP1` re-intern + server-authoritative `NetC2s` + `PortBus` | `done` | Fail-closed, rate-limited, reach-checked, atomic drop/slot rollback with persisted `pending_drops`, lossless `MCP1` cache + `component_intern` fallback, verified by `marrow fuzz` |
 
 ## Known 26.4.1 Host Notes
