@@ -2,6 +2,14 @@
 
 All notable changes to `MarrowMC/BloodyConstruct` are documented here.
 
+## 2027-01-01 v0.0.4
+
+### Highlights
+
+- The Crafting Station opens and crafts again. Since Marrow v0.3.28, opening it stopped the whole mod until the world was reloaded.
+
+**Full Changelog**: https://github.com/MarrowMC/BloodyConstruct/compare/v0.0.3...v0.0.4
+
 ## 2026-12-28 v0.0.3
 
 ### Highlights
