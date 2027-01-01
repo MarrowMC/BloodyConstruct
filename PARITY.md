@@ -3,7 +3,7 @@
 - **Upstream:** `SlimeKnights/TinkersConstruct` tag `v3.12.1.231` (MC `1.20.1`, commit `a5a0324954f71b7620f766fadea0a0adf2984ae0`, MIT)
 - **Target:** Standalone Marrow (`sdk: "^0.3.10"`, Blood `0.0.25`; `v0.0.2` parity snapshot `marrow 0.3.10` / `snap-ea87bda8`, `SDK_SCHEMA_HASH = 0xAB1CF759741AB108`) on unmodified vanilla Minecraft `26.4.1`
 - **Mod ID / Repo / Namespace:** `bloodyconstruct` / `MarrowMC/BloodyConstruct` / `bconstruct`
-- **Overall status:** `SHIPPED` (`v0.0.3` pre-release; `37/37` subsystem rows `done`, `0` `blocked`, `0` `todo`)
+- **Overall status:** `SHIPPED` (`v0.0.4` pre-release; `37/37` subsystem rows `done`, `0` `blocked`, `0` `todo`)
 
 ## Upstream Counts vs Ported
 
