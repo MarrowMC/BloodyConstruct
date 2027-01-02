@@ -1,0 +1,633 @@
+namespace bloodyconstruct
+
+// Canonical MRC2 v2 + MRCC v1 recipe graph exporter for BloodyConstruct.
+// Reads directly from the embedded `raw_*_chunks` tables and `TcCatalog.build()`
+// so JEI/EMI and graph consumers stay aligned with runtime recipes without
+// duplicating thousands of JSON files on disk.
+
+/// Number of `MRCC` v1 recipe categories emitted by `build_recipe_graph`.
+pub const TC_RECIPE_CATEGORY_COUNT: u32 = 8u32
+
+priv struct RgMatFluid {
+    pub fluid: str
+    pub amount: i64
+    pub temp_c: i32
+    pub in_mat: u16
+    pub out_mat: u16
+    pub out_key: str
+}
+
+priv struct RgMatItem {
+    pub item: str
+    pub value: i32
+    pub needed: i32
+}
+
+priv fn rg_slug(id: str) -> str {
+    let b: [u8] = id
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(b.len())
+    let i: u64 = 0u64
+    while i < b.len() {
+        let ch: u8 = b[i]
+        if (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch == '_' || ch == '-' {
+            out.push_byte(ch)
+        } else {
+            out.push_byte('_')
+        }
+        i += 1u64
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn rg_push_item_or_tag(mut j: str, id: str, count: i64, catalyst: bool) {
+    let cnt: i64 = if count > 0i64 { count } else { 1i64 }
+    let cat_s: str = if catalyst { ",\"catalyst\":true" } else { "" }
+    if id.starts_with("#") {
+        let tag: str = id[1u64..id.len()].clone()
+        j.push("{\"tag\":\"${tag}\",\"count\":${cnt}${cat_s}}")
+    } else if id.contains("+") {
+        j.push("{\"count\":${cnt}${cat_s},\"alternatives\":[")
+        let first: bool = true
+        for alt in id.split("+") {
+            if alt.is_empty() { continue }
+            if !first { j.push(",") }
+            first = false
+            if alt.starts_with("#") {
+                j.push("{\"tag\":\"${alt[1u64..alt.len()]}\"}")
+            } else {
+                j.push("{\"item\":\"${alt}\"}")
+            }
+        }
+        j.push("]}")
+    } else {
+        j.push("{\"item\":\"${id}\",\"count\":${cnt}${cat_s}}")
+    }
+}
+
+priv fn rg_push_fluid(mut j: str, id: str, amount_mb: i64, catalyst: bool) {
+    let amt: i64 = if amount_mb > 0i64 { amount_mb } else { 1i64 }
+    let cat_s: str = if catalyst { ",\"catalyst\":true" } else { "" }
+    j.push("{\"fluid\":\"${id}\",\"amount\":${amt}${cat_s}}")
+}
+
+priv fn rg_add(mut c: datapack.RecipeCompiler, id: str, json: str, mut warnings: Vec<str>) {
+    let empty_mods: [u64; 0] = []
+    let empty_mtag: [u8; 0] = []
+    let _ = c.add_json(id, json, empty_mods, empty_mtag, mut warnings)
+}
+
+priv fn rg_add_cat(
+    mut c: datapack.RecipeCompiler,
+    id: str,
+    title_key: str,
+    title: str,
+    icon: str,
+    layout: str,
+    sort_order: i32,
+    workstations: [str],
+) {
+    let def: datapack.RecipeCategoryDef = datapack.RecipeCategoryDef.new(id, title_key)
+    def.title = title.clone()
+    def.icon = icon.clone()
+    def.layout = layout.clone()
+    def.sort_order = sort_order
+    for ws in workstations {
+        def.workstations.push(datapack.id_hash(ws))
+    }
+    let _ = c.add_category(def)
+}
+
+priv fn rg_add_categories(mut c: datapack.RecipeCompiler) {
+    rg_add_cat(mut c, "bconstruct:melting", "category.bconstruct.melting", "Melting",
+        "bconstruct:seared_melter", "fluid_processing", 10i32,
+        ["bconstruct:seared_melter", "bconstruct:smeltery_controller", "bconstruct:foundry_controller"])
+    rg_add_cat(mut c, "bconstruct:alloy", "category.bconstruct.alloy", "Alloying",
+        "bconstruct:scorched_alloyer", "fluid_processing", 20i32,
+        ["bconstruct:scorched_alloyer", "bconstruct:smeltery_controller"])
+    rg_add_cat(mut c, "bconstruct:casting_table", "category.bconstruct.casting_table", "Casting Table",
+        "bconstruct:seared_table", "fluid_processing", 30i32,
+        ["bconstruct:seared_table", "bconstruct:scorched_table"])
+    rg_add_cat(mut c, "bconstruct:casting_basin", "category.bconstruct.casting_basin", "Casting Basin",
+        "bconstruct:seared_basin", "fluid_processing", 40i32,
+        ["bconstruct:seared_basin", "bconstruct:scorched_basin"])
+    rg_add_cat(mut c, "bconstruct:molding", "category.bconstruct.molding", "Molding",
+        "bconstruct:blank_sand_cast", "processing", 50i32,
+        ["bconstruct:seared_table", "bconstruct:scorched_table"])
+    rg_add_cat(mut c, "bconstruct:part_builder", "category.bconstruct.part_builder", "Part Builder",
+        "bconstruct:part_builder", "processing", 60i32,
+        ["bconstruct:part_builder"])
+    rg_add_cat(mut c, "bconstruct:modifiers", "category.bconstruct.modifiers", "Modifiers",
+        "bconstruct:tinker_station", "processing", 70i32,
+        ["bconstruct:tinker_station", "bconstruct:tinkers_anvil", "bconstruct:scorched_anvil"])
+    rg_add_cat(mut c, "bconstruct:worktable", "category.bconstruct.worktable", "Modifier Worktable",
+        "bconstruct:modifier_worktable", "processing", 80i32,
+        ["bconstruct:modifier_worktable"])
+}
+
+priv fn rg_export_melting(mut c: datapack.RecipeCompiler, mut warnings: Vec<str>) {
+    let chunks: Vec<str> = Vec.new<str>()
+    raw_melting_chunks(mut chunks)
+    let seen: Set<u64> = Set.with_capacity<u64>(1024u64)
+    let idx: u32 = 0u32
+    for_each_pipe_row(chunks) { p =>
+        if p.len() >= 10u64 && !p[0u64].is_empty() && !p[1u64].is_empty() {
+            let ih: u64 = full_hash(p[0u64])
+            if seen.insert(ih) {
+                let amt: i64 = parse_i32_or(p[2u64], 90i32).to_i64()
+                let temp_c: i32 = parse_i32_or(p[3u64], 500i32)
+                let time: i32 = parse_i32_or(p[4u64], 40i32)
+                if amt > 0i64 {
+                    let j: str = "{\"type\":\"bconstruct:melting\",\"temperature\":${temp_c}"
+                    if time > 0i32 { j.push(",\"duration_ticks\":${time}") }
+                    j.push(",\"inputs\":[")
+                    rg_push_item_or_tag(mut j, p[0u64], 1i64, false)
+                    j.push("],\"outputs\":[")
+                    rg_push_fluid(mut j, p[1u64], amt, false)
+                    let bp_amt: i64 = parse_i32_or(p[7u64], 0i32).to_i64()
+                    if !p[6u64].is_empty() && bp_amt > 0i64 {
+                        j.push(",")
+                        rg_push_fluid(mut j, p[6u64], bp_amt, false)
+                    }
+                    if p.len() >= 13u64 && !p[11u64].is_empty() {
+                        let bp2: i64 = parse_i32_or(p[12u64], 0i32).to_i64()
+                        if bp2 > 0i64 {
+                            j.push(",")
+                            rg_push_fluid(mut j, p[11u64], bp2, false)
+                        }
+                    }
+                    j.push("]}")
+                    let rid: str = "bconstruct:melting/${rg_slug(p[0u64])}_${idx}"
+                    rg_add(mut c, rid, j, mut warnings)
+                    idx += 1u32
+                }
+            }
+        }
+    }
+}
+
+priv fn rg_export_alloys(mut c: datapack.RecipeCompiler, mut warnings: Vec<str>) {
+    let chunks: Vec<str> = Vec.new<str>()
+    raw_alloy_chunks(mut chunks)
+    let idx: u32 = 0u32
+    for_each_pipe_row(chunks) { p =>
+        if p.len() >= 4u64 && !p[0u64].is_empty() {
+            let out_amt: i64 = parse_i32_or(p[1u64], 90i32).to_i64()
+            let temp_c: i32 = parse_i32_or(p[2u64], 1000i32)
+            let ins_s: str = ""
+            let ic: u64 = 0u64
+            let ab: [u8] = p[3u64]
+            let an: u64 = ab.len()
+            let apos: u64 = 0u64
+            while ic < 4u64 {
+                let aend: u64 = std.bytes.find_byte(ab, apos, an, 44u8)
+                let c1: u64 = std.bytes.find_byte(ab, apos, aend, 58u8)
+                if c1 < aend {
+                    let c2: u64 = std.bytes.find_byte(ab, c1 + 1u64, aend, 58u8)
+                    if c2 < aend {
+                        let c3: u64 = std.bytes.find_byte(ab, c2 + 1u64, aend, 58u8)
+                        let is_cat: bool = c3 < aend && p[3u64][(c3 + 1u64)..aend] == "catalyst"
+                        if c3 >= aend || is_cat {
+                            let amt: i64 = parse_i32_range(ab, c2 + 1u64, c3, 0i32).to_i64()
+                            if amt > 0i64 {
+                                if ic > 0u64 { ins_s.push(",") }
+                                rg_push_fluid(mut ins_s, p[3u64][apos..c2], amt, is_cat)
+                                ic += 1u64
+                            }
+                        }
+                    }
+                }
+                if aend >= an { break }
+                apos = aend + 1u64
+            }
+            if ic >= 2u64 && out_amt > 0i64 {
+                let j: str = "{\"type\":\"bconstruct:alloy\",\"temperature\":${temp_c},\"inputs\":[${ins_s}],\"outputs\":["
+                rg_push_fluid(mut j, p[0u64], out_amt, false)
+                j.push("]}")
+                let rid: str = "bconstruct:alloy/${rg_slug(p[0u64])}_${idx}"
+                rg_add(mut c, rid, j, mut warnings)
+                idx += 1u32
+            }
+        }
+    }
+}
+
+priv fn rg_export_direct_casts(mut c: datapack.RecipeCompiler, chunks: Vec<str>, basin: bool, mut warnings: Vec<str>) {
+    let ty: str = if basin { "bconstruct:casting_basin" } else { "bconstruct:casting_table" }
+    let prefix: str = if basin { "casting_basin" } else { "casting_table" }
+    let seen: Set<CastKey> = Set.with_capacity<CastKey>(512u64)
+    let idx: u32 = 0u32
+    for_each_pipe_row(chunks) { p =>
+        if p.len() >= 8u64 && !p[2u64].is_empty() && !p[4u64].is_empty() {
+            let mold_h: u64 = if p[0u64].is_empty() { 0u64 } else { full_hash(p[0u64]) }
+            let key: CastKey = CastKey { mold: mold_h, fluid: full_hash(p[2u64]) }
+            if seen.insert(key) {
+                let consume: bool = parse_u32_or(p[1u64], 0u32) != 0u32
+                let amt: i64 = parse_i32_or(p[3u64], if basin { 810i32 } else { 90i32 }).to_i64()
+                let rcnt: i64 = std.num.max(1i32, parse_i32_or(p[5u64], 1i32)).to_i64()
+                let cool: i32 = parse_i32_or(p[6u64], if basin { 80i32 } else { 40i32 })
+                if amt > 0i64 {
+                    let j: str = "{\"type\":\"${ty}\""
+                    if cool > 0i32 { j.push(",\"duration_ticks\":${cool}") }
+                    j.push(",\"inputs\":[")
+                    rg_push_fluid(mut j, p[2u64], amt, false)
+                    if !p[0u64].is_empty() {
+                        j.push(",")
+                        rg_push_item_or_tag(mut j, p[0u64], 1i64, !consume)
+                    }
+                    j.push("],\"outputs\":[")
+                    rg_push_item_or_tag(mut j, p[4u64], rcnt, false)
+                    j.push("]}")
+                    let rid: str = "bconstruct:${prefix}/${rg_slug(p[4u64])}_${idx}"
+                    rg_add(mut c, rid, j, mut warnings)
+                    idx += 1u32
+                }
+            }
+        }
+    }
+}
+
+priv fn rg_collect_mat_fluids(cat: TcCatalog) -> Vec<RgMatFluid> {
+    let chunks: Vec<str> = Vec.new<str>()
+    raw_mat_fluid_chunks(mut chunks)
+    let out: Vec<RgMatFluid> = Vec.with_capacity<RgMatFluid>(128u64)
+    for_each_pipe_row(chunks) { p =>
+        if p.len() >= 5u64 && !p[0u64].is_empty() {
+            let res = named_part_material(cat, p[4u64])
+            let inp = named_part_material(cat, p[3u64])
+            if res.material != IDX_NONE_U16 && (p[3u64].is_empty() || inp.material != IDX_NONE_U16) {
+                let amt: i64 = parse_i32_or(p[1u64], 90i32).to_i64()
+                let temp_c: i32 = parse_i32_or(p[2u64], 500i32)
+                if amt > 0i64 {
+                    out.push(RgMatFluid {
+                        fluid: p[0u64].to_owned(),
+                        amount: amt,
+                        temp_c,
+                        in_mat: if p[3u64].is_empty() { IDX_NONE_U16 } else { inp.material },
+                        out_mat: res.material,
+                        out_key: p[4u64].to_owned(),
+                    })
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn rg_export_material_casts(mut c: datapack.RecipeCompiler, cat: TcCatalog, mfs: Vec<RgMatFluid>, mut warnings: Vec<str>) {
+    let chunks: Vec<str> = Vec.new<str>()
+    raw_mat_cast_chunks(mut chunks)
+    let idx: u32 = 0u32
+    for_each_pipe_row(chunks) { p =>
+        if p.len() >= 5u64 && !p[4u64].is_empty() {
+            let basin: bool = parse_u32_or(p[0u64], 0u32) != 0u32
+            let consume: bool = parse_u32_or(p[2u64], 0u32) != 0u32
+            let cost: i64 = std.num.max(1i32, parse_i32_or(p[3u64], 1i32)).to_i64()
+            let rh: u64 = full_hash(p[4u64])
+            let shape_h: u64 = if rh == tc_hash("fake_storage_block") { tc_hash("fake_ingot") } else { rh }
+            let pi: u16 = cat.part_by_hash.lookup(shape_h) ?? IDX_NONE_U16
+            let ty: str = if basin { "bconstruct:casting_basin" } else { "bconstruct:casting_table" }
+            let prefix: str = if basin { "casting_basin/material" } else { "casting_table/material" }
+            if pi != IDX_NONE_U16 {
+                for mf in mfs.view_of() {
+                    if mf.in_mat != IDX_NONE_U16 { continue }
+                    if (cat.materials[mf.out_mat.to_u64()].flags & 2u32) != 0u32 { continue }
+                    if !cat.accepts_part(mf.out_mat, pi) { continue }
+                    let amt: i64 = mf.amount * cost
+                    let cool: i32 = part_heating_time(mf.temp_c, amt)
+                    let j: str = "{\"type\":\"${ty}\",\"material\":\"bconstruct:${mf.out_key}\""
+                    if cool > 0i32 { j.push(",\"duration_ticks\":${cool}") }
+                    j.push(",\"inputs\":[")
+                    rg_push_fluid(mut j, mf.fluid, amt, false)
+                    if !p[1u64].is_empty() {
+                        j.push(",")
+                        rg_push_item_or_tag(mut j, p[1u64], 1i64, !consume)
+                    }
+                    j.push("],\"outputs\":[")
+                    rg_push_item_or_tag(mut j, p[4u64], 1i64, false)
+                    j.push("]}")
+                    rg_add(mut c, "bconstruct:${prefix}/${rg_slug(p[4u64])}_${rg_slug(mf.out_key)}_${idx}", j, mut warnings)
+                    idx += 1u32
+                }
+            }
+        }
+    }
+
+    chunks.clear()
+    raw_comp_cast_chunks(mut chunks)
+    for_each_pipe_row(chunks) { p =>
+        if p.len() >= 3u64 && !p[1u64].is_empty() {
+            let basin: bool = parse_u32_or(p[0u64], 0u32) != 0u32
+            let cost: i64 = std.num.max(1i32, parse_i32_or(p[2u64], 1i32)).to_i64()
+            let ph: u64 = full_hash(p[1u64])
+            let shape_h: u64 = if ph == tc_hash("fake_storage_block") { tc_hash("fake_ingot") } else { ph }
+            let pi: u16 = cat.part_by_hash.lookup(shape_h) ?? IDX_NONE_U16
+            let ty: str = if basin { "bconstruct:casting_basin" } else { "bconstruct:casting_table" }
+            let prefix: str = if basin { "casting_basin/composite" } else { "casting_table/composite" }
+            if pi != IDX_NONE_U16 {
+                for mf in mfs.view_of() {
+                    if mf.in_mat == IDX_NONE_U16 { continue }
+                    if (cat.materials[mf.out_mat.to_u64()].flags & 2u32) != 0u32 { continue }
+                    if !cat.accepts_part(mf.in_mat, pi) || !cat.accepts_part(mf.out_mat, pi) { continue }
+                    let amt: i64 = mf.amount * cost
+                    let cool: i32 = part_heating_time(mf.temp_c, amt)
+                    let j: str = "{\"type\":\"${ty}\",\"material\":\"bconstruct:${mf.out_key}\""
+                    if cool > 0i32 { j.push(",\"duration_ticks\":${cool}") }
+                    j.push(",\"inputs\":[")
+                    rg_push_fluid(mut j, mf.fluid, amt, false)
+                    j.push(",")
+                    rg_push_item_or_tag(mut j, p[1u64], 1i64, false)
+                    j.push("],\"outputs\":[")
+                    rg_push_item_or_tag(mut j, p[1u64], 1i64, false)
+                    j.push("]}")
+                    rg_add(mut c, "bconstruct:${prefix}/${rg_slug(p[1u64])}_${rg_slug(mf.out_key)}_${idx}", j, mut warnings)
+                    idx += 1u32
+                }
+            }
+        }
+    }
+}
+
+priv fn rg_export_molding(mut c: datapack.RecipeCompiler, mut warnings: Vec<str>) {
+    let chunks: Vec<str> = Vec.new<str>()
+    raw_molding_chunks(mut chunks)
+    let idx: u32 = 0u32
+    for_each_pipe_row(chunks) { p =>
+        if p.len() >= 4u64 && !p[0u64].is_empty() && !p[2u64].is_empty() {
+            let consume_pat: bool = parse_u32_or(p[3u64], 0u32) != 0u32
+            let j: str = "{\"type\":\"bconstruct:molding\",\"inputs\":["
+            rg_push_item_or_tag(mut j, p[0u64], 1i64, false)
+            if !p[1u64].is_empty() {
+                j.push(",")
+                rg_push_item_or_tag(mut j, p[1u64], 1i64, !consume_pat)
+            }
+            j.push("],\"outputs\":[" )
+            rg_push_item_or_tag(mut j, p[2u64], 1i64, false)
+            j.push("]}")
+            rg_add(mut c, "bconstruct:molding/${rg_slug(p[2u64])}_${idx}", j, mut warnings)
+            idx += 1u32
+        }
+    }
+}
+
+priv fn rg_primary_mat_items(cat: TcCatalog) -> Map<u16, RgMatItem> {
+    let chunks: Vec<str> = Vec.new<str>()
+    raw_mat_item_chunks(mut chunks)
+    let out: Map<u16, RgMatItem> = Map.with_capacity<u16, RgMatItem>(128u64)
+    for_each_pipe_row(chunks) { p =>
+        if p.len() >= 6u64 && !p[0u64].is_empty() {
+            let part = resolve_part_material(cat, full_hash(p[1u64]), 0u8)
+            if part.material != IDX_NONE_U16 && part.variant == 0u16 {
+                let val: i32 = std.num.max(1i32, parse_i32_or(p[2u64], 1i32))
+                let need: i32 = std.num.max(1i32, parse_i32_or(p[3u64], 1i32))
+                let is_unit: bool = val == 1i32 && need == 1i32
+                let replace: bool = match out.get_view(part.material) {
+                    .None => true,
+                    .Some(prev) => is_unit && !(prev.value == 1i32 && prev.needed == 1i32),
+                }
+                if replace {
+                    out.insert(part.material, RgMatItem { item: p[0u64].to_owned(), value: val, needed: need })
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn rg_mat_count(cost: i32, mi: RgMatItem) -> i64 {
+    let num: i64 = cost.to_i64() * mi.needed.to_i64()
+    let den: i64 = mi.value.to_i64()
+    (num + den - 1i64) / den
+}
+
+priv fn rg_export_part_builder(mut c: datapack.RecipeCompiler, cat: TcCatalog, mut warnings: Vec<str>) {
+    let primary: Map<u16, RgMatItem> = rg_primary_mat_items(cat)
+    let chunks: Vec<str> = Vec.new<str>()
+    raw_part_builder_chunks(mut chunks)
+    let idx: u32 = 0u32
+    for_each_pipe_row(chunks) { p =>
+        if p.len() >= 4u64 && !p[2u64].is_empty() {
+            let cost: i32 = std.num.max(1i32, parse_i32_or(p[1u64], 1i32))
+            let rcnt: i64 = std.num.max(1i32, parse_i32_or(p[3u64], 1i32)).to_i64()
+            let allow_uncraft: bool = p.len() > 5u64 && p[5u64] == "1"
+            let pi: u16 = cat.part_by_hash.lookup(full_hash(p[2u64])) ?? IDX_NONE_U16
+            if pi != IDX_NONE_U16 {
+                let mi_u: u64 = 0u64
+                while mi_u < cat.materials.len() {
+                    let mi: u16 = mi_u.to_u16()
+                    let fl: u32 = cat.materials[mi_u].flags
+                    let craftable: bool = (fl & 1u32) != 0u32 || allow_uncraft
+                    let hidden: bool = (fl & 2u32) != 0u32
+                    if craftable && !hidden && cat.accepts_part(mi, pi) {
+                        if primary.get_view(mi) is .Some(src) {
+                            let need_cnt: i64 = rg_mat_count(cost, src)
+                            let j: str = "{\"type\":\"bconstruct:part_builder\",\"material\":\"bconstruct:${cat.materials[mi_u].id}\",\"inputs\":["
+                            rg_push_item_or_tag(mut j, "bconstruct:pattern", 1i64, false)
+                            j.push(",")
+                            rg_push_item_or_tag(mut j, src.item, need_cnt, false)
+                            j.push("],\"outputs\":[")
+                            rg_push_item_or_tag(mut j, p[2u64], rcnt, false)
+                            j.push("]}")
+                            rg_add(mut c, "bconstruct:part_builder/${rg_slug(p[2u64])}_${rg_slug(cat.materials[mi_u].id)}_${idx}", j, mut warnings)
+                            idx += 1u32
+                        }
+                    }
+                    mi_u += 1u64
+                }
+            }
+        }
+    }
+
+    chunks.clear()
+    raw_item_part_chunks(mut chunks)
+    for_each_pipe_row(chunks) { p =>
+        if p.len() >= 5u64 && !p[1u64].is_empty() && !p[3u64].is_empty() {
+            let cost: i32 = std.num.max(1i32, parse_i32_or(p[2u64], 1i32))
+            let rcnt: i64 = std.num.max(1i32, parse_i32_or(p[4u64], 1i32)).to_i64()
+            let has_mat: bool = p.len() > 5u64 && !p[5u64].is_empty()
+            if !has_mat {
+                let j: str = "{\"type\":\"bconstruct:part_builder\",\"inputs\":["
+                rg_push_item_or_tag(mut j, p[1u64], cost.to_i64(), false)
+                j.push("],\"outputs\":[")
+                rg_push_item_or_tag(mut j, p[3u64], rcnt, false)
+                j.push("]}")
+                rg_add(mut c, "bconstruct:part_builder/item/${rg_slug(p[3u64])}_${idx}", j, mut warnings)
+                idx += 1u32
+            } else if cat.material_index(p[5u64]) is .Some(mi) {
+                if primary.get_view(mi) is .Some(src) {
+                    let reusable: bool = p[1u64] != "bconstruct:pattern"
+                    let j: str = "{\"type\":\"bconstruct:part_builder\",\"inputs\":["
+                    rg_push_item_or_tag(mut j, p[1u64], 1i64, reusable)
+                    j.push(",")
+                    rg_push_item_or_tag(mut j, src.item, rg_mat_count(cost, src), false)
+                    j.push("],\"outputs\":[")
+                    rg_push_item_or_tag(mut j, p[3u64], rcnt, false)
+                    j.push("]}")
+                    rg_add(mut c, "bconstruct:part_builder/item/${rg_slug(p[3u64])}_${idx}", j, mut warnings)
+                    idx += 1u32
+                }
+            }
+        }
+    }
+}
+
+priv fn rg_push_target_tools(mut j: str, cat: TcCatalog, expr: str) {
+    let rule: ModifierTarget = modifier_target(expr)
+    let matched: Vec<str> = Vec.new<str>()
+    for t in cat.tools.view_of() {
+        if design_matches(rule, t.groups) {
+            let tid: str = if t.id.contains(":") { t.id.clone() } else { "bconstruct:${t.id}" }
+            matched.push(tid)
+        }
+    }
+    if matched.is_empty() {
+        rg_push_item_or_tag(mut j, "#bconstruct:modifiable", 1i64, true)
+    } else if matched.len() == 1u64 {
+        rg_push_item_or_tag(mut j, matched[0u64], 1i64, true)
+    } else {
+        j.push("{\"count\":1,\"catalyst\":true,\"alternatives\":[")
+        let i: u64 = 0u64
+        while i < matched.len() {
+            if i > 0u64 { j.push(",") }
+            j.push("{\"item\":\"${matched[i]}\"}")
+            i += 1u64
+        }
+        j.push("]}")
+    }
+}
+
+priv fn rg_export_modifiers(mut c: datapack.RecipeCompiler, cat: TcCatalog, mut warnings: Vec<str>) {
+    let chunks: Vec<str> = Vec.new<str>()
+    raw_mod_recipe_chunks(mut chunks)
+    let idx: u32 = 0u32
+    for_each_pipe_row(chunks) { p =>
+        if p.len() >= 7u64 && cat.mod_by_hash.contains(std.hash.xxh64(p[0u64], 0u64)) {
+            let ins_s: str = ""
+            let ic: u64 = 0u64
+            let ib: [u8] = p[6u64]
+            let in_len: u64 = ib.len()
+            let ipos: u64 = 0u64
+            while ic < 5u64 {
+                let iend: u64 = std.bytes.find_byte(ib, ipos, in_len, 44u8)
+                if std.bytes.rfind_byte(ib[ipos..iend], 58u8) is .Some(rel_col) {
+                    let last_col: u64 = ipos + rel_col
+                    if last_col > ipos && last_col + 1u64 < iend {
+                        let cnt: i64 = std.num.max(1i32, parse_i32_range(ib, last_col + 1u64, iend, 1i32)).to_i64()
+                        if ic > 0u64 { ins_s.push(",") }
+                        rg_push_item_or_tag(mut ins_s, p[6u64][ipos..last_col], cnt, false)
+                        ic += 1u64
+                    }
+                }
+                if iend >= in_len { break }
+                ipos = iend + 1u64
+            }
+            if ic > 0u64 {
+                let sk: u32 = parse_u32_or(p[1u64], 0u32)
+                let sc: u32 = parse_u32_or(p[2u64], 0u32)
+                let min_l: u32 = parse_u32_or(p[3u64], 1u32)
+                let max_l: u32 = parse_u32_or(p[4u64], 5u32)
+                let j: str = "{\"type\":\"bconstruct:modifiers\",\"modifier\":\"bconstruct:${p[0u64]}\",\"slot_kind\":${sk},\"slot_cost\":${sc},\"min_level\":${min_l},\"max_level\":${max_l},\"inputs\":[${ins_s},"
+                rg_push_target_tools(mut j, cat, p[5u64])
+                j.push("],\"outputs\":[{\"item\":\"bconstruct:modifier_crystal\",\"count\":1}]}")
+                rg_add(mut c, "bconstruct:modifiers/${rg_slug(p[0u64])}_${idx}", j, mut warnings)
+                idx += 1u32
+            }
+        }
+    }
+
+    chunks.clear()
+    raw_inc_mod_chunks(mut chunks)
+    for_each_pipe_row(chunks) { p =>
+        if p.len() >= 9u64 && !p[6u64].is_empty() && cat.mod_by_hash.contains(std.hash.xxh64(p[0u64], 0u64)) {
+            let sk: u32 = parse_u32_or(p[1u64], 0u32)
+            let sc: u32 = parse_u32_or(p[2u64], 0u32)
+            let min_l: u32 = parse_u32_or(p[3u64], 1u32)
+            let max_l: u32 = parse_u32_or(p[4u64], 5u32)
+            let amt_per: i64 = std.num.max(1u32, parse_u32_or(p[7u64], 1u32)).to_i64()
+            let needed: i64 = std.num.max(1u32, parse_u32_or(p[8u64], 1u32)).to_i64()
+            let cnt: i64 = (needed + amt_per - 1i64) / amt_per
+            let j: str = "{\"type\":\"bconstruct:modifiers\",\"modifier\":\"bconstruct:${p[0u64]}\",\"incremental\":true,\"needed_per_level\":${needed},\"slot_kind\":${sk},\"slot_cost\":${sc},\"min_level\":${min_l},\"max_level\":${max_l},\"inputs\":["
+            rg_push_item_or_tag(mut j, p[6u64], cnt, false)
+            j.push(",")
+            rg_push_target_tools(mut j, cat, p[5u64])
+            j.push("],\"outputs\":[{\"item\":\"bconstruct:modifier_crystal\",\"count\":1}")
+            if p.len() > 9u64 && !p[9u64].is_empty() {
+                j.push(",")
+                rg_push_item_or_tag(mut j, p[9u64], 1i64, false)
+            }
+            j.push("]}")
+            rg_add(mut c, "bconstruct:modifiers/incremental/${rg_slug(p[0u64])}_${idx}", j, mut warnings)
+            idx += 1u32
+        }
+    }
+
+    chunks.clear()
+    raw_overslime_chunks(mut chunks)
+    for_each_pipe_row(chunks) { p =>
+        if p.len() >= 2u64 && !p[0u64].is_empty() {
+            let restore: i32 = std.num.max(1i32, parse_i32_or(p[1u64], 10i32))
+            let j: str = "{\"type\":\"bconstruct:modifiers\",\"modifier\":\"bconstruct:overslime\",\"restore\":${restore},\"inputs\":["
+            rg_push_item_or_tag(mut j, p[0u64], 1i64, false)
+            j.push(",")
+            rg_push_item_or_tag(mut j, "#bconstruct:modifiable/durability", 1i64, true)
+            j.push("],\"outputs\":[{\"item\":\"bconstruct:modifier_crystal\",\"count\":1}]}")
+            rg_add(mut c, "bconstruct:modifiers/overslime/${rg_slug(p[0u64])}_${idx}", j, mut warnings)
+            idx += 1u32
+        }
+    }
+}
+
+priv fn rg_export_worktable(mut c: datapack.RecipeCompiler, mut warnings: Vec<str>) {
+    // Matches src/workshop/worktable.blood: remove, extract, sort, hide, and show.
+    for (slug, item, rem) in [
+        ("remove_wet_sponge", "minecraft:wet_sponge", "minecraft:sponge"),
+        ("remove_venom_bottle", "bconstruct:venom_bottle", "minecraft:glass_bottle"),
+        ("remove_venom_bucket", "bconstruct:venom_bucket", "minecraft:bucket"),
+        ("hide_modifier", "bconstruct:sky_slime_bottle", "minecraft:glass_bottle"),
+        ("show_modifier", "minecraft:milk_bucket", "minecraft:bucket"),
+    ] {
+        let j: str = "{\"type\":\"bconstruct:worktable\",\"action\":\"${slug}\",\"inputs\":[{\"tag\":\"bconstruct:modifiable\",\"count\":1,\"catalyst\":true},{\"item\":\"${item}\",\"count\":1}],\"outputs\":[{\"item\":\"${rem}\",\"count\":1}]}"
+        rg_add(mut c, "bconstruct:worktable/${slug}", j, mut warnings)
+    }
+    for (slug, crystal) in [
+        ("extract_upgrade", "bconstruct:sky_slime_crystal"),
+        ("extract_ability", "bconstruct:ichor_slime_crystal"),
+        ("extract_defense", "bconstruct:earth_slime_crystal"),
+        ("extract_any", "bconstruct:ender_slime_crystal"),
+        ("extract_slotless", "minecraft:amethyst_shard"),
+    ] {
+        let j: str = "{\"type\":\"bconstruct:worktable\",\"action\":\"${slug}\",\"inputs\":[{\"tag\":\"bconstruct:modifiable\",\"count\":1,\"catalyst\":true},{\"item\":\"minecraft:wet_sponge\",\"count\":1},{\"item\":\"${crystal}\",\"count\":1}],\"outputs\":[{\"item\":\"bconstruct:modifier_crystal\",\"count\":1},{\"item\":\"minecraft:sponge\",\"count\":1}]}"
+        rg_add(mut c, "bconstruct:worktable/${slug}", j, mut warnings)
+    }
+    let sort_j: str = "{\"type\":\"bconstruct:worktable\",\"action\":\"sort_modifiers\",\"inputs\":[{\"tag\":\"bconstruct:modifiable\",\"count\":1,\"catalyst\":true},{\"item\":\"minecraft:compass\",\"count\":1}],\"outputs\":[{\"item\":\"bconstruct:modifier_crystal\",\"count\":1}]}"
+    rg_add(mut c, "bconstruct:worktable/sort_modifiers", sort_j, mut warnings)
+}
+
+/// Compiles BloodyConstruct's embedded custom recipes and `MRCC` v1 categories into
+/// a compact `MRC2` buffer for `.clot` slot 11, recording any compiler diagnostics.
+pub fn build_recipe_graph_checked(mut warnings: Vec<str>) -> Vec<u8> {
+    let cat: TcCatalog = TcCatalog.build()
+    let c: datapack.RecipeCompiler = datapack.RecipeCompiler.new(wire.MC_26_4_1)
+    rg_add_categories(mut c)
+    rg_export_melting(mut c, mut warnings)
+    rg_export_alloys(mut c, mut warnings)
+    let tc: Vec<str> = Vec.new<str>()
+    raw_cast_table_chunks(mut tc)
+    rg_export_direct_casts(mut c, tc, false, mut warnings)
+    tc.clear()
+    raw_cast_basin_chunks(mut tc)
+    rg_export_direct_casts(mut c, tc, true, mut warnings)
+    let mfs: Vec<RgMatFluid> = rg_collect_mat_fluids(cat)
+    rg_export_material_casts(mut c, cat, mfs, mut warnings)
+    rg_export_molding(mut c, mut warnings)
+    rg_export_part_builder(mut c, cat, mut warnings)
+    rg_export_modifiers(mut c, cat, mut warnings)
+    rg_export_worktable(mut c, mut warnings)
+    c.finish()
+}
+
+/// Compiles BloodyConstruct's embedded custom recipes and `MRCC` v1 categories into
+/// a compact `MRC2` buffer for `.clot` slot 11 (`SECT_RECIPE_GRAPH`).
+pub fn build_recipe_graph() -> Vec<u8> {
+    let warnings: Vec<str> = Vec.new<str>()
+    build_recipe_graph_checked(mut warnings)
+}
